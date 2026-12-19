@@ -408,9 +408,9 @@ darkirc_ledger_unresolved() {
   # which accepts legacy-active, legacy-noncompliant and Installed and rejects
   # every later state. This list must not diverge from it again: the previous
   # copy omitted Installed (Stage A's terminal state, refused here while the
-  # helper accepts it) and listed PeerVerified/Revoked/Expired/Cancelled, which
-  # cleared this friendly preflight and then failed inside the helper with a
-  # generic invalid-ledger error. Keep the two in step when stages B-D land.
+  # helper accepts it) and listed four later states that cleared this friendly
+  # preflight and then failed inside the helper with a generic invalid-ledger
+  # error. Keep the two in step when stages B-D land.
   jq -e '
     [.contacts[]?.state]
     | any(.[];

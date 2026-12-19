@@ -45,7 +45,7 @@ system need not match the old host's.
 | **OMEMO store** (encrypted-XMPP device identity/sessions) | `state/xmpp/` on disk | **Yes** — `state.tar.gz`, snapshotted after all writers stop |
 | Workspace identity/memory files, WASM tool storage | `state/` on disk | **Yes** — `state.tar.gz`, except the complete `state/darkirc` subtree |
 | Settled DarkIRC contacts, scope ID, ledger/tombstones, compatibility metadata | `state/darkirc/` + `ports.json` | **Yes, same-tenant stopped-source move only** — typed `darkirc-contacts-v1.json` inside the encrypted credential bundle; target ports are freshly rendered |
-| DarkIRC pending secrets, candidates, journals, rollback state, interrupted manifest candidates | `state/darkirc/key-exchange/` | **No** — export fails before quiescence until this state is resolved |
+| DarkIRC pending secrets, candidates, journals, rollback state, interrupted manifest candidates | `state/darkirc/key-exchange/` | **No** — export fails before quiescence until this state is resolved. A completed Stage A exchange's terminal `Installed` record is settled, not pending: it stays on the source host and is never carried |
 | `XMPP_JID` + `XMPP_PASSWORD` | env | **Yes** — same account login |
 | XMPP rooms / allowlist / encrypted-rooms / plaintext-fallback, OMEMO device id, `LLM_API_KEY`/`MODEL` | env (+ bridge `*_JSON`) | **Yes** — operator config |
 | `LLM_BASE_URL`, `OPENCODE_BASE_URL`, `OPENCODE2_BASE_URL`, `KIMI_BASE_URL` | env | **Custom, non-loopback only** — inherited worker endpoints are re-derived on the destination |
@@ -168,10 +168,28 @@ quoted values written by web/CLI onboarding. It decodes quotes for master-key
 validation and daemon/bridge password comparison without executing env content;
 the original carried lines remain verbatim inside the encrypted manifests.
 
+A completed Stage A key exchange is **settled** state, not a blocker. Its
+terminal `Installed` pending record stays on the source host until Stage B
+retires it, and it is deliberately not carried: export writes only the typed
+`darkirc-contacts-v1.json` manifest (contacts + ledger) and excludes
+`state/darkirc` from the generic archive entirely, so no pending secret ever
+enters the bundle. Because that record's durable reservation and active config
+both already match it, `upgrade-tenant`, `export-tenant`, `patch-env`, and
+`darkirc-contact adopt` all accept it. Do **not** hand-delete
+`key-exchange/pending/*.json` — a record that no longer matches its ledger
+reservation fails closed with `RecoveryRequired` instead.
+
 If migration-relevant DarkIRC contacts/state exist while `enable_darkirc=false`,
 export fails before entering mt-admin's lifecycle boundary. Explicitly enable and
 adopt those contacts first; export never drops the legacy subtree into generic
-state and never stops writers before reporting this condition.
+state and never stops writers before reporting this condition. Adoption checks
+the same settlement gate as export, so the prerequisite above applies to it too:
+resolve pending exchange state before adopting.
+
+**Fleet note.** `mt-admin patch-env-all` walks tenants in order and aborts on the
+first tenant whose DarkIRC baseline rewrite is refused. If it stops early, read
+the reported tenant and treat every later tenant as unprocessed — re-run the
+sweep after the refusal is cleared rather than assuming the remainder ran.
 
 ### 2. Transfer the bundle securely
 ```bash
