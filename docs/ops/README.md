@@ -93,16 +93,23 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   (`4473ae365`); [`AGENT_GOALS_2.2.0.0.md`](AGENT_GOALS_2.2.0.0.md) is kept
   as history only. Check the open work items labelled for the release, their
   assignees, and their notes before opening an MR.
-- **Development cycle: v2.2.5.0** (`ic/Cargo.toml` declares daemon version
-  `2.2.5`). The 2026-12-13 crate security audit for WI#1156 is
+- **Development cycle: v2.2.6.0** (`ic/Cargo.toml` declares daemon version
+  `2.2.6`, bumped by WI#1226). The 2026-12-13 crate security audit for WI#1156
+  is
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/a7dae1e7efcd33dc72daceea461ba2cd4cb8e7d3/docs/ops/v2.2.5.0_CARGO_DENY_AUDIT.md)
-  ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263)).
-  The maintainer-chosen codename and its release-notes text are recorded in
-  [`v2.2.5.0_CODENAME.md`](v2.2.5.0_CODENAME.md) (WI#1160).
-- **Published release as of 2026-12-13: v2.2.4.1**. See the
-  [release notes](../releases/RELEASE-v2.2.4.1.md),
-  [`v2.2.4.0_CARGO_DENY_AUDIT.md`](v2.2.4.0_CARGO_DENY_AUDIT.md) (dependency
-  advisory audit and accepted-findings dispositions, WI#1027), and
+  ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263));
+  the v2.2.6.0 sweep follow-up audit (WI#1227) is still open and has no
+  document here yet. The maintainer-chosen codename and its release-notes
+  text for v2.2.5.0 are recorded in
+  [`v2.2.5.0_CODENAME.md`](v2.2.5.0_CODENAME.md) (WI#1160); the v2.2.6.0
+  codename (WI#1232) and release notes (WI#1229) are still open.
+- **Published release as of 2026-12-19: v2.2.5.1** (tag `084732319`, cut
+  2026-12-19). See the [release notes](../releases/RELEASE-v2.2.5.1.md) and
+  [`v2.2.5.0_CARGO_DENY_AUDIT.md`](v2.2.5.0_CARGO_DENY_AUDIT.md) (dependency
+  advisory audit and accepted-findings dispositions, WI#1156). The release
+  before it, v2.2.4.1, is in
+  [its release notes](../releases/RELEASE-v2.2.4.1.md) with
+  [`v2.2.4.0_CARGO_DENY_AUDIT.md`](v2.2.4.0_CARGO_DENY_AUDIT.md) (WI#1027) and
   [`v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md`](v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md)
   (companion decision record).
 - Historical release evidence, retained for provenance and **not** current
