@@ -124,12 +124,18 @@ def resolve_destinations(skills: list[MappedSkill]) -> tuple[list[MappedSkill], 
 # --------------------------------------------------------------------------- #
 
 
-def install_skills(skills: list[MappedSkill], skills_dir: Path) -> InstallReport:
+def install_skills(
+    skills: list[MappedSkill], skills_dir: Path, owner: str | None = None
+) -> InstallReport:
     """Write every installable skill under *skills_dir*.
 
     Idempotent: an existing ``skills/<name>/`` is replaced wholesale, so a
     repeat import converges on the mapped content instead of merging with
     whatever a previous import left behind.
+
+    *owner* names the tenant account. The import runs as root, but the daemon
+    that reads these files does not, so the tree is handed to the tenant
+    account when it exists; a missing account is a warning, not a failure.
     """
     report = InstallReport()
     installable, rejected = resolve_destinations(skills)
@@ -142,9 +148,16 @@ def install_skills(skills: list[MappedSkill], skills_dir: Path) -> InstallReport
     if skills_dir.is_symlink():
         raise SkillInstallError(f"skills dir {skills_dir} is a symlink — refusing to write")
 
+    uid, gid = _owner_ids(owner)
+    if owner and uid is None:
+        report.warnings.append(
+            f"no local account '{owner}' — installed skills stay root-owned; "
+            f"the tenant daemon may not be able to read them"
+        )
+
     for skill in installable:
         try:
-            installed = _install_one(skill, skills_dir)
+            installed = _install_one(skill, skills_dir, uid, gid)
         except OSError as exc:
             report.rejected.append(f"{skill.source_rel}: write failed: {exc}")
             continue
@@ -154,7 +167,21 @@ def install_skills(skills: list[MappedSkill], skills_dir: Path) -> InstallReport
     return report
 
 
-def _install_one(skill: MappedSkill, skills_dir: Path) -> InstalledSkill:
+def _owner_ids(owner: str | None) -> tuple[int | None, int | None]:
+    if not owner:
+        return None, None
+    try:
+        import pwd
+
+        entry = pwd.getpwnam(owner)
+    except (ImportError, KeyError):
+        return None, None
+    return entry.pw_uid, entry.pw_gid
+
+
+def _install_one(
+    skill: MappedSkill, skills_dir: Path, uid: int | None, gid: int | None
+) -> InstalledSkill:
     dest = skills_dir / skill.name
     if dest.is_symlink():
         raise OSError(f"{dest} is a symlink — refusing to replace it")
@@ -162,6 +189,9 @@ def _install_one(skill: MappedSkill, skills_dir: Path) -> InstalledSkill:
     staged = Path(tempfile.mkdtemp(prefix=f".{skill.name}.", dir=str(skills_dir)))
     try:
         _write_tree(staged, skill)
+        # mkdtemp is 0700 and the files are root's: the daemon runs as the
+        # tenant account and could not read either. Widen before publishing.
+        _normalize_modes(staged, uid, gid)
         if dest.exists():
             shutil.rmtree(dest)
         os.replace(staged, dest)
@@ -185,6 +215,14 @@ def _install_one(skill: MappedSkill, skills_dir: Path) -> InstalledSkill:
         bytes_written=written[1],
         warnings=warnings,
     )
+
+
+def _normalize_modes(root: Path, uid: int | None, gid: int | None) -> None:
+    """Make the staged tree readable by the tenant daemon, not just by root."""
+    for path in [root, *root.rglob("*")]:
+        os.chmod(path, 0o755 if path.is_dir() else 0o644)
+        if uid is not None and gid is not None:
+            os.chown(path, uid, gid)
 
 
 def _write_tree(root: Path, skill: MappedSkill) -> None:
