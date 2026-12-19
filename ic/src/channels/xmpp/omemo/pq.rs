@@ -433,7 +433,6 @@ mod tests {
         // The point of the const assertion beside PROFILE: whatever the
         // operator asks for, the shipped path negotiates classical. Only the
         // verdict differs.
-        assert!(!OFFERS_POST_QUANTUM);
         assert_eq!(
             classify_omemo_kex(OmemoKexPolicy::HybridFirst, OFFERS_POST_QUANTUM),
             OmemoKexVerdict::ClassicalFallback
