@@ -176,14 +176,18 @@ fn execute_with(
             description,
             state_event,
             labels,
+            assignee_ids,
         } => api::update_issue(
             &client,
             &project,
             iid,
-            title.as_deref(),
-            description.as_deref(),
-            state_event.as_deref(),
-            labels.as_deref(),
+            api::IssueUpdate {
+                title: title.as_deref(),
+                description: description.as_deref(),
+                state_event: state_event.as_deref(),
+                labels: labels.as_deref(),
+                assignee_ids: assignee_ids.as_deref(),
+            },
         )?,
         GitlabAction::ListIssueNotes {
             project,
