@@ -162,7 +162,7 @@ the same-layer shadow-day assertion. Shadow-utils records the epoch day in
 `/etc/shadow`; without the ARG a candidate and rebuild spanning UTC midnight
 have different file contents, which BuildKit's timestamp rewrite cannot fix
 (WI#510). All five workers, the `ic/docker/sandbox.Dockerfile` sixth pin and
-`CI_DEBIAN_SNAPSHOT` use `20261213T145723Z` (WI#1162; the earlier
+`CI_DEBIAN_SNAPSHOT` use `20261219T084158Z` (WI#1234; the earlier
 `20261105T082236Z` carried the Bookworm/Trixie Brotli security fixes); bump them
 together.
 Snapshot sources stay HTTPS and every APT call sets `Acquire::https::Timeout=60`

@@ -29,7 +29,7 @@
 # tenant `shell` commands, so a stale pin here is a security gap, not just
 # an unreproducible build.
 
-ARG DEBIAN_SNAPSHOT=20261213T145723Z
+ARG DEBIAN_SNAPSHOT=20261219T084158Z
 
 FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 

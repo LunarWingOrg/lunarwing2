@@ -16,7 +16,7 @@ ARG KIMI_CODE_VERSION=2.9.0
 # commit. validate_config.py ties this value to KIMI_CODE_VERSION through
 # kimi-cli/source-ref.json.
 ARG KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
-ARG DEBIAN_SNAPSHOT=20261213T145723Z
+ARG DEBIAN_SNAPSHOT=20261219T084158Z
 ARG SOURCE_REVISION=unknown
 
 # ──────────────────────────────
