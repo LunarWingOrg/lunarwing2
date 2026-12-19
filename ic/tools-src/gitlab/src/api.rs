@@ -202,28 +202,55 @@ pub fn create_issue(
     client.request_json("POST", &endpoint, Some(&payload))
 }
 
+/// Fields an `update_issue` call may change.
+///
+/// Grouped like [`ListMergeRequests`] and [`CreateMergeRequest`] because the
+/// action outgrew the argument budget once assignees joined it (WI#1241).
+pub struct IssueUpdate<'a> {
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub state_event: Option<&'a str>,
+    pub labels: Option<&'a [String]>,
+    /// `None` leaves the current assignees untouched; `Some(&[])` clears them
+    /// all. GitLab's `PUT` reads an empty array as "remove every assignee",
+    /// so the key must be sent even when it is empty (WI#1241).
+    pub assignee_ids: Option<&'a [u64]>,
+}
+
 pub fn update_issue(
     client: &GitlabClient,
     project: &str,
     iid: u64,
-    title: Option<&str>,
-    description: Option<&str>,
-    state_event: Option<&str>,
-    labels: Option<&[String]>,
+    update: IssueUpdate<'_>,
 ) -> Result<Value, String> {
-    if let Some(event) = state_event {
+    let payload = update_issue_payload(update)?;
+    let endpoint = format!("/projects/{}/issues/{iid}", project_path(project)?);
+    client.request_json("PUT", &endpoint, Some(&Value::Object(payload)))
+}
+
+/// Build the `PUT` body for [`update_issue`], rejecting an empty change set.
+///
+/// Split from the request so the assignees contract — absent means untouched,
+/// empty means cleared — is pinned without a live GitLab instance.
+fn update_issue_payload(update: IssueUpdate<'_>) -> Result<Map<String, Value>, String> {
+    if let Some(event) = update.state_event {
         validate_choice("state_event", event, &["close", "reopen"])?;
     }
     let mut payload = Map::new();
-    map_optional(&mut payload, "title", title);
-    map_optional_allow_empty(&mut payload, "description", description);
-    map_optional(&mut payload, "state_event", state_event);
-    if let Some(labels) = labels {
+    map_optional(&mut payload, "title", update.title);
+    map_optional_allow_empty(&mut payload, "description", update.description);
+    map_optional(&mut payload, "state_event", update.state_event);
+    if let Some(labels) = update.labels {
         payload.insert("labels".into(), Value::String(labels.join(",")));
     }
+    if let Some(assignee_ids) = update.assignee_ids {
+        payload.insert(
+            "assignee_ids".into(),
+            Value::Array(assignee_ids.iter().copied().map(Value::from).collect()),
+        );
+    }
     require_changes("update_issue", &payload)?;
-    let endpoint = format!("/projects/{}/issues/{iid}", project_path(project)?);
-    client.request_json("PUT", &endpoint, Some(&Value::Object(payload)))
+    Ok(payload)
 }
 
 pub fn list_issue_notes(
@@ -995,6 +1022,28 @@ const SEARCH_MAX_PER_PAGE: u32 = 20;
 /// minified or generated line can be arbitrarily long.
 const SEARCH_SNIPPET_MAX_CHARS: usize = 2_000;
 
+/// A search hit's `id`, which GitLab does not type consistently across
+/// scopes (WI#1242).
+///
+/// Issue, merge-request and project hits carry a numeric global ID. Blob
+/// hits on an instance with advanced/exact code search carry the git blob
+/// SHA instead — a 40-hex-character string. The docs' blob examples show
+/// `"id": null`, which is what this type was originally modelled on, so a
+/// single string-`id` hit used to make `serde` reject the **whole page**
+/// (`request_typed_page` deserializes `Vec<T>` in one call) and the agent got
+/// "GitLab returned an unexpected shape" instead of any results.
+///
+/// Serialized as-is, so an issue hit keeps an integer `id` and a blob hit
+/// exposes its SHA for follow-up reads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(untagged)]
+enum HitId {
+    /// Issue / merge-request / project hits: the numeric global ID.
+    Number(u64),
+    /// Blob hits on advanced-search instances: the git blob SHA.
+    Sha(String),
+}
+
 /// One search hit as GitLab sends it, reduced to the fields an agent triages
 /// by (WI#891).
 ///
@@ -1005,10 +1054,12 @@ const SEARCH_SNIPPET_MAX_CHARS: usize = 2_000;
 /// their `Value` trees. Nested users keep only their `username`. Absent
 /// fields are left out of the output instead of being emitted as `null`.
 /// `web_url` is one hop to the full object.
+///
+/// Numeric fields stay numeric. `id` is the one exception — see [`HitId`].
 #[derive(Debug, serde::Serialize, Deserialize)]
 struct SearchHitFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    id: Option<u64>,
+    id: Option<HitId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     iid: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1057,6 +1108,13 @@ struct SearchHitFields {
     ref_: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startline: Option<u64>,
+    /// Blob hits: the git blob SHA, on GitLab versions that send it in this
+    /// field rather than in `id` (WI#1242). Kept so it is not dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blob_id: Option<String>,
+    /// Group hits (and some blob hits): the owning group's numeric ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_id: Option<u64>,
     /// Blob hits: the matched snippet as GitLab sent it. [`SearchHit`] takes
     /// it out and caps it, so it is never serialized from here.
     #[serde(default, skip_serializing)]
@@ -1223,9 +1281,10 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{
-        SEARCH_MAX_PER_PAGE, SEARCH_SNIPPET_MAX_CHARS, SearchHit, annotate_mr_changes, cap_chars,
-        merge_requests_endpoint, project_search_endpoint, require_changes, search_blobs_endpoint,
-        search_page, validate_choice, validate_file_path, work_items_endpoint,
+        IssueUpdate, SEARCH_MAX_PER_PAGE, SEARCH_SNIPPET_MAX_CHARS, SearchHit, annotate_mr_changes,
+        cap_chars, merge_requests_endpoint, project_search_endpoint, require_changes,
+        search_blobs_endpoint, search_page, update_issue_payload, validate_choice,
+        validate_file_path, work_items_endpoint,
     };
 
     #[test]
@@ -1338,6 +1397,83 @@ mod tests {
     #[test]
     fn update_requires_a_change() {
         assert!(require_changes("update_issue", &Map::new()).is_err());
+    }
+
+    /// WI#1241: assigning an existing issue must not need a quick-action note.
+    /// The three states the acceptance criteria name — set, clear, untouched —
+    /// are three different payload shapes, and only one of them may omit the
+    /// key.
+    #[test]
+    fn update_issue_payload_sets_clears_or_omits_assignees() {
+        let assigned = update_issue_payload(IssueUpdate {
+            title: None,
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: Some(&[18]),
+        })
+        .expect("an assignee change is a change");
+        assert_eq!(assigned["assignee_ids"], json!([18]));
+
+        // Empty is not the same as absent: GitLab clears assignees only when
+        // the key is present and empty.
+        let cleared = update_issue_payload(IssueUpdate {
+            title: None,
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: Some(&[]),
+        })
+        .expect("clearing every assignee is a change");
+        assert_eq!(cleared["assignee_ids"], json!([]));
+
+        // An edit that never mentions assignees must leave them alone, and an
+        // empty payload is still refused.
+        let untouched = update_issue_payload(IssueUpdate {
+            title: Some("renamed"),
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: None,
+        })
+        .expect("a title change is a change");
+        assert!(
+            !untouched.contains_key("assignee_ids"),
+            "an omitted field must not reach the payload: {untouched:?}"
+        );
+        let nothing = update_issue_payload(IssueUpdate {
+            title: None,
+            description: None,
+            state_event: None,
+            labels: None,
+            assignee_ids: None,
+        });
+        assert!(nothing.is_err(), "an empty change set must stay refused");
+    }
+
+    /// WI#1241: assignees reach the request as their own PUT, with every other
+    /// field left out, so the dispatched call is pinned end to end.
+    #[test]
+    fn update_issue_assignees_reach_the_request() {
+        let recorded = crate::gitlab::recorder();
+        let client = crate::gitlab::GitlabClient::recording(recorded.clone());
+        super::update_issue(
+            &client,
+            "group/project",
+            1240,
+            IssueUpdate {
+                title: None,
+                description: None,
+                state_event: None,
+                labels: None,
+                assignee_ids: Some(&[18]),
+            },
+        )
+        .expect_err("the recording client errors instead of sending");
+        let requests = recorded.lock().expect("recorder lock");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "PUT");
+        assert_eq!(requests[0].1, "/projects/group%2Fproject/issues/1240");
     }
 
     /// WI#315: the branch/tag filter must reach the request URL, and stay
@@ -1687,6 +1823,78 @@ mod tests {
         assert_eq!((kept.as_str(), cut), ("ééééé", false));
         let (kept, cut) = cap_chars("aé日".to_string(), 2);
         assert_eq!((kept.as_str(), cut), ("aé", true));
+    }
+
+    /// WI#1242: on an instance with advanced/exact code search, blob hits
+    /// carry the git blob SHA — a 40-hex string — in `id`, not a number. One
+    /// such hit used to make `serde` reject the whole page, because
+    /// `request_typed_page` deserializes `Vec<SearchHit>` in a single call.
+    ///
+    /// This pins a mixed page (a numeric issue `id` and a string blob `id`)
+    /// so the whole-page fatality is what the test covers, and keeps the
+    /// numeric shape so issue/project hits still emit an integer `id`.
+    #[test]
+    fn search_page_keeps_a_blob_hit_with_a_string_id() {
+        let page = json!([
+            { "id": 35, "iid": 891, "title": "typed search page" },
+            {
+                "id": "08dc57e8eef1c7c63e5efd78d996fd610c3f2dfe",
+                "basename": "pq.rs",
+                "filename": "pq.rs",
+                "path": "pq.rs",
+                "ref": "master",
+                "startline": 12,
+                "project_id": 35,
+                "data": "OMEMO",
+            },
+            {
+                "id": null,
+                "basename": "OMEMO_PQ_EXTENSION_PLAN.md",
+                "path": "docs/OMEMO_PQ_EXTENSION_PLAN.md",
+                "ref": "master",
+                "data": "Kyber768",
+            },
+        ]);
+        let hits: Vec<SearchHit> = serde_json::from_value(page).unwrap();
+        let rendered = serde_json::to_value(&hits).unwrap();
+
+        assert_eq!(rendered[0]["id"], 35, "a numeric id stays numeric");
+        assert_eq!(rendered[0]["iid"], 891);
+        assert_eq!(
+            rendered[1]["id"], "08dc57e8eef1c7c63e5efd78d996fd610c3f2dfe",
+            "a blob SHA id is kept as the string it is"
+        );
+        assert_eq!(rendered[1]["path"], "pq.rs");
+        assert_eq!(rendered[1]["startline"], 12);
+        assert_eq!(rendered[1]["data"], "OMEMO");
+
+        assert!(rendered[2].get("id").is_none(), "{rendered}");
+        assert_eq!(rendered[2]["path"], "docs/OMEMO_PQ_EXTENSION_PLAN.md");
+        assert_eq!(rendered[2]["data"], "Kyber768");
+
+        // `id` is absent on a hit that does not carry one, never `null`.
+        let bare: SearchHit = serde_json::from_value(json!({ "path": "README.md" })).unwrap();
+        let rendered = serde_json::to_value(&bare).unwrap();
+        assert!(rendered.get("id").is_none(), "{rendered}");
+    }
+
+    /// WI#1242: `blob_id` and `group_id` are carried by some GitLab versions
+    /// and must survive instead of being dropped as unknown fields.
+    #[test]
+    fn search_hit_keeps_blob_id_and_group_id() {
+        let summary: SearchHit = serde_json::from_value(json!({
+            "blob_id": "5056fe9572a5b97e86d9e9beb7e1f3669914edc4",
+            "group_id": 12,
+            "path": "README.md",
+        }))
+        .unwrap();
+        let rendered = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            rendered["blob_id"],
+            "5056fe9572a5b97e86d9e9beb7e1f3669914edc4"
+        );
+        assert_eq!(rendered["group_id"], 12);
+        assert!(rendered.get("id").is_none(), "{rendered}");
     }
 
     /// WI#891: project hits have no `title`/`iid` — they identify a project

@@ -24,6 +24,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from hermes_kawarimi.memory_providers import read_providers
 from hermes_kawarimi.model import (
     HermesAgentSnapshot,
     HermesMessage,
@@ -62,7 +63,19 @@ def extract(
     snap.env = _parse_env_file(home / ".env", snap)
     _read_auth(home / "auth.json", snap)
     extract_skills(home, snap, include_archived=include_archived)
+    _read_memory_providers(home, snap)
     return snap
+
+
+def _read_memory_providers(home: Path, snap: HermesAgentSnapshot) -> None:
+    """Read the configured memory provider stores (Mem0, Enfold).
+
+    A provider that keeps its facts behind an API cannot be read from disk; it
+    is recorded with a warning rather than dropped, so the report says the
+    memory was not carried instead of implying a complete import.
+    """
+    for store in read_providers(home, snap.config):
+        snap.memory_providers.append(store)
 
 
 # --------------------------------------------------------------------------- #

@@ -384,10 +384,80 @@ fn valid_model_name(model_name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+/// Speaker IDs of `kokoro-multi-lang-v1_0`, in the order declared by the
+/// model's `speaker_names`/`id2speaker` metadata. Speaker 53 (`em_santa`) was
+/// appended after the original 0..=52 table and keeps its own ID.
+const KOKORO_V1_VOICES: &[&str] = &[
+    "af_alloy",
+    "af_aoede",
+    "af_bella",
+    "af_heart",
+    "af_jessica",
+    "af_kore",
+    "af_nicole",
+    "af_nova",
+    "af_river",
+    "af_sarah",
+    "af_sky",
+    "am_adam",
+    "am_echo",
+    "am_eric",
+    "am_fenrir",
+    "am_liam",
+    "am_michael",
+    "am_onyx",
+    "am_puck",
+    "am_santa",
+    "bf_alice",
+    "bf_emma",
+    "bf_isabella",
+    "bf_lily",
+    "bm_daniel",
+    "bm_fable",
+    "bm_george",
+    "bm_lewis",
+    "ef_dora",
+    "em_alex",
+    "ff_siwis",
+    "hf_alpha",
+    "hf_beta",
+    "hm_omega",
+    "hm_psi",
+    "if_sara",
+    "im_nicola",
+    "jf_alpha",
+    "jf_gongitsune",
+    "jf_nezumi",
+    "jf_tebukuro",
+    "jm_kumo",
+    "pf_dora",
+    "pm_alex",
+    "pm_santa",
+    "zf_xiaobei",
+    "zf_xiaoni",
+    "zf_xiaoxiao",
+    "zf_xiaoyi",
+    "zm_yunjian",
+    "zm_yunxi",
+    "zm_yunxia",
+    "zm_yunyang",
+    "em_santa",
+];
+
+fn default_voice_map() -> HashMap<String, i32> {
+    KOKORO_V1_VOICES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let speaker_id = i32::try_from(index).unwrap_or_default();
+            ((*name).to_string(), speaker_id)
+        })
+        .collect()
+}
+
 fn parse_voice_map() -> Result<HashMap<String, i32>, ConfigError> {
-    let default = HashMap::from([("af_heart".to_string(), 0)]);
     let Ok(value) = env::var("VOICE_TTS_VOICES_JSON") else {
-        return Ok(default);
+        return Ok(default_voice_map());
     };
     serde_json::from_str(&value).map_err(|_| ConfigError::InvalidVoiceMap)
 }
@@ -471,6 +541,57 @@ mod tests {
             assert_eq!(paths.decoder, format!("{root}/{size}-decoder.int8.onnx"));
             assert_eq!(paths.tokens, format!("{root}/{size}-tokens.txt"));
         }
+    }
+
+    #[test]
+    fn default_voice_map_matches_kokoro_v1_table() {
+        const KOKORO_V1_VOICE_COUNT: usize = 54;
+        assert_eq!(KOKORO_V1_VOICES.len(), KOKORO_V1_VOICE_COUNT);
+        let voices = default_voice_map();
+        assert_eq!(voices.len(), KOKORO_V1_VOICE_COUNT);
+        // `af_heart` is speaker 3 in kokoro-multi-lang-v1_0; the historical
+        // default mapped it to 0, which is actually `af_alloy`.
+        assert_eq!(voices.get("af_heart"), Some(&3));
+        assert_eq!(voices.get("af_alloy"), Some(&0));
+        assert_eq!(voices.get("em_santa"), Some(&53));
+        for (index, name) in KOKORO_V1_VOICES.iter().enumerate() {
+            let expected = i32::try_from(index).unwrap_or_default();
+            assert_eq!(voices.get(*name), Some(&expected), "voice {name}");
+        }
+    }
+
+    #[test]
+    fn default_voice_names_are_unique() {
+        let mut names = KOKORO_V1_VOICES.to_vec();
+        names.sort_unstable();
+        let unique = names.len();
+        names.dedup();
+        assert_eq!(names.len(), unique, "duplicate voice name in table");
+    }
+
+    #[test]
+    fn configured_voice_map_replaces_the_default() {
+        // One test owns VOICE_TTS_VOICES_JSON so parallel tests never observe a
+        // partially-updated voice map.
+        unsafe { env::remove_var("VOICE_TTS_VOICES_JSON") };
+        assert_eq!(parse_voice_map().ok(), Some(default_voice_map()));
+
+        let custom = r#"{"af_heart":3,"af_bella":2}"#;
+        unsafe { env::set_var("VOICE_TTS_VOICES_JSON", custom) };
+        assert_eq!(
+            parse_voice_map().ok(),
+            Some(HashMap::from([
+                ("af_heart".into(), 3),
+                ("af_bella".into(), 2)
+            ]))
+        );
+
+        unsafe { env::set_var("VOICE_TTS_VOICES_JSON", "not-json") };
+        assert!(matches!(
+            parse_voice_map(),
+            Err(ConfigError::InvalidVoiceMap)
+        ));
+        unsafe { env::remove_var("VOICE_TTS_VOICES_JSON") };
     }
 
     #[test]

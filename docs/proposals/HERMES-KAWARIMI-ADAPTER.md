@@ -83,7 +83,10 @@ start. No owner-scope rekey, no silent amnesia.
 | `state.db` `sessions` | `conversations` | `id=uuid5(session)`; `channel←source`; `user_id←owner`; `thread_id←thread_id/chat_id`; `metadata` stashes source/title/model/profile/original id |
 | `state.db` `messages` | `conversation_messages` | `id=uuid5(session,msg)`; NULL/tool-call content coalesced (`content` is NOT NULL) |
 | `.env` + `auth.json` | `secrets` (AES-256-GCM) | via `secrets_ops.insert_secret`; `auth.json` carried whole as `hermes_auth_json` |
-| `kanban.db`, `skills/`, embeddings | — | Phase 2 |
+| `skills/**/SKILL.md` + sidecars | `skills/<name>/` | flattened, frontmatter translated, installed on `--apply` (Phase 2 — done) |
+| `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` | one row per fact; vectors dropped (Phase 2 — done) |
+| `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` | current facts only; `hrr_vector` dropped (Phase 2 — done) |
+| `kanban.db`, embeddings | — | Phase 2 |
 
 `memory_documents.agent_id` = NULL (shared for the owner). Because
 `UNIQUE(user_id, agent_id, path)` treats NULL as distinct, memory docs are
@@ -156,10 +159,19 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   6. `_message_content` coalescing is correct for v1 (NOT NULL constraint).
   Added `config_tests.py` (7 tests) and `loader_tests.py` (11 tests) covering
   the new wiring. Total: 30 unit tests, all passing.
+- **Phase 2 — skills (done):** Hermes `skills/` → LunarWing `skills/<name>/`,
+  flattened and frontmatter-translated, then installed by `skills_install.py` on
+  `--apply`. Duplicate destinations are rejected before any write; each installed
+  file is re-read and scored against its source.
+- **Phase 2 — memory providers (done):** Mem0 OSS (local Qdrant) and Enfold
+  (`memory_store.db`) facts → one `memory_documents` row each, read by
+  `memory_providers.py`. Qdrant points are decoded with a restricted opcode
+  reader, never `pickle.load`.
 - **Phase 2 — deferred:** `kanban.db` → `agent_jobs`; Hermes `skills/`
   (executable) → LunarWing wasm tools; `memory_chunks` embeddings (regenerate
   in-runtime); libsql tenants; state-dir/workspace file copy; interactive wizard;
-  secret decrypt-verify in the loader.
+  secret decrypt-verify in the loader; Mem0 platform / self-hosted API stores
+  (no local copy to read).
 
 ## 8. Open questions
 

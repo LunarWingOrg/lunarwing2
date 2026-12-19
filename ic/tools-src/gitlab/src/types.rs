@@ -98,6 +98,10 @@ pub enum GitlabAction {
         state_event: Option<String>,
         #[serde(default)]
         labels: Option<Vec<String>>,
+        /// Numeric user IDs to set as assignees. Omitted leaves the current
+        /// assignees untouched; an empty array clears them all (WI#1241).
+        #[serde(default)]
+        assignee_ids: Option<Vec<u64>>,
     },
     ListIssueNotes {
         #[serde(alias = "project_id", deserialize_with = "deserialize_project")]

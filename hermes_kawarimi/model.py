@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from hermes_kawarimi.memory_providers import ProviderStore
+
 # --------------------------------------------------------------------------- #
 # Source IR — mirrors the Hermes on-disk footprint
 # --------------------------------------------------------------------------- #
@@ -111,8 +113,14 @@ class HermesAgentSnapshot:
     auth: dict[str, Any] = field(default_factory=dict)  # parsed auth.json
     # Skills discovered under <home>/skills/ (read-only source IR).
     skills: list[HermesSkill] = field(default_factory=list)
+    # Memory-provider stores (Mem0 / Enfold) read from the home.
+    memory_providers: list[ProviderStore] = field(default_factory=list)
     # Non-fatal problems encountered while reading (surfaced in reports).
     warnings: list[str] = field(default_factory=list)
+
+    @property
+    def provider_fact_count(self) -> int:
+        return sum(store.count for store in self.memory_providers)
 
     @property
     def message_count(self) -> int:
@@ -211,6 +219,8 @@ class MappedAgent:
     secrets: list[MappedSecret] = field(default_factory=list)
     settings: list[MappedSetting] = field(default_factory=list)
     skills: list[MappedSkill] = field(default_factory=list)
+    # Per-provider fact counts, for the report ("mem0": 7062, ...).
+    provider_facts: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -226,4 +236,5 @@ class MappedAgent:
             "secrets": len(self.secrets),
             "settings": len(self.settings),
             "skills": len(self.skills),
+            "provider_facts": sum(self.provider_facts.values()),
         }

@@ -51,7 +51,7 @@ fallback)`; PostgreSQL: `PostgreSQL TLS negotiated classical key exchange`).
 | 5 | XMPP client TLS | `ic/src/channels/xmpp/` via `tokio-xmpp` + rustls | process default provider → aws-lc-rs, hybrid offer per policy | `tokio-xmpp` uses `ClientConfig::builder()`, i.e. the process default from row 3's `activate()`. No per-connection provider override; no KEX row is logged here yet. | none (inherits process default, and with it `LUNARWING_TLS_KEX_POLICY`) | channels/xmpp | Hybrid-capable via the shared process provider |
 | 6 | NetBird tunnel | `ic/src/tunnel/netbird.rs` | Curve25519 ECDH + ChaCha20-Poly1305 in WireGuard, via the host `netbird` binary (0.74.2 on this host; not Cargo-pinned) | `NetBirdTunnel::start` logs `curve`, `cipher`, `quantum_resistance`, `rosenpass`, and `wireguard_psk=present\|absent` from `netbird status --json` (`quantumResistance` was `false` on this host). No key bytes. Gateway path only: `netbird expose` rides an enrolled peer, so this row has no policy control of its own. | none here (`SANDBOX_TUNNEL_NETBIRD_ROSENPASS` covers the sidecar, row 7) | tunnel | **Classical holdout** |
 | 7 | Sandbox tunnel sidecar / kernel WireGuard | `ic/src/sandbox/tunnel_sidecar.rs`, knob in `ic/src/config/sandbox.rs` | Curve25519 ECDH (`wg`); Rosenpass (Classic McEliece + Kyber) optional | The sidecar carries `NB_ENABLE_ROSENPASS` / `NB_ROSENPASS_PERMISSIVE` in its credential env file only when enabled, and the flags form part of the config hash so a toggle recreates the sidecar. `start_fresh` warns once when enabled. Sidecar image is digest-pinned to NetBird 0.82.0, which has the deprecation warning. | `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` (+`_PERMISSIVE`, default off) | sandbox | **Classical by default; hybrid optional** (deprecated upstream, #1064) |
-| 8 | OMEMO (XMPP E2EE) | `ic/src/channels/xmpp/omemo/` — libsignal-protocol-c over legacy `eu.siacs.conversations.axolotl`, not `urn:xmpp:omemo:2` | Curve25519 X3DH + Double Ratchet; HKDF-SHA256; Curvesig over the serialized signed prekey only; Signal v3 AES-256-CBC (PKCS#7) + HMAC-SHA256 (8-byte tag); AES-128-GCM payload | `mod.rs` declares `store` and `pq`; `x3dh.rs` and `ratchet.rs` are **not compiled**. `ratchet.c` establishes the session. `key_helper.c` and `session_builder.c` sign and verify the prekey via `curve.c` (`curve25519_sign` / `curve25519_verify`). `session_cipher.c` selects `SG_CIPHER_AES_CBC_PKCS5`; `DefaultCrypto` in `crypto/native.rs` uses PKCS#7. `protocol.c` authenticates both identity keys and the serialized Signal message with a 32-byte MAC key. `mod.rs` uses the header IV as the GCM nonce with empty AAD. Neither legacy 0.3.0 nor XEP-0384 0.9.1 has a PQ slot; see the [source evidence and interoperability gates](../plans/OMEMO_PQ_EXTENSION_PLAN.md). | none | channels/xmpp | **Classical, not near-term** |
+| 8 | OMEMO (XMPP E2EE) | `ic/src/channels/xmpp/omemo/` — libsignal-protocol-c over legacy `eu.siacs.conversations.axolotl`, not `urn:xmpp:omemo:2` | Curve25519 X3DH + Double Ratchet; HKDF-SHA256; Curvesig over the serialized signed prekey only; Signal v3 AES-256-CBC (PKCS#7) + HMAC-SHA256 (8-byte tag); AES-128-GCM payload | `mod.rs` declares `store` and `pq`; `x3dh.rs` and `ratchet.rs` are **not compiled**. `ratchet.c` establishes the session. `key_helper.c` and `session_builder.c` sign and verify the prekey via `curve.c` (`curve25519_sign` / `curve25519_verify`). `session_cipher.c` selects `SG_CIPHER_AES_CBC_PKCS5`; `DefaultCrypto` in `crypto/native.rs` uses PKCS#7. `protocol.c` authenticates both identity keys and the serialized Signal message with a 32-byte MAC key. `mod.rs` uses the header IV as the GCM nonce with empty AAD. Neither legacy 0.3.0 nor XEP-0384 0.9.1 has a PQ slot; see the [source evidence and interoperability gates](../plans/OMEMO_PQ_EXTENSION_PLAN.md). | `LUNARWING_OMEMO_KEX_POLICY` (classification only — this path has no PQ offer to make) | channels/xmpp | **Classical, not near-term** |
 | 9 | Tenant Traefik + ACME | `ic/scripts/` (mt-admin tenant templates) | TLS termination algorithm family and key size are Traefik/Go defaults; ACME account key algorithm is ACME-client default | Deployment-side, outside the rustls configuration. A separate proxy termination hop cannot be upgraded by LunarWing client changes. | none | ops/multi-tenant | **External, unverified from here** |
 | 10 | At-rest secrets | `ic/src/secrets/crypto.rs` | AES-256-GCM + HKDF-SHA256 under a random ≥32-byte master secret | `crypto.rs:3` documents the scheme; no KEM involved, so PQ changes nothing. | n/a | secrets | **In scope, correct** |
 | 11 | SSH host-key and user authentication | `ic/src/bridge/ssh_hostkeys.rs` | Ed25519 / ECDSA host keys, RSA rejected; Ed25519 user keys | `HOST_KEY_ALGORITHMS` in `ssh_client.rs` and `map_connect_error`'s RSA rejection message. | n/a | bridge/ssh | **Classical signatures** (PQ KEX does not cover authentication) |
@@ -74,6 +74,14 @@ downgrade is still visible:
   Under `hybrid-required` the provider's `kx_groups` list drops every classical
   group, so a classical-only server produces a handshake failure rather than a
   silent classical session.
+- **OMEMO:** `OmemoManager::enforce_kex_policy` classifies every send against
+  `LUNARWING_OMEMO_KEX_POLICY` *before* any ciphertext is produced. This path
+  negotiates classical at every layer, so under `hybrid-required` the send
+  fails closed with `OmemoError::KexPolicyViolation`; under `hybrid-first` it
+  logs `OMEMO key establishment classified` at `info` with the verdict
+  `classical-fallback`. That is gate G4 of
+  [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
+  It is a rule, not a capability: no policy value makes this path post-quantum.
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
   handshake's group at `info` and appends it to the in-process observation sink,
@@ -171,9 +179,12 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
   item number of its own. Must not be enabled where `wireguard_psk` is already
   set. (No advisory drives a rosenpass version floor here: see the audit table.)
 - **OMEMO** — versioned hybrid X3DH extension, namespace + bundle format, no
-  local protocol fork. No item number of its own; #1154 took the compatibility
-  and test plan for it, and the gates an interoperable extension must clear
-  before any code is written are in
+  local protocol fork. #1154 took the compatibility and test plan for it;
+  #1240 discharged gate G4 (the fail-closed downgrade rule) as code and
+  recorded the current gate status. Real second implementations now exist
+  (monocles chat's `urn:monocles:omemo-pq:1` profile; ResonChat), but the
+  session library this repository vendors has no KEM, so G2 and G7 stay blocked.
+  The gates and their status are in
   [`docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 
 ## Telemetry
@@ -184,10 +195,19 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
+| OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/pq.rs`) | `policy`, `verdict`, `namespace`, `key_agreement`, `curve` |
 
-OMEMO has **no algorithm telemetry row**. The recipient-skip warnings in
-`ic/src/channels/xmpp/omemo/mod.rs` carry `jid`, `device_id` and `error`.
-libsignal-protocol-c exposes a session version but no algorithm identifier.
+The OMEMO row is *classification* telemetry, not negotiated telemetry:
+libsignal-protocol-c exposes a session version but no algorithm identifier, so
+`namespace`, `key_agreement` and `curve` come from the static profile in
+`omemo/pq.rs`, not from a live session. `verdict` is `post-quantum` /
+`classical-fallback` / `downgraded` against `LUNARWING_OMEMO_KEX_POLICY`, and a
+`downgraded` verdict fails the send closed instead of proceeding. Only algorithm
+names are logged — `NegotiatedAlgorithms` has no field that can hold key
+material.
+
+The recipient-skip warnings in `ic/src/channels/xmpp/omemo/mod.rs` carry `jid`,
+`device_id` and `error`.
 The tests cover three narrower claims:
 
 - `omemo::tests::established_session_negotiates_the_version_the_profile_assumes`

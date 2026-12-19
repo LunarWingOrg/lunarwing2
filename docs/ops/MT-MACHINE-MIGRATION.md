@@ -45,7 +45,7 @@ system need not match the old host's.
 | **OMEMO store** (encrypted-XMPP device identity/sessions) | `state/xmpp/` on disk | **Yes** — `state.tar.gz`, snapshotted after all writers stop |
 | Workspace identity/memory files, WASM tool storage | `state/` on disk | **Yes** — `state.tar.gz`, except the complete `state/darkirc` subtree |
 | Settled DarkIRC contacts, scope ID, ledger/tombstones, compatibility metadata | `state/darkirc/` + `ports.json` | **Yes, same-tenant stopped-source move only** — typed `darkirc-contacts-v1.json` inside the encrypted credential bundle; target ports are freshly rendered |
-| DarkIRC pending secrets, candidates, journals, rollback state, interrupted manifest candidates | `state/darkirc/key-exchange/` | **No** — export fails before quiescence until this state is resolved |
+| DarkIRC pending secrets, candidates, journals, rollback state, interrupted manifest candidates | `state/darkirc/key-exchange/` | **No** — export fails before quiescence until this state is resolved. A completed Stage A exchange's terminal `Installed` record is settled, not pending: it stays on the source host and is never carried |
 | `XMPP_JID` + `XMPP_PASSWORD` | env | **Yes** — same account login |
 | XMPP rooms / allowlist / encrypted-rooms / plaintext-fallback, OMEMO device id, `LLM_API_KEY`/`MODEL` | env (+ bridge `*_JSON`) | **Yes** — operator config |
 | `LLM_BASE_URL`, `OPENCODE_BASE_URL`, `OPENCODE2_BASE_URL`, `KIMI_BASE_URL` | env | **Custom, non-loopback only** — inherited worker endpoints are re-derived on the destination |
@@ -58,6 +58,96 @@ system need not match the old host's.
 | `state/config.toml` (external-worker ports/tokens) | `state/` | **No** — host-specific; the new host's `add-tenant` writes the correct one |
 | WASM `.wasm` artifacts | `state/tools`, `state/channels` | **No** — rebuilt on the new host (`build-tenant --with-wasm` + `install-wasm`) |
 | Ports, paths, obsolete host-local proxy URLs, docker/podman group membership | `ports.json` / env / OS groups | **No** — regenerated or chosen on the target host. Use import's `--docker-group` when the target host needs explicit group membership. |
+| **Mounted volumes** — the per-worker `/workspace` bind mounts and the two skills directories | `<tenant home>/lunarwing/<lane>-workspace`, `state/skills`, `state/installed_skills` | **Optional, per volume (WI#312)** — nothing is carried unless you ask for it with export's `--with-volume`. See [Mounted volumes](#mounted-volumes-optional-wi312) below. |
+
+---
+
+## Mounted volumes (optional, WI#312)
+
+The database and secret store are the creature; the **mounted volumes** are its
+territory — the bind-mounted state an agent actually works in, which
+`state.tar.gz` deliberately does not carry. These are **optional export
+pieces**, selected per volume.
+
+### What is exportable
+
+| Volume | Source path (under `<tenant home>/lunarwing/`) | Kind |
+|---|---|---|
+| `opencode-workspace` | `opencode-workspace` | worker `/workspace` bind mount |
+| `opencode2-workspace` | `opencode2-workspace` | worker `/workspace` bind mount |
+| `kimi-workspace` | `kimi-workspace` | worker `/workspace` bind mount |
+| `pebble-workspace` | `pebble-workspace` | worker `/workspace` bind mount |
+| `lunardepth-workspace` | `lunardepth-workspace` | worker `/workspace` bind mount |
+| `skills` | `state/skills` | user-placed skills (`SKILLS_DIR`, Trusted) |
+| `installed-skills` | `state/installed_skills` | registry-installed skills (`SKILLS_INSTALLED_DIR`) |
+
+The catalog lives in `ic/scripts/kawarimi-volumes.sh` and is shared by both
+scripts, so the exporter and importer cannot drift on which volumes exist.
+
+### Selecting volumes
+
+```bash
+# No mounted volumes carried (new default).
+sudo ic/scripts/export-tenant.sh <tenant>
+
+# One volume, repeatable.
+sudo ic/scripts/export-tenant.sh <tenant> --with-volume opencode-workspace --with-volume skills
+
+# Comma-separated, or everything.
+sudo ic/scripts/export-tenant.sh <tenant> --with-volume kimi-workspace,pebble-workspace
+sudo ic/scripts/export-tenant.sh <tenant> --with-volume all
+```
+
+**Compatibility change:** older exports included both skills directories in
+`state.tar.gz`. New exports always exclude them from generic state. To retain
+the previous behavior, add `--with-volume skills,installed-skills`. Import
+still restores skills embedded in older bundles without a flag. An unknown name is
+a hard error *before* the tenant's writers are stopped — a typo can never
+degrade into a silently smaller bundle after cutover has begun.
+
+### Import needs no flag
+
+Selection is an **export-side** decision: the bundle is the record of what was
+packed. Import restores exactly the `volume-<name>.tar.gz` members it finds and
+leaves every omitted volume exactly as `add-tenant` provisioned it — so
+excluding a volume on export genuinely means it starts empty on the target.
+
+### Ownership after restore
+
+Source host uid numbering is not portable, so restored trees are re-owned to the
+**target tenant** (by resolved numeric uid). That is correct for every lane:
+rootless podman maps the tenant into the container via `keep-id`, rootful lanes
+are reconciled by mt-admin's `prepare_worker_workspace` at `start-worker`, and
+the daemon reads the skills volumes as the tenant user.
+
+### Safety
+
+Export stores hard-linked files as independent copies, which count separately
+toward the unpacked size limit. Sockets are omitted. If a selected volume
+archive contains a symbolic link, FIFO or device node, export stops rather
+than publishing a bundle that import would refuse.
+
+The bundle is untrusted input. Each volume archive is validated before anything
+is extracted:
+
+- every member must live under the catalog root assigned to that volume — a
+  member cannot write outside its own directory;
+- links and special files are refused outright (a hard link in a migration
+  bundle is a cross-tenant aliasing primitive);
+- a volume member whose name is not in the catalog is refused, so an arbitrary
+  archive cannot be smuggled past the allowlist under a volume-looking filename;
+- volumes have their own `KAWARIMI_MAX_VOLUME_BYTES` /
+  `KAWARIMI_MAX_VOLUME_ENTRIES` ceilings (a worker workspace can dwarf the
+  daemon state dir).
+
+### Coverage
+
+`ic/scripts/tests/test-kawarimi-volume-export-import.sh` drives both scripts end
+to end against fixture tenants: two disposable volumes with distinct markers,
+one included and one excluded. It verifies the included file and its ownership
+after a fresh import, confirms the excluded marker never entered any archive
+member, loads a restored skill with its sidecar, checks the default no-volume
+export, and asserts both security refusals are non-vacuous.
 
 ---
 
@@ -168,10 +258,28 @@ quoted values written by web/CLI onboarding. It decodes quotes for master-key
 validation and daemon/bridge password comparison without executing env content;
 the original carried lines remain verbatim inside the encrypted manifests.
 
+A completed Stage A key exchange is **settled** state, not a blocker. Its
+terminal `Installed` pending record stays on the source host until Stage B
+retires it, and it is deliberately not carried: export writes only the typed
+`darkirc-contacts-v1.json` manifest (contacts + ledger) and excludes
+`state/darkirc` from the generic archive entirely, so no pending secret ever
+enters the bundle. Because that record's durable reservation and active config
+both already match it, `upgrade-tenant`, `export-tenant`, `patch-env`, and
+`darkirc-contact adopt` all accept it. Do **not** hand-delete
+`key-exchange/pending/*.json` — a record that no longer matches its ledger
+reservation fails closed with `RecoveryRequired` instead.
+
 If migration-relevant DarkIRC contacts/state exist while `enable_darkirc=false`,
 export fails before entering mt-admin's lifecycle boundary. Explicitly enable and
 adopt those contacts first; export never drops the legacy subtree into generic
-state and never stops writers before reporting this condition.
+state and never stops writers before reporting this condition. Adoption checks
+the same settlement gate as export, so the prerequisite above applies to it too:
+resolve pending exchange state before adopting.
+
+**Fleet note.** `mt-admin patch-env-all` walks tenants in order and aborts on the
+first tenant whose DarkIRC baseline rewrite is refused. If it stops early, read
+the reported tenant and treat every later tenant as unprocessed — re-run the
+sweep after the refusal is cleared rather than assuming the remainder ran.
 
 ### 2. Transfer the bundle securely
 ```bash

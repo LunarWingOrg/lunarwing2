@@ -60,7 +60,9 @@ impl exports::lunarwing::agent::tool::Guest for GitlabTool {
          large source file can be read in parts; content is plain text when the \
          window is UTF-8 and base64 otherwise. approve_merge_request requires the \
          current head sha; unapprove_merge_request removes only the token user's \
-         approval. Bad parameter \
+         approval. update_issue accepts assignee_ids: a list of numeric user \
+         IDs sets the assignees, an empty array clears them, and omitting the \
+         field leaves the current assignees untouched. Bad parameter \
          names are rejected with the action's valid set. Calls require approval unless \
          you choose to always allow this tool."
             .to_string()
@@ -176,14 +178,18 @@ fn execute_with(
             description,
             state_event,
             labels,
+            assignee_ids,
         } => api::update_issue(
             &client,
             &project,
             iid,
-            title.as_deref(),
-            description.as_deref(),
-            state_event.as_deref(),
-            labels.as_deref(),
+            api::IssueUpdate {
+                title: title.as_deref(),
+                description: description.as_deref(),
+                state_event: state_event.as_deref(),
+                labels: labels.as_deref(),
+                assignee_ids: assignee_ids.as_deref(),
+            },
         )?,
         GitlabAction::ListIssueNotes {
             project,
@@ -799,6 +805,53 @@ mod tests {
     fn action_parser_rejects_unknown_fields() {
         let input = r#"{"action":"current_user","token":"must-not-be-accepted"}"#;
         assert!(parse_action(input).is_err());
+    }
+
+    /// WI#1241: `update_issue` must accept `assignee_ids`, which the strict
+    /// schema rejected before this change. An empty array and an omitted field
+    /// are both valid and mean different things, so each is pinned here.
+    #[test]
+    fn update_issue_accepts_assignee_ids() {
+        let action = parse_action(
+            r#"{"action":"update_issue","project":"group/repo","iid":1240,"assignee_ids":[18]}"#,
+        )
+        .unwrap_or_else(|error| panic!("assignee_ids must be accepted: {error}"));
+        let GitlabAction::UpdateIssue {
+            project,
+            iid,
+            assignee_ids,
+            ..
+        } = action
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(project, "group/repo");
+        assert_eq!(iid, 1240);
+        assert_eq!(assignee_ids.as_deref(), Some(&[18u64][..]));
+
+        let cleared = parse_action(
+            r#"{"action":"update_issue","project":"group/repo","iid":1240,"assignee_ids":[]}"#,
+        )
+        .unwrap_or_else(|error| panic!("an empty array must be accepted: {error}"));
+        let GitlabAction::UpdateIssue { assignee_ids, .. } = cleared else {
+            panic!("wrong variant");
+        };
+        assert_eq!(assignee_ids.as_deref(), Some(&[][..]));
+
+        let untouched =
+            parse_action(r#"{"action":"update_issue","project":"group/repo","iid":1240}"#)
+                .unwrap_or_else(|error| panic!("an assignee-free update must parse: {error}"));
+        let GitlabAction::UpdateIssue { assignee_ids, .. } = untouched else {
+            panic!("wrong variant");
+        };
+        assert!(assignee_ids.is_none());
+
+        // The pre-validation pass must agree with the schema, or the field is
+        // rejected before serde ever sees it.
+        validated_action(
+            r#"{"action":"update_issue","project":"group/repo","iid":1240,"assignee_ids":[18]}"#,
+        )
+        .unwrap_or_else(|error| panic!("validation must accept assignee_ids: {error}"));
     }
 
     #[test]

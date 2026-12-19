@@ -127,7 +127,7 @@ def source_policy(root: Path) -> None:
         "pnpm@11.7.0", "LUNARDEPTH_REF=8f89753706848b079ed39820c8e6f49ec3fe456e",
         "LUNARDEPTH_COMPATIBILITY_REF=17aef23e05cc074c8621d38d159d77d25cb348ca",
         "LUNARDEPTH_MODEL_ROUTING_REF=8c610180c84a2f4c27fb2958e6e7dab9e48d476b",
-        "LUNARDEPTH_PROFILE_SCHEMA_VERSION=1", "DEBIAN_SNAPSHOT=20261213T145723Z",
+        "LUNARDEPTH_PROFILE_SCHEMA_VERSION=1", "DEBIAN_SNAPSHOT=20261219T084158Z",
         "build-exe-for-python-sdk.ts --deploy-to=/opt/lunardepth", "profile_template.js",
         "sed -i '/^  \"prunedAt\":/d' /opt/lunardepth/node_modules/.modules.yaml",
         "musl-tools", "pnpm exec tsx native/system/scripts/build.ts", "--probe | grep -q 'fully enforced'",

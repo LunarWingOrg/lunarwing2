@@ -53,6 +53,54 @@ structurally cannot occur here — there is no restore and no rekey.
 | `state.db` `sessions` / `messages` | `conversations` / `conversation_messages` (deterministic `uuid5` ids) |
 | `.env` + `auth.json` (credentials) | `secrets` (AES-256-GCM via `secrets_ops.insert_secret`) |
 | `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
+| `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` |
+| `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` |
+
+## Memory providers (Mem0, Enfold)
+
+Hermes keeps long-term memory outside `SOUL.md`/`memories/` when
+`memory.provider` is set in `config.yaml`. Both providers this adapter reads
+keep their facts on disk, and an agent using one imports **none** of that
+memory without this step — the markdown pass alone would look complete.
+
+| Provider | Source on disk | Notes |
+|---|---|---|
+| **Mem0** | `<home>/mem0_qdrant/collection/*/storage.sqlite` (`points`) | Local Qdrant, `mode: oss` in `mem0.json` |
+| **Enfold** | `<home>/memory_store.db` (`facts`) | Shared schema with the `hermes-memory-store` plugin |
+
+**One document per fact.** Each fact becomes its own `memory_documents` row at
+`imported/hermes-memory/<provider>/<source-id>`. A single concatenated file per
+provider would bury every fact behind one path; LunarWing searches and chunks
+per document. The path derives from the source id, so a re-import updates the
+same row instead of appending a copy.
+
+**What is not imported.** Vectors are read but never written: LunarWing
+re-embeds in-runtime, from a different model (the reference home embeds with
+`qwen3-embedding-4b-q8` at 2560 dims). Enfold's `hrr_vector` blob is dropped for
+the same reason. Every other field the store held — `trust_score`,
+`retrieval_count`, `valid_from`, Mem0's `channel`/`user_id`/`agent_id`/`role` —
+survives in the row's `metadata.attributes`.
+
+**Enfold history is not current memory.** Rows with `invalid_at` or
+`superseded_by` set are skipped: they are the audit trail of facts that were
+retracted, and importing them would resurrect beliefs the agent already
+corrected.
+
+**API-backed stores are reported, not skipped.** Mem0's `platform` and
+self-hosted (`MEM0_HOST`) modes keep facts behind an API with no local copy, and
+a non-Qdrant vector store is equally unreadable. Those produce a warning saying
+the memory was *not* carried, so the report never implies a complete import.
+
+**Reading a Qdrant point without executing it.** A point is a Python pickle, and
+`pickle.load` runs whatever the stream says. A Hermes home is migration input,
+not trusted code, so `memory_providers.read_pickle_safely` walks the opcode
+stream against an allowlist and rebuilds only dicts, lists, tuples, sets and
+scalars — `REDUCE`, bare `GLOBAL`, `INST` and friends are absent from the set,
+so a hostile store fails closed. `STACK_GLOBAL`/`NEWOBJ` are allowed because a
+`PointStruct` is a class instance, but the class is recorded as data and never
+called. An unreadable point is counted in a warning; the rest of the collection
+still imports. Both readers open their database `mode=ro` and never write to the
+source.
 
 ## Skills (Phase 2 — implemented)
 
@@ -130,6 +178,44 @@ everything the agent ever retired. Pass `--include-archived` to take them too.
 `MAX_DISCOVERED_SKILLS = 100` per directory. The report flags an overflow
 prominently, since the excess would otherwise vanish silently.
 
+### Installation (the write path)
+
+`--apply` writes each mapped skill to `<skills dir>/<name>/SKILL.md` plus every
+sidecar — exactly the single-level layout discovery reads. The destination is
+resolved the way the daemon resolves it: `SKILLS_DIR`, else
+`<LUNARWING_BASE_DIR>/skills` (mt-admin sets `LUNARWING_BASE_DIR` to the tenant
+state dir).
+
+**Collisions are resolved before anything is written.** Flattening drops the
+category level, so `creative/demo` and `devops/demo` can both map to
+`skills/demo/`. Writing both would leave a directory holding whichever skill was
+written last, so *neither* is installed and the report names both sources. The
+mapper already warns about the collision at dry-run time; the installer is where
+it becomes a decision.
+
+**Each skill is staged, then published.** The tree is built in a sibling temp
+directory and moved into place, so a failure never leaves a half-written skill
+that discovery would load. An existing `skills/<name>/` is replaced wholesale,
+so a repeat import converges on the mapped content instead of merging with what
+a previous import left behind.
+
+**The tenant daemon has to be able to read the result.** The import runs as
+root and the daemon does not, so the staged tree is widened to `0755`/`0644` and
+handed to the tenant account; an import that cannot give files away (a rehearsal
+into a scratch dir) says so rather than leaving an unreadable install.
+
+**Fidelity is measured, not assumed.** After installing, each `SKILL.md` is
+re-read from disk and scored against the mapped source with a Python port of
+`score_skill` (`ic/src/skills/selector.rs`, including the registry's 3-byte
+floor and per-field caps): one message that must select the skill and one that
+must not. A veto or budget lost on the way through surfaces as a warning in the
+import result. This is a comparison of the emitted file and the source manifest —
+it is not evidence that a running tenant selected the skill.
+
+**Failures here are warnings, never a hard error.** By the time skills are
+installed the rows are already committed; the report has to say what did not land
+rather than abort a populated tenant.
+
 ## Usage
 
 ```bash
@@ -162,14 +248,17 @@ tenant name), `--with-pebble/--with-opencode/--with-kimi`, `--with-toolchains`
 hermes_kawarimi/
 ├── model.py        # HermesAgentSnapshot IR + Mapped* row dataclasses
 ├── extract.py      # $HERMES_HOME -> snapshot (read-only)
+├── memory_providers.py  # Mem0 / Enfold stores -> ProviderFact (read-only)
 ├── skills_extract.py  # <home>/skills -> HermesSkill IR (read-only)
 ├── skills_mapper.py   # HermesSkill -> MappedSkill (flatten + translate)
+├── skills_install.py  # MappedSkill -> <skills dir>/<name>/ + fidelity check
 ├── mapper.py       # snapshot -> MappedAgent (pure, deterministic)
-├── loader.py       # --apply: provision + populate live DB + secrets
+├── loader.py       # --apply: provision + populate live DB + secrets + skills
 ├── config.py       # ImportPlan (JSON save/resume)
 ├── cli.py          # `inspect` + `import`
 ├── model_tests.py / extract_tests.py / mapper_tests.py
-├── skills_extract_tests.py / skills_mapper_tests.py
+├── skills_extract_tests.py / skills_mapper_tests.py / skills_install_tests.py
+├── memory_providers_tests.py
 ├── config_tests.py / loader_tests.py / loader_populate_tests.py
 ├── cli_tests.py
 └── requirements.txt
@@ -178,17 +267,20 @@ hermes_kawarimi/
 ## Testing
 
 ```bash
-# Unit tests (no root, no DB) — all nine modules
+# Unit tests (no root, no DB) — all eleven modules
 python3 -m unittest hermes_kawarimi.model_tests \
   hermes_kawarimi.extract_tests hermes_kawarimi.mapper_tests \
   hermes_kawarimi.skills_extract_tests hermes_kawarimi.skills_mapper_tests \
+  hermes_kawarimi.skills_install_tests hermes_kawarimi.memory_providers_tests \
   hermes_kawarimi.config_tests hermes_kawarimi.loader_tests \
   hermes_kawarimi.loader_populate_tests hermes_kawarimi.cli_tests
 ```
 
 `loader_tests` / `loader_populate_tests` cover preflight, plan->argv wiring,
-and the populate SQL with fakes; only true live writes (real DB + mt-admin)
-are deferred to host rehearsal.
+and the populate SQL with fakes; `skills_install_tests` covers the write path
+against a real temp directory (collision rejection, idempotency, modes, path
+escapes) plus the selection-fidelity comparison; only true live writes (real DB
++ mt-admin) are deferred to host rehearsal.
 
 The live `--apply` path is validated on a LunarWing host with root + container
 runtime (mirrors the KAWARIMI rehearsal): after import, rows exist under
@@ -219,9 +311,28 @@ sudo .venv-kawarimi/bin/python3 -m hermes_kawarimi import \
 settings; PostgreSQL only (fails closed on libsql, matching Kawarimi).
 
 **Phase 2 (skills — DONE):** Hermes `skills/` → LunarWing `skills/<name>/`
-(flattened, frontmatter translated, sidecars carried).
+(flattened, frontmatter translated, sidecars carried, installed on `--apply`
+with a source-vs-installed selection check).
+
+**Phase 2 (memory providers — DONE):** Mem0 OSS (local Qdrant) and Enfold
+(`memory_store.db`) facts → one `memory_documents` row each.
 
 **Phase 2 (remaining):** `kanban.db` → `agent_jobs`; `memory_chunks` embeddings
 (regenerated in-runtime); libsql tenants; state-dir/workspace file copy; an
-interactive wizard; the loader write path for skills. See
-`docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
+interactive wizard; Mem0 platform / self-hosted API stores (no local copy to
+read). See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
+
+## Known limits
+
+- **Mem0 API modes are not importable.** `platform` and self-hosted
+  (`MEM0_HOST`) keep facts behind an API. The import reports the gap rather
+  than silently carrying nothing; exporting those stores is separate work.
+- **Embeddings are regenerated, not carried.** Source vectors are incompatible
+  with LunarWing's embedding model, so imported facts are searchable only after
+  the runtime re-embeds them.
+- **The selection check is a file comparison.** `skills_install.verify_selection`
+  compares the emitted manifest with the installed one. It does not prove a
+  live tenant selected a skill; that still needs a tenant rehearsal.
+- **Provider reads are slow on large stores.** Decoding every Qdrant point is
+  linear in the collection (about 8s for 7,000 points on the reference host).
+

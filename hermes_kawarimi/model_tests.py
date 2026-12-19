@@ -53,8 +53,13 @@ class MappedCountsTest(unittest.TestCase):
                 "secrets": 0,
                 "settings": 0,
                 "skills": 0,
+                "provider_facts": 0,
             },
         )
+
+    def test_provider_facts_are_summed_per_provider(self) -> None:
+        agent = MappedAgent(provider_facts={"mem0": 7062, "enfold": 6})
+        self.assertEqual(agent.counts()["provider_facts"], 7068)
 
 
 if __name__ == "__main__":

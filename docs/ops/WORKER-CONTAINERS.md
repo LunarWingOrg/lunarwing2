@@ -31,7 +31,7 @@ photon-node patch's hunk-10 context whitespace, and each builder ran
 checkout and before `bun install --frozen-lockfile`, backporting upstream
 `61845b0`'s three-space repair. **That repair has been retired since the
 v1.19.5 / v2.2.5 pins (WI#531) and hold at the current v1.19.6 / v2.5.1 pins
-(WI#775; WI#947; WI#984; WI#1031; WI#1159):**
+(WI#775; WI#947; WI#984; WI#1031; WI#1159; WI#1231):**
 both trees carry the repair in content (a
 content-equivalent backport — neither tag contains the commit itself, so do
 not test it with `merge-base --is-ancestor`), so the fixer's exact-match
@@ -148,12 +148,14 @@ but transient fetches for all remaining packages get the fixed client's three
 bounded attempts instead of making the whole build fragile to one response.
 
 All five worker Dockerfiles, the generic sandbox Dockerfile
-(`ic/docker/sandbox.Dockerfile`) and `CI_DEBIAN_SNAPSHOT` use `20261213T145723Z`;
+(`ic/docker/sandbox.Dockerfile`) and `CI_DEBIAN_SNAPSHOT` use `20261219T084158Z`;
 `validate_config.validate_worker_snapshots()` gates all six and the CVE floor
 now tracks the newest released value, so a mixed or reverted set is an error. Its
-Bookworm security archive serves `apt_2.6.2_amd64.deb`; its Trixie security
-`InRelease` is byte-identical to the index whose package list was checked for
-APT `3.0.4`. Every builder/runtime installs `apt` alone before its other
+Bookworm security archive serves `apt_2.6.2_amd64.deb` and its Trixie security
+archive serves `apt_3.0.4_amd64.deb`, the versions the floors were checked
+against; the `debian-security` indexes moved forward to 2026-12-18, so the
+Trixie `InRelease` is no longer byte-identical to the one the earlier pin
+carried, while both APT package versions are unchanged. Every builder/runtime installs `apt` alone before its other
 packages, as does the CI provisioning helper, replacing the vulnerable client
 inherited from the base images instead of merely making a fixed version
 available. The snapshot floor and package-install shape have regression
@@ -2123,7 +2125,7 @@ The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
 
-A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `22.23.4-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261213T145723Z` snapshot (WI#1162) with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
+A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `22.23.4-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261219T084158Z` snapshot (WI#1234) with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
 
 The build runs LunarDepth's focused worker tests/typechecks and materializes the production closure with `build-exe-for-python-sdk.ts --deploy-to`. Both `@lunardepth/dsh-lunarwing-worker-app` and `@lunardepth/dsh-lunarwing-worker` must resolve from that deployed closure, not a source checkout. The runtime launches built artifacts, never `tsx`. The optional `--with-toolchains` image adds the lane's Python/C++ job toolchain, not the other lanes' Rust/Go sets. Podman 4.5+ or Docker BuildKit/buildx is required for the real entrypoint's `RUN --network=none` split-role smoke.
 
@@ -2606,7 +2608,7 @@ changed tree remain required.
 
 All five worker `DEBIAN_SNAPSHOT` defaults, the sixth
 `ic/docker/sandbox.Dockerfile` pin (WI#1062) and `CI_DEBIAN_SNAPSHOT` now use
-`20261213T145723Z` (WI#1162). All six are validated against `CI_DEBIAN_SNAPSHOT`
+`20261219T084158Z` (WI#1234). All six are validated against `CI_DEBIAN_SNAPSHOT`
 and a `LUNARWING_MT_SANDBOX_DEBIAN_SNAPSHOT` value that differs from it is
 rejected, so a refresh must move every pin or fail. Its security indexes still supply patched
 `libbrotli1` `1.0.9-2+deb12u1` (Bookworm) and `1.1.0-2+deb13u1` (Trixie),
@@ -7002,3 +7004,153 @@ after the CI artifacts expire. While the build manifest is available, compare
 that value with `source_ref`. The LunarWing revision label is
 unchanged, so a protected candidate check compares both values using only
 image metadata for the observed side.
+
+## v2.2.6.0 worker upstream re-check — WI#1231 (2026-12-19)
+
+**Re-check at 2026-12-19 08:02Z. No lane moved.** This is the standing
+release-cycle item for the three external-worker pins. `@moonshot-ai/kimi-code`
+was read from the npm packument's `dist-tags` and `time` map; the opencode tags
+were read with `git ls-remote --tags https://github.com/anomalyco/opencode.git`
+and their publication times from the GitHub releases API (`published_at`).
+Canary, `cli-rs` and `process-daemon` lines were excluded. **Nothing was
+fetched, installed, built or run** for this re-check: the 24-hour rule forbids
+it, and every candidate below either failed its window or was blocked.
+
+| Lane | Current pin | Newest upstream | Decision |
+|---|---|---|---|
+| kimi-code | **2.9.0** @ `914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58` | **2.10.1** (npm `latest`) | **hold** — blocked on Node 24 |
+| opencode2 | **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2` | **v2.6.4** @ `a448ad5c1c124f63b3395a2099a9f19269282247` | **hold** — window not closed |
+| opencode v1 | **v1.19.6** @ `f4e363c8295fa90a03dddc451882fffe8fbce357` | **v1.19.6** (unchanged) | **hold** — nothing newer |
+
+### Publication times and the 24-hour rule
+
+| Lane | Candidate | Published | Window ended | Status at 2026-12-19 08:02Z |
+|---|---|---|---|---|
+| kimi-code | 2.9.1 | 2026-12-07 12:56:08Z | 2026-12-08 12:56:08Z | closed; superseded by 2.10.0 |
+| kimi-code | 2.10.0 | 2026-12-10 08:43:29Z | 2026-12-11 08:43:29Z | closed; superseded by 2.10.1 |
+| kimi-code | 2.10.1 | 2026-12-15 14:42:27Z | 2026-12-16 14:42:27Z | closed (89.3 h old) |
+| opencode2 | v2.6.0 | 2026-12-17 08:44:52Z | 2026-12-18 08:44:52Z | closed; superseded inside its own window |
+| opencode2 | v2.6.1 | 2026-12-17 12:59:06Z | 2026-12-18 12:59:06Z | closed; superseded inside its own window |
+| opencode2 | v2.6.3 | 2026-12-17 20:43:56Z | 2026-12-18 20:43:56Z | closed; superseded inside its own window |
+| opencode2 | v2.6.4 | 2026-12-18 11:30:33Z | **2026-12-19 11:30:33Z** | **open — 20.5 h old, 3.5 h short** |
+| opencode v1 | v1.19.6 | 2026-11-17 07:21:32Z | 2026-11-18 07:21:32Z | closed; still the newest `v1.*` tag |
+
+The `v2.*` chain moved four times in 27 hours. v2.6.0, v2.6.1 and v2.6.3 were
+each superseded inside their own 24-hour window, so per the rule the
+replacement is taken only after *its* own 24 hours. v2.6.4 is that
+replacement and its window has not closed. **v2.6.2 has no upstream tag at
+all** — `git ls-remote` returns no `refs/tags/v2.6.2` — so the sequence skips
+it. The newest release is stated separately from the pin taken, because the
+two need not agree.
+
+### kimi-code — re-checked, **not bumped** (blocked, as at WI#1159)
+
+`latest` is **2.10.1** and its 24-hour window closed 2026-12-16 14:42:27Z, so
+the window is not what blocks it. **2.10.1 declares `engines.node: ">=24.15.0"`**
+and the lane builds and runs on the pinned
+`node:22.23.4-bookworm-slim@sha256:4b150b48…`
+(`kimicode4lunarwing/Dockerfile:25,111`). The floor moved in the 2.10.0 line:
+2.9.0 and 2.9.1 both declare `>=22.19.0`; 2.10.0 and 2.10.1 both declare
+`>=24.15.0`.
+
+Stated precisely: the lane sets **no `engine-strict`** (no `.npmrc` in
+`kimicode4lunarwing/`, no `engine-strict` anywhere in the lane or `.gitlab/`),
+so npm treats `engines` as advisory and an install on Node 22 would warn
+rather than abort. The block is therefore **not** a demonstrated install
+failure — it is that upstream declares 2.10.x unsupported below Node 24.15.0,
+so adopting it on the pinned 22.23.4 base would put an unsupported,
+unverified package into a protected worker image. **That was not tested and no
+runtime failure is claimed.** Resolving the base-image floor is a precondition
+of the bump, not a consequence of one.
+
+This is the same block WI#1159 recorded on 2026-12-14 for 2.10.0, and it still
+holds at 2.10.1. Moving the lane to Node 24 is **not a lane-local change** and
+this item does not make it:
+
+- `.gitlab/ci/defaults.yml:74` pins `CI_NODE_IMAGE` to the same 22.23.4 digest;
+- `.gitlab/scripts/validate_config.py` cross-checks `CI_NODE_IMAGE` against
+  **both** the Kimi and LunarDepth Dockerfiles (`validate_ci_tool_image_pins`
+  → `cross_check_image_digest`), and `validate_lunardepth_exposure_verify` /
+  `validate_lunardepth_versions` pin `22.23.4-bookworm-slim` as well;
+- `.gitlab/ci/containers.yml:513` and the independent verifier at
+  `ic/scripts/mt-admin-lib/17-lunardepth.sh:399` carry the same pin.
+
+A shared Node change is a maintainer decision coordinated across the Kimi and
+LunarDepth lanes; it is not taken here. The lane therefore stays at **2.9.0**,
+recorded as re-checked on 2026-12-19.
+
+**No fallback patch was taken.** 2.9.1 is Node-22-compatible and is a forward
+patch from the pinned 2.9.0, but it was superseded by 2.10.0 inside its own
+window and has not been `latest` since. WI#1159 declined the same fallback for
+the same reason, and the item's rule is to take the newest release that has
+passed the 24-hour rule or say why not — a superseded patch is not that.
+
+**Preconditions named for whoever takes the kimi bump.** These are recorded so
+the next attempt does not rediscover them:
+
+1. `KIMI_CODE_VERSION`, `KIMI_SOURCE_REF`, `kimi-cli/package.json`,
+   `kimi-cli/package-lock.json` and the `releases.<version>` entry in
+   `kimi-cli/source-ref.json` move together, or the in-image
+   `verify-source-ref.mjs` gate fails the build.
+2. `scripts/disable_kimi_feedback.ts` has **no reviewed bundle entry** for
+   2.10.x (its reviewed table stops at `2.9.0`, `eaafdaec…`); the patch throws
+   on an unreviewed bundle hash, so the new `dist/main.mjs` SHA-256 must be
+   reviewed and added.
+3. The Node floor above must be resolved first, or the image cannot install
+   the package.
+
+For the record, the 2.10.1 source commit is already resolved and verifiable:
+the upstream tag `@moonshot-ai/kimi-code@2.10.1` peels to
+`a0315bcad0ffa29985da02296cf2f2f53a1a45b4`, and the npm SLSA provenance
+statement for 2.10.1 names the same `gitCommit` in `resolvedDependencies`
+(built from `refs/heads/release/2026-12-16`). The tarball integrity is
+`sha512-8E6z6esfQnTYaiKuXOMrcjdz9Yh32H7MALFDU4cRXtHRFn8VI3/8WsGHxd5epO15SSp9w+fq3RxJVsppSQuYug==`.
+**None of this was applied** — the pin did not move, so no file carries it.
+
+### opencode2 — re-checked, **not bumped** (24-hour rule)
+
+The pin stays at **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2`.
+v2.6.4 is the newest `v2.*` tag and is a real candidate, but it was published
+2026-12-18 11:30:33Z — **20.5 hours ago** — and the herd doctrine requires 24.
+Its window closes at **2026-12-19 11:30:33Z**. Taking it now would be exactly
+the mistake the rule exists to prevent (the v2.2.2.0 bump ran a trial build
+inside its window).
+
+Nothing was fetched, installed or built against any v2.6.x source, so **no
+exposure review of the v2.6.x tree was performed and none is claimed.** The
+v2.6.x release notes name surfaces the bump checklist item 7 requires a
+disposition for — a Web UI and native desktop rewrite (v2.6.0), experimental
+GUI plugins with scoped command permissions, an Automations Workbench, a
+restored **MCP Apps** path (v2.6.3, re-enabled after being pinned off at
+v2.5.1), and a GUI plugin SDK with cross-plugin registries and 64 MiB confined
+storage (v2.6.4). Whoever takes v2.6.4 after 11:30:33Z must re-read the
+`packages/core/src` diff, re-run `scripts/console_policy_eval.py` against the
+candidate image, and re-check `exposure_policy_assert.py` and
+`compile_out_remote_tunnel.py` against the new tree — **none of that is
+settled by this entry.**
+
+### opencode v1 — re-checked, unchanged
+
+`git ls-remote --tags` lists **v1.19.6** as the newest `v1.*` tag (published
+2026-11-17 07:21:32Z) and the GitHub releases API agrees. The pin
+`f4e363c8295fa90a03dddc451882fffe8fbce357` is that tag's commit and did not
+move. The lane was **left in place**: it was neither retired nor restructured,
+and per the item's standing position it was not reviewed toward retiring.
+Nothing in `opencode4lunarwing/` changed.
+
+### Standing positions honoured
+
+- **opencode v1 stays** — re-checked only, not reviewed toward retirement.
+- **Herd doctrine** — no candidate inside its 24-hour window was adopted;
+  v2.6.4 was not fetched, built or run.
+- **Kimi's in-image `npm test` gate is load-sensitive** — no kimi gate was run
+  for this item, so no flake is reported and none was worked around.
+
+### Consequence for the acceptance criteria
+
+No lane's pin changed, so **no protected candidate/scan/exposure-verify job was
+run for this item and none is claimed green.** The acceptance criterion that
+asks for a bumped lane's protected master pipeline job IDs is satisfied
+vacuously: there is no bumped lane. The recorded decisions (hold / hold /
+hold, with the blocking reason and the window close time for each) are the
+item's required outcome.
