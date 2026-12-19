@@ -390,7 +390,10 @@ mod tests {
     fn policy_names_match_the_inventory_scale() {
         assert_eq!(OmemoKexPolicy::default(), OmemoKexPolicy::HybridFirst);
         assert_eq!(OmemoKexPolicy::HybridFirst.to_string(), "hybrid-first");
-        assert_eq!(OmemoKexPolicy::HybridRequired.to_string(), "hybrid-required");
+        assert_eq!(
+            OmemoKexPolicy::HybridRequired.to_string(),
+            "hybrid-required"
+        );
         assert_eq!(OmemoKexPolicy::ClassicalOnly.to_string(), "classical-only");
         assert!(!OmemoKexPolicy::ClassicalOnly.offers_post_quantum());
         assert!(OmemoKexPolicy::HybridRequired.requires_post_quantum());
@@ -462,7 +465,10 @@ mod tests {
     fn policy_vocabulary_is_parsed_without_touching_the_environment() {
         // The process environment is shared with the manager tests, so the
         // vocabulary is pinned here rather than through `set_var`.
-        assert_eq!(parse_policy("hybrid-first"), Ok(OmemoKexPolicy::HybridFirst));
+        assert_eq!(
+            parse_policy("hybrid-first"),
+            Ok(OmemoKexPolicy::HybridFirst)
+        );
         assert_eq!(
             parse_policy("hybrid-preferred"),
             Ok(OmemoKexPolicy::HybridFirst)
