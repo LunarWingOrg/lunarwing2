@@ -94,6 +94,33 @@ assert_file_contains \
   "import pins the bundle before validation and extraction" \
   "$IMPORT_SRC" "BUNDLE_SOURCE"
 
+echo "=== export settled-ledger vocabulary matches the Rust validator ==="
+# WI#1148: the shell allowlist and validate_ledger's contact allowlist are two
+# hand-maintained copies of one vocabulary and had drifted in both directions —
+# Installed was refused by the shell and accepted by Rust, while
+# PeerVerified/Revoked/Expired/Cancelled cleared the friendly preflight and then
+# failed inside the helper. Keep them in step.
+RUST_SRC="$IC_DIR/src/darkirc_key_manager.rs"
+# Only the contact-state allowlist: the first `matches!(...)` arm inside
+# validate_ledger. The tombstone arm further down has its own vocabulary.
+rust_settled="$(sed -n '/^fn validate_ledger/,/^}/p' "$RUST_SRC" \
+  | sed -n '/contact\.state\.as_str()/,/activation_deadline/p' \
+  | grep -oE '"[A-Za-z-]+"' \
+  | tr -d '"' | sort -u | tr '\n' ' ' || true)"
+shell_settled="$(sed -n '/^darkirc_ledger_unresolved()/,/^}/p' "$EXPORT_SRC" \
+  | sed -n '/^\s*| \[/,/index(\$state)/p' \
+  | grep -oE '"[A-Za-z-]+"' \
+  | tr -d '"' | sort -u | tr '\n' ' ' || true)"
+if [[ -n "$rust_settled" && "$rust_settled" == "$shell_settled" ]]; then
+  pass "export ledger allowlist matches validate_ledger ($shell_settled)"
+else
+  fail "export ledger allowlist matches validate_ledger"
+  printf '        rust:  %s\n        shell: %s\n' "$rust_settled" "$shell_settled"
+fi
+assert_file_not_matches \
+  "export does not accept ledger states the Rust validator rejects" \
+  "$EXPORT_SRC" 'PeerVerified|Revoked|Expired|Cancelled'
+
 echo "=== unsafe archive rejection happens before mt-admin mutation ==="
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp" "$KAWARIMI_IMPORT_STAGE_ROOT"' EXIT
@@ -588,6 +615,53 @@ if [[ ! -e "$export_tmp/mt.log" ]]; then
 else
   fail "ledger rejection occurs before lifecycle mutation"
 fi
+
+# WI#1148: `Installed` is Stage A's terminal ledger state and validate_ledger
+# accepts it, so the preflight must not refuse it either.
+cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<'LEDGER'
+{
+  "schema": "lunarwing.darkirc-ledger/v1",
+  "scope_id": "00112233445566778899aabbccddeeff",
+  "contacts": {"alice": {"state": "Installed"}}
+}
+LEDGER
+rm -f "$export_tmp/mt.log"
+PATH="$export_tmp/bin:$PATH" \
+  LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
+  LUNARWING_CONTAINER_RUNTIME=podman \
+  LUNARWING_MIGRATE_DIR="$export_out" \
+  bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
+    >"$export_tmp/export-installed.out" 2>&1 || true
+if grep -Fq 'unresolved or invalid state' "$export_tmp/export-installed.out"; then
+  fail "settled Installed ledger clears the unresolved-ledger preflight"
+  cat "$export_tmp/export-installed.out"
+else
+  pass "settled Installed ledger clears the unresolved-ledger preflight"
+fi
+rm -f "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json"
+
+# WI#1148: the states validate_ledger rejects must still be refused here, so a
+# ledger cannot clear the friendly preflight and then fail inside the helper.
+for rejected_state in PeerVerified Revoked Expired Cancelled; do
+  cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<LEDGER
+{
+  "schema": "lunarwing.darkirc-ledger/v1",
+  "scope_id": "00112233445566778899aabbccddeeff",
+  "contacts": {"alice": {"state": "$rejected_state"}}
+}
+LEDGER
+  if PATH="$export_tmp/bin:$PATH" \
+     LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
+     LUNARWING_CONTAINER_RUNTIME=podman \
+     LUNARWING_MIGRATE_DIR="$export_out" \
+     bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
+       >"$export_tmp/export-rejected.out" 2>&1; then
+    fail "export rejects $rejected_state ledger state the helper would reject"
+  else
+    pass "export rejects $rejected_state ledger state the helper would reject"
+  fi
+  rm -f "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json"
+done
 rm -rf "$export_tmp"
 
 echo "=== structured DarkIRC import is contact-only and same-scope ==="

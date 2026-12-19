@@ -404,11 +404,18 @@ darkirc_ledger_unresolved() {
   jq -e '.schema == "lunarwing.darkirc-ledger/v1" and (.contacts | type == "object")' \
     "$ledger" >/dev/null 2>&1 \
     || return 0
+  # The settled vocabulary is owned by the Rust key manager's validate_ledger,
+  # which accepts legacy-active, legacy-noncompliant and Installed and rejects
+  # every later state. This list must not diverge from it again: the previous
+  # copy omitted Installed (Stage A's terminal state, refused here while the
+  # helper accepts it) and listed four later states that cleared this friendly
+  # preflight and then failed inside the helper with a generic invalid-ledger
+  # error. Keep the two in step when stages B-D land.
   jq -e '
     [.contacts[]?.state]
     | any(.[];
         . as $state
-        | ["legacy-active", "legacy-noncompliant", "PeerVerified", "Revoked", "Expired", "Cancelled"]
+        | ["legacy-active", "legacy-noncompliant", "Installed"]
         | index($state) | not)
   ' "$ledger" >/dev/null 2>&1
 }
