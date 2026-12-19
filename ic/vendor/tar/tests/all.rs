@@ -159,7 +159,7 @@ fn reading_files() {
 
     let mut b = entries.next().unwrap().unwrap();
     assert_eq!(&*b.header().path_bytes(), b"b");
-    s.truncate(0);
+    s.clear();
     b.read_to_string(&mut s).unwrap();
     assert_eq!(s, "b\nb\nb\nb\nb\nb\nb\nb\nb\nb\nb\n");
 
@@ -279,13 +279,13 @@ fn reading_entries_common<R: Read>(mut entries: Entries<R>) {
     let mut s = String::new();
     a.read_to_string(&mut s).unwrap();
     assert_eq!(s, "a\na\na\na\na\na\na\na\na\na\na\n");
-    s.truncate(0);
+    s.clear();
     a.read_to_string(&mut s).unwrap();
     assert_eq!(s, "");
 
     let mut b = entries.next().unwrap().unwrap();
     assert_eq!(&*b.header().path_bytes(), b"b");
-    s.truncate(0);
+    s.clear();
     b.read_to_string(&mut s).unwrap();
     assert_eq!(s, "b\nb\nb\nb\nb\nb\nb\nb\nb\nb\nb\n");
     assert!(entries.next().is_none());
@@ -1378,7 +1378,7 @@ fn extract_sparse() {
     assert_eq!(&s[..5], "test\n");
     assert!(s[5..].chars().all(|x| x == '\u{0}'));
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse_end.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1386,7 +1386,7 @@ fn extract_sparse() {
     assert!(s[..s.len() - 9].chars().all(|x| x == '\u{0}'));
     assert_eq!(&s[s.len() - 9..], "test_end\n");
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse_ext.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1404,7 +1404,7 @@ fn extract_sparse() {
     assert!(s[0x9000 + 5..0xb000].chars().all(|x| x == '\u{0}'));
     assert_eq!(&s[0xb000..0xb000 + 5], "text\n");
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1950,6 +1950,22 @@ fn append_data_error_does_not_corrupt_subsequent_entries() {
     assert_eq!(entries[0].path().unwrap().to_str().unwrap(), "clean.txt");
 }
 
+#[test]
+fn append_data_rejects_dot_dot_past_100_byte_mark() {
+    // A ".." that only appears after the 100-byte header name field must be
+    // rejected just like a short path containing "..".
+    let paths = ["c".repeat(100) + "/../../evil", "c".repeat(97) + "/../evil"];
+    for path in &paths {
+        for mut header in [Header::new_gnu(), Header::new_ustar()] {
+            let mut ar = Builder::new(Vec::new());
+            header.set_size(4);
+            assert!(ar.append_data(&mut header, path, &b"test"[..]).is_err());
+            let data = ar.into_inner().unwrap();
+            assert_eq!(Archive::new(&data[..]).entries().unwrap().count(), 0);
+        }
+    }
+}
+
 /// Build the PAX size smuggling archive described in the original report.
 ///
 /// A PAX extended header declares `size=2048` for a regular file whose
@@ -2167,4 +2183,109 @@ async fn pax_extension_header_matches_astral_tokio_tar() {
         async_entries, expected,
         "astral-tokio-tar produced unexpected entries\ngot: {async_entries:?}"
     );
+}
+
+/// A PAX global header placed between a pending `x`/`L`/`K` header and its
+/// member must not swallow the pending extension. libarchive and Python's
+/// tarfile apply it to the member after the global header, so accepting this
+/// order would give the member a different path or size than other parsers see.
+#[test]
+fn pax_global_header_between_extension_and_member() {
+    const GLOBAL: (EntryType, &[u8]) = (EntryType::XGlobalHeader, b"14 comment=hi\n");
+
+    // Extension headers named `ext`, followed by an empty `benign.txt`.
+    fn build(exts: &[(EntryType, &[u8])]) -> Vec<u8> {
+        let mut ar = Builder::new(Vec::new());
+        for (kind, data) in exts {
+            let mut h = Header::new_ustar();
+            h.set_path("ext").unwrap();
+            h.set_size(data.len() as u64);
+            h.set_entry_type(*kind);
+            h.set_cksum();
+            ar.append(&h, *data).unwrap();
+        }
+        let mut h = Header::new_ustar();
+        h.set_path("benign.txt").unwrap();
+        h.set_size(0);
+        h.set_cksum();
+        ar.append(&h, &[][..]).unwrap();
+        ar.into_inner().unwrap()
+    }
+
+    let cases: &[(EntryType, &[u8])] = &[
+        (EntryType::XHeader, b"21 path=smuggled.txt\n"),
+        (EntryType::XHeader, b"13 size=1024\n"),
+        (EntryType::GNULongName, b"smuggled.txt\0"),
+        (EntryType::GNULongLink, b"target\0"),
+    ];
+    for ext in cases {
+        let data = build(&[*ext, GLOBAL]);
+        let mut ar = Archive::new(&data[..]);
+        let err = ar
+            .entries()
+            .unwrap()
+            .find_map(|e| e.err())
+            .unwrap_or_else(|| panic!("{:?} followed by a global header was accepted", ext.0));
+        assert!(
+            err.to_string().contains("pax global extensions entry"),
+            "{:?}: unexpected error: {err}",
+            ext.0
+        );
+    }
+
+    // A global header that does not interrupt an extension is still yielded.
+    let data = build(&[GLOBAL, (EntryType::XHeader, b"21 path=smuggled.txt\n")]);
+    let mut ar = Archive::new(&data[..]);
+    let entries: Vec<_> = ar
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.header().entry_type(), e.path().unwrap().into_owned())
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (EntryType::XGlobalHeader, PathBuf::from("ext")),
+            (EntryType::Regular, PathBuf::from("smuggled.txt")),
+        ]
+    );
+}
+
+// Some historic tar implementations summed header bytes as signed `char`.
+// GNU tar, libarchive and Python's tarfile accept those archives.
+#[test]
+fn signed_checksum_accepted() {
+    fn archive(name: &[u8], cksum: i64) -> Vec<u8> {
+        let mut h = Header::new_gnu();
+        h.set_size(0);
+        h.set_entry_type(EntryType::file());
+        h.as_mut_bytes()[..name.len()].copy_from_slice(name);
+        h.as_mut_bytes()[148..156].copy_from_slice(format!("{:06o}\0 ", cksum).as_bytes());
+        let mut v = h.as_bytes().to_vec();
+        v.extend_from_slice(&[0; 1024]);
+        v
+    }
+    fn sums(name: &[u8]) -> (i64, i64) {
+        let mut h = Header::new_gnu();
+        h.set_size(0);
+        h.set_entry_type(EntryType::file());
+        h.as_mut_bytes()[..name.len()].copy_from_slice(name);
+        h.set_cksum();
+        let b = h.as_bytes();
+        let it = || b[..148].iter().chain(&b[156..]);
+        let unsigned = it().map(|x| *x as i64).sum::<i64>() + 256;
+        let signed = it().map(|x| *x as i8 as i64).sum::<i64>() + 256;
+        (unsigned, signed)
+    }
+    let name = b"caf\xe9\xff";
+    let (unsigned, signed) = sums(name);
+    assert_ne!(unsigned, signed);
+    for (cksum, ok) in [(unsigned, true), (signed, true), (unsigned + 1, false)] {
+        let data = archive(name, cksum);
+        let mut a = Archive::new(&data[..]);
+        let res = a.entries().unwrap().next().unwrap();
+        assert_eq!(res.is_ok(), ok, "cksum {cksum}");
+    }
 }

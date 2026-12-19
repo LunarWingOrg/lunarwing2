@@ -1,6 +1,6 @@
 [package]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 authors = [
     "Eliza Weisman <eliza@buoyant.io>",
     "David Barsky <me@davidbarsky.com>",
@@ -20,7 +20,7 @@ categories = [
     "asynchronous",
 ]
 keywords = ["logging", "tracing", "metrics", "subscriber"]
-rust-version = "1.65.0"
+rust-version = "1.71.0"
 
 [features]
 
