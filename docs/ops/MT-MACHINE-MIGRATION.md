@@ -58,6 +58,89 @@ system need not match the old host's.
 | `state/config.toml` (external-worker ports/tokens) | `state/` | **No** — host-specific; the new host's `add-tenant` writes the correct one |
 | WASM `.wasm` artifacts | `state/tools`, `state/channels` | **No** — rebuilt on the new host (`build-tenant --with-wasm` + `install-wasm`) |
 | Ports, paths, obsolete host-local proxy URLs, docker/podman group membership | `ports.json` / env / OS groups | **No** — regenerated or chosen on the target host. Use import's `--docker-group` when the target host needs explicit group membership. |
+| **Mounted volumes** — the per-worker `/workspace` bind mounts and the two skills directories | `<tenant home>/lunarwing/<lane>-workspace`, `state/skills`, `state/installed_skills` | **Optional, per volume (WI#312)** — nothing is carried unless you ask for it with export's `--with-volume`. See [Mounted volumes](#mounted-volumes-optional-wi312) below. |
+
+---
+
+## Mounted volumes (optional, WI#312)
+
+The database and secret store are the creature; the **mounted volumes** are its
+territory — the bind-mounted state an agent actually works in, which
+`state.tar.gz` deliberately does not carry. These are **optional export
+pieces**, selected per volume.
+
+### What is exportable
+
+| Volume | Source path (under `<tenant home>/lunarwing/`) | Kind |
+|---|---|---|
+| `opencode-workspace` | `opencode-workspace` | worker `/workspace` bind mount |
+| `opencode2-workspace` | `opencode2-workspace` | worker `/workspace` bind mount |
+| `kimi-workspace` | `kimi-workspace` | worker `/workspace` bind mount |
+| `pebble-workspace` | `pebble-workspace` | worker `/workspace` bind mount |
+| `lunardepth-workspace` | `lunardepth-workspace` | worker `/workspace` bind mount |
+| `skills` | `state/skills` | user-placed skills (`SKILLS_DIR`, Trusted) |
+| `installed-skills` | `state/installed_skills` | registry-installed skills (`SKILLS_INSTALLED_DIR`) |
+
+The catalog lives in `ic/scripts/kawarimi-volumes.sh` and is shared by both
+scripts, so the exporter and importer cannot drift on which volumes exist.
+
+### Selecting volumes
+
+```bash
+# Nothing carried — the default, and the pre-WI#312 behaviour.
+sudo ic/scripts/export-tenant.sh <tenant>
+
+# One volume, repeatable.
+sudo ic/scripts/export-tenant.sh <tenant> --with-volume opencode-workspace --with-volume skills
+
+# Comma-separated, or everything.
+sudo ic/scripts/export-tenant.sh <tenant> --with-volume kimi-workspace,pebble-workspace
+sudo ic/scripts/export-tenant.sh <tenant> --with-volume all
+```
+
+**There is no implicit "all".** A plain export carries no volumes at all, so
+existing bundles and existing operator habits are unchanged. An unknown name is
+a hard error *before* the tenant's writers are stopped — a typo can never
+degrade into a silently smaller bundle after cutover has begun.
+
+### Import needs no flag
+
+Selection is an **export-side** decision: the bundle is the record of what was
+packed. Import restores exactly the `volume-<name>.tar.gz` members it finds and
+leaves every omitted volume exactly as `add-tenant` provisioned it — so
+excluding a volume on export genuinely means it starts empty on the target.
+
+### Ownership after restore
+
+Source host uid numbering is not portable, so restored trees are re-owned to the
+**target tenant** (by resolved numeric uid). That is correct for every lane:
+rootless podman maps the tenant into the container via `keep-id`, rootful lanes
+are reconciled by mt-admin's `prepare_worker_workspace` at `start-worker`, and
+the daemon reads the skills volumes as the tenant user.
+
+### Safety
+
+The bundle is untrusted input. Each volume archive is validated before anything
+is extracted:
+
+- every member must live under the catalog root assigned to that volume — a
+  member cannot write outside its own directory;
+- links and special files are refused outright (a hard link in a migration
+  bundle is a cross-tenant aliasing primitive);
+- a volume member whose name is not in the catalog is refused, so an arbitrary
+  archive cannot be smuggled past the allowlist under a volume-looking filename;
+- volumes have their own `KAWARIMI_MAX_VOLUME_BYTES` /
+  `KAWARIMI_MAX_VOLUME_ENTRIES` ceilings (a worker workspace can dwarf the
+  daemon state dir).
+
+### Coverage
+
+`ic/scripts/tests/test-kawarimi-volume-export-import.sh` drives both scripts end
+to end against fixture tenants: two disposable volumes with distinct markers,
+one included and one excluded. It verifies the included file and its ownership
+after a fresh import, confirms the excluded marker never entered any archive
+member, loads a restored skill with its sidecar, checks the default no-volume
+export, and asserts both security refusals are non-vacuous.
 
 ---
 
