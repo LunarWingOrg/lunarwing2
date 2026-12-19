@@ -5,6 +5,12 @@
 //! Local private keys remain in mode-0600 pending records until an exchange is
 //! completed or cancelled. Rotation, activation, rollback, and revocation are
 //! not implemented here.
+//!
+//! Stage A's terminal `Installed` record is durable, secret-bearing state that
+//! Stage B retires after health-gated activation. It is therefore not
+//! unsettled transaction state: migration, baseline rewrite, and adoption
+//! accept a pending directory that holds nothing else, while export never
+//! carries it (only contacts and the ledger are exported).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -1623,8 +1629,77 @@ fn validate_state_directory(workspace: &Workspace, relative: &str) -> Result<()>
 
 fn ensure_migration_settled(workspace: &Workspace) -> Result<()> {
     ensure_snapshot_settled(workspace)?;
-    validate_state_directory(workspace, PENDING_DIR)?;
+    ensure_pending_directory_settled(workspace)?;
     Ok(())
+}
+
+// A pending directory holding only records whose Stage A exchange already
+// reached its terminal state is settled migration state. Such a record is
+// never exported (export carries contacts_toml + the ledger, never
+// key-exchange/pending) and the source keeps its own copy, so a completed
+// Stage A exchange must not wedge upgrade, export, baseline rewrite, or
+// adoption. Anything else in the directory stays RecoveryRequired.
+fn ensure_pending_directory_settled(workspace: &Workspace) -> Result<()> {
+    let names = match workspace.open_relative_dir(PENDING_DIR) {
+        Ok(_) => secure_directory_files(workspace, PENDING_DIR)?,
+        Err(KeyManagerError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if names.is_empty() {
+        return Ok(());
+    }
+    let scope_id = pending_scope_id(workspace)?;
+    let inventory = pending_inventory_from_names(workspace, &scope_id, names)?;
+    let Some(ledger_bytes) = workspace.read_optional(LEDGER_FILE)? else {
+        return Err(KeyManagerError::RecoveryRequired);
+    };
+    let ledger = parse_ledger(&ledger_bytes, &scope_id)?;
+    for entry in &inventory.entries {
+        if !installed_pending_record_is_settled(workspace, &entry.secret, &ledger)? {
+            return Err(KeyManagerError::RecoveryRequired);
+        }
+    }
+    Ok(())
+}
+
+// An `Installed` record is settled only when its durable reservation and the
+// active config both prove the exchange reached its terminal state. A record
+// that merely claims `Installed`, or whose ledger/config no longer match it,
+// keeps the pre-existing recovery requirement.
+fn installed_pending_record_is_settled(
+    workspace: &Workspace,
+    secret: &SecretExchange,
+    ledger: &Ledger,
+) -> Result<bool> {
+    if secret.state != ExchangeState::Installed.as_str() {
+        return Ok(false);
+    }
+    if !installed_reservation_matches(secret, ledger)? {
+        return Ok(false);
+    }
+    let Some(peer) = validate_pending_peer(secret)? else {
+        return Ok(false);
+    };
+    installed_contact_matches(workspace, secret, &peer, ledger)
+}
+
+fn pending_scope_id(workspace: &Workspace) -> Result<String> {
+    let bytes = workspace
+        .read_optional(LEDGER_FILE)?
+        .or_else(|| workspace.read_optional(CONFIG_FILE).ok().flatten())
+        .ok_or(KeyManagerError::RecoveryRequired)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| KeyManagerError::RecoveryRequired)?;
+    if let Some(scope_id) = value.get("scope_id").and_then(serde_json::Value::as_str) {
+        return validate_scope_id(scope_id).map(|()| scope_id.to_owned());
+    }
+    let table: Table =
+        toml::from_slice(&bytes).map_err(|_| KeyManagerError::RecoveryRequired)?;
+    table
+        .get("scope_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(KeyManagerError::RecoveryRequired)
 }
 
 fn ensure_snapshot_settled(workspace: &Workspace) -> Result<()> {
