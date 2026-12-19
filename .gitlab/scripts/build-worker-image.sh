@@ -459,10 +459,38 @@ metadata_digest() {
 # still have their own 240/1200 s limits (WI#1176 raised the install bound
 # from 600 s after a contended dpkg unpack outran it on runner 13).
 # The final attempt on any ladder is never followed by another delay.
+#
+# WI#1235: pipeline 10257 (tag v2.2.5.1, job 270185) lost the kimi candidate
+# AFTER BuildKit had finished: all 20 runtime steps were DONE, the manifest push
+# completed at 03:35:59 UTC, worker-image-metadata.json carried the pushed
+# digest sha256:caf294c2..., and eight seconds later the rootless buildkitd
+# died — buildctl-daemonless.sh printed "could not connect to
+# unix:///run/user/1000/buildkit/buildkitd.sock after 10 trials" with an empty
+# log dump. Runner cccccc was running two concurrent rootless builds, so memory
+# pressure is the likely trigger: a runner-side flake, not a build error. None
+# of the three classified signatures matched it, so the job failed on attempt 1
+# with a completed, published image and recovery was a manual retry (job
+# 270315 rebuilt cleanly from cache).
+#
+# Two recovery paths, both fail-closed:
+#  1. Verify before failing. BuildKit writes the metadata digest only after
+#     solve and push complete, so a well-formed digest the registry still
+#     serves under this exact reference proves the attempt published its image;
+#     the attempt is then treated as successful. Every registry refusal
+#     (401/403/404), an unreachable registry and a digest mismatch fall through
+#     to the ladder below and fail closed — a genuine build failure cannot
+#     reach this path, because it never pushed a manifest.
+#  2. Classify the daemon death as transient. When no digest was recorded (the
+#     daemon died before buildctl flushed the metadata file) the socket-loss
+#     line alone is retried on its own bounded ladder, reusing the layer cache
+#     exactly like the other transient classes. Only that exact wrapper line is
+#     matched; RUN step errors, digest mismatches and auth refusals still exit
+#     on the first attempt.
 _bwr_max_attempts=8
 _bwr_base_delay=45
 _bwr_snapshot_max_attempts=3
 _bwr_download_max_attempts=3
+_bwr_daemon_max_attempts=3
 push_attempt_log="$CI_PROJECT_DIR/.worker-push-attempt.log"
 push_attempt_rc="$CI_PROJECT_DIR/.worker-push-attempt.rc"
 
