@@ -117,3 +117,19 @@ secret-history-advisory:
     - when: never
   script:
     - bash .gitlab/scripts/scan-secret-history.sh
+
+# WI#1238: proves the advisory scan above still works — synthetic fixtures
+# only, never this repository's history — so a scanner or isolation regression
+# surfaces on a merge request instead of on the next schedule. Non-blocking for
+# the same reason as the scan: this feature must not fail a pipeline.
+secret-history-advisory-regression:
+  extends: .gitleaks-job
+  stage: security
+  needs: []
+  allow_failure: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - when: never
+  script:
+    - bash .gitlab/tests/test-secret-history.sh
