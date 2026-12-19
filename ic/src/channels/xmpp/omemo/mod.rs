@@ -1138,7 +1138,6 @@ mod tests {
         .unwrap();
 
         let bob_device_id = bob.device_id().await;
-        let bob_bundle = bob.bundle().await.unwrap();
 
         let err = alice
             .enforce_kex_policy(pq::OmemoKexPolicy::HybridRequired)
@@ -1166,7 +1165,6 @@ mod tests {
             alice.diagnostics().await.last_kex_verdict.as_deref(),
             Some("downgraded")
         );
-        let _ = bob_bundle;
     }
 
     /// The default policy tolerates the classical path and records the verdict
@@ -1174,15 +1172,15 @@ mod tests {
     #[tokio::test]
     async fn default_policy_classifies_the_classical_path_as_a_fallback() {
         let alice_dir = TempDir::new().unwrap();
-        let alice = OmemoManager::new(&config_for(
-            "alice@example.com/laptop",
-            alice_dir.path().to_path_buf(),
-        ))
+        let alice = OmemoManager::with_kex_policy(
+            &config_for("alice@example.com/laptop", alice_dir.path().to_path_buf()),
+            pq::OmemoKexPolicy::HybridFirst,
+        )
         .await
         .unwrap();
 
         let verdict = alice
-            .enforce_kex_policy(pq::OmemoKexPolicy::HybridFirst)
+            .enforce_kex_policy(alice.kex_policy())
             .await
             .expect("hybrid-first tolerates a classical session");
         assert_eq!(verdict, pq::OmemoKexVerdict::ClassicalFallback);
