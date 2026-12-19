@@ -260,6 +260,52 @@ class FullValidationTests(unittest.TestCase):
         config.validate_release_gates(self.merged, defaults, errors)
         self.assertTrue(any("canonical predicate" in error for error in errors))
 
+    def test_secret_history_advisory_contract_holds_on_the_real_tree(self):
+        errors = []
+        config.validate_secret_history_advisory(self.merged, errors)
+        self.assertEqual(errors, [])
+
+    def test_secret_history_advisory_cannot_become_blocking(self):
+        for name, mutate in (
+            ("allow_failure dropped", lambda job: job.pop("allow_failure")),
+            ("allow_failure false", lambda job: job.update(allow_failure=False)),
+            ("rule-level allow_failure", lambda job: job["rules"][0].update(allow_failure=False)),
+        ):
+            with self.subTest(name=name):
+                merged = copy.deepcopy(self.merged)
+                mutate(merged["secret-history-advisory"])
+                errors = []
+                config.validate_secret_history_advisory(merged, errors)
+                self.assertTrue(errors, "a blocking history scan is the v2.2.5.1 failure mode")
+
+    def test_secret_history_advisory_cannot_be_weakened_or_removed(self):
+        mutations = (
+            ("job removed", lambda merged: merged.pop("secret-history-advisory")),
+            ("tag trigger", lambda merged: merged["secret-history-advisory"]["rules"].insert(
+                0, {"if": '$CI_COMMIT_TAG'}
+            )),
+            ("merge request trigger", lambda merged: merged["secret-history-advisory"]["rules"].insert(
+                0, {"if": '$CI_PIPELINE_SOURCE == "merge_request_event"'}
+            )),
+            ("schedule rule dropped", lambda merged: merged["secret-history-advisory"]["rules"].pop(0)),
+            ("scanner bypass", lambda merged: merged["secret-history-advisory"].update(
+                script=["gitleaks version"]
+            )),
+            ("hook bypass", lambda merged: merged["secret-history-advisory"].update(
+                before_script=["exit 0"]
+            )),
+            ("shallow checkout", lambda merged: merged["secret-history-advisory"]["variables"].update(
+                GIT_DEPTH="20"
+            )),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                merged = copy.deepcopy(self.merged)
+                mutate(merged)
+                errors = []
+                config.validate_secret_history_advisory(merged, errors)
+                self.assertTrue(errors, f"{name} left git history unmonitored")
+
     def test_unlocked_cavepony_build_is_rejected(self):
         self.merged["cavepony-wasm"]["script"] = [command.replace(" --locked", "") for command in self.merged["cavepony-wasm"]["script"]]
         errors = []
