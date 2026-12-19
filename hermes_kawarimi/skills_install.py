@@ -165,6 +165,7 @@ def install_skills(
     # would happily follow a symlinked parent and create the tree somewhere
     # else entirely.
     _reject_symlinked_ancestors(skills_dir)
+    created_ancestors = [p for p in skills_dir.parents if not p.exists()]
     try:
         skills_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -181,10 +182,12 @@ def install_skills(
 
     # skills_dir itself is normalized too. Under a restrictive umask it would
     # otherwise stay 0700 root:root and the tenant daemon could not read the
-    # skills it was just given.
-    dir_note = _normalize_modes(skills_dir, uid, gid, recursive=False)
-    if dir_note:
-        report.warnings.append(f"{skills_dir}: {dir_note}")
+    # skills it was just given — and the same applies to any ancestor this call
+    # had to create, which the daemon also has to traverse.
+    for path in [*created_ancestors, skills_dir]:
+        dir_note = _normalize_modes(path, uid, gid, recursive=False)
+        if dir_note:
+            report.warnings.append(f"{path}: {dir_note}")
 
     for skill in installable:
         try:
@@ -482,6 +485,68 @@ def verify_selection(
             )
         )
     return checks
+
+
+def source_manifest(frontmatter: dict | None) -> dict:
+    """Render a Hermes frontmatter mapping as the LunarWing manifest it implies.
+
+    Scoring the *original* source needs LunarWing's field semantics, not
+    Hermes'. This applies the same translation ``skills_mapper`` does —
+    keywords from ``triggers``/``keywords``/..., synthesized when absent, and
+    ``enforce_limits`` — but keeps ``enforce_limits``' ordering exactly: the
+    registry filters short entries *before* truncating to the cap, so filtering
+    after truncation would score a different set of entries than LunarWing
+    would load.
+    """
+    fm = dict(frontmatter or {})
+    activation = fm.get("activation")
+    if not isinstance(activation, dict):
+        activation = {**fm, "keywords": _source_keywords(fm)}
+
+    out = {
+        "name": fm.get("name"),
+        "version": fm.get("version"),
+        "description": fm.get("description"),
+        "activation": {
+            "keywords": _source_entries(activation.get("keywords"), MAX_KEYWORDS_PER_SKILL),
+            "exclude_keywords": _source_entries(
+                activation.get("exclude_keywords"), MAX_KEYWORDS_PER_SKILL
+            ),
+            "tags": _source_entries(activation.get("tags"), MAX_TAGS_PER_SKILL),
+            "patterns": _limited(activation.get("patterns"), MAX_PATTERNS_PER_SKILL),
+            "max_context_tokens": activation.get("max_context_tokens"),
+        },
+    }
+    return out
+
+
+def _source_keywords(fm: dict) -> list[str]:
+    """The keywords Hermes declares, or what the mapper would synthesize."""
+    keywords: list[str] = []
+    for key in ("triggers", "trigger", "keywords", "activation_keywords", "commands"):
+        raw = fm.get(key)
+        if isinstance(raw, (list, tuple)):
+            keywords.extend(str(v) for v in raw)
+        elif isinstance(raw, str) and raw.strip():
+            keywords.append(raw.strip())
+    if keywords:
+        return keywords
+
+    synthesized: list[str] = []
+    for part in re.split(r"[-_\s]+", str(fm.get("name") or "")):
+        if len(part) >= 3:
+            synthesized.append(part.lower())
+    return synthesized
+
+
+def _source_entries(value: object, cap: int) -> list[str]:
+    """``enforce_limits`` for one source field: filter short, then truncate."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    kept = [
+        v for v in value if len(str(v).encode("utf-8", "surrogatepass")) >= MIN_KEYWORD_TAG_LENGTH
+    ]
+    return kept[:cap]
 
 
 def compare_fields(source_manifest: dict, installed_manifest: dict) -> list[str]:

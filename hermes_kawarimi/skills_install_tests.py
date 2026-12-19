@@ -8,6 +8,7 @@ than assumed faithful.
 
 from __future__ import annotations
 
+import os
 import stat
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from pathlib import Path
 from hermes_kawarimi.model import MappedSkill
 from hermes_kawarimi.skills_install import (
     MAX_PROMPT_FILE_SIZE,
+    SkillInstallError,
     compare_fields,
     install_skills,
     parse_installed_manifest,
@@ -269,6 +271,82 @@ class SelectionFidelityTest(unittest.TestCase):
             "  max_context_tokens: 64\n---\n\nP.\n"
         )
         self.assertEqual(compare_fields(manifest, manifest), [])
+
+
+class InstallSafetyTest(unittest.TestCase):
+    """Permissions and symlink handling on the destination tree itself."""
+
+    def _skill_md(self) -> str:
+        return (
+            "---\nname: demo\nversion: 1.2.3\ndescription: deploy helper\n"
+            "activation:\n  keywords:\n    - deploy\n  max_context_tokens: 2000\n"
+            "---\n\nPrompt.\n"
+        )
+
+    def _mapped(self) -> MappedSkill:
+        return MappedSkill(name="demo", source_rel="demo", skill_md=self._skill_md())
+
+    def test_skills_dir_is_readable_under_a_restrictive_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skills_dir = root / "state" / "skills"
+            previous = os.umask(0o077)
+            try:
+                install_skills([self._mapped()], skills_dir)
+            finally:
+                os.umask(previous)
+            self.assertEqual(stat.S_IMODE(skills_dir.stat().st_mode), 0o755)
+            self.assertEqual(
+                stat.S_IMODE((skills_dir / "demo" / "SKILL.md").stat().st_mode), 0o644
+            )
+
+    def test_created_ancestors_are_readable_too(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skills_dir = root / "state" / "skills"
+            previous = os.umask(0o077)
+            try:
+                install_skills([self._mapped()], skills_dir)
+            finally:
+                os.umask(previous)
+            self.assertEqual(stat.S_IMODE((root / "state").stat().st_mode), 0o755)
+
+    def test_symlinked_ancestor_is_refused_before_anything_is_created(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            (root / "link").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(SkillInstallError):
+                install_skills([self._mapped()], root / "link" / "skills")
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_symlinked_skills_dir_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            (root / "skills").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(SkillInstallError):
+                install_skills([self._mapped()], root / "skills")
+
+    def test_replacing_an_existing_install_leaves_no_backup_behind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_dir = Path(tmp) / "skills"
+            install_skills([self._mapped()], skills_dir)
+            install_skills([self._mapped()], skills_dir)
+            leftovers = [p.name for p in skills_dir.iterdir() if p.name.startswith(".demo")]
+            self.assertEqual(leftovers, [])
+            self.assertEqual((skills_dir / "demo" / "SKILL.md").read_text(), self._skill_md())
+
+    def test_replacing_a_regular_file_destination_does_not_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_dir = Path(tmp) / "skills"
+            skills_dir.mkdir()
+            (skills_dir / "demo").write_text("not a directory", encoding="utf-8")
+            report = install_skills([self._mapped()], skills_dir)
+            self.assertTrue(report.ok)
+            self.assertTrue((skills_dir / "demo" / "SKILL.md").is_file())
 
 
 if __name__ == "__main__":
