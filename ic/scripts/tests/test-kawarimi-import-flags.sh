@@ -108,6 +108,9 @@ make_test_scripts() {
     "$work/home/kawarimi/lunarwing/state"
   chmod 0700 "$work/home/kawarimi/lunarwing/env" "$work/home/kawarimi/lunarwing/state"
   cp "$IMPORT_SRC" "$work/scripts/import-tenant.sh"
+  # WI#312: import-tenant.sh sources the shared volume catalog from its own
+  # directory, so the fixture needs the library alongside the copy.
+  cp "$IC_DIR/scripts/kawarimi-volumes.sh" "$work/scripts/kawarimi-volumes.sh"
 
   cat >"$work/scripts/lunarwing-mt-admin.sh" <<'MT'
 #!/usr/bin/env bash
@@ -568,6 +571,9 @@ _write_env_values(sys.argv[1], {"SECRETS_MASTER_KEY": "a" * 64})
 PY
 printf '{"tenants":{"alpha":{"enable_darkirc":false}}}\n' >"$tmp/export-ports.json"
 cp "$EXPORT_SRC" "$tmp/export-tenant.sh"
+# WI#312: export-tenant.sh sources the shared volume catalog from its own
+# directory; the mt-admin shim re-enters this copy.
+cp "$IC_DIR/scripts/kawarimi-volumes.sh" "$tmp/kawarimi-volumes.sh"
 chmod +x "$tmp/export-tenant.sh"
 cat >"$tmp/export-mt-admin.sh" <<'MT'
 #!/usr/bin/env bash

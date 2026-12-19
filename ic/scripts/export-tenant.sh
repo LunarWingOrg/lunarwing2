@@ -22,6 +22,9 @@
 #                            EXCLUDING sockets, host-specific config.toml, *.wasm,
 #                            and the secret-bearing state/darkirc subtree
 #   darkirc-contacts-v1.json optional structured contact-only migration manifest
+#   volume-<name>.tar.gz    OPTIONAL exported mounted volumes (WI#312), one per
+#                           selected catalog volume — see kawarimi-volumes.sh
+#   manifest-volumes.env    OPTIONAL list of the carried volumes
 #
 # CARRY policy: only values that MUST match the source are carried — SECRETS_MASTER_KEY
 # (the AES-256-GCM vault key, without which the DB's encrypted secret rows are
@@ -43,6 +46,14 @@
 #                     the script still verifies the daemon is not running
 #     --dry-run       show what would happen; make no changes
 #     --no-encrypt    testing only: write a sensitive legacy plaintext tar
+#     --with-volume SPEC  ALSO carry mounted volumes (WI#312). SPEC is `all`, one
+#                     catalog volume name, or a comma-separated list; repeatable.
+#                     A plain export now omits both skills trees. To retain
+#                     the old behavior use --with-volume skills,installed-skills.
+#                     Known volumes:
+#                       opencode-workspace opencode2-workspace kimi-workspace
+#                       pebble-workspace lunardepth-workspace
+#                       skills installed-skills
 #
 # Non-interactive passphrase sources, in precedence order: KAWARIMI_PASS_FD,
 # KAWARIMI_PASS, KAWARIMI_PASS_FILE. Interactive use prompts and confirms before
@@ -58,6 +69,9 @@ NO_QUIESCE=false
 DRY_RUN=false
 NO_ENCRYPT=false
 TENANT=""
+# WI#312: volumes are OPTIONAL and per-volume; this stays empty for a plain
+# export so existing bundles are byte-for-byte unaffected.
+SELECTED_VOLUMES=()
 
 # The Rust helper owns all DarkIRC secret parsing and structured migration.  The
 # shell wrapper only handles the fixed, owner-only manifest path and metadata.
@@ -70,6 +84,15 @@ while [[ $# -gt 0 ]]; do
     --no-quiesce) NO_QUIESCE=true; shift ;;
     --dry-run)    DRY_RUN=true; shift ;;
     --no-encrypt) NO_ENCRYPT=true; shift ;;
+    --with-volume)
+      [[ $# -ge 2 ]] || { printf 'error: --with-volume requires a value\n' >&2; exit 2; }
+      [[ -n "$2" ]] || { printf 'error: --with-volume requires a non-empty value\n' >&2; exit 2; }
+      # A value that looks like a flag means the real value was forgotten; never
+      # silently swallow the next flag as a volume name.
+      case "$2" in
+        --*) printf 'error: --with-volume requires a value (found flag: %s)\n' "$2" >&2; exit 2 ;;
+      esac
+      SELECTED_VOLUMES+=("$2"); shift 2 ;;
     -*)           printf 'unknown arg: %s\n' "$1" >&2; exit 2 ;;
     *)            TENANT="$1"; shift ;;
   esac
@@ -77,6 +100,24 @@ done
 
 say()    { printf '%s\n' "$*"; }
 die()    { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# WI#312: the exportable-volume catalog lives in a standalone library shared with
+# import-tenant.sh. Route its refusals through this script's die() so an unknown
+# volume name aborts before any tenant service is stopped.
+KAWARIMI_VOLUME_DIE() { die "$1"; }
+# shellcheck source=kawarimi-volumes.sh
+source "$SCRIPT_DIR/kawarimi-volumes.sh"
+
+# Normalize the raw --with-volume specs into a de-duplicated catalog-name list.
+# An unknown name dies HERE, before quiescence, so a typo can never produce a
+# silently smaller bundle after the tenant's writers are already stopped.
+RESOLVED_VOLUMES=()
+for spec in ${SELECTED_VOLUMES+"${SELECTED_VOLUMES[@]}"}; do
+  kawarimi_volume_select_add RESOLVED_VOLUMES "$spec"
+done
+if (( ${#RESOLVED_VOLUMES[@]} > 0 )); then
+  kawarimi_volume_select_dedupe RESOLVED_VOLUMES
+fi
 banner() { printf '\n========== %s ==========\n' "$*"; }
 note()   { printf '  · %s\n' "$*"; }
 run()    { if $DRY_RUN; then printf '  [dry-run] %s\n' "$*"; return 0; fi; printf '  + %s\n' "$*"; "$@"; }
@@ -527,6 +568,12 @@ if ! $DRY_RUN && ! $EXPORT_BOUNDARY_HELD; then
   boundary_args=(--out-dir "$OUT_DIR")
   $NO_QUIESCE && boundary_args+=(--no-quiesce)
   $NO_ENCRYPT && boundary_args+=(--no-encrypt)
+  # WI#312: forward the RAW specs, not the resolved names. The re-entered child
+  # re-resolves them against the same catalog, so a selection can never drift
+  # between the lock-holding parent and the child that does the archiving.
+  for spec in ${SELECTED_VOLUMES+"${SELECTED_VOLUMES[@]}"}; do
+    boundary_args+=(--with-volume "$spec")
+  done
   if $NO_ENCRYPT; then
     exec "$MT" migration-export-boundary "$TENANT" "${boundary_args[@]}"
   else
@@ -570,7 +617,7 @@ WRITERS_ERRF="$(mktemp)"
 chmod 0700 "$WORK"
 
 # ---- 1. quiesce the writers (consistent + final snapshot) --------------------
-banner "1/6  Quiesce tenant writers"
+banner "1/7  Quiesce tenant writers"
 # FL-5 (WI#393): the writers-active arm's contract is 0:active / 1:stopped /
 # 2:unknown, but its precondition failures (root, usage, registry, name, lock
 # dir) also exit 1 — the exit code alone cannot say "stopped". Require the rc
@@ -608,7 +655,7 @@ else
 fi
 
 # ---- 2. database (PG container must still be up) -----------------------------
-banner "2/6  Database (pg_dump -Fc)"
+banner "2/7  Database (pg_dump -Fc)"
 if $DRY_RUN; then
   note "[dry-run] would: $RUNTIME exec $PG pg_dump -U $PG_ROLE -Fc $PG_DB > db.dump (then verify PGDMP)"
 else
@@ -630,7 +677,7 @@ else
 fi
 
 # ---- 3. carry-over manifests (secrets + operator config) ---------------------
-banner "3/6  Secrets + config manifest"
+banner "3/7  Secrets + config manifest"
 LW_KEYS=(SECRETS_MASTER_KEY XMPP_JID XMPP_PASSWORD XMPP_DM_POLICY XMPP_ALLOW_FROM
          XMPP_ALLOW_ROOMS XMPP_ENCRYPTED_ROOMS XMPP_ALLOW_PLAINTEXT_FALLBACK
          XMPP_OMEMO_DEVICE_ID LLM_API_KEY LLM_MODEL OPENCODE_MODEL OPENCODE2_MODEL KIMI_MODEL KIMI_API_KEY GOTIFY_URL
@@ -704,10 +751,10 @@ else
 fi
 
 # ---- 4. on-disk state (OMEMO store + workspace) ------------------------------
-banner "4/6  State directory"
+banner "4/7  State directory"
 if [[ -d "$STATE_DIR" ]]; then
   if $DRY_RUN; then
-    note "[dry-run] would: tar czf state.tar.gz -C $LWROOT state (excluding *.sock, state/config.toml, *.wasm, state/darkirc)"
+    note "[dry-run] would: tar czf state.tar.gz -C $LWROOT state (excluding *.sock, state/config.toml, *.wasm, state/darkirc, state/skills, state/installed_skills)"
     if [[ -d "$STATE_DIR/xmpp" ]]; then
       note "  includes OMEMO store state/xmpp"
     else
@@ -719,9 +766,11 @@ if [[ -d "$STATE_DIR" ]]; then
     # — carrying stale v1.1.0 artifacts would linger past the never-cleaning overlay);
     # and the complete DarkIRC subtree. DarkIRC contacts/private keys and its
     # transactional state have a separate structured migration contract.
+    # Skills travel only as selected volumes, never twice via generic state.
     tar czf "$WORK/state.tar.gz" -C "$LWROOT" \
       --exclude='*.sock' --exclude='state/config.toml' \
       --exclude='state/tools/*.wasm' --exclude='state/channels/*.wasm' \
+      --anchored --exclude='state/skills' --exclude='state/installed_skills' --no-anchored \
       --exclude='state/darkirc' --exclude='state/darkirc/**' state
     say "  state.tar.gz: $(du -h "$WORK/state.tar.gz" | cut -f1)$( [[ -d "$STATE_DIR/xmpp" ]] && echo ' (incl. OMEMO store)' )"
   fi
@@ -729,10 +778,62 @@ else
   note "no state dir at $STATE_DIR — nothing to bundle (OMEMO/workspace start fresh on import)"
 fi
 
-# ---- 5. structured DarkIRC contact migration -------------------------------
+# ---- 5. optional mounted volumes (WI#312) ---------------------------------
+# Each SELECTED volume becomes one volume-<name>.tar.gz member plus a line in
+# manifest-volumes.env. A volume that is absent on the source is skipped with a
+# note, never fabricated: an empty archive would import as a directory that
+# "restored" nothing while implying the territory came across.
+VOLUMES_CARRIED=()
+if (( ${#RESOLVED_VOLUMES[@]} > 0 )); then
+  banner "5/7  Mounted volumes (optional)"
+  for vname in "${RESOLVED_VOLUMES[@]}"; do
+    vrel="$(kawarimi_volume_relpath "$vname")" \
+      || die "volume '$vname' vanished from the catalog"
+    vsrc="$LWROOT/$vrel"
+    vmember="$(kawarimi_volume_member_name "$vname")"
+    if [[ -L "$vsrc" ]]; then
+      die "volume '$vname' is a symlink; refusing to archive it: $vsrc"
+    fi
+    if [[ ! -d "$vsrc" ]]; then
+      note "volume '$vname' is absent at $vsrc — not carried"
+      continue
+    fi
+    # Store hard-linked files independently. Never follow symbolic links.
+    if $DRY_RUN; then
+      note "[dry-run] would: tar czf $vmember -C $LWROOT $vrel (numeric-owner, hard-dereference)"
+    else
+      ( umask 077; tar czf "$WORK/$vmember" -C "$LWROOT" \
+        --numeric-owner --hard-dereference --exclude='*.sock' -- "$vrel" ) \
+        || die "failed to archive volume '$vname' from $vsrc"
+      # Check the actual archive, not a potentially stale source listing. Match
+      # validate_volume_archive: only directories and regular files can restore.
+      tar --numeric-owner -tvzf "$WORK/$vmember" | awk '/^[^d-]/ { bad=1 } END { exit bad }' \
+        || die "volume '$vname' contains a link or special file, or could not be inspected"
+      say "  $vmember: $(du -h "$WORK/$vmember" | cut -f1) ($vrel)"
+    fi
+    VOLUMES_CARRIED+=("$vname")
+  done
+
+  if (( ${#VOLUMES_CARRIED[@]} > 0 )); then
+    if $DRY_RUN; then
+      note "[dry-run] would write $KAWARIMI_VOLUME_MANIFEST_NAME (${#VOLUMES_CARRIED[@]} volume(s))"
+    else
+      ( umask 077; : > "$WORK/$KAWARIMI_VOLUME_MANIFEST_NAME" )
+      for vname in "${VOLUMES_CARRIED[@]}"; do
+        printf '%s=%s\n' "$(kawarimi_volume_manifest_key "$vname")" "$vname" \
+          >> "$WORK/$KAWARIMI_VOLUME_MANIFEST_NAME"
+      done
+      say "  $KAWARIMI_VOLUME_MANIFEST_NAME: ${#VOLUMES_CARRIED[@]} volume(s)"
+    fi
+  else
+    note "no selected volume exists on this host — nothing carried"
+  fi
+fi
+
+# ---- 6. structured DarkIRC contact migration -------------------------------
 DARKIRC_MIGRATION_INCLUDED=false
 if darkirc_manifest_required; then
-  banner "5/6  DarkIRC contact-only manifest"
+  banner "6/7  DarkIRC contact-only manifest"
   if $DRY_RUN; then
     note "[dry-run] would: $MT darkirc-contact export-migration $TENANT"
   else
@@ -775,7 +876,7 @@ if darkirc_manifest_required; then
 fi
 
 # ---- 6. seal the bundle ------------------------------------------------------
-banner "6/6  Seal bundle"
+banner "7/7  Seal bundle"
 if $DRY_RUN; then
   if $NO_ENCRYPT; then
     note "[dry-run] would write meta.txt and seal -> $OUT_DIR/${TENANT}-migrate-${STAMP}.tar (0600, UNENCRYPTED)"
@@ -796,6 +897,8 @@ validate_export_output_dir
   printf 'darkirc_enabled=%s\n' "$DARKIRC_ENABLED"
   printf 'darkirc_scope_id=%s\n' "$DARKIRC_SCOPE_ID"
   printf 'darkirc_migration=%s\n' "$DARKIRC_MIGRATION_INCLUDED"
+  # WI#312: comma-separated carried volume names, empty for a plain export.
+  printf 'volumes=%s\n' "$(IFS=,; printf '%s' "${VOLUMES_CARRIED[*]:-}")"
   printf 'source_quiesced=true\n'
   printf 'created=%s\n' "$STAMP"
 } > "$WORK/meta.txt"
@@ -841,6 +944,10 @@ else
 fi
 if $DARKIRC_MIGRATION_INCLUDED; then
   say "DarkIRC contacts are carried only in the structured $DARKIRC_MANIFEST_NAME manifest."
+fi
+if (( ${#VOLUMES_CARRIED[@]} > 0 )); then
+  say "Mounted volumes carried (WI#312): ${VOLUMES_CARRIED[*]}"
+  say "  Import restores exactly these; every other volume starts empty on the target."
 fi
 say ""
 say "Next, on the NEW host:  sudo ic/scripts/import-tenant.sh $(basename "$BUNDLE") --start"

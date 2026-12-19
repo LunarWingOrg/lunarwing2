@@ -32,6 +32,12 @@
 #        [--with-lunardepth --lunardepth-model <model> --lunardepth-base-url <url> --lunardepth-api-key-file <path>]
 #        [--with-vision] [--docker-group]
 #        [--owner-scope <old_scope>] [--dry-run] [--yes] [--resume] [--force]
+#
+# Mounted volumes (WI#312) need no import flag: every volume-<name>.tar.gz member
+# the bundle carries is restored, and every catalog volume the bundle omits is
+# left empty. Selecting volumes is an EXPORT-side decision (--with-volume), so
+# the bundle alone is the record of what the migrating agent packed.
+#
 # Encrypted bundles read their passphrase from KAWARIMI_PASS_FD, KAWARIMI_PASS,
 # KAWARIMI_PASS_FILE, or an interactive prompt, in that order. The passphrase is
 # fed to 7z over stdin and never placed in command argv.
@@ -45,6 +51,11 @@ BUNDLE_DARKIRC_MANIFEST_MEMBER=""
 BUNDLE_DARKIRC_MANIFEST_MODE_OK=false
 BUNDLE_FORMAT=""
 KAWARIMI_ARCHIVE_PASS=""
+# WI#312: optional mounted volumes. Populated while validating the bundle's
+# top-level members, so an unknown or malformed volume member is refused before
+# anything is extracted or restored.
+BUNDLE_HAS_VOLUME_MANIFEST=false
+BUNDLE_VOLUME_MEMBERS=()
 
 # Import treats the bundle as untrusted input. Only the keys below are accepted.
 # The tenant-side merge ignores legacy Nanocode and LunarDepth entries.
@@ -93,6 +104,10 @@ RESUME=false
 MAX_BUNDLE_BYTES="${KAWARIMI_MAX_BUNDLE_BYTES:-107374182400}"
 MAX_STATE_BYTES="${KAWARIMI_MAX_STATE_BYTES:-107374182400}"
 MAX_STATE_ENTRIES="${KAWARIMI_MAX_STATE_ENTRIES:-1000000}"
+# WI#312: mounted volumes are separate from the state archive, so they get their
+# own ceilings. A worker workspace can be far larger than the daemon state dir.
+MAX_VOLUME_BYTES="${KAWARIMI_MAX_VOLUME_BYTES:-107374182400}"
+MAX_VOLUME_ENTRIES="${KAWARIMI_MAX_VOLUME_ENTRIES:-1000000}"
 IMPORT_STAGE_ROOT="${KAWARIMI_IMPORT_STAGE_ROOT:-/var/lib/lunarwing-import-stage}"
 
 say()    { printf '%s\n' "$*"; }
@@ -158,6 +173,13 @@ while [[ $# -gt 0 ]]; do
     *)               BUNDLE="$1"; shift ;;
   esac
 done
+
+# WI#312: the exportable-volume catalog is shared with export-tenant.sh so the
+# two sides cannot drift on which volumes exist or how they are named. Route its
+# refusals through this script's die().
+KAWARIMI_VOLUME_DIE() { die "$1"; }
+# shellcheck source=kawarimi-volumes.sh
+source "$SCRIPT_DIR/kawarimi-volumes.sh"
 
 banner() { printf '\n========== %s ==========\n' "$*"; }
 note()   { printf '  · %s\n' "$*"; }
@@ -245,6 +267,21 @@ validate_bundle_member_name() {
   normalize_bundle_member "$1"
   case "$BUNDLE_MEMBER" in
     meta.txt|db.dump|manifest-lunarwing.env|manifest-bridge.env|manifest-vision.env|state.tar.gz) ;;
+    "$KAWARIMI_VOLUME_MANIFEST_NAME")
+      BUNDLE_HAS_VOLUME_MANIFEST=true
+      ;;
+    "$KAWARIMI_VOLUME_MEMBER_PREFIX"*"$KAWARIMI_VOLUME_MEMBER_SUFFIX")
+      # WI#312: a volume member is accepted only when its name maps to a catalog
+      # entry, so a hostile or hand-made bundle cannot smuggle an arbitrary
+      # archive past the allowlist under a volume-looking filename.
+      volume_name="$(kawarimi_volume_name_from_member "$BUNDLE_MEMBER")" \
+        || die "bundle contains a malformed volume member '$BUNDLE_MEMBER'"
+      kawarimi_volume_valid_name "$volume_name" \
+        || die "bundle contains an unsafe volume member name '$BUNDLE_MEMBER'"
+      kawarimi_volume_catalog_has "$volume_name" \
+        || die "bundle contains volume member '$BUNDLE_MEMBER' that is not in the volume catalog"
+      BUNDLE_VOLUME_MEMBERS+=("$volume_name")
+      ;;
     "$DARKIRC_MANIFEST_NAME")
       BUNDLE_HAS_DARKIRC_MANIFEST=true
       BUNDLE_DARKIRC_MANIFEST_MEMBER="$1"
@@ -366,6 +403,13 @@ validate_bundle_layout() {
     name="${entry##*/}"
     case "$name" in
       meta.txt|db.dump|manifest-lunarwing.env|manifest-bridge.env|manifest-vision.env|state.tar.gz) ;;
+      "$KAWARIMI_VOLUME_MANIFEST_NAME") ;;
+      "$KAWARIMI_VOLUME_MEMBER_PREFIX"*"$KAWARIMI_VOLUME_MEMBER_SUFFIX")
+        volume_name="$(kawarimi_volume_name_from_member "$name")" \
+          || die "bundle contains a malformed volume member '$name'"
+        kawarimi_volume_catalog_has "$volume_name" \
+          || die "bundle contains volume member '$name' that is not in the volume catalog"
+        ;;
       *) die "bundle contains unexpected top-level entry '$name'" ;;
     esac
     [[ -f "$entry" ]] || die "bundle entry '$name' is not a regular file"
@@ -400,6 +444,94 @@ validate_state_archive_paths() {
     total=$((total + size))
     (( total <= MAX_STATE_BYTES )) || die "state archive expands beyond KAWARIMI_MAX_STATE_BYTES"
   done <<<"$verbose"
+}
+
+# WI#312: validate one volume-<name>.tar.gz member before it is ever extracted.
+#
+# The bundle is untrusted input, so this mirrors validate_state_archive's
+# posture and adds two volume-specific rules:
+#   * every member must live under the single archive root the catalog assigns
+#     to that volume, so a member cannot write outside its own directory;
+#   * links and special files are refused outright — a worker workspace may
+#     legitimately hold hard links, but a hard link in a migration bundle is an
+#     aliasing primitive across the tenant boundary, so it is rejected here and
+#     archived away on the export side instead.
+validate_volume_archive() {  # <archive> <volume-name>
+  local archive="$1" vname="$2" member normalized root size count=0 total=0
+  local -a names=()
+  root="$(kawarimi_volume_relpath "$vname")" \
+    || die "volume '$vname' is not in the volume catalog"
+  # Strip a leading ./ so the comparison below sees the same shape tar stores.
+  root="${root#./}"
+  while IFS= read -r member || [[ -n "$member" ]]; do
+    [[ -n "$member" ]] || continue
+    normalized="$member"
+    while [[ "$normalized" == ./* ]]; do normalized="${normalized#./}"; done
+    while [[ "$normalized" == */ ]]; do normalized="${normalized%/}"; done
+    [[ -n "$normalized" ]] || continue
+    [[ "$normalized" != /* && "$normalized" != ../* && "$normalized" != */../* \
+       && "$normalized" != '..' && "$normalized" != *'//'* \
+       && "$normalized" != */./* && "$normalized" != */. ]] \
+      || die "volume archive '$vname' contains unsafe path '$member'"
+    [[ "$normalized" == "$root" || "$normalized" == "$root"/* ]] \
+      || die "volume archive '$vname' contains an entry outside '$root/': $member"
+    count=$((count + 1))
+    (( count <= MAX_VOLUME_ENTRIES )) \
+      || die "volume archive '$vname' exceeds KAWARIMI_MAX_VOLUME_ENTRIES"
+  done < <(tar -tzf "$archive")
+
+  while IFS= read -r member; do
+    case "$member" in
+      -*)
+        read -r _ _ size _ <<<"$member"
+        [[ "$size" =~ ^[0-9]+$ ]] || die "volume archive '$vname' contains invalid metadata"
+        total=$((total + size))
+        (( total <= MAX_VOLUME_BYTES )) \
+          || die "volume archive '$vname' expands beyond KAWARIMI_MAX_VOLUME_BYTES"
+        ;;
+      d*) ;;
+      *) die "volume archive '$vname' contains a link or special file; refusing extraction" ;;
+    esac
+  done < <(tar -tvzf "$archive" 2>/dev/null)
+}
+
+# WI#312: validate manifest-volumes.env and cross-check it against the members
+# actually present. The manifest is advisory metadata, not an authority: the
+# members are what get restored, and a member without a manifest line is still
+# restored (a bundle assembled by hand from two exports must not lose data),
+# while a manifest line without a member is a truncated bundle and is refused.
+validate_volume_manifest() {  # <manifest> <present-volume> ...
+  local manifest="$1" line key value declared
+  shift
+  local -a present=("$@")
+  local -A seen=()
+  [[ -f "$manifest" && ! -L "$manifest" ]] \
+    || die "bundle contains an unsafe $KAWARIMI_VOLUME_MANIFEST_NAME"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || die "$KAWARIMI_VOLUME_MANIFEST_NAME contains a malformed line"
+    key="${line%%=*}"
+    value="${line#*=}"
+    [[ "$key" =~ ^VOLUME_[A-Z0-9_]+$ ]] \
+      || die "$KAWARIMI_VOLUME_MANIFEST_NAME contains an invalid key '$key'"
+    [[ -z "${seen[$key]+present}" ]] \
+      || die "$KAWARIMI_VOLUME_MANIFEST_NAME contains duplicate key '$key'"
+    seen["$key"]=1
+    kawarimi_volume_valid_name "$value" \
+      || die "$KAWARIMI_VOLUME_MANIFEST_NAME names an unsafe volume '$value'"
+    kawarimi_volume_catalog_has "$value" \
+      || die "$KAWARIMI_VOLUME_MANIFEST_NAME names unknown volume '$value'"
+    [[ "$(kawarimi_volume_manifest_key "$value")" == "$key" ]] \
+      || die "$KAWARIMI_VOLUME_MANIFEST_NAME key '$key' does not match volume '$value'"
+    declared=false
+    local present_name
+    for present_name in ${present+"${present[@]}"}; do
+      [[ "$present_name" == "$value" ]] && { declared=true; break; }
+    done
+    $declared \
+      || die "$KAWARIMI_VOLUME_MANIFEST_NAME declares volume '$value' but the bundle has no such member"
+  done <"$manifest"
 }
 
 validate_passphrase() {
@@ -889,6 +1021,21 @@ if [[ -f "$WORK/state.tar.gz" ]]; then
   rm -f "$WORK/state-archive.list"
 fi
 
+# WI#312: validate every carried volume archive before any of them is restored,
+# so a malformed member cannot land half-extracted in the target tenant.
+if (( ${#BUNDLE_VOLUME_MEMBERS[@]} > 0 )); then
+  for volume_name in "${BUNDLE_VOLUME_MEMBERS[@]}"; do
+    volume_member="$(kawarimi_volume_member_name "$volume_name")"
+    [[ ! -L "$WORK/$volume_member" ]] || die "$volume_member is a symlink"
+    [[ -f "$WORK/$volume_member" ]] || die "bundle is missing volume member $volume_member"
+    validate_volume_archive "$WORK/$volume_member" "$volume_name"
+  done
+fi
+if $BUNDLE_HAS_VOLUME_MANIFEST; then
+  validate_volume_manifest "$WORK/$KAWARIMI_VOLUME_MANIFEST_NAME" \
+    ${BUNDLE_VOLUME_MEMBERS+"${BUNDLE_VOLUME_MEMBERS[@]}"}
+fi
+
 meta() { sed -n "s/^$1=//p" "$WORK/meta.txt" | head -1; }
 manifest_value() {
   local key="$1" file="${2:-$WORK/manifest-lunarwing.env}" value
@@ -1211,6 +1358,63 @@ if [[ -f "$WORK/state.tar.gz" ]]; then
   fi
 else
   note "bundle has no state.tar.gz — OMEMO/workspace start fresh"
+fi
+# ---- 7b. restore optional mounted volumes (WI#312) -------------------------
+# Only the volumes the bundle actually carries are restored; every other
+# catalog volume is left exactly as add-tenant provisioned it, so excluding a
+# volume on export really does mean it starts empty on the target.
+if (( ${#BUNDLE_VOLUME_MEMBERS[@]} > 0 )); then
+  banner "7b/8  Restore mounted volumes"
+  for volume_name in "${BUNDLE_VOLUME_MEMBERS[@]}"; do
+    volume_member="$(kawarimi_volume_member_name "$volume_name")"
+    volume_rel="$(kawarimi_volume_relpath "$volume_name")" \
+      || die "volume '$volume_name' is not in the volume catalog"
+    if $DRY_RUN; then
+      note "[dry-run] would: restore $volume_member into $LWROOT/$volume_rel, chown to $TENANT"
+      continue
+    fi
+    validate_import_target_roots
+    volume_target="$LWROOT/$volume_rel"
+    # The archive root must be a plain directory, never a symlink planted by
+    # the tenant account between validation and extraction.
+    if [[ -e "$volume_target" || -L "$volume_target" ]]; then
+      [[ -d "$volume_target" && ! -L "$volume_target" ]] \
+        || die "target volume path is not a regular directory: $volume_target"
+      path_components_no_symlink "$volume_target" \
+        || die "unsafe target volume path: $volume_target"
+    else
+      ( umask 077; mkdir -p -- "$volume_target" ) \
+        || die "could not create target volume directory: $volume_target"
+    fi
+    # Root extracts with the archived numeric ownership and modes intact, then
+    # the tree is re-owned to the target tenant below. --no-same-permissions is
+    # deliberately NOT used: a workspace's modes are part of what the worker
+    # lane expects.
+    tar xzf "$WORK/$volume_member" -C "$LWROOT" \
+      || die "failed to restore volume '$volume_name' from $volume_member"
+    # Host uid numbering is not portable: the source tenant's uid and the
+    # source host's container uids mean nothing on this host. Re-own the whole
+    # restored tree to the target tenant, which is correct for every lane:
+    #   * rootless podman maps the tenant into the container via keep-id, so
+    #     tenant-owned content is what the lane expects;
+    #   * rootful runtimes are reconciled by mt-admin's prepare_worker_workspace,
+    #     which accepts a tenant-owned leaf and chowns leaf + contents to the
+    #     lane's container uid at start-worker;
+    #   * the daemon reads the skills volumes as the tenant user.
+    # The archive keeps the source ownership metadata so it stays inspectable.
+    # Resolve the target tenant's uid once and chown by NUMBER: the archive
+    # carries the source host's numeric ownership, and a name lookup here would
+    # silently fall back to a wrong account on a host where the tenant has no
+    # passwd entry yet.
+    volume_target_uid="$(id -u "$TENANT" 2>/dev/null || true)"
+    [[ "$volume_target_uid" =~ ^[0-9]+$ ]] \
+      || die "could not resolve target tenant UID for volume restore"
+    chown -R --no-dereference "$volume_target_uid" "$volume_target" \
+      || die "could not set ownership on restored volume '$volume_name'"
+    note "restored volume '$volume_name' ($(du -sh "$volume_target" 2>/dev/null | cut -f1))"
+  done
+  say "  Volumes restored: ${BUNDLE_VOLUME_MEMBERS[*]}"
+  say "  Every other catalog volume was not in the bundle and starts empty."
 fi
 run "$MT" install-wasm "$TENANT"   # lay down current v1.1.4 .wasm artifacts
 
