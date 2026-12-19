@@ -378,6 +378,10 @@ impl Client {
     /// On Unix and Windows this will clobber the `CARGO_MAKEFLAGS` environment
     /// variables for the child process, and on Unix this will also allow the
     /// two file descriptors for this client to be inherited to the child.
+    /// For descriptor-based jobservers created by [`Client::new`], the
+    /// configured command keeps those Unix descriptors alive even if the
+    /// original client is dropped before spawning. Inherited descriptors are
+    /// already left open across exec by the parent process.
     ///
     /// On platforms other than Unix and Windows this panics.
     pub fn configure(&self, cmd: &mut Command) {
@@ -401,6 +405,10 @@ impl Client {
     /// `MAKEFLAGS` and `MFLAGS` environment variables for the child process,
     /// and on Unix this will also allow the two file descriptors for
     /// this client to be inherited to the child.
+    /// For descriptor-based jobservers created by [`Client::new`], the
+    /// configured command keeps those Unix descriptors alive even if the
+    /// original client is dropped before spawning. Inherited descriptors are
+    /// already left open across exec by the parent process.
     ///
     /// On platforms other than Unix and Windows this panics.
     pub fn configure_make(&self, cmd: &mut Command) {
@@ -657,6 +665,32 @@ mod test {
         let x = crate::Client::new(32).unwrap();
         let _y = x.clone();
         std::mem::drop(x.into_helper_thread(|_| {}).unwrap());
+    }
+
+    #[test]
+    fn helper_shutdown_interrupts_pending_acquire() {
+        let (finished, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let client = crate::Client::new(0).unwrap();
+            let helper = client
+                .clone()
+                .into_helper_thread(|_| unreachable!())
+                .unwrap();
+            let state = helper.state.clone();
+            helper.request_token();
+            // Wait until the helper has dequeued the request.
+            while state.lock().requests != 0 {
+                std::thread::yield_now();
+            }
+            drop(helper);
+            assert!(state.lock().consumer_done);
+            assert_eq!(client.available().unwrap(), 0);
+            finished.send(()).unwrap();
+        });
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("helper failed to shut down cleanly");
+        worker.join().unwrap();
     }
 
     #[test]
