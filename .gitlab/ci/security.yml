@@ -95,3 +95,41 @@ secret-detection:
   needs: []
   script:
     - bash .gitlab/scripts/scan-secrets.sh
+
+# WI#1238: the current-tree gate above cannot see a secret that was committed
+# and later removed — it extracts only $CI_COMMIT_SHA. This advisory scan walks
+# every fetched ref with Gitleaks instead. It is deliberately scheduled-only
+# and allow_failure: the blocking full-history gate was retired in v2.2.5.1
+# because a protected release tag failed on historical findings its
+# commit-bound baseline did not pin, so this one never blocks a pipeline or a
+# tag and keeps no baseline to refresh. Owner: security maintainers.
+# A pipeline schedule is a project-operator action (CI/CD > Schedules); until
+# one exists, this job never runs. See .gitlab/README.md.
+secret-history-advisory:
+  extends: .gitleaks-job
+  stage: security
+  needs: []
+  allow_failure: true
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - when: never
+  script:
+    - bash .gitlab/scripts/scan-secret-history.sh
+
+# WI#1238: proves the advisory scan above still works — synthetic fixtures
+# only, never this repository's history — so a scanner or isolation regression
+# surfaces on a merge request instead of on the next schedule. Non-blocking for
+# the same reason as the scan: this feature must not fail a pipeline.
+secret-history-advisory-regression:
+  extends: .gitleaks-job
+  stage: security
+  needs: []
+  allow_failure: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - when: never
+  script:
+    - bash .gitlab/tests/test-secret-history.sh
