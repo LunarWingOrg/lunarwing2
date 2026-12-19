@@ -53,6 +53,7 @@ pub(crate) const ACTION_PARAMS: &[(&str, &[&str])] = &[
             "description",
             "state_event",
             "labels",
+            "assignee_ids",
         ],
     ),
     ("list_issue_notes", &["project", "iid", "per_page", "page"]),
