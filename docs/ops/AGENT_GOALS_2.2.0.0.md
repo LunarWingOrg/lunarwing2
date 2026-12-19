@@ -1,5 +1,17 @@
 # PRE-RELEASE CHECKLIST for LunarWing v2.2.0.0
 
+> **Historical — do not follow as current procedure.** This is the retired
+> v2.2.0.0 release checklist, kept for provenance. The `AGENT_GOALS_*.md`
+> format was retired on 2026-11-16 (`4473ae365`); release work is assigned
+> through work items. Several paths it names no longer exist: the blocking
+> `secret-history` gate, `.gitlab/gitleaks-history-ignore`,
+> `.gitlab/gitleaks-history-pending`,
+> `.gitlab/gitleaks-history-dispositions.md` and
+> `.gitlab/tests/test_secret_history_baseline.py` were all removed in
+> v2.2.5.1 and replaced by the non-blocking `secret-history-advisory` scan
+> (WI#1238). Every statement below describes the tree it audited, not the
+> current one.
+
 ## Codename: Shinkai (深海) — The Deep Sea
 
 **Open TODOs (v2.2.0.0) — To be done before release**
