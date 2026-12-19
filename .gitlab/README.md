@@ -899,9 +899,42 @@ A failed scan or allocation keeps its original exit status even if cleanup
 fails. A primary scan failure skips the vendor pass.
 `.gitlab/tests/test_scan_secrets.py` covers these outcomes and both retry limits.
 
-The `secret-history` blocking gate was removed (operator decision, 2026-12-19).
-The historical secret-leak scan no longer runs on schedules or release tags, and
-its baseline tooling and regressions were retired with it.
+The blocking `secret-history` gate was removed (operator decision, 2026-12-19)
+because a protected release tag failed on historical findings its commit-bound
+baseline did not pin. Its baseline tooling, dispositions log and blocking
+regressions were retired with it.
+
+`secret-history-advisory` (WI#1238) restores the coverage without that failure
+mode. It is scheduled-only and `allow_failure: true`, keeps no baseline and no
+pending-findings file, and walks every fetched ref with
+`gitleaks git --log-opts="--all"`, so a secret that was committed and later
+removed from the tree is still reported. It never blocks a pipeline or a
+protected release tag: a finding shows up as a failed (allowed-to-fail) job.
+`scan-secret-history.sh` refuses a shallow checkout, and an incomplete ref fetch
+still scans the refs already present but never reports partial coverage as
+clean (status 2). Its history view is a temporary worktree without the
+current-tree `/.gitleaksignore`, so a `path:rule:line` current-tree pin cannot
+suppress a historical finding.
+
+Pipeline schedules are GitLab project settings, not version-controlled job
+definitions, so enabling the scan remains a project-operator action under
+**CI/CD > Schedules**. Until an operator adds a schedule, no job scans git
+history — `secret-detection` remains current-tree only. The schedule should not
+carry production secrets.
+
+`secret-history-advisory-regression` runs `.gitlab/tests/test-secret-history.sh`
+on merge requests and schedules, non-blocking. The harness builds synthetic
+repositories in a temporary directory and scans only those: clean history
+passes, a secret removed from the tree is still flagged from history, a shallow
+checkout fails closed, and unreachable ref coverage fails closed. Scanner output
+is checked for complete redaction.
+
+Do not make either job blocking and do not reintroduce a commit-bound baseline:
+that combination is the v2.2.5.0 tag failure that caused the removal.
+`validate_config.py` (`validate_secret_history_advisory`) rejects a missing job,
+a dropped or false `allow_failure`, any trigger other than schedules, a replaced
+script, a job-level hook, a shallower `GIT_DEPTH`, and keys outside the
+contract.
 
 Worker-image
 CRITICAL findings that Debian has not fixed for the pinned toolchain
@@ -1007,6 +1040,11 @@ This runs with `allow_failure: true`:
 
 - `rust-msrv-check`: becomes blocking once the declared MSRV (1.96.1) is confirmed
   green, closing the plan §15.5 reconciliation.
+- `secret-history-advisory` and `secret-history-advisory-regression` (WI#1238):
+  the deliberate exception to the rule below. A blocking full-history scan is
+  exactly what broke the v2.2.5.0 release tag, so these two stay advisory by
+  design and their removal condition is the scanner or the schedule going away,
+  not the gate turning green. See the secret-scanning section above.
 
 Formerly observational, now blocking: `rust-clippy-all` and
 `architecture-boundaries` (goals 2.1.1.0 item 23).
