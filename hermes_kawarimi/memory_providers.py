@@ -32,6 +32,7 @@ import pickletools
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
 # Opcodes a Qdrant PointStruct stream actually needs. Everything that can call
 # a constructor, import a module or invoke a reduce is absent by construction:
@@ -47,9 +48,15 @@ _SAFE_OPCODES = frozenset(
         "SETITEM", "SETITEMS", "APPEND", "APPENDS", "ADDITEMS",
         "BINPUT", "LONG_BINPUT", "BINGET", "LONG_BINGET",
         "TUPLE", "TUPLE1", "TUPLE2", "TUPLE3",
-        "STACK_GLOBAL", "NEWOBJ", "BUILD",
+        "STACK_GLOBAL", "GLOBAL", "NEWOBJ", "BUILD",
     }
 )
+
+# The only classes a reader will reconstruct from a stream. A pickled UUID is
+# common in Qdrant id columns; everything else stays a ``{"__class__": ...}``
+# marker, because building an arbitrary object from untrusted input is the
+# thing this reader exists to avoid.
+_ALLOWED_CLASSES = frozenset({"uuid.UUID"})
 
 # Guard rails: a source store is data, not a reason to exhaust memory.
 MAX_PROVIDER_FACTS = 200_000
@@ -57,7 +64,11 @@ MAX_PICKLE_BYTES = 64 * 1024 * 1024
 
 # Opcode families, so the interpreter dispatches on a set rather than a chain
 # of equality tests.
-_NOOP_OPCODES = frozenset({"PROTO", "FRAME", "STOP", "POP", "POP_MARK"})
+_NOOP_OPCODES = frozenset({"PROTO", "FRAME", "STOP"})
+# POP/POP_MARK are *not* no-ops: popping one stack entry is how a stream
+# discards a value, and skipping them leaves the stack (and every later
+# MARK-relative index) one entry out of step.
+_STACK_OPCODES = frozenset({"POP", "POP_MARK"})
 _MEMO_PUT = frozenset({"BINPUT", "LONG_BINPUT"})
 _MEMO_GET = frozenset({"BINGET", "LONG_BINGET"})
 _PUSH_ARG_OPCODES = frozenset(
@@ -74,7 +85,7 @@ _PUSH_EMPTY: dict[str, type] = {
     "EMPTY_TUPLE": tuple,
     "EMPTY_SET": set,
 }
-_INSTANCE_OPCODES = frozenset({"STACK_GLOBAL", "NEWOBJ", "BUILD"})
+_INSTANCE_OPCODES = frozenset({"STACK_GLOBAL", "GLOBAL", "NEWOBJ", "BUILD"})
 _BULK_OPCODES = frozenset({"SETITEMS", "APPENDS", "ADDITEMS"})
 
 
@@ -84,6 +95,10 @@ class UnsafePickleError(Exception):
 
 class ProviderReadError(Exception):
     """Raised when a provider store exists but cannot be read."""
+
+
+class ProviderPathError(Exception):
+    """Raised when a provider path resolves outside the Hermes home."""
 
 
 @dataclass
@@ -124,11 +139,11 @@ class ProviderStore:
 def read_pickle_safely(blob: bytes) -> object:
     """Reconstruct a pickled value without executing any of it.
 
-    Only the opcodes in :data:`_SAFE_OPCODES` are honoured; ``STACK_GLOBAL``
-    and ``NEWOBJ`` are accepted because a Qdrant ``PointStruct`` is a class
-    instance, but the class is recorded as data and never called — ``NEWOBJ``
-    builds a plain dict and ``BUILD`` copies state into it. Any other opcode
-    raises, so a hostile store fails closed.
+    Only the opcodes in :data:`_SAFE_OPCODES` are honoured. ``STACK_GLOBAL``
+    records the class as data and never imports it; ``NEWOBJ`` builds either an
+    allowlisted instance (:data:`_ALLOWED_CLASSES`, constructed with no call
+    into the class) or a plain dict, and ``BUILD`` copies state into it. Any
+    other opcode raises, so a hostile store fails closed.
     """
     if len(blob) > MAX_PICKLE_BYTES:
         raise UnsafePickleError(f"pickle is {len(blob)} bytes (> {MAX_PICKLE_BYTES})")
@@ -143,9 +158,9 @@ def read_pickle_safely(blob: bytes) -> object:
             if name not in _SAFE_OPCODES:
                 raise UnsafePickleError(f"opcode {name} is not allowed in a provider point")
             _step(name, arg, stack, memo, marks)
-    except (ValueError, IndexError, KeyError, TypeError) as exc:
-        # A truncated or malformed stream is not a reason to fail the import;
-        # the caller counts it as an unreadable point.
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
+        # A truncated, malformed or type-inconsistent stream is not a reason to
+        # fail the import; the caller counts it as an unreadable point.
         raise UnsafePickleError(f"malformed pickle stream: {exc}") from exc
 
     if len(stack) != 1:
@@ -163,7 +178,9 @@ def _step(
     """Apply one allowed opcode, dispatching on its family."""
     if name in _NOOP_OPCODES:
         return
-    if name in _MEMO_PUT or name == "MEMOIZE":
+    if name in _STACK_OPCODES:
+        _apply_stack_op(name, stack, marks)
+    elif name in _MEMO_PUT or name == "MEMOIZE":
         _memo_put(name, arg, stack, memo)
     elif name in _MEMO_GET:
         stack.append(memo[int(arg)])  # type: ignore[arg-type]
@@ -176,6 +193,12 @@ def _step(
     elif name in _PUSH_EMPTY:
         stack.append(_PUSH_EMPTY[name]())
     elif name in _INSTANCE_OPCODES:
+        if name == "GLOBAL":
+            # Protocol-2 spelling of STACK_GLOBAL: the class name is a literal
+            # in the stream rather than two stack values.
+            module, _, cls_name = str(arg).partition(" ")
+            stack.append({"__class__": f"{module}.{cls_name}"})
+            return
         _apply_instance(name, stack)
     elif name == "SETITEM":
         # Pop both operands before naming the target: taking stack[-1] first
@@ -184,13 +207,30 @@ def _step(
         key = stack.pop()
         stack[-1][key] = value  # type: ignore[index]
     elif name == "APPEND":
-        stack[-1].append(stack.pop())  # type: ignore[union-attr]
+        target = stack[-1]
+        value = stack.pop()
+        if not isinstance(target, list):
+            raise UnsafePickleError(f"APPEND target is {type(target).__name__}, not a list")
+        target.append(value)
     elif name in _BULK_OPCODES:
         _apply_bulk(name, _pop_mark(stack, marks), stack[-1])
     elif name.startswith("TUPLE"):
         _apply_tuple(name, stack, marks)
     else:  # pragma: no cover - the allowlist above is exhaustive
         raise UnsafePickleError(f"unhandled opcode {name}")
+
+
+def _apply_stack_op(name: str, stack: list[object], marks: list[int]) -> None:
+    """Apply POP (one value) or POP_MARK (everything back to the last mark)."""
+    if name == "POP":
+        if not stack:
+            raise UnsafePickleError("POP on an empty stack")
+        stack.pop()
+        return
+    if not marks:
+        raise UnsafePickleError("POP_MARK without a mark")
+    start = marks.pop()
+    del stack[start:]
 
 
 def _memo_put(
@@ -203,8 +243,9 @@ def _memo_put(
 def _apply_instance(name: str, stack: list[object]) -> None:
     """Handle the three opcodes that describe a class instance.
 
-    The class is recorded as data and never called: ``NEWOBJ`` builds a plain
-    dict and ``BUILD`` copies state into it.
+    The class is recorded as data and never called: ``NEWOBJ`` builds either an
+    allowlisted instance (constructed without invoking the class) or a plain
+    dict, and ``BUILD`` copies state into it.
     """
     if name == "STACK_GLOBAL":
         cls_name = stack.pop()
@@ -212,10 +253,21 @@ def _apply_instance(name: str, stack: list[object]) -> None:
         stack.append({"__class__": f"{module}.{cls_name}"})
     elif name == "NEWOBJ":
         _args = stack.pop()
-        _cls = stack.pop()
-        stack.append({})
+        marker = stack.pop()
+        stack.append(_new_instance(marker))
     else:
         _apply_build(stack.pop(), stack[-1])
+
+
+def _new_instance(marker: object) -> object:
+    """Build the object a ``NEWOBJ`` refers to, or a plain dict for the rest."""
+    if isinstance(marker, dict) and marker.get("__class__") in _ALLOWED_CLASSES:
+        # ``object.__new__`` only allocates; the class body never runs. BUILD
+        # then fills in the state.
+        import uuid
+
+        return uuid.UUID.__new__(uuid.UUID)
+    return {}
 
 
 def _apply_tuple(name: str, stack: list[object], marks: list[int]) -> None:
@@ -223,6 +275,8 @@ def _apply_tuple(name: str, stack: list[object], marks: list[int]) -> None:
         items = _pop_mark(stack, marks)
     else:
         count = int(name[-1])
+        if len(stack) < count:
+            raise UnsafePickleError(f"{name} needs {count} values, stack has {len(stack)}")
         items = stack[-count:]
         del stack[-count:]
     stack.append(tuple(items))
@@ -238,25 +292,64 @@ def _pop_mark(stack: list[object], marks: list[int]) -> list[object]:
 
 
 def _apply_build(state: object, target: object) -> None:
-    """Copy a BUILD state mapping into the instance dict, never calling it."""
-    if not isinstance(state, dict) or not isinstance(target, dict):
+    """Copy a BUILD state into the instance, never calling the class.
+
+    A class with ``__slots__`` (and no ``__dict__``) pickles its state as a
+    ``(dict_state, slot_state)`` pair rather than a mapping, so both shapes are
+    handled here; dropping the pair silently loses every field.
+    """
+    if isinstance(state, (tuple, list)):
+        if len(state) == 2:
+            for part in state:
+                if isinstance(part, dict):
+                    _apply_state(part, target)
+        return
+    if not isinstance(state, dict):
         return
     inner = state.get("__dict__")
     if isinstance(inner, dict):
-        target.update(inner)
+        _apply_state(inner, target)
+    slots = state.get("__slots__")
+    if isinstance(slots, (tuple, list)):
+        _apply_slots(slots, state, target)
     for key, value in state.items():
-        if key != "__dict__":
-            target[key] = value
+        if key not in ("__dict__", "__slots__"):
+            _apply_state({key: value}, target)
+
+
+def _apply_slots(slots: object, state: dict, target: object) -> None:
+    """Apply the ``__slots__`` tuple form of BUILD state, in slot order."""
+    if not isinstance(slots, (tuple, list)):
+        return
+    for name in slots:
+        if isinstance(name, str) and name in state:
+            _apply_state({name: state[name]}, target)
+
+
+def _apply_state(fields: dict, target: object) -> None:
+    """Write one mapping of fields into a dict, or via ``__setstate__``."""
+    if isinstance(target, dict):
+        target.update(fields)
+        return
+    setter = getattr(type(target), "__setstate__", None)
+    if setter is not None:
+        setter(target, fields)
 
 
 def _apply_bulk(name: str, items: list[object], target: object) -> None:
     if name == "SETITEMS":
+        if not isinstance(target, dict):
+            raise UnsafePickleError(f"SETITEMS target is {type(target).__name__}, not a dict")
         for i in range(0, len(items) - 1, 2):
-            target[items[i]] = items[i + 1]  # type: ignore[index]
+            target[items[i]] = items[i + 1]
     elif name == "APPENDS":
-        target.extend(items)  # type: ignore[union-attr]
+        if not isinstance(target, list):
+            raise UnsafePickleError(f"APPENDS target is {type(target).__name__}, not a list")
+        target.extend(items)
     else:
-        target.update(items)  # type: ignore[union-attr]
+        if not isinstance(target, set):
+            raise UnsafePickleError(f"ADDITEMS target is {type(target).__name__}, not a set")
+        target.update(items)
 
 
 # --------------------------------------------------------------------------- #
@@ -269,7 +362,8 @@ def read_mem0(home: Path) -> ProviderStore | None:
 
     Only the local store is readable: Mem0's platform and self-hosted modes keep
     facts behind an API, so those are reported as not importable rather than
-    silently skipped.
+    silently skipped. A configured path that resolves outside *home* is refused
+    outright (:class:`ProviderPathError`) rather than read.
     """
     config = _read_json(home / "mem0.json")
     if config is None:
@@ -285,7 +379,12 @@ def read_mem0(home: Path) -> ProviderStore | None:
 
     vector_store = (config.get("oss") or {}).get("vector_store") or {}
     raw_path = str(vector_store.get("config", {}).get("path") or "mem0_qdrant")
-    store.source_path = str(_expand(raw_path, home))
+    try:
+        resolved = _expand(raw_path, home)
+    except ProviderPathError as exc:
+        store.warnings.append(f"refused mem0 vector store path: {exc}")
+        return store
+    store.source_path = str(resolved)
 
     if str(vector_store.get("provider") or "qdrant") != "qdrant":
         store.warnings.append(
@@ -314,7 +413,7 @@ def _read_qdrant_points(root: Path, store: ProviderStore) -> None:
 
 def _read_points_db(db: Path, collection: str, store: ProviderStore) -> None:
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn = sqlite3.connect(_readonly_uri(db), uri=True)
     except sqlite3.Error as exc:
         store.warnings.append(f"{collection}: could not open storage.sqlite: {exc}")
         return
@@ -384,7 +483,7 @@ def _decode_point_id(raw_id: object) -> str:
     """Qdrant stores the row id as a pickled UUID; fall back to the raw bytes."""
     if isinstance(raw_id, bytes):
         try:
-            return read_pickle_safely(raw_id)  # type: ignore[return-value]
+            return str(read_pickle_safely(raw_id))
         except (UnsafePickleError, ValueError, IndexError, KeyError, TypeError):
             return raw_id.hex()[:32]
     return str(raw_id)
@@ -399,15 +498,23 @@ def read_enfold(home: Path, config: dict | None = None) -> ProviderStore | None:
     """Read the Enfold fact store, or ``None`` when there is none.
 
     Enfold and the ``hermes-memory-store`` plugin share one SQLite schema and
-    one default path, so this reads whichever of the two is present.
+    one default path, so this reads whichever of the two is present. A
+    configured ``db_path`` that resolves outside *home* is refused outright
+    (:class:`ProviderPathError`) rather than read.
     """
-    db = _enfold_db_path(home, config or {})
+    try:
+        db = _enfold_db_path(home, config or {})
+    except ProviderPathError as exc:
+        # Refused, not read: the path came from plugin config in an untrusted
+        # home, and --apply runs as root.
+        store = ProviderStore(provider="enfold", source_path=str(home / "memory_store.db"))
+        store.warnings.append(f"refused enfold db_path: {exc}")
+        return store
     if not db.is_file():
         return None
-
     store = ProviderStore(provider="enfold", source_path=str(db))
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn = sqlite3.connect(_readonly_uri(db), uri=True)
     except sqlite3.Error as exc:
         store.warnings.append(f"could not open {db.name}: {exc}")
         return store
@@ -439,10 +546,19 @@ def _read_enfold_facts(conn: sqlite3.Connection, store: ProviderStore) -> None:
         store.warnings.append("no facts table — not an Enfold store")
         return
 
-    # Superseded and invalidated facts are history, not current memory.
-    where = " WHERE invalid_at IS NULL AND superseded_by IS NULL" if "invalid_at" in columns else ""
+    # Superseded and invalidated facts are history, not current memory. Each
+    # predicate is built only when its column exists: a store that carries just
+    # one of the two must still be filtered by it, and one that carries neither
+    # must not be filtered at all.
+    predicates = [
+        f'"{column}" IS NULL'
+        for column in ("invalid_at", "superseded_by")
+        if column in columns
+    ]
+    where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+    order = ' ORDER BY "fact_id"' if "fact_id" in columns else ""
     try:
-        rows = conn.execute(f"SELECT * FROM facts{where} ORDER BY fact_id").fetchall()
+        rows = conn.execute(f"SELECT * FROM facts{where}{order}").fetchall()
     except sqlite3.Error as exc:
         store.warnings.append(f"could not read facts: {exc}")
         return
@@ -517,12 +633,42 @@ def _read_json(path: Path) -> dict | None:
 
 
 def _expand(raw: str, home: Path) -> Path:
-    """Resolve a Hermes path that may use ``~`` or ``$HERMES_HOME``."""
-    text = raw.replace("$HERMES_HOME", str(home))
+    """Resolve a Hermes path that may use ``~`` or ``$HERMES_HOME``.
+
+    The source home is untrusted input and ``--apply`` runs as root, so the
+    resolved path is confined to *home*: ``~`` is read as the Hermes home
+    (never ``Path.home()``, which is root's own home under ``sudo``), and a
+    path that escapes *home* — absolute, ``../``, or through a symlink — is
+    refused rather than read.
+    """
+    text = raw.strip()
+    if not text:
+        raise ProviderPathError("empty provider path")
+    text = text.replace("$HERMES_HOME", str(home))
+    if text == "~":
+        return home.resolve()
     if text.startswith("~/"):
-        return Path.home() / text[2:]
-    path = Path(text)
-    return path if path.is_absolute() else home / path
+        text = text[2:]
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = home / candidate
+
+    resolved = candidate.resolve()
+    root = home.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ProviderPathError(
+            f"provider path {raw!r} resolves to {resolved} — outside the Hermes home {root}"
+        )
+    return resolved
+
+
+def _readonly_uri(db: Path) -> str:
+    """A read-only SQLite URI whose path is percent-encoded.
+
+    An unencoded ``?`` or ``#`` in the path would be read as the start of the
+    URI query or fragment, so the file opened would not be the one requested.
+    """
+    return f"file:{quote(str(db.resolve()))}?mode=ro"
 
 
 def _is_scalar(value: object) -> bool:
