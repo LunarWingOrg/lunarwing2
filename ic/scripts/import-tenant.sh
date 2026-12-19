@@ -1404,7 +1404,14 @@ if (( ${#BUNDLE_VOLUME_MEMBERS[@]} > 0 )); then
     #     lane's container uid at start-worker;
     #   * the daemon reads the skills volumes as the tenant user.
     # The archive keeps the source ownership metadata so it stays inspectable.
-    chown -R --no-dereference "$TENANT" "$volume_target" \
+    # Resolve the target tenant's uid once and chown by NUMBER: the archive
+    # carries the source host's numeric ownership, and a name lookup here would
+    # silently fall back to a wrong account on a host where the tenant has no
+    # passwd entry yet.
+    volume_target_uid="$(id -u "$TENANT" 2>/dev/null || true)"
+    [[ "$volume_target_uid" =~ ^[0-9]+$ ]] \
+      || die "could not resolve target tenant UID for volume restore"
+    chown -R --no-dereference "$volume_target_uid" "$volume_target" \
       || die "could not set ownership on restored volume '$volume_name'"
     note "restored volume '$volume_name' ($(du -sh "$volume_target" 2>/dev/null | cut -f1))"
   done
