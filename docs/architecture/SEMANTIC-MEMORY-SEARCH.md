@@ -258,7 +258,11 @@ score(d) = (fts_weight * fts_score) + (vector_weight * vector_score)
 ```
 
 - Converts ranks to scores via `1/rank`
-- Combines with configurable weights (default 0.5/0.5)
+- Combines with configurable weights. The defaults are per-strategy: RRF uses
+  0.5/0.5, `weighted` uses 0.3 FTS / 0.7 vector (vector-biased), applied by
+  `WorkspaceSearchConfig::resolve()`. The struct's `Default` impl carries
+  0.5/0.5, so a caller that constructs the config directly rather than
+  resolving it does not get the vector-biased pair.
 - Normalizes by max score
 
 Source: `ic/src/workspace/search.rs`
