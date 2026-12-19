@@ -31,7 +31,7 @@ photon-node patch's hunk-10 context whitespace, and each builder ran
 checkout and before `bun install --frozen-lockfile`, backporting upstream
 `61845b0`'s three-space repair. **That repair has been retired since the
 v1.19.5 / v2.2.5 pins (WI#531) and hold at the current v1.19.6 / v2.5.1 pins
-(WI#775; WI#947; WI#984; WI#1031; WI#1159):**
+(WI#775; WI#947; WI#984; WI#1031; WI#1159; WI#1231):**
 both trees carry the repair in content (a
 content-equivalent backport — neither tag contains the commit itself, so do
 not test it with `merge-base --is-ancestor`), so the fixer's exact-match
