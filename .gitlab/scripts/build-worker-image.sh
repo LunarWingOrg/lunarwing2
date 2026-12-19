@@ -472,25 +472,31 @@ metadata_digest() {
 # with a completed, published image and recovery was a manual retry (job
 # 270315 rebuilt cleanly from cache).
 #
-# Two recovery paths, both fail-closed:
-#  1. Verify before failing. BuildKit writes the metadata digest only after
-#     solve and push complete, so a well-formed digest the registry still
-#     serves under this exact reference proves the attempt published its image;
-#     the attempt is then treated as successful. Every registry refusal
-#     (401/403/404), an unreachable registry and a digest mismatch fall through
-#     to the ladder below and fail closed — a genuine build failure cannot
-#     reach this path, because it never pushed a manifest.
-#  2. Classify the daemon death as transient. When no digest was recorded (the
-#     daemon died before buildctl flushed the metadata file) the socket-loss
-#     line alone is retried on its own bounded ladder, reusing the layer cache
-#     exactly like the other transient classes. Only that exact wrapper line is
-#     matched; RUN step errors, digest mismatches and auth refusals still exit
-#     on the first attempt.
+# Two candidate approaches were offered; this implements the first and
+# deliberately rejects the second.
+#  1. Verify before failing (implemented). BuildKit writes the metadata digest
+#     only after solve and push complete, so a well-formed digest the registry
+#     still serves under this exact reference proves the attempt published its
+#     image; the attempt is then treated as successful. Every registry refusal
+#     (401/403/404), an unreachable registry and a digest mismatch fail closed
+#     on the first attempt — a genuine build failure cannot reach this path,
+#     because it never pushed a manifest.
+#  2. Classify the signature as transient (rejected). Both approaches are
+#     scoped to a push that already completed, and once the verification above
+#     is authoritative the retry ladder has no valid trigger left: a refusal or
+#     a mismatch must fail closed, and a socket loss with no recorded digest
+#     proves nothing was published, so rebuilding it silently would mask the
+#     very failure the ladder is meant to bound. Retrying after a failed
+#     verification would also re-read a metadata file left by the previous
+#     attempt and could accept an image this attempt never pushed. The
+#     metadata file is therefore truncated before every attempt, so the
+#     verification can only ever see a digest the current attempt wrote.
+#     Recovery for the unprovable case stays a manual retry, as it was for
+#     job 270185's sibling 270315.
 _bwr_max_attempts=8
 _bwr_base_delay=45
 _bwr_snapshot_max_attempts=3
 _bwr_download_max_attempts=3
-_bwr_daemon_max_attempts=3
 push_attempt_log="$CI_PROJECT_DIR/.worker-push-attempt.log"
 push_attempt_rc="$CI_PROJECT_DIR/.worker-push-attempt.rc"
 
@@ -500,13 +506,6 @@ transient_push_failure() {
     fi
     grep -E 'unexpected status from (PUT|PATCH) request to https://[^/]+/v2/.*: (499|502|503|504)([ :]|$)' "$push_attempt_log" |
         grep -qF "https://${CI_REGISTRY}/v2/"
-}
-
-# WI#1235: the daemonless wrapper loses its rootless buildkitd and exits 1.
-# Match the wrapper's own line only, so an unrelated failure that merely
-# mentions the socket path is never retried on this ladder.
-transient_daemon_failure() {
-    grep -qE 'could not connect to unix://[^ ]*buildkitd\.sock after [0-9]+ trials' "$push_attempt_log"
 }
 
 transient_snapshot_failure() {
@@ -584,7 +583,10 @@ registry_serves_digest() {
     # Fail closed rather than tripping `set -u` on an unset variable: this
     # runs on every non-zero exit that left a metadata file behind.
     [ -n "${CI_SERVER_HOST:-}" ] || return 1
-    _rsd_repo=${_rsd_ref#"$CI_REGISTRY_IMAGE"/}
+    _rsd_repo=$_rsd_ref
+    case "$_rsd_repo" in
+        "$CI_REGISTRY"/*) _rsd_repo=${_rsd_repo#"$CI_REGISTRY"/} ;;
+    esac
     _rsd_repo=${_rsd_repo%:*}
     _rsd_tag=${_rsd_ref##*:}
     _rsd_auth=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
@@ -596,15 +598,34 @@ registry_serves_digest() {
         echo "WARN: could not obtain a registry pull token to verify the pushed digest" >&2
         return 1
     fi
-    _rsd_served=$(wget -q -T 30 -O - \
+    # The manifest's own digest is the registry's Docker-Content-Digest
+    # response header, not a body field: a docker v2 manifest body opens with
+    # the config descriptor, so reading its first "digest" would compare the
+    # image config against the manifest digest and never match. The body is
+    # saved and parsed only to confirm a manifest really came back.
+    _rsd_headers="$CI_PROJECT_DIR/.worker-manifest-headers"
+    _rsd_body="$CI_PROJECT_DIR/.worker-manifest-body"
+    if ! wget -q -T 30 -O "$_rsd_body" -S \
         --header "Authorization: Bearer ${_rsd_token}" \
         --header 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
-        "https://${CI_REGISTRY}/v2/${_rsd_repo}/manifests/${_rsd_tag}" 2>/dev/null) || _rsd_served=""
-    if [ -z "$_rsd_served" ]; then
+        "https://${CI_REGISTRY}/v2/${_rsd_repo}/manifests/${_rsd_tag}" \
+        2>"$_rsd_headers"; then
+        rm -f "$_rsd_body" "$_rsd_headers"
         echo "WARN: the registry did not return a manifest for the pushed tag" >&2
         return 1
     fi
-    _rsd_actual=$(printf '%s\n' "$_rsd_served" | sed -n 's/.*"digest" *: *"\(sha256:[0-9a-f]*\)".*/\1/p' | sed -n '1p')
+    if ! grep -q '"config"' "$_rsd_body" 2>/dev/null; then
+        rm -f "$_rsd_body" "$_rsd_headers"
+        echo "WARN: the registry answer for the pushed tag is not an image manifest" >&2
+        return 1
+    fi
+    # wget -S indents every response header line by two spaces, so the
+    # pattern must allow leading whitespace and must not anchor the digest
+    # itself to the start of the line.
+    _rsd_actual=$(tr -d '\r' <"$_rsd_headers" |
+        sed -n 's/^[[:space:]]*[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*\(sha256:[0-9a-f]\{64\}\).*/\1/p' |
+        sed -n '1p')
+    rm -f "$_rsd_body" "$_rsd_headers"
     if [ "$_rsd_actual" != "$_rsd_digest" ]; then
         echo "WARN: the registry serves ${_rsd_actual:-no digest} for the pushed tag, not $_rsd_digest" >&2
         return 1
@@ -619,9 +640,11 @@ build_image_with_retry() {
     _bwr_attempt=1
     _bwr_snapshot_attempt=1
     _bwr_download_attempt=1
-    _bwr_daemon_attempt=1
     while [ "$_bwr_attempt" -le "$_bwr_max_attempts" ]; do
         : > "$push_attempt_rc"
+        # WI#1235: a retry must never verify a digest an earlier attempt left
+        # behind, so each attempt starts with an empty metadata file.
+        : > "$_bwr_meta"
         # tee keeps the build streaming into the job trace; the brace group
         # records build_image's real exit status because the pipeline's own
         # exit status is tee's (no pipefail in POSIX sh).
@@ -675,19 +698,6 @@ build_image_with_retry() {
             echo "transient download failure (attempt $_bwr_download_attempt/$_bwr_download_max_attempts); retrying in ${_bwr_delay}s" >&2
             sleep "$_bwr_delay"
             _bwr_download_attempt=$((_bwr_download_attempt + 1))
-            _bwr_attempt=$((_bwr_attempt + 1))
-        elif [ "$_bwr_attempt" -lt "$_bwr_max_attempts" ] &&
-            [ "$_bwr_daemon_attempt" -lt "$_bwr_daemon_max_attempts" ] &&
-            transient_daemon_failure; then
-            # WI#1235: the daemon died and no digest was recorded, so nothing
-            # proves the image was published. The rebuild reuses the layer
-            # cache, so only the narrow wrapper signature is retried.
-            _bwr_base=60
-            _bwr_jitter=$(( CI_JOB_ID % 30 ))
-            _bwr_delay=$((_bwr_base + _bwr_jitter))
-            echo "transient buildkitd socket loss (attempt $_bwr_daemon_attempt/$_bwr_daemon_max_attempts); retrying in ${_bwr_delay}s" >&2
-            sleep "$_bwr_delay"
-            _bwr_daemon_attempt=$((_bwr_daemon_attempt + 1))
             _bwr_attempt=$((_bwr_attempt + 1))
         else
             echo "image build attempt $_bwr_attempt/$_bwr_max_attempts failed (exit $_bwr_status); not retrying" >&2
