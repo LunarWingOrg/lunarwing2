@@ -89,9 +89,24 @@ class PickleSafetyTest(unittest.TestCase):
             read_pickle_safely(pickle.dumps(_Exploding()))
         self.assertIn("REDUCE", str(ctx.exception))
 
-    def test_global_and_inst_are_refused(self) -> None:
-        # Built by hand: a bare GLOBAL opcode is not on the allowlist.
-        for payload in (b"\x80\x04cos\nsystem\n.", b"\x80\x04cbuiltins\neval\n(S'1'\ntR."):
+    def test_global_records_the_class_without_importing_it(self) -> None:
+        # A bare GLOBAL opcode names a class as *data*: it must never be
+        # imported or called, so the stream decodes to a marker dict.
+        self.assertEqual(
+            read_pickle_safely(b"\x80\x04cos\nsystem\n."),
+            {"__class__": "os.system"},
+        )
+
+    def test_reduce_after_a_global_is_refused(self) -> None:
+        # GLOBAL alone is inert; the call only happens at REDUCE, which stays
+        # off the allowlist.
+        payload = b"\x80\x04cbuiltins\neval\nX\x01\x00\x00\x001R."
+        with self.assertRaises(UnsafePickleError) as ctx:
+            read_pickle_safely(payload)
+        self.assertIn("REDUCE", str(ctx.exception))
+
+    def test_instance_opcodes_are_refused(self) -> None:
+        for payload in (b"\x80\x04cbuiltins\nobject\n).", b"\x80\x04(cos\nsystem\no."):
             with self.assertRaises(UnsafePickleError):
                 read_pickle_safely(payload)
 

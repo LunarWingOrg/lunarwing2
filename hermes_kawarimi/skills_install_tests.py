@@ -204,15 +204,36 @@ class SelectionFidelityTest(unittest.TestCase):
         self.assertEqual(score_manifest(manifest, "deploy 非 prod"), 0)
         self.assertEqual(score_manifest(manifest, "deploy 非常"), 10)
 
-    def test_short_entries_are_dropped_like_the_registry_does(self) -> None:
+    def test_short_entries_score_like_the_registry_does(self) -> None:
         manifest = {
             "name": "demo",
             "activation": {"keywords": ["ab", "abc"], "tags": ["ø", "ops"]},
         }
-        # "ab" and "ø" are under the registry's 3-byte floor.
-        self.assertEqual(score_manifest(manifest, "ab"), 0)
-        self.assertEqual(score_manifest(manifest, "abc"), 10)
+        # enforce_limits drops <3-byte keywords and tags at *load* time, which
+        # skills_mapper already mirrors; a manifest that still carries one is
+        # scored by the selector as-is. score_manifest is that selector, so it
+        # must not filter entries the registry would have kept.
+        self.assertEqual(score_manifest(manifest, "ab"), 10)
+        # "abc" matches both entries: exact for "abc" (10) plus substring for
+        # "ab" (5), which is what the selector computes.
+        self.assertEqual(score_manifest(manifest, "abc"), 15)
         self.assertEqual(score_manifest(manifest, "ops"), 3)
+
+    def test_word_match_trims_only_the_ends_of_a_word(self) -> None:
+        # Rust trims non-alphanumerics from the word's ends and compares the
+        # keyword unchanged, so an interior hyphen is still an exact match.
+        manifest = {"activation": {"keywords": ["k8s-deploy"]}}
+        self.assertEqual(score_manifest(manifest, "run k8s-deploy now"), 10)
+        self.assertEqual(score_manifest(manifest, "run k8s-deployments now"), 5)
+
+    def test_unicode_keyword_does_not_collapse_to_an_empty_word(self) -> None:
+        manifest = {"activation": {"keywords": ["デプロイ"]}}
+        self.assertEqual(score_manifest(manifest, "unrelated text"), 0)
+
+    def test_short_pattern_is_kept_by_enforce_limits(self) -> None:
+        # patterns are truncated to their cap but never length-filtered.
+        manifest = {"activation": {"patterns": ["ab"]}}
+        self.assertEqual(score_manifest(manifest, "has ab inside"), 20)
 
     def test_scoring_is_capped_like_the_selector(self) -> None:
         manifest = {
