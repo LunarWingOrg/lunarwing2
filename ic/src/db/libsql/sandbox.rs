@@ -402,13 +402,59 @@ impl SandboxStore for LibSqlBackend {
             .await
             .map_err(|e| DatabaseError::Query(e.to_string()))?
         {
-            events.push(JobEventRecord {
-                id: get_i64(&row, 0),
-                job_id: get_text(&row, 1).parse().unwrap_or_default(),
-                event_type: get_text(&row, 2),
-                data: get_json(&row, 3),
-                created_at: get_ts(&row, 4),
-            });
+            events.push(job_event_record(&row));
+        }
+        Ok(events)
+    }
+
+    async fn list_job_events_before(
+        &self,
+        job_id: Uuid,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<JobEventRecord>, DatabaseError> {
+        let conn = self.connect().await?;
+        let mut rows = if let Some(cursor) = before {
+            conn.query(
+                r#"
+                SELECT id, job_id, event_type, data, created_at
+                FROM (
+                    SELECT id, job_id, event_type, data, created_at
+                    FROM job_events WHERE job_id = ?1 AND id < ?2
+                    ORDER BY id DESC
+                    LIMIT ?3
+                )
+                ORDER BY id ASC
+                "#,
+                params![job_id.to_string(), cursor, limit],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?
+        } else {
+            conn.query(
+                r#"
+                SELECT id, job_id, event_type, data, created_at
+                FROM (
+                    SELECT id, job_id, event_type, data, created_at
+                    FROM job_events WHERE job_id = ?1
+                    ORDER BY id DESC
+                    LIMIT ?2
+                )
+                ORDER BY id ASC
+                "#,
+                params![job_id.to_string(), limit],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?
+        };
+
+        let mut events = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?
+        {
+            events.push(job_event_record(&row));
         }
         Ok(events)
     }
@@ -480,5 +526,15 @@ impl SandboxStore for LibSqlBackend {
             .await
             .map_err(|e| DatabaseError::Query(e.to_string()))?;
         Ok(rows_affected > 0)
+    }
+}
+
+fn job_event_record(row: &libsql::Row) -> JobEventRecord {
+    JobEventRecord {
+        id: get_i64(row, 0),
+        job_id: get_text(row, 1).parse().unwrap_or_default(),
+        event_type: get_text(row, 2),
+        data: get_json(row, 3),
+        created_at: get_ts(row, 4),
     }
 }

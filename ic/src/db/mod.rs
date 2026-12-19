@@ -605,6 +605,18 @@ pub trait SandboxStore: Send + Sync {
         job_id: Uuid,
         limit: Option<i64>,
     ) -> Result<Vec<JobEventRecord>, DatabaseError>;
+    /// One bounded page of job events, oldest-first within the page.
+    ///
+    /// `before` is an exclusive cursor on the database row `id`; `None` starts
+    /// at the newest rows. Every read of a job's history over HTTP must go
+    /// through this bounded page rather than [`SandboxStore::list_job_events`]
+    /// with `None`, which materializes the job's whole lifetime (WI#1223).
+    async fn list_job_events_before(
+        &self,
+        job_id: Uuid,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<JobEventRecord>, DatabaseError>;
     /// List one cron mission's persisted tick rows, newest first (WI#370
     /// retention). Ticks are identified by the supervisor-authored prompt
     /// title prefix — the row and its marker are written by the same INSERT,

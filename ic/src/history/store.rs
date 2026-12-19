@@ -1010,6 +1010,63 @@ impl Store {
         Ok(())
     }
 
+    /// Load one bounded page of job events, oldest-first within the page.
+    ///
+    /// Returns the most recent `limit` events; when `before` is `Some`, only
+    /// events whose database row `id` is strictly less than the cursor are
+    /// considered. The cursor is the row id, never the daemon's `event_id`.
+    pub async fn list_job_events_before(
+        &self,
+        job_id: Uuid,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<JobEventRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let rows = if let Some(cursor) = before {
+            conn.query(
+                r#"
+                SELECT id, job_id, event_type, data, created_at
+                FROM (
+                    SELECT id, job_id, event_type, data, created_at
+                    FROM job_events
+                    WHERE job_id = $1 AND id < $2
+                    ORDER BY id DESC
+                    LIMIT $3
+                ) sub
+                ORDER BY id ASC
+                "#,
+                &[&job_id, &cursor, &limit],
+            )
+            .await?
+        } else {
+            conn.query(
+                r#"
+                SELECT id, job_id, event_type, data, created_at
+                FROM (
+                    SELECT id, job_id, event_type, data, created_at
+                    FROM job_events
+                    WHERE job_id = $1
+                    ORDER BY id DESC
+                    LIMIT $2
+                ) sub
+                ORDER BY id ASC
+                "#,
+                &[&job_id, &limit],
+            )
+            .await?
+        };
+        Ok(rows
+            .iter()
+            .map(|r| JobEventRecord {
+                id: r.get("id"),
+                job_id: r.get("job_id"),
+                event_type: r.get("event_type"),
+                data: r.get("data"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Load job events for a job, ordered by id.
     ///
     /// When `limit` is `Some(n)`, returns the **most recent** `n` events

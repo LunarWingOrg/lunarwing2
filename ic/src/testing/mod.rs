@@ -1701,6 +1701,65 @@ mod tests {
             .await
             .expect("list events limited");
         assert_eq!(events.len(), 2);
+
+        // Cursor page (WI#1223): newest rows first, exclusive row-id cursor.
+        let newest = db
+            .list_job_events_before(job_id, None, 2)
+            .await
+            .expect("newest page");
+        assert_eq!(newest.len(), 2);
+        let all_ids: Vec<i64> = db
+            .list_job_events(job_id, None)
+            .await
+            .expect("all events")
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            newest.iter().map(|e| e.id).collect::<Vec<_>>(),
+            all_ids[1..],
+            "the newest page ends at the newest row, ascending"
+        );
+
+        let older = db
+            .list_job_events_before(job_id, Some(newest[0].id), 2)
+            .await
+            .expect("older page");
+        assert_eq!(older.len(), 1, "the cursor is exclusive");
+        assert_eq!(
+            older[0].id, all_ids[0],
+            "the page continues below the cursor"
+        );
+
+        // Another job's rows must never leak into a page.
+        let other_id = uuid::Uuid::new_v4();
+        let other = SandboxJobRecord {
+            id: other_id,
+            task: "Other job".to_string(),
+            status: "running".to_string(),
+            user_id: "user1".to_string(),
+            project_dir: "/workspace".to_string(),
+            success: None,
+            failure_reason: None,
+            created_at: chrono::Utc::now(),
+            started_at: Some(chrono::Utc::now()),
+            completed_at: None,
+            credential_grants_json: "[]".to_string(),
+            job_mode: "worker".to_string(),
+        };
+        db.save_sandbox_job(&other).await.expect("save other job");
+        db.save_job_event(other_id, "tool_call", &serde_json::json!({"tool": "shell"}))
+            .await
+            .expect("save other event");
+        let mixed = db
+            .list_job_events_before(job_id, None, 10)
+            .await
+            .expect("page scoped to one job");
+        assert!(
+            mixed.iter().all(|e| e.job_id == job_id),
+            "pages are scoped to the requested job"
+        );
+        assert_eq!(mixed.len(), 3);
     }
 
     #[cfg(feature = "libsql")]

@@ -552,6 +552,177 @@ mod jobs_isolation {
         Ok(())
     }
 
+    /// WI#1223: the handler must never read a job's whole event history. A
+    /// long job persists one row per streamed delta, so the HTTP read is one
+    /// bounded page, walked backwards with an exclusive row-id cursor.
+    #[tokio::test]
+    async fn activity_history_is_bounded_and_pages_by_row_id() -> anyhow::Result<()> {
+        const TOTAL: usize = 7;
+        let (db, _dir) = test_db().await;
+        let job = make_sandbox_job("alice", "job activity paging");
+        db.save_sandbox_job(&job).await?;
+        for n in 0..TOTAL {
+            db.save_job_event(job.id, "message", &serde_json::json!({"n": n}))
+                .await?;
+        }
+
+        let app = jobs_router(build_state(Some(db), None), two_user_auth());
+        let base = format!("/api/jobs/{}/events", job.id);
+
+        // A full page is capped and advertises the cursor behind it.
+        let first = get_job_endpoint(app.clone(), &format!("{base}?limit=3")).await;
+        let page = first["events"].as_array().expect("events array");
+        assert_eq!(page.len(), 3, "the read is bounded by the page size");
+        let n_of = |row: &serde_json::Value| row["data"]["n"].as_u64().expect("n");
+        assert_eq!(
+            page.iter().map(n_of).collect::<Vec<_>>(),
+            vec![4, 5, 6],
+            "the newest rows come first, ascending within the page"
+        );
+        assert_eq!(first["has_more"], serde_json::json!(true));
+        let cursor = first["next_before"].as_i64().expect("cursor");
+        assert_eq!(
+            cursor,
+            page[0]["id"].as_i64().expect("row id"),
+            "the cursor is the smallest retained row id of the page"
+        );
+
+        // The cursor is exclusive: the next page continues right below it.
+        let second =
+            get_job_endpoint(app.clone(), &format!("{base}?limit=3&before={cursor}")).await;
+        assert_eq!(
+            second["events"]
+                .as_array()
+                .expect("events array")
+                .iter()
+                .map(n_of)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(second["has_more"], serde_json::json!(true));
+
+        // A partial page ends the walk; a default read stays bounded.
+        let last = get_job_endpoint(
+            app.clone(),
+            &format!(
+                "{base}?before={}",
+                second["next_before"].as_i64().expect("cursor")
+            ),
+        )
+        .await;
+        assert_eq!(last["events"].as_array().expect("events array").len(), 1);
+        assert_eq!(last["has_more"], serde_json::json!(false));
+        assert!(last["next_before"].is_null());
+
+        // BEY-1: `has_more` must be exact at the page boundary. With a limit of
+        // 3 and 3 rows left behind the cursor, the page is full and there is
+        // nothing older — the walk must stop instead of fetching an empty page.
+        let exact = get_job_endpoint(
+            app.clone(),
+            &format!(
+                "{base}?limit=3&before={}",
+                last["events"][0]["id"].as_i64().expect("row id")
+            ),
+        )
+        .await;
+        assert_eq!(exact["events"].as_array().expect("events array").len(), 0);
+        assert_eq!(
+            exact["has_more"],
+            serde_json::json!(false),
+            "a full final page must not promise older rows"
+        );
+        assert!(exact["next_before"].is_null());
+
+        // N-1, N and N+1 rows at a fixed limit: only the last case has older
+        // rows behind it, and only the last case may advertise a cursor.
+        for (total, expect_more) in [(3usize, false), (4, false), (5, true)] {
+            let (db, _dir) = test_db().await;
+            let job = make_sandbox_job("alice", "job activity boundary");
+            db.save_sandbox_job(&job).await?;
+            for n in 0..total {
+                db.save_job_event(job.id, "message", &serde_json::json!({"n": n}))
+                    .await?;
+            }
+            let app = jobs_router(build_state(Some(db), None), two_user_auth());
+            let base = format!("/api/jobs/{}/events", job.id);
+            let page = get_job_endpoint(app.clone(), &format!("{base}?limit=4")).await;
+            let rows = page["events"].as_array().expect("events array");
+            assert_eq!(rows.len(), total.min(4), "the page never exceeds the limit");
+            assert_eq!(
+                page["has_more"],
+                serde_json::json!(expect_more),
+                "{total} rows at limit 4: has_more must be exact"
+            );
+            if expect_more {
+                assert_eq!(
+                    page["next_before"].as_i64().expect("cursor"),
+                    rows[0]["id"].as_i64().expect("row id"),
+                    "the cursor is the smallest retained row id"
+                );
+            } else {
+                assert!(page["next_before"].is_null());
+            }
+        }
+
+        let unbounded = get_job_endpoint(app.clone(), &base).await;
+        assert!(
+            unbounded["events"].as_array().expect("events array").len() <= 1000,
+            "a default read must stay within the page cap"
+        );
+
+        // A cursor must not be replayable against another user's job.
+        let req = Request::builder()
+            .uri(format!("{base}?before={cursor}").as_str())
+            .header("Authorization", "Bearer tok-bob")
+            .body(Body::empty())?;
+        assert_eq!(
+            app.oneshot(req).await?.status(),
+            StatusCode::NOT_FOUND,
+            "ownership is re-checked on every page"
+        );
+        Ok(())
+    }
+
+    /// WI#1223 BEY-1: the default page must behave the same way at its own
+    /// boundary. A job with exactly the default page size is a full final page
+    /// and must not advertise older rows; one row more must.
+    #[tokio::test]
+    async fn default_activity_page_reports_has_more_exactly() -> anyhow::Result<()> {
+        const DEFAULT_PAGE: usize = 500;
+        for (total, expect_more) in [
+            (DEFAULT_PAGE - 1, false),
+            (DEFAULT_PAGE, false),
+            (DEFAULT_PAGE + 1, true),
+        ] {
+            let (db, _dir) = test_db().await;
+            let job = make_sandbox_job("alice", "job default page");
+            db.save_sandbox_job(&job).await?;
+            for n in 0..total {
+                db.save_job_event(job.id, "message", &serde_json::json!({"n": n}))
+                    .await?;
+            }
+            let app = jobs_router(build_state(Some(db), None), two_user_auth());
+            let page = get_job_endpoint_large(
+                app,
+                &format!("/api/jobs/{}/events", job.id),
+                8 * 1024 * 1024,
+            )
+            .await;
+            let rows = page["events"].as_array().expect("events array");
+            assert_eq!(
+                rows.len(),
+                total.min(DEFAULT_PAGE),
+                "{total} rows: the default read stays bounded"
+            );
+            assert_eq!(
+                page["has_more"],
+                serde_json::json!(expect_more),
+                "{total} rows at the default page size: has_more must be exact"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_jobs_summary_scoped_to_user() {
         let (db, _dir) = test_db().await;
@@ -1116,6 +1287,20 @@ mod jobs_isolation {
         let resp = app.oneshot(req).await.unwrap(); // safety: test-only
         assert_eq!(resp.status(), StatusCode::OK); // safety: test-only
         let bytes = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap(); // safety: test-only
+        serde_json::from_slice(&bytes).unwrap() // safety: test-only
+    }
+
+    /// Same as [`get_job_endpoint`], with a caller-chosen body cap: a default
+    /// 500-row page does not fit the 16 KiB helper limit.
+    async fn get_job_endpoint_large(app: Router, uri: &str, limit: usize) -> serde_json::Value {
+        let req = Request::builder()
+            .uri(uri)
+            .header("Authorization", "Bearer tok-alice")
+            .body(Body::empty())
+            .unwrap(); // safety: test-only request builder
+        let resp = app.oneshot(req).await.unwrap(); // safety: test-only
+        assert_eq!(resp.status(), StatusCode::OK); // safety: test-only
+        let bytes = axum::body::to_bytes(resp.into_body(), limit).await.unwrap(); // safety: test-only
         serde_json::from_slice(&bytes).unwrap() // safety: test-only
     }
 
