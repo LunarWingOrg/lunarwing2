@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "keccak"
-version = "0.2.3"
+version = "0.2.4"
 authors = ["RustCrypto Developers"]
 build = false
 autolib = false

@@ -13,8 +13,14 @@
 edition = "2021"
 rust-version = "1.56"
 name = "httpdate"
-version = "1.0.3"
+version = "1.0.4"
 authors = ["Pyfisch <pyfisch@posteo.org>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "HTTP date parsing and formatting"
 readme = "README.md"
 keywords = [
@@ -27,8 +33,13 @@ keywords = [
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/pyfisch/httpdate"
 
+[lib]
+name = "httpdate"
+path = "src/lib.rs"
+
 [[bench]]
 name = "benchmarks"
+path = "benches/benchmarks.rs"
 harness = false
 
 [dev-dependencies.criterion]

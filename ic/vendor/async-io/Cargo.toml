@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.71"
+rust-version = "1.85"
 name = "async-io"
-version = "2.6.0"
+version = "2.7.0"
 authors = ["Stjepan Glavina <stjepang@gmail.com>"]
 build = "build.rs"
 exclude = ["/.*"]
@@ -145,10 +145,10 @@ features = ["cargo_bench_support"]
 default-features = false
 
 [dev-dependencies.getrandom]
-version = "0.3"
+version = "0.4"
 
 [dev-dependencies.signal-hook]
-version = "0.3"
+version = "0.4"
 
 [dev-dependencies.tempfile]
 version = "3"
@@ -164,7 +164,7 @@ default-features = false
 version = "1"
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = "0.61"
+version = "0.101"
 features = ["Win32_Foundation"]
 
 [target."cfg(windows)".dev-dependencies.uds_windows]

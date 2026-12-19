@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "zip"
-version = "9.9.0"
+version = "9.10.0"
 authors = [
     "Mathijs van de Nes <git@mathijs.vd-nes.nl>",
     "Marli Frost <marli@frost.red>",
@@ -235,7 +235,7 @@ optional = true
 package = "jiff"
 
 [dependencies.lzma-rust2]
-version = "^0.25.0"
+version = "^0.26.0"
 features = [
     "std",
     "encoder",
@@ -301,7 +301,7 @@ features = [
 ]
 
 [dev-dependencies.walkdir]
-version = "2.5"
+version = "3.0"
 
 [target.'cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies.nix]
 version = ">=0.30.0, <0.33.0"
@@ -362,7 +362,7 @@ version = "^0.3.56"
 version = "0.2"
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = ">=0.60.0, <0.62.0"
+version = ">=0.60.0, <0.102.0"
 features = [
     "Win32_Foundation",
     "Win32_Security",
