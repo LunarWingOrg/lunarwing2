@@ -569,6 +569,73 @@ def validate_secret_history_advisory(merged: dict, errors: list[str]) -> None:
             f"{SECRET_HISTORY_ADVISORY_JOB} must keep a full checkout (GIT_DEPTH 0)"
         )
 
+    validate_secret_history_harness(merged, errors)
+
+
+# The harness proves the scan still works on synthetic fixtures. It runs in the
+# same pinned Gitleaks image and is advisory for the same reason: this feature
+# must never fail a pipeline. It never runs the scan against this repository's
+# own history — only the temporary fixtures the harness builds.
+SECRET_HISTORY_HARNESS_JOB = "secret-history-advisory-regression"
+SECRET_HISTORY_HARNESS_SCRIPT = ["bash .gitlab/tests/test-secret-history.sh"]
+SECRET_HISTORY_HARNESS_RULES = [
+    {"if": '$CI_PIPELINE_SOURCE == "merge_request_event"'},
+    {"if": '$CI_PIPELINE_SOURCE == "schedule"'},
+    {"when": "never"},
+]
+SECRET_HISTORY_HARNESS_KEYS = frozenset(
+    {"allow_failure", "extends", "image", "needs", "rules", "script", "stage", "tags"}
+)
+
+
+def validate_secret_history_harness(merged: dict, errors: list[str]) -> None:
+    """The fixture harness must stay non-blocking and never scan this repo."""
+    job = merged.get(SECRET_HISTORY_HARNESS_JOB)
+    if not isinstance(job, dict):
+        errors.append(
+            f"{SECRET_HISTORY_HARNESS_JOB} is missing; a scanner regression "
+            "would first appear on a schedule"
+        )
+        return
+    if job != {
+        "extends": ".gitleaks-job",
+        "stage": "security",
+        "needs": [],
+        "allow_failure": True,
+        "rules": SECRET_HISTORY_HARNESS_RULES,
+        "script": SECRET_HISTORY_HARNESS_SCRIPT,
+    }:
+        errors.append(
+            f"{SECRET_HISTORY_HARNESS_JOB} job shape differs from its "
+            "non-blocking fixture-harness contract"
+        )
+    effective = resolve_extends(job, merged)
+    if effective.get(EXTENDS_TRUNCATED_KEY):
+        errors.append(
+            f"{SECRET_HISTORY_HARNESS_JOB} has an extends chain deeper than "
+            "the budget; its advisory shape cannot be verified"
+        )
+        return
+    if effective.get("allow_failure") is not True:
+        errors.append(
+            f"{SECRET_HISTORY_HARNESS_JOB} must allow failure; a blocking "
+            "history harness is the v2.2.5.1 failure mode"
+        )
+    if effective.get("rules") != SECRET_HISTORY_HARNESS_RULES:
+        errors.append(
+            f"{SECRET_HISTORY_HARNESS_JOB} must run only for merge requests "
+            "and schedules"
+        )
+    if effective.get("script") != SECRET_HISTORY_HARNESS_SCRIPT:
+        errors.append(
+            f"{SECRET_HISTORY_HARNESS_JOB} must run its pinned fixture harness"
+        )
+    if not set(effective) <= SECRET_HISTORY_HARNESS_KEYS:
+        errors.append(
+            f"{SECRET_HISTORY_HARNESS_JOB} carries keys outside its contract: "
+            f"{sorted(set(effective) - SECRET_HISTORY_HARNESS_KEYS)}"
+        )
+
 
 def validate_opencode2_exposure_verify(merged: dict, errors: list[str]) -> None:
     job = merged.get("worker-opencode2-exposure-verify")

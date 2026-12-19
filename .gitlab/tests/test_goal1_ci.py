@@ -306,6 +306,37 @@ class FullValidationTests(unittest.TestCase):
                 config.validate_secret_history_advisory(merged, errors)
                 self.assertTrue(errors, f"{name} left git history unmonitored")
 
+    def test_secret_history_harness_contract_holds_on_the_real_tree(self):
+        errors = []
+        config.validate_secret_history_harness(self.merged, errors)
+        self.assertEqual(errors, [])
+
+    def test_secret_history_harness_cannot_become_blocking_or_bypass_fixtures(self):
+        mutations = (
+            ("job removed", lambda merged: merged.pop("secret-history-advisory-regression")),
+            ("allow_failure dropped", lambda merged: merged["secret-history-advisory-regression"].pop("allow_failure")),
+            ("allow_failure false", lambda merged: merged["secret-history-advisory-regression"].update(allow_failure=False)),
+            ("tag trigger", lambda merged: merged["secret-history-advisory-regression"]["rules"].insert(
+                0, {"if": '$CI_COMMIT_TAG'}
+            )),
+            ("harness bypass", lambda merged: merged["secret-history-advisory-regression"].update(
+                script=["gitleaks version"]
+            )),
+            ("scan this repository", lambda merged: merged["secret-history-advisory-regression"].update(
+                script=["bash .gitlab/scripts/scan-secret-history.sh"]
+            )),
+            ("hook bypass", lambda merged: merged["secret-history-advisory-regression"].update(
+                before_script=["exit 0"]
+            )),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                merged = copy.deepcopy(self.merged)
+                mutate(merged)
+                errors = []
+                config.validate_secret_history_harness(merged, errors)
+                self.assertTrue(errors, f"{name} was accepted")
+
     def test_unlocked_cavepony_build_is_rejected(self):
         self.merged["cavepony-wasm"]["script"] = [command.replace(" --locked", "") for command in self.merged["cavepony-wasm"]["script"]]
         errors = []
