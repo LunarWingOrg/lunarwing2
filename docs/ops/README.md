@@ -94,8 +94,7 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   as history only. Check the open work items labelled for the release, their
   assignees, and their notes before opening an MR.
 - **Development cycle: v2.2.6.0** (`ic/Cargo.toml` declares daemon version
-  `2.2.6`, bumped by WI#1226). The 2026-12-13 crate security audit for WI#1156
-  is
+  `2.2.6`, bumped by WI#1226). The 2026-12-13 crate security audit for WI#1156 is
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/a7dae1e7efcd33dc72daceea461ba2cd4cb8e7d3/docs/ops/v2.2.5.0_CARGO_DENY_AUDIT.md)
   ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263));
   the v2.2.6.0 sweep follow-up audit (WI#1227) is still open and has no
