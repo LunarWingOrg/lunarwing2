@@ -1,10 +1,20 @@
 # OMEMO post-quantum extension: compatibility and test plan
 
 **Tracker:** [#1154](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1154)
-(continue introducing PQE into the project). **Status as of 2026-12-13:** this
-work documents and tests the classical baseline. It neither proposes nor
-implements a protocol change. Gates G2 and G7 (a real second implementation)
-remain open and block implementation.
+(continue introducing PQE into the project), continued by
+[#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240).
+
+**Status as of 2026-12-13:** this work documents and tests the classical
+baseline. It neither proposes nor implements a protocol change. Gates G2 and G7
+(a real second implementation) remain open and block implementation.
+
+**Status as of 2026-12-19 (#1240):** the ecosystem moved. Real second
+implementations now exist, so G2's "no interop participant has been identified"
+premise no longer holds — but a new, harder blocker replaced it: the only
+credible peer's profile needs a libsignal that this repository does not vendor.
+G4 is discharged in code. G1, G2, G3, G5, G6 and G7 are **not** discharged and
+no PQ wire code was written. See [Gate status](#gate-status-2026-12-19) and
+[Why the extension is still not implemented](#why-the-extension-is-still-not-implemented).
 
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
@@ -90,6 +100,76 @@ gate names the artefact that would discharge it.
 G2 and G7 are the ones that block. No interop participant has been identified,
 and a loopback test between two LunarWing stores proves only self-consistency,
 not interoperability.
+
+## Gate status (2026-12-19)
+
+The premise under "No interop participant has been identified" no longer holds.
+Two shipping second implementations exist:
+
+| Peer | Namespace | Spec | Status |
+|---|---|---|---|
+| [monocles chat](https://codeberg.org/monocles/monocles_chat) | `urn:monocles:omemo-pq:1` | [proto-XEP `docs/proto-xep-omemo-pqxdh.md`](https://codeberg.org/monocles/monocles_chat/src/branch/master/docs/proto-xep-omemo-pqxdh.md), 0.0.13 (0.0.14 referenced in the client changelog) | Ships on Android; Linux/macOS/Windows desktop buildable from source. Built on libsignal >= 0.94.1 plus the [`monocles/pq-omemo-2`](https://codeberg.org/monocles/pq-omemo-2) fork. Breaks compatibility between its own releases. |
+| [ResonChat](https://github.com/resonchat-org/resonchat) | not published | no public wire specification | Developer preview, debug-keystore signed, explicitly unaudited. |
+
+| # | Gate | Status | Discharged by / blocked by |
+|---|---|---|---|
+| G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Open** | Not written. The only named peer's namespace is `urn:monocles:omemo-pq:1`; adopting a third-party client's namespace is a decision for a maintainer, not a default. |
+| G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | A peer exists, but see [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented): LunarWing cannot produce or parse that peer's bundles with what it vendors. |
+| G3 | Capability discovery with the downgrade rule written down | **Open** | No disco/PEP signal is implemented. The rule's *classification* half is now code — see G4 — but no discovery exists to feed it. |
+| G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
+| G5 | Migration behaviour for existing sessions and persisted state | **Open** | Not written. The legacy-stack separation rules in the monocles spec §1.2 (separate PEP nodes, device lists and session stores; no session reuse across stacks) are the constraint any answer must satisfy. |
+| G6 | PQ authentication treated separately from PQ establishment | **Open** | Not designed. The peer went further than this plan assumed and made a hybrid identity mandatory: ML-DSA-87 alongside the classical identity key, both signing one bundle transcript (§4.9). That is a different and larger design decision than "what happens to the Curvesig signature". |
+| G7 | Test plan with a real second implementation | **Open, blocked** | Named peer: monocles chat. No agreed transcript, and no ability to produce one — see below. |
+
+### Why the extension is still not implemented
+
+G2 and G7 are blocked by the session library, not by the absence of a peer.
+
+LunarWing's session establishment is `libsignal-protocol` **0.1.0** (an
+`libsignal-protocol-rs` binding over `libsignal-protocol-c`), vendored at
+`ic/vendor/libsignal-protocol/` and `ic/vendor/libsignal-protocol-sys/`. A
+search of both trees for `pqxdh`, `ml-kem`/`mlkem`, `kyber`, `ml-dsa`/`mldsa`
+and `spqr` returns nothing: the library has no KEM, no post-quantum ratchet and
+no way to carry PQ material into a session.
+
+The peer profile requires libsignal >= 0.94.1 *plus* the monocles fork, which
+adds:
+
+- `libsignal-protocol::pqid` — ML-DSA-87 identity keys and signatures;
+- `PreKeyBundle::with_pq_identity` / `pq_identity` and a `pq_bundle_transcript`
+  binding the post-quantum identity to the classical identity key and signed
+  prekey;
+- an ML-DSA-87 verification in `process_prekey_bundle` that aborts session
+  establishment when it fails;
+- a `DeviceId` widened past Signal's 1..=127 because OMEMO device ids are 31-bit.
+
+It also mandates ML-KEM-1024 (FIPS 203) — explicitly *not* Round-3
+CRYSTALS-Kyber-1024, which Signal deploys and which does not interoperate.
+
+Adopting that means swapping the vendored session library for a fork of a fork,
+adding ML-DSA-87 and SPQR, and moving from the legacy 0.3.0 namespace to an
+OMEMO2-derived SCE profile. That is a session-library replacement and a second
+OMEMO stack in the daemon, not an extension to the existing one. It is out of
+scope for one work item, and the inventory's own rule — "evidence, not
+capability" — forbids claiming a PQ OMEMO path that cannot complete a session.
+
+A LunarWing-to-LunarWing loopback would not discharge G7 even if the library
+supported it: the gate names a real second implementation for exactly this
+reason.
+
+### What #1240 did land
+
+- G4, as code: a fail-closed policy classification on the inventory's existing
+  three-valued scale, with negotiated-algorithm telemetry that logs algorithm
+  names only.
+- The classical path is unchanged. `OFFERS_POST_QUANTUM` is still `false`, and
+  the const assertion beside `PROFILE` still fails the build if that is flipped
+  without the gates above being cleared.
+
+[`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`OmemoManager::enforce_kex_policy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 
 ## Test plan for the current classical path
 
