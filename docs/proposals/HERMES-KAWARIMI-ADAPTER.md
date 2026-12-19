@@ -161,12 +161,16 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   the new wiring. Total: 30 unit tests, all passing.
 - **Phase 2 — skills (done):** Hermes `skills/` → LunarWing `skills/<name>/`,
   flattened and frontmatter-translated, then installed by `skills_install.py` on
-  `--apply`. Duplicate destinations are rejected before any write; each installed
-  file is re-read and scored against its source.
+  `--apply`. Duplicate destinations are rejected before any write, symlinked
+  ancestors are refused before `mkdir`, the publish is an atomic swap through a
+  sibling backup rename, and each installed file is re-read and compared with the
+  **original Hermes frontmatter** (not the mapped text) by a Python port of
+  `score_skill`.
 - **Phase 2 — memory providers (done):** Mem0 OSS (local Qdrant) and Enfold
   (`memory_store.db`) facts → one `memory_documents` row each, read by
   `memory_providers.py`. Qdrant points are decoded with a restricted opcode
-  reader, never `pickle.load`.
+  reader, never `pickle.load`, and every provider path is confined to the Hermes
+  home before it is opened.
 - **Phase 2 — deferred:** `kanban.db` → `agent_jobs`; Hermes `skills/`
   (executable) → LunarWing wasm tools; `memory_chunks` embeddings (regenerate
   in-runtime); libsql tenants; state-dir/workspace file copy; interactive wizard;
