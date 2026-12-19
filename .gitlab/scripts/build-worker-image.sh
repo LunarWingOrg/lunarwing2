@@ -502,6 +502,13 @@ transient_push_failure() {
         grep -qF "https://${CI_REGISTRY}/v2/"
 }
 
+# WI#1235: the daemonless wrapper loses its rootless buildkitd and exits 1.
+# Match the wrapper's own line only, so an unrelated failure that merely
+# mentions the socket path is never retried on this ladder.
+transient_daemon_failure() {
+    grep -qE 'could not connect to unix://[^ ]*buildkitd\.sock after [0-9]+ trials' "$push_attempt_log"
+}
+
 transient_snapshot_failure() {
     if grep -qE 'Failed to fetch https?://snapshot\.debian\.org|Some index files failed to download|Unable to fetch some archives' "$push_attempt_log"; then
         return 0
@@ -559,6 +566,52 @@ transient_download_failure() {
     ' "$push_attempt_log" "$push_attempt_log"
 }
 
+# WI#1235: prove that the reference the attempt pushed still serves the digest
+# BuildKit recorded. $1 is the reference, $2 the digest read from the metadata
+# file. Only a registry answer that names this exact digest succeeds; every
+# refusal, an unreachable registry and a mismatch fail closed.
+registry_serves_digest() {
+    _rsd_ref=$1
+    _rsd_digest=$2
+    case "$_rsd_digest" in
+        sha256:????????????????????????????????????????????????????????????????) ;;
+        *) return 1 ;;
+    esac
+    case "$_rsd_ref" in
+        "${CI_REGISTRY_IMAGE}/"*) ;;
+        *) return 1 ;;
+    esac
+    # Fail closed rather than tripping `set -u` on an unset variable: this
+    # runs on every non-zero exit that left a metadata file behind.
+    [ -n "${CI_SERVER_HOST:-}" ] || return 1
+    _rsd_repo=${_rsd_ref#"$CI_REGISTRY_IMAGE"/}
+    _rsd_repo=${_rsd_repo%:*}
+    _rsd_tag=${_rsd_ref##*:}
+    _rsd_auth=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+    _rsd_token=$(wget -q -T 30 -O - \
+        --header "Authorization: Basic ${_rsd_auth}" \
+        "https://${CI_SERVER_HOST}/jwt/auth?service=container_registry&scope=repository:${_rsd_repo}:pull" \
+        2>/dev/null | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p') || _rsd_token=""
+    if [ -z "$_rsd_token" ]; then
+        echo "WARN: could not obtain a registry pull token to verify the pushed digest" >&2
+        return 1
+    fi
+    _rsd_served=$(wget -q -T 30 -O - \
+        --header "Authorization: Bearer ${_rsd_token}" \
+        --header 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+        "https://${CI_REGISTRY}/v2/${_rsd_repo}/manifests/${_rsd_tag}" 2>/dev/null) || _rsd_served=""
+    if [ -z "$_rsd_served" ]; then
+        echo "WARN: the registry did not return a manifest for the pushed tag" >&2
+        return 1
+    fi
+    _rsd_actual=$(printf '%s\n' "$_rsd_served" | sed -n 's/.*"digest" *: *"\(sha256:[0-9a-f]*\)".*/\1/p' | sed -n '1p')
+    if [ "$_rsd_actual" != "$_rsd_digest" ]; then
+        echo "WARN: the registry serves ${_rsd_actual:-no digest} for the pushed tag, not $_rsd_digest" >&2
+        return 1
+    fi
+    return 0
+}
+
 build_image_with_retry() {
     _bwr_ref=$1
     _bwr_meta=$2
@@ -566,6 +619,7 @@ build_image_with_retry() {
     _bwr_attempt=1
     _bwr_snapshot_attempt=1
     _bwr_download_attempt=1
+    _bwr_daemon_attempt=1
     while [ "$_bwr_attempt" -le "$_bwr_max_attempts" ]; do
         : > "$push_attempt_rc"
         # tee keeps the build streaming into the job trace; the brace group
@@ -578,6 +632,17 @@ build_image_with_retry() {
             return 0
         fi
         IFS= read -r _bwr_status < "$push_attempt_rc"
+        # WI#1235: a completed, published build outlives a post-push daemon
+        # death. The metadata digest exists only after solve and push, so a
+        # registry that still serves that exact digest for this reference
+        # proves the attempt succeeded; anything else falls through and fails
+        # closed on the ladder below.
+        if [ -s "$_bwr_meta" ] &&
+            registry_serves_digest "$_bwr_ref" "$(metadata_digest "$_bwr_meta")"; then
+            echo "image build attempt $_bwr_attempt/$_bwr_max_attempts exited $_bwr_status after publishing $(metadata_digest "$_bwr_meta"); the registry still serves that digest, so the attempt succeeded" >&2
+            rm -f "$push_attempt_log" "$push_attempt_rc"
+            return 0
+        fi
         if [ "$_bwr_attempt" -lt "$_bwr_max_attempts" ] && transient_push_failure; then
             _bwr_base=$((_bwr_base_delay * (1 << (_bwr_attempt - 1))))
             _bwr_jitter=$(( CI_JOB_ID % 30 ))
@@ -610,6 +675,19 @@ build_image_with_retry() {
             echo "transient download failure (attempt $_bwr_download_attempt/$_bwr_download_max_attempts); retrying in ${_bwr_delay}s" >&2
             sleep "$_bwr_delay"
             _bwr_download_attempt=$((_bwr_download_attempt + 1))
+            _bwr_attempt=$((_bwr_attempt + 1))
+        elif [ "$_bwr_attempt" -lt "$_bwr_max_attempts" ] &&
+            [ "$_bwr_daemon_attempt" -lt "$_bwr_daemon_max_attempts" ] &&
+            transient_daemon_failure; then
+            # WI#1235: the daemon died and no digest was recorded, so nothing
+            # proves the image was published. The rebuild reuses the layer
+            # cache, so only the narrow wrapper signature is retried.
+            _bwr_base=60
+            _bwr_jitter=$(( CI_JOB_ID % 30 ))
+            _bwr_delay=$((_bwr_base + _bwr_jitter))
+            echo "transient buildkitd socket loss (attempt $_bwr_daemon_attempt/$_bwr_daemon_max_attempts); retrying in ${_bwr_delay}s" >&2
+            sleep "$_bwr_delay"
+            _bwr_daemon_attempt=$((_bwr_daemon_attempt + 1))
             _bwr_attempt=$((_bwr_attempt + 1))
         else
             echo "image build attempt $_bwr_attempt/$_bwr_max_attempts failed (exit $_bwr_status); not retrying" >&2
