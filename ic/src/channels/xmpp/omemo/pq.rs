@@ -35,6 +35,10 @@
 //! post-quantum session — it makes a failed PQ expectation fail closed instead
 //! of passing silently as a classical one.
 //!
+//! [`OmemoKexStartup`] and [`log_omemo_kex_startup`] carry the sibling modules'
+//! one-shot startup report, so a policy that was set but did not parse is
+//! visible rather than defaulting invisibly.
+//!
 //! Algorithm names only: nothing here holds key material, ciphertext or
 //! session secrets, and nothing here logs key material.
 
