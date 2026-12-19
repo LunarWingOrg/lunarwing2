@@ -26,12 +26,16 @@ fi
 
 # Coverage is every ref the remote carries, not only the commits reachable
 # from HEAD: a secret on a branch or tag that never merged is still history.
+# A failed fetch still scans what the checkout already has — findings must
+# stay visible — but a clean result over partial coverage is not reported as
+# clean (see the coverage check after the scan).
+fetch_complete=1
 if ! git -C "$repo_root" fetch --quiet origin \
     '+refs/heads/*:refs/remotes/origin/*' \
     '+refs/tags/*:refs/tags/*' \
     '+refs/merge-requests/*:refs/merge-requests/*'; then
-    log "could not fetch the full ref superset; a partial history is not clean history"
-    exit 2
+    log "could not fetch the full ref superset; coverage is limited to the refs already present"
+    fetch_complete=0
 fi
 
 scan_root=$(mktemp -d) || exit $?
@@ -45,5 +49,9 @@ printf 'gitdir: %s\n' "$git_dir" >"$scan_root/.git"
 cd "$scan_root" || exit $?
 gitleaks git --redact=100 --no-banner --no-color --log-opts="--all" .
 status=$?
-log "advisory scan finished with status $status (1 = historical findings)"
+if ((status == 0 && fetch_complete == 0)); then
+    log "partial coverage reported no findings; a partial history is not clean history"
+    status=2
+fi
+log "advisory scan finished with status $status (1 = historical findings, 2 = incomplete coverage)"
 exit "$status"
