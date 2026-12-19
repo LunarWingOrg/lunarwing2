@@ -134,6 +134,10 @@ const _: () = assert!(!PROFILE.post_quantum); // safety: compile-time only, no r
 /// Same three-valued scale and same names as `LUNARWING_SSH_KEX_POLICY`,
 /// `LUNARWING_TLS_KEX_POLICY` and `LUNARWING_DB_TLS_KEX_POLICY`, so the
 /// inventory's policy vocabulary stays one vocabulary.
+///
+/// Unlike those three, a typo here is *not* silent: [`OmemoKexStartup`] carries
+/// the raw value to [`log_omemo_kex_startup`], which
+/// [`crate::channels::xmpp::omemo::OmemoManager::new`] calls once per manager.
 pub const OMEMO_KEX_POLICY_ENV: &str = "LUNARWING_OMEMO_KEX_POLICY";
 
 /// How this path weighs post-quantum key establishment against classical.
@@ -158,17 +162,13 @@ pub enum OmemoKexPolicy {
 impl OmemoKexPolicy {
     /// Load the policy from [`OMEMO_KEX_POLICY_ENV`].
     ///
-    /// Unset, empty or unparseable all mean the default. Silent on purpose:
-    /// this resolves on the send path, and a warning here would repeat per
-    /// message for the life of the process. An operator who wants the typo
-    /// surfaced reads [`policy_from_env`]'s [`Result`] instead.
+    /// Unset, empty and unparseable all mean the default, and a typo is never
+    /// promoted to a stricter policy. Silent here on purpose: this resolves per
+    /// message on the send path, so a warning at this site would repeat for the
+    /// life of the process. The typo is reported once instead, by
+    /// [`OmemoKexStartup::from_env`] through [`log_omemo_kex_startup`].
     pub fn from_env() -> Self {
-        match policy_from_env() {
-            Ok(Some(policy)) => policy,
-            // Unset, or a typo: the default applies either way. A typo is not
-            // silently promoted to a stricter policy.
-            Ok(None) | Err(_) => Self::default(),
-        }
+        OmemoKexStartup::from_env().policy
     }
 
     /// Whether this policy offers post-quantum key establishment at all.
@@ -218,6 +218,103 @@ impl std::fmt::Display for OmemoKexPolicy {
             Self::HybridRequired => "hybrid-required",
             Self::ClassicalOnly => "classical-only",
         })
+    }
+}
+
+/// What startup resolved for the OMEMO key-establishment policy.
+///
+/// Mirrors `TlsKexStartup` in `ic/src/net/tls_kex.rs` (WI#1092), so a
+/// set-but-inert value is impossible: the raw value is retained for
+/// [`log_omemo_kex_startup`] to report rather than being collapsed into the
+/// default at parse time.
+///
+/// Pure apart from [`Self::from_env`]: no session state, no key material, and
+/// no logging of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmemoKexStartup {
+    /// The policy in force, or the default when no policy was configured.
+    pub policy: OmemoKexPolicy,
+    /// The raw value when it was set but unparseable, i.e. a typo.
+    pub unrecognised: Option<String>,
+    /// Whether the operator configured a recognised policy.
+    pub configured: bool,
+}
+
+impl OmemoKexStartup {
+    /// Resolve the report from [`OMEMO_KEX_POLICY_ENV`].
+    pub fn from_env() -> Self {
+        Self::resolve(std::env::var(OMEMO_KEX_POLICY_ENV).ok().as_deref())
+    }
+
+    /// Resolve the report from a raw value.
+    ///
+    /// `None` and an empty or whitespace-only value are "unset", not typos:
+    /// they leave [`Self::unrecognised`] empty. Anything else that does not
+    /// parse is reported as written, so an operator sees what they set.
+    pub fn resolve(raw: Option<&str>) -> Self {
+        match raw {
+            None => Self::unconfigured(),
+            Some(value) => Self::from_raw(value),
+        }
+    }
+
+    fn from_raw(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::unconfigured();
+        }
+        match parse_policy(trimmed) {
+            Ok(policy) => Self {
+                policy,
+                unrecognised: None,
+                configured: true,
+            },
+            Err(()) => Self {
+                policy: OmemoKexPolicy::default(),
+                unrecognised: Some(trimmed.to_string()),
+                configured: false,
+            },
+        }
+    }
+
+    fn unconfigured() -> Self {
+        Self {
+            policy: OmemoKexPolicy::default(),
+            unrecognised: None,
+            configured: false,
+        }
+    }
+}
+
+/// Report a resolved [`OmemoKexStartup`] once, at manager construction.
+///
+/// `OmemoManager::new` is the single production construction site and runs once
+/// per manager, not per message, so the warning cannot repeat per send. A typo
+/// warns with the value the operator actually set; a configured policy says it
+/// is in force. Nothing here is key material — the fields are a policy name and
+/// an environment value.
+pub fn log_omemo_kex_startup(startup: &OmemoKexStartup) {
+    if let Some(raw) = startup.unrecognised.as_deref() {
+        tracing::warn!(
+            value = %raw,
+            env = OMEMO_KEX_POLICY_ENV,
+            policy = %startup.policy,
+            "unrecognised OMEMO KEX policy, falling back to hybrid-first"
+        );
+        return;
+    }
+    if startup.configured {
+        tracing::info!(
+            env = OMEMO_KEX_POLICY_ENV,
+            policy = %startup.policy,
+            "OMEMO KEX policy in force"
+        );
+    } else {
+        tracing::info!(
+            env = OMEMO_KEX_POLICY_ENV,
+            policy = %startup.policy,
+            "OMEMO KEX policy not configured; default in force"
+        );
     }
 }
 
@@ -496,5 +593,95 @@ mod tests {
             Ok(Some(policy)) => assert_eq!(OmemoKexPolicy::from_env(), policy),
             Err(other) => panic!("a set policy must parse, got {other}"),
         }
+    }
+
+    #[test]
+    fn startup_resolves_unset_and_empty_to_the_default_without_reporting() {
+        for raw in [None, Some(""), Some("   ")] {
+            let startup = OmemoKexStartup::resolve(raw);
+            assert_eq!(startup.policy, OmemoKexPolicy::HybridFirst, "{raw:?}");
+            assert_eq!(startup.unrecognised, None, "{raw:?}");
+            assert!(!startup.configured, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn startup_reports_a_configured_policy_as_in_force() {
+        let startup = OmemoKexStartup::resolve(Some("  Hybrid-Required "));
+        assert_eq!(startup.policy, OmemoKexPolicy::HybridRequired);
+        assert_eq!(startup.unrecognised, None);
+        assert!(startup.configured);
+    }
+
+    #[test]
+    fn startup_reports_a_typo_without_promoting_it_to_a_stricter_policy() {
+        // The review finding this closes: a set-but-unparseable value used to
+        // collapse into the default with no report path at all. It must still
+        // land on the default — never on a stricter policy — but the raw value
+        // has to survive for `log_omemo_kex_startup` to warn about.
+        let startup = OmemoKexStartup::resolve(Some("hybrid-requried"));
+        assert_eq!(startup.policy, OmemoKexPolicy::HybridFirst);
+        assert_eq!(startup.unrecognised.as_deref(), Some("hybrid-requried"));
+        assert!(!startup.configured);
+        assert!(!startup.policy.requires_post_quantum());
+    }
+
+    #[test]
+    fn startup_agrees_with_the_result_parser_on_every_case() {
+        // `policy_from_env` stays the operator-inspection seam; the startup
+        // report must not disagree with it about what is unset, what parses
+        // and what is a typo.
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("hybrid-first"),
+            Some("hybrid-preferred"),
+            Some("HYBRID-REQUIRED"),
+            Some("classical-only"),
+            Some("hybrid-requried"),
+            Some("pq"),
+        ] {
+            let startup = OmemoKexStartup::resolve(raw);
+            let expected = match raw {
+                None => Ok(None),
+                Some(value) if value.trim().is_empty() => Ok(None),
+                Some(value) => parse_policy(value)
+                    .map(Some)
+                    .map_err(|()| value.trim().to_string()),
+            };
+            match expected {
+                Ok(None) => {
+                    assert_eq!(startup.policy, OmemoKexPolicy::default(), "{raw:?}");
+                    assert_eq!(startup.unrecognised, None, "{raw:?}");
+                }
+                Ok(Some(policy)) => {
+                    assert_eq!(startup.policy, policy, "{raw:?}");
+                    assert_eq!(startup.unrecognised, None, "{raw:?}");
+                    assert!(startup.configured, "{raw:?}");
+                }
+                Err(raw_value) => {
+                    assert_eq!(startup.policy, OmemoKexPolicy::default(), "{raw:?}");
+                    assert_eq!(startup.unrecognised, Some(raw_value), "{raw:?}");
+                    assert!(!startup.configured, "{raw:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_report_carries_no_key_material() {
+        // The report is what a log line would carry. It has two fields that can
+        // hold text: a policy name and the raw environment value. Neither can
+        // hold a key, and an operator typo is the only free-form content.
+        let startup = OmemoKexStartup::resolve(Some("hybrid-requried"));
+        let rendered = format!("{startup:?}");
+        assert!(rendered.contains("hybrid-requried"));
+        assert!(!rendered.contains("BEGIN"));
+        assert!(!rendered.contains("PRIVATE"));
+        assert_eq!(
+            OmemoKexStartup::resolve(Some("classical-only")).policy,
+            OmemoKexPolicy::ClassicalOnly
+        );
     }
 }
