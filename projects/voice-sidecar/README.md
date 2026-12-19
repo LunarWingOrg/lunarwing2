@@ -34,6 +34,27 @@ POST /v1/voice/detect      {audio, format}
 `mp3`, `mp4`, `webm`, `flac`, `m4a`, and `aac`. WAV is decoded in-process;
 other formats require `ffmpeg`.
 
+### TTS Voices
+
+`POST /v1/voice/synthesize` accepts `voice` as a name from the configured voice
+map or as a raw integer speaker ID. Omitting it (or sending `""`) uses
+`VOICE_TTS_DEFAULT_VOICE`, and the response `voice` field echoes the voice that
+was actually used. An unknown name returns **400** (`unknown_voice`).
+
+With `VOICE_TTS_VOICES_JSON` unset, the default map exposes every voice of
+`kokoro-multi-lang-v1_0` under its model speaker name, using the model's own
+`speaker2id` numbering (54 voices, IDs 0..=53). Names are `af_*`/`am_*` (US
+English), `bf_*`/`bm_*` (British English), `ef_*`/`em_*` (Spanish),
+`ff_*` (French), `hf_*`/`hm_*` (Hindi), `if_*`/`im_*` (Italian),
+`jf_*`/`jm_*` (Japanese), `pf_*`/`pm_*` (Brazilian Portuguese), and
+`zf_*`/`zm_*` (Mandarin). Note that `af_heart` is speaker **3**, not 0 — a map
+that sets `"af_heart": 0` selects `af_alloy`.
+
+Setting `VOICE_TTS_VOICES_JSON` replaces the default map entirely; list every
+name you want to keep. The voice map is sidecar-side: the gateway forwards
+`voice` unchanged (it only bounds its length), so a name is valid here exactly
+when the sidecar's map contains it.
+
 Health defaults to `127.0.0.1:8091`:
 
 ```text
@@ -259,7 +280,7 @@ ranges fail startup instead of being silently clamped.
 | `VOICE_TTS_DICT_DIR` | derived | Kokoro dictionary directory |
 | `VOICE_TTS_LEXICON` | two derived lexicons | Comma-separated lexicon paths |
 | `VOICE_TTS_DEFAULT_VOICE` | `af_heart` | Voice used when a request omits `voice` |
-| `VOICE_TTS_VOICES_JSON` | `{"af_heart":0}` | JSON object mapping voice names to integer speaker IDs |
+| `VOICE_TTS_VOICES_JSON` | all 54 Kokoro v1.0 voices | JSON object mapping voice names to integer speaker IDs; **replaces** the default map when set |
 | `VOICE_MAX_AUDIO_BYTES` | `52428800`, `1024..1073741824` | Maximum decoded upload bytes |
 | `VOICE_MAX_AUDIO_SECS` | `300`, `1..3600` | Maximum decoded input duration |
 | `VOICE_MAX_TEXT_CHARS` | `10000`, `1..100000` | Maximum TTS Unicode scalar count |
