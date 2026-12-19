@@ -259,7 +259,7 @@ pub fn classify_omemo_kex(policy: OmemoKexPolicy, post_quantum: bool) -> OmemoKe
 /// Algorithm names only. There is no field here that could hold key material,
 /// ciphertext or a session secret, and the type is not constructible from
 /// anything but [`PROFILE`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct NegotiatedAlgorithms {
     /// The wire namespace this path speaks.
     pub namespace: &'static str,

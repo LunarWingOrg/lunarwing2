@@ -55,6 +55,16 @@ pub enum OmemoError {
     InvalidTransportKey,
     #[error("background task failed: {0}")]
     Task(String),
+    #[error(
+        "OMEMO key establishment negotiated classical under {policy} policy \
+         (namespace={namespace}, key_agreement={key_agreement}, curve={curve})"
+    )]
+    KexPolicyViolation {
+        policy: pq::OmemoKexPolicy,
+        namespace: &'static str,
+        key_agreement: &'static str,
+        curve: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -66,6 +76,12 @@ pub struct OmemoDiagnostics {
     pub prekeys_available: usize,
     pub migration_state: String,
     pub last_omemo_error: Option<String>,
+    /// The resolved key-establishment policy.
+    pub kex_policy: String,
+    /// The verdict of the last classified negotiation.
+    pub last_kex_verdict: Option<String>,
+    /// Algorithm names negotiated on the last classified path.
+    pub last_kex_algorithms: Option<pq::NegotiatedAlgorithms>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +102,7 @@ pub struct OmemoManager {
     store_dir: PathBuf,
     bare_jid: String,
     requested_device_id: u32,
+    kex_policy: pq::OmemoKexPolicy,
     diagnostics: Arc<RwLock<OmemoDiagnostics>>,
 }
 
@@ -97,11 +114,13 @@ impl OmemoManager {
             Ok(store.initialize(requested_device_id)?)
         })
         .await?;
+        let policy = pq::OmemoKexPolicy::from_env();
 
         Ok(Self {
             store_dir,
             bare_jid: bare_jid(&config.jid).to_string(),
             requested_device_id,
+            kex_policy: policy,
             diagnostics: Arc::new(RwLock::new(OmemoDiagnostics {
                 omemo_enabled: true,
                 device_id: Some(metadata.device_id),
@@ -110,8 +129,72 @@ impl OmemoManager {
                 prekeys_available: metadata.prekeys_available,
                 migration_state: metadata.migration_state.as_str().to_string(),
                 last_omemo_error: None,
+                kex_policy: policy.to_string(),
+                last_kex_verdict: None,
+                last_kex_algorithms: None,
             })),
         })
+    }
+
+    /// The key-establishment policy this manager was built with.
+    pub fn kex_policy(&self) -> pq::OmemoKexPolicy {
+        self.kex_policy
+    }
+
+    /// Classify what this path negotiated against `policy` and fail closed on
+    /// a violation.
+    ///
+    /// This is gate G4 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`: a classical
+    /// result under `hybrid-required` is returned as an error rather than
+    /// proceeding as if post-quantum negotiation had succeeded. The logged
+    /// fields are algorithm names only — never key material.
+    pub async fn enforce_kex_policy(
+        &self,
+        policy: pq::OmemoKexPolicy,
+    ) -> Result<pq::OmemoKexVerdict, OmemoError> {
+        let algorithms = pq::NegotiatedAlgorithms::current();
+        let verdict = pq::classify_omemo_kex(policy, algorithms.post_quantum);
+
+        match verdict {
+            pq::OmemoKexVerdict::Downgraded => {
+                tracing::error!(
+                    policy = %policy,
+                    namespace = algorithms.namespace,
+                    key_agreement = algorithms.key_agreement,
+                    curve = algorithms.curve,
+                    "OMEMO key establishment negotiated classical below hybrid-required policy"
+                );
+                self.record_kex_verdict(verdict, algorithms).await;
+                Err(OmemoError::KexPolicyViolation {
+                    policy,
+                    namespace: algorithms.namespace,
+                    key_agreement: algorithms.key_agreement,
+                    curve: algorithms.curve,
+                })
+            }
+            _ => {
+                tracing::info!(
+                    policy = %policy,
+                    verdict = %verdict,
+                    namespace = algorithms.namespace,
+                    key_agreement = algorithms.key_agreement,
+                    curve = algorithms.curve,
+                    "OMEMO key establishment classified"
+                );
+                self.record_kex_verdict(verdict, algorithms).await;
+                Ok(verdict)
+            }
+        }
+    }
+
+    async fn record_kex_verdict(
+        &self,
+        verdict: pq::OmemoKexVerdict,
+        algorithms: pq::NegotiatedAlgorithms,
+    ) {
+        let mut diagnostics = self.diagnostics.write().await;
+        diagnostics.last_kex_verdict = Some(verdict.to_string());
+        diagnostics.last_kex_algorithms = Some(algorithms);
     }
 
     pub async fn device_id(&self) -> u32 {
@@ -156,6 +239,10 @@ impl OmemoManager {
         plaintext: &str,
         recipients: Vec<RemoteDeviceBundle>,
     ) -> Result<Encrypted, OmemoError> {
+        // G4: classify before any ciphertext exists. A classical session under
+        // hybrid-required must not produce an `Encrypted` value at all.
+        self.enforce_kex_policy(self.kex_policy).await?;
+
         let store_dir = self.store_dir.clone();
         let requested_device_id = self.requested_device_id;
         let plaintext = plaintext.to_string();
@@ -1014,6 +1101,138 @@ mod tests {
                 .await
                 .unwrap(),
             "a rejected bundle must leave no session behind for that device"
+        );
+    }
+
+    /// G4: under `hybrid-required` a classical session must not produce an
+    /// `Encrypted` value. The path cannot negotiate post-quantum, so the send
+    /// fails closed instead of quietly succeeding as a classical session.
+    #[tokio::test]
+    async fn hybrid_required_policy_fails_the_send_closed() {
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+
+        let err = alice
+            .enforce_kex_policy(pq::OmemoKexPolicy::HybridRequired)
+            .await
+            .expect_err("a classical path must not satisfy hybrid-required");
+        assert!(
+            matches!(err, OmemoError::KexPolicyViolation { .. }),
+            "expected a policy violation, got: {err}"
+        );
+        let rendered = err.to_string();
+        assert!(rendered.contains("hybrid-required"), "{rendered}");
+        assert!(
+            rendered.contains(pq::WIRE_NAMESPACE),
+            "the error names the algorithm profile only: {rendered}"
+        );
+
+        assert!(
+            !alice
+                .has_session("bob@example.com", bob_device_id)
+                .await
+                .unwrap(),
+            "a policy violation must not leave a session behind"
+        );
+        assert_eq!(
+            alice.diagnostics().await.last_kex_verdict.as_deref(),
+            Some("downgraded")
+        );
+        let _ = bob_bundle;
+    }
+
+    /// The default policy tolerates the classical path and records the verdict
+    /// in diagnostics, with algorithm names only.
+    #[tokio::test]
+    async fn default_policy_classifies_the_classical_path_as_a_fallback() {
+        let alice_dir = TempDir::new().unwrap();
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let verdict = alice
+            .enforce_kex_policy(alice.kex_policy())
+            .await
+            .expect("the default policy tolerates a classical session");
+        assert_eq!(verdict, pq::OmemoKexVerdict::ClassicalFallback);
+
+        let diagnostics = alice.diagnostics().await;
+        assert_eq!(diagnostics.kex_policy, "hybrid-first");
+        assert_eq!(
+            diagnostics.last_kex_verdict.as_deref(),
+            Some("classical-fallback")
+        );
+        let algorithms = diagnostics
+            .last_kex_algorithms
+            .expect("the classified algorithms are recorded");
+        assert_eq!(algorithms.namespace, pq::WIRE_NAMESPACE);
+        assert!(!algorithms.post_quantum);
+    }
+
+    /// A `hybrid-required` manager refuses to encrypt at all, so no ciphertext
+    /// can be produced under a policy the path cannot satisfy.
+    #[tokio::test]
+    async fn encrypt_refuses_before_producing_ciphertext_under_hybrid_required() {
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+
+        // SAFETY: single-threaded test process; no other test reads this var.
+        unsafe { std::env::set_var(pq::OMEMO_KEX_POLICY_ENV, "hybrid-required") };
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        unsafe { std::env::remove_var(pq::OMEMO_KEX_POLICY_ENV) };
+
+        assert_eq!(alice.kex_policy(), pq::OmemoKexPolicy::HybridRequired);
+
+        let err = alice
+            .encrypt(
+                "must not be encrypted",
+                vec![remote_bundle("bob@example.com", bob_device_id, bob_bundle)],
+            )
+            .await
+            .expect_err("encrypt must fail closed under hybrid-required");
+        assert!(
+            matches!(err, OmemoError::KexPolicyViolation { .. }),
+            "expected a policy violation, got: {err}"
+        );
+        assert!(
+            !alice
+                .has_session("bob@example.com", bob_device_id)
+                .await
+                .unwrap(),
+            "no session may be bootstrapped when the policy refuses the send"
         );
     }
 }
