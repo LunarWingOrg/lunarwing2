@@ -32,6 +32,12 @@
 #        [--with-lunardepth --lunardepth-model <model> --lunardepth-base-url <url> --lunardepth-api-key-file <path>]
 #        [--with-vision] [--docker-group]
 #        [--owner-scope <old_scope>] [--dry-run] [--yes] [--resume] [--force]
+#
+# Mounted volumes (WI#312) need no import flag: every volume-<name>.tar.gz member
+# the bundle carries is restored, and every catalog volume the bundle omits is
+# left empty. Selecting volumes is an EXPORT-side decision (--with-volume), so
+# the bundle alone is the record of what the migrating agent packed.
+#
 # Encrypted bundles read their passphrase from KAWARIMI_PASS_FD, KAWARIMI_PASS,
 # KAWARIMI_PASS_FILE, or an interactive prompt, in that order. The passphrase is
 # fed to 7z over stdin and never placed in command argv.
