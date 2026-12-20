@@ -695,22 +695,18 @@ bundle lacking KEM material; (4) refusal of a pre-key message lacking
 `<pq-auth>`; (5) refusal of a bundle whose `<pq-ik>` does not match a pinned
 key; (6) the cross-stack routing rule of G3 property 2.
 
-**The three vectors have been reproduced from this plan's prose.** A standalone
-script that reads only the transcript definitions written above — not the peer's
-specification, not the peer's fork — recomputes all three digests and they match
-the peer's published known-answer values byte for byte:
+**The three vectors have been reproduced from this plan's prose.**
+[`ic/scripts/verify-omemo-pq-transcripts.py`](../../ic/scripts/verify-omemo-pq-transcripts.py)
+encodes only the transcript definitions written above — not the peer's
+specification, not the peer's fork, not any LunarWing source — and recomputes
+all three digests, which match the peer's published known-answer values byte
+for byte:
 
 | Vector | Expected (peer) | Recomputed from the prose above |
 |---|---|---|
 | Bundle identity transcript (§4.9.1) | `51006cbe…fd621a` | match |
 | KEM binding (§4.9.1) | `7f93e762…c8c98f2` | match |
 | Handshake transcript (§4.9.7) | `281cdeaf…9859248` | match |
-
-That is a real, if small, result: it means the transcripts as *written here* are
-unambiguous and correct, including the parts most likely to be mis-transcribed —
-the big-endian `u32_be` length prefixes, the `u32_be(64)` length on each digest,
-the two-stage KEM-BINDING construction with its inner `KEM-MANIFEST`, and the
-`(JID bytes, rid, DIGEST)` sort order with lowercasing and resource stripping.
 
 It is **not** a discharge of G7, and must not be read as one. It proves this
 document's transcription, not interoperability: no LunarWing code produced these
@@ -719,6 +715,52 @@ a named second implementation and an agreed transcript; the transcription check
 only shows that the second half — "the exact transcript both sides must agree
 on" — is now stated precisely enough to be implemented without re-deriving it
 from the peer's specification. The gate stays **Open, blocked**.
+
+**What the vectors do and do not pin.** A reproduction is only as strong as the
+conventions the published vector actually exercises, so the script was mutated
+one convention at a time to find out which ones the peer's own known-answer
+values constrain. This matters for G7: a convention the vector does not pin is
+one an implementation could get wrong, pass its own vector test, and still fail
+against a real peer.
+
+**Pinned** — the digest changes when the convention is wrong:
+
+- length-prefixing of the algorithm and key fields (removing it breaks the
+  bundle transcript);
+- the big-endian encoding of the `<header sid>` field (little-endian breaks the
+  handshake transcript);
+- the `u32_be(64)` length on each per-key digest (a 32-byte length breaks the
+  handshake transcript, so the value is pinned as 64, not merely "the digest's
+  own length");
+- lowercasing of the sender JID and each recipient bare JID (breaks the
+  handshake transcript);
+- the two-stage KEM-BINDING construction — dropping the inner `KEM-MANIFEST`
+  breaks the binding.
+
+**Not pinned** — the vector still reproduces, so these rest on the specification
+text alone:
+
+- **the `(JID bytes, rid, DIGEST)` sort order.** Sorting by `rid` alone
+  reproduces the vector, because the peer's three entries happen to sort
+  identically under both keys (`alice` rid 3, `alice` rid 7, `bob` rid 12). The
+  digest tiebreak is never reached at all: no two entries share a `(JID, rid)`
+  pair. An implementation that sorted by `rid` alone would pass this vector and
+  could diverge from a real peer on a header that produces a different order.
+- **resource stripping.** No entry in the vector carries a resource, so removing
+  the resource is never exercised.
+- **KEM-MANIFEST document order.** The vector's two `<kem-pk>` ids (2, 3) are
+  already ascending, so sorting them changes nothing; "bundle document order"
+  is unpinned.
+
+The practical consequence: the three vectors confirm the plan's transcripts are
+internally consistent and match the peer's published values, but they are **not
+sufficient as an interop oracle**. The sort order, resource stripping and
+document order must be taken from the specification text, and a real
+implementation needs a fixture that exercises them — ideally one from a live
+peer session, which is exactly what G7's still-open half asks for. A LunarWing
+implementation that passed only these three vectors would have weaker evidence
+than this section's headline suggests.
+
 
 
 ### What #1240 did land
