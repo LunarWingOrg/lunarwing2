@@ -1209,14 +1209,23 @@ impl WorkspaceStore for LibSqlBackend {
         let agent_id_str = agent_id.map(|id| id.to_string());
         let mut rows = conn
             .query(
+                // WI#1251: an empty replacement is repairable while it still
+                // owns chunks, so `replace_chunks` retires the old searchable
+                // text instead of leaving it behind. Empty documents that
+                // never held chunks stay out of the sweep.
                 r#"
-                SELECT id
-                FROM memory_documents
-                WHERE user_id = ?1 AND agent_id IS ?2
-                  AND indexed_at IS NULL
-                  AND content <> ''
-                  AND NOT (path = 'engine/.runtime' OR path LIKE 'engine/.runtime/%')
-                ORDER BY updated_at DESC
+                SELECT d.id
+                FROM memory_documents d
+                WHERE d.user_id = ?1 AND d.agent_id IS ?2
+                  AND d.indexed_at IS NULL
+                  AND NOT (d.path = 'engine/.runtime' OR d.path LIKE 'engine/.runtime/%')
+                  AND (
+                        d.content <> ''
+                        OR EXISTS (
+                            SELECT 1 FROM memory_chunks c WHERE c.document_id = d.id
+                        )
+                  )
+                ORDER BY d.updated_at DESC
                 LIMIT ?3
                 "#,
                 params![user_id, agent_id_str.as_deref(), limit as i64],

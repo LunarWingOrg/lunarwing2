@@ -1029,6 +1029,10 @@ pub trait WorkspaceStore: Send + Sync {
     /// List document ids whose chunk projection is stale (content changed,
     /// chunks not rebuilt — `indexed_at IS NULL`). Used by the repair sweep
     /// that heals crash-stranded documents (WI#132 hardening item 2).
+    ///
+    /// A non-empty body always qualifies. An empty body qualifies only while
+    /// it still owns chunks, so a replacement with empty content retires its
+    /// old searchable text instead of keeping it (WI#1251).
     async fn list_stale_index_documents(
         &self,
         user_id: &str,
