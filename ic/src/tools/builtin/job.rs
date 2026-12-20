@@ -44,6 +44,9 @@ use crate::tools::tool::{ApprovalRequirement, Tool, ToolError, ToolOutput, requi
 const LONG_JOB_TOOL_TIMEOUT: Duration = Duration::from_secs(660);
 const EXTERNAL_WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(60);
 const MAX_LISTED_JOBS: usize = 100;
+/// How long a released turn waits for its deferred sandbox result before the
+/// watcher reports a failure notice. Matches the fire-and-forget monitor.
+const SANDBOX_MONITOR_TIMEOUT: Duration = Duration::from_secs(630);
 
 /// Lazy scheduler reference, filled after Agent::new creates the Scheduler.
 ///
@@ -593,6 +596,71 @@ impl CreateJobTool {
         Duration::from_millis(worker_timeout_ms).saturating_add(EXTERNAL_WORKER_TIMEOUT_GRACE)
     }
 
+    /// Whether a `wait=true` job may release its originating turn (WI#1259).
+    ///
+    /// Releasing is only safe when the job's result can be routed back to the
+    /// user afterwards. That needs all three of: a monitor subscriber (the
+    /// broadcast sender), an injection channel into the agent loop, and route
+    /// metadata naming the originating channel/thread. Without them the
+    /// deferred watcher has nowhere to deliver, so the caller must keep the
+    /// documented blocking behaviour instead of losing the result.
+    fn can_release_wait_turn(&self, ctx: &JobContext) -> bool {
+        self.event_tx.is_some()
+            && self.inject_tx.is_some()
+            && monitor_route_from_ctx(ctx).is_some()
+    }
+
+    /// Arm the deferred-result watcher for a released `wait=true` turn.
+    ///
+    /// The caller passes a receiver subscribed before dispatch, so a job that
+    /// finishes immediately cannot be missed, and routes the job's single
+    /// terminal result back to the originating channel and thread.
+    fn spawn_dispatch_watcher(
+        &self,
+        job_id: Uuid,
+        event_rx: tokio::sync::broadcast::Receiver<(Uuid, String, SseEvent)>,
+        route: Option<crate::agent::job_monitor::JobMonitorRoute>,
+        deferred: bool,
+        monitor_timeout: Duration,
+    ) {
+        let Some(inject_tx) = self.inject_tx.as_ref() else {
+            return;
+        };
+        match route {
+            // WI#1259: the originating turn was released, so only the single
+            // terminal result is routed back to it.
+            Some(route) if deferred => {
+                crate::agent::job_monitor::spawn_deferred_result_watcher(
+                    job_id,
+                    event_rx,
+                    inject_tx.clone(),
+                    route,
+                    monitor_timeout,
+                );
+            }
+            Some(route) => {
+                crate::agent::job_monitor::spawn_job_monitor_with_context(
+                    job_id,
+                    event_rx,
+                    inject_tx.clone(),
+                    route,
+                    Some(self.context_manager.clone()),
+                    monitor_timeout,
+                );
+            }
+            // No route metadata: nothing can be injected, but the job must
+            // still leave InProgress so its max_jobs slot is freed.
+            None => {
+                crate::agent::job_monitor::spawn_completion_watcher(
+                    job_id,
+                    event_rx,
+                    self.context_manager.clone(),
+                    monitor_timeout,
+                );
+            }
+        }
+    }
+
     /// Parse and validate the `credentials` parameter.
     ///
     /// Each key is a secret name (must exist in SecretsStore), each value is the
@@ -1094,10 +1162,16 @@ impl CreateJobTool {
             self.persist_job(record);
         }
 
+        // WI#1259: a `wait=true` job no longer occupies its originating turn
+        // when its result can be routed back to the user afterwards. The turn
+        // returns as soon as the container starts; a deferred-result watcher
+        // delivers the single terminal result to the same channel and thread.
+        let release_turn = wait && self.can_release_wait_turn(ctx);
+
         // Subscribe to the broadcast channel BEFORE starting the container.
         // This eliminates the race where the container completes and broadcasts
         // its result before the monitor is listening.
-        let pre_subscribed_rx = if !wait {
+        let pre_subscribed_rx = if !wait || release_turn {
             self.event_tx.as_ref().map(|etx| etx.subscribe())
         } else {
             None
@@ -1140,34 +1214,28 @@ impl CreateJobTool {
         let now = Utc::now();
         self.update_status(job_id, "running", None, None, Some(now), None);
 
-        if !wait {
-            let monitor_timeout = std::time::Duration::from_secs(630);
-
-            if let (Some(rx), Some(itx)) = (pre_subscribed_rx, &self.inject_tx) {
-                if let Some(route) = monitor_route_from_ctx(ctx) {
-                    crate::agent::job_monitor::spawn_job_monitor_with_context(
-                        job_id,
-                        rx,
-                        itx.clone(),
-                        route,
-                        Some(self.context_manager.clone()),
-                        monitor_timeout,
-                    );
-                } else {
-                    crate::agent::job_monitor::spawn_completion_watcher(
-                        job_id,
-                        rx,
-                        self.context_manager.clone(),
-                        monitor_timeout,
-                    );
-                }
+        if !wait || release_turn {
+            if let Some(rx) = pre_subscribed_rx {
+                self.spawn_dispatch_watcher(
+                    job_id,
+                    rx,
+                    monitor_route_from_ctx(ctx),
+                    release_turn,
+                    SANDBOX_MONITOR_TIMEOUT,
+                );
             }
 
             let result = serde_json::json!({
                 "job_id": job_id.to_string(),
                 "status": "started",
                 "max_iterations": max_iterations,
-                "message": "Container started. Use job_events to check status or job_prompt to send follow-up instructions.",
+                "message": if release_turn {
+                    "Container started and this turn was released. The job's result is delivered \
+                     to this conversation when it finishes; use job_events or job_status to \
+                     check on it before then."
+                } else {
+                    "Container started. Use job_events to check status or job_prompt to send follow-up instructions."
+                },
                 "project_dir": project_dir_str,
                 "browse_url": format!("/projects/{}", browse_id),
             });
@@ -1466,7 +1534,13 @@ impl CreateJobTool {
             }
         }
 
-        let pre_subscribed_rx = if !options.wait {
+        // WI#1259: an explicit `wait=true` on a named external worker no longer
+        // occupies its originating turn when the result can be routed back
+        // afterwards; a deferred-result watcher delivers the terminal result
+        // to the same channel and thread.
+        let release_turn = options.wait && self.can_release_wait_turn(ctx);
+
+        let pre_subscribed_rx = if !options.wait || release_turn {
             self.event_tx.as_ref().map(|etx| etx.subscribe())
         } else {
             None
@@ -1498,7 +1572,7 @@ impl CreateJobTool {
             std::collections::HashMap::new(),
         );
 
-        if options.wait {
+        if options.wait && !release_turn {
             match ewm
                 .execute_task(
                     job_id,
@@ -1591,24 +1665,14 @@ impl CreateJobTool {
             }
 
             let monitor_timeout = self.external_worker_monitor_timeout(worker_timeout_ms);
-            if let (Some(rx), Some(itx)) = (pre_subscribed_rx, &self.inject_tx) {
-                if let Some(route) = monitor_route_from_ctx(ctx) {
-                    crate::agent::job_monitor::spawn_job_monitor_with_context(
-                        job_id,
-                        rx,
-                        itx.clone(),
-                        route,
-                        Some(self.context_manager.clone()),
-                        monitor_timeout,
-                    );
-                } else {
-                    crate::agent::job_monitor::spawn_completion_watcher(
-                        job_id,
-                        rx,
-                        self.context_manager.clone(),
-                        monitor_timeout,
-                    );
-                }
+            if let Some(rx) = pre_subscribed_rx {
+                self.spawn_dispatch_watcher(
+                    job_id,
+                    rx,
+                    monitor_route_from_ctx(ctx),
+                    release_turn,
+                    monitor_timeout,
+                );
             }
 
             let output = serde_json::json!({
@@ -1616,10 +1680,19 @@ impl CreateJobTool {
                 "status": "started",
                 "worker": worker_name,
                 "timeout_ms": worker_timeout_ms,
-                "message": format!(
-                    "Task dispatched to external worker '{}'. Use job_events to check progress.",
-                    worker_name
-                ),
+                "message": if release_turn {
+                    format!(
+                        "Task dispatched to external worker '{}' and this turn was released. \
+                         The job's result is delivered to this conversation when it finishes; \
+                         use job_events or job_status to check on it before then.",
+                        worker_name
+                    )
+                } else {
+                    format!(
+                        "Task dispatched to external worker '{}'. Use job_events to check progress.",
+                        worker_name
+                    )
+                },
             });
             Ok(ToolOutput::success(output, start.elapsed()))
         }
