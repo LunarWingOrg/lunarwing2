@@ -31,7 +31,7 @@ const RESPONSE_STALL_BOUND: Duration = Duration::from_secs(30);
 /// Wait for exactly one terminal response, failing if it never arrives.
 async fn await_terminal_response(rig: &TestRig) -> Vec<lunarwing::channels::OutgoingResponse> {
     let delivered = rig
-        .wait_for_delivery(RESPONSE_STALL_BOUND, |responses, _| responses.len() >= 1)
+        .wait_for_delivery(RESPONSE_STALL_BOUND, |responses, _| !responses.is_empty())
         .await;
     assert!(
         delivered,
