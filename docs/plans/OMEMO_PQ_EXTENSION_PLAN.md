@@ -734,6 +734,15 @@ from the peer's specification. The gate stays **Open, blocked**.
 - The written designs above for G1, G3, G5 and G6, against the peer's
   specification at revision 0.0.16.
 
+The 2026-12-20 pass added no code. It re-read the peer's specification at
+revision 0.0.16 (commit `f2bfba88d`, still current) and its fork's source,
+re-verified every claim in this plan against them, reproduced the three G7
+known-answer vectors from this document's own prose, and corrected or extended
+the written record in four places: the peer's payload layer (§5.4, §5.5), the
+primitives a compatible stack would actually need, the §7.7 session-serialisation
+MUST with the 0.0.16 receiver rules, and the `DeviceId` widening claim. **No gate
+moved and no PQ wire code exists.**
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
