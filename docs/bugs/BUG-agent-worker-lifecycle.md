@@ -1,13 +1,18 @@
 # Agent and worker lifecycle bugs
 
 > **Overall status: PARTIALLY-FIXED (verified against current source on
-> 2026-08-28).** The fire-and-forget completion race is fixed, one earlier
+> 2026-12-20).** The fire-and-forget completion race is fixed, one earlier
 > notification-task report is invalidated, priority interrupts are handled
 > during active turns, and distinct scoped Engine V2 gateway threads no longer
 > head-of-line block each other. A synchronous `wait=true` worker call still
 > occupies its originating thread. `wait=true` remains the default only for the
 > built-in Docker sandbox; external workers have defaulted to `wait=false` since
 > 2026-07-27.
+>
+> **Severity: Medium — tracked as WI#1259.** The blocking `wait=true` turn is a
+> real user-visible responsiveness limitation (a second ordinary message on the
+> same thread is deferred for the whole job). A tracking work item was opened and
+> assigned during the 2026-12-20 reconciliation pass.
 
 This document consolidates `BUG-agent-loop-blocks-on-worker-jobs.md`,
 `BUG-subagent-worker-hang.md`, and `BUG-unbounded-mpsc-recv-in-spawned-tasks.md`.
@@ -30,33 +35,34 @@ with their distinct reproducers and current evidence.
 
 The old report's claim that no parallel tool work is possible is too broad: the
 dispatcher can run independent tools already emitted in one turn in a `JoinSet`
-(`ic/src/agent/dispatcher.rs:783-846`). Its stronger claim that the merged
+(`ic/src/agent/dispatcher.rs:864-`). Its stronger claim that the merged
 channel stream stops being polled is also stale. `Agent::run` continuously
 selects from `message_stream` and a supervised task set; exact interrupts are
-dispatched immediately (`ic/src/agent/agent_loop.rs:1137-1216`). The bounded
+dispatched immediately (`ic/src/agent/agent_loop.rs:1280-1340`). The bounded
 scheduler permits up to four distinct scoped Engine V2 gateway threads for one
 `(channel, user)` group while serializing the same thread and all non-gateway or
-control paths (`ic/src/agent/dispatch.rs:6-198`). Queue overflow receives an
+control paths (`ic/src/agent/dispatch.rs:1-563`). Queue overflow receives an
 explicit busy response. This removes daemon-wide ingestion stalls and the
 cross-thread head-of-line blocking observed in v2.0.9.0 stress finding F3.
 
 ### Current implementation evidence
 
 - `create_job` defaults `wait` to true only for the built-in Docker sandbox
-  (schema text at `ic/src/tools/builtin/job.rs:1311`, parameter parsing at
-  `:1531`). External workers default to `wait=false` (`job.rs:167-173`,
-  applied at `:1489`; schema note at `:1333-1337`).
-- The built-in sandbox path (`execute_sandbox`, `job.rs:557-871`) waits for
-  the container/polling result when `wait` is true (`job.rs:705-870`); the
-  external path (`execute_external`, `job.rs:872-1119`) awaits the worker
-  result directly (`:994-1055`). The originating scheduling lane remains active
-  until completion, timeout, or interruption.
+  (schema text at `ic/src/tools/builtin/job.rs:1856-1862`, parameter parsing at
+  `:2215`). External workers default to `wait=false`
+  (`external_job_wait`, `job.rs:174-179`, applied at `:2100`; schema note at
+  `:1859-1861`).
+- The built-in sandbox path (`execute_sandbox`, `job.rs:939-`) waits for
+  the container/polling result when `wait` is true; the external path
+  (`execute_external`, `job.rs:1363-`) awaits the worker result directly. The
+  originating scheduling lane remains active until completion, timeout, or
+  interruption.
 - The default agent message timeout is 630 seconds
-  (`ic/src/settings.rs:660-662,723-725`), so a long worker can consume most of
+  (`ic/src/settings.rs:663,731`), so a long worker can consume most of
   its originating turn.
 - The `wait=false` path dispatches immediately and starts a completion monitor
-  (`ic/src/tools/builtin/job.rs:672-702` for the sandbox path, `:1086-1105`
-  for external workers).
+  (`ic/src/tools/builtin/job.rs:1099-1147` for external workers, with the
+  630-second monitor timeout at `:1144`).
 - Regression tests cover cross-thread progress, same-thread FIFO replay,
   active-turn interrupts, scoped interrupt rejection, bounded-queue overflow,
   soft-timeout detach, and shutdown cancellation
@@ -125,15 +131,15 @@ The old report treated every `while let Some(response) = recv().await` as an
 unbounded leak. In the current tree the channels are bounded and normal Tokio
 `mpsc` semantics end the loop when all senders are dropped:
 
-- Heartbeat uses `mpsc::channel(16)` at `ic/src/agent/agent_loop.rs:798`
-  and the forwarder receive loop is at `:812`.
+- Heartbeat uses `mpsc::channel(16)` at `ic/src/agent/agent_loop.rs:995`
+  and the forwarder receive loop is spawned at `:997`.
 - Routine notifications use `mpsc::channel(32)` at
-  `ic/src/agent/agent_loop.rs:953` and the forwarder receive loop is at
-  `:980`.
+  `ic/src/agent/agent_loop.rs:1150` and the forwarder receive loop is spawned
+  at `:1173`.
 - The owning heartbeat/routine tasks retain the sender while active
   (`ic/src/agent/heartbeat.rs:217`,
   `ic/src/agent/routine_engine.rs:115,146-158`) and the agent aborts their
-  handles during shutdown (`ic/src/agent/agent_loop.rs:1216-1236`).
+  handles during shutdown (`ic/src/agent/agent_loop.rs:1347-1363`).
 - The previously cited relay channel no longer exists in v2.
 
 Waiting while a live producer remains active is expected notification-forwarder
@@ -163,3 +169,20 @@ attenuation info logging). The cited regions moved to
 `:798`/`:812` (heartbeat channel/forwarder), `:953`/`:980` (routine
 channel/forwarder), `:1216-1236` (shutdown aborts), and
 `dispatcher.rs:783-846` (tool `JoinSet`).
+
+Re-verified on 2026-12-20 (revision `39fac98a1`): no status changed. The
+`wait=true` turn-blocking limitation is still present and is now tracked as
+**WI#1259** (Medium). `agent_loop.rs` has taken roughly 39 commits since the
+previous pass, so every cited line reference drifted and was refreshed: the
+message loop / supervised `JoinSet` is at `:1275-1340` (ordinary messages are
+deferred at `:1335`, priority control handled at `:1334`), `defer_message` is at
+`:1518-1527`, shutdown aborts at `:1347-1363`, the heartbeat notification
+channel at `:995` (forwarder spawned at `:997`) and the routine channel at
+`:1150` (forwarder at `:1173`). In `job.rs` the references moved to
+`external_job_wait` `:174-179`, the `wait` schema text `:1856-1862`, the
+built-in default `unwrap_or(true)` at `:2215`, the external default at `:2100`,
+`execute_sandbox` at `:939-`, `execute_external` at `:1363-`, and the external
+fire-and-forget monitor at `:1099-1147` (630-second timeout at `:1144`). The
+630-second agent message timeout is at `settings.rs:663,731`. `dispatch.rs` grew
+to 563 lines and `dispatcher.rs` tool `JoinSet` to `:864-`. No Cargo command or
+live worker run was performed for this pass.
