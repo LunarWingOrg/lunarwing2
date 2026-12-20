@@ -46,7 +46,12 @@ current revision):
   §7.1 API mapping, §7.5 `pq_kem_binding` sharing advice, §7.6 retained-key
   purge and the §11 diagnostic disco features all hold as written.
 - **Reproduced all three G7 known-answer vectors byte-exactly** from this plan's
-  own prose, independently of the peer's specification and fork. See
+  own prose, independently of the peer's specification and fork, via a committed
+  script ([`ic/scripts/verify-omemo-pq-transcripts.py`](../../ic/scripts/verify-omemo-pq-transcripts.py)).
+  Mutation testing then established which conventions those vectors actually
+  pin: they do **not** pin the `(JID, rid, DIGEST)` sort order, resource
+  stripping or KEM-MANIFEST document order, so they are not sufficient as an
+  interop oracle on their own. See
   [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on). This validates the
   transcription; it does not discharge the gate.
 - **Recorded the peer's payload layer (§5.4, §5.5), which the written designs did
