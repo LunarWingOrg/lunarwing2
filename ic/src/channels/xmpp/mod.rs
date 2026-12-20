@@ -6278,11 +6278,11 @@ mod tests {
         let both = [legacy.clone(), foreign.clone()];
         assert_eq!(
             find_omemo_payload(&both).map(|p| p.ns()),
-            Some("eu.siacs.conversations.axolotl")
+            Some("eu.siacs.conversations.axolotl".to_string())
         );
         assert_eq!(
             find_foreign_omemo_payload(&both).map(|p| p.ns()),
-            Some("urn:monocles:omemo-pq:1")
+            Some("urn:monocles:omemo-pq:1".to_string())
         );
     }
 
