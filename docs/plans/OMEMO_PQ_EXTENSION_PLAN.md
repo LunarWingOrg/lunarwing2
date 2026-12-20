@@ -437,6 +437,37 @@ implemented rather than re-derived:
    describes the legacy store's own initialisation, not a PQ migration. It must
    not be reused to mean the latter.
 
+Two further constraints the peer's revision 0.0.16 places on any implementation,
+recorded here because both are requirements a future design has to satisfy and
+neither is implied by the five points above:
+
+6. **Session access must be serialised (§7.7, a MUST).** libsignal does not lock
+   a session record: each `SessionBuilder.process()`, `SessionCipher.encrypt()`
+   and `SessionCipher.decrypt()` loads the record, advances the ratchet and
+   stores it again, so two interleaved calls on one session lose a ratchet step
+   and every later message fails to decrypt on one side. The peer notes this
+   "shows only under fast traffic in both directions, such as WebXDC realtime
+   data, so it is easily missed in testing". Implementations MUST serialise all
+   bundle processing, encryption and decryption **per account**, and deleting a
+   session record MUST take the same lock — otherwise an encryption running at
+   that moment stores back the record it loaded after the delete. The lock SHOULD
+   be the innermost one, so nothing reached while it is held waits on another.
+   The peer adds that "the legacy v0.3 library serialises internally, but
+   libsignal does not", so a LunarWing PQ stack cannot inherit this property from
+   the shipped path. This is a property of a stack LunarWing does not have, so it
+   is a design input rather than a finding against the shipped code.
+
+7. **Receiver rules added at 0.0.16 that a PQ stack would inherit.** Two are
+   named here because both interact with migration and neither appears in
+   §1.2/§7.6: a PreKey message naming a prekey the receiver no longer holds is
+   treated as a broken session and **healed**, with heals sent only to senders
+   the receiver already has a relationship with (or members of a private group
+   chat), because a heal reveals that the device is online, and never to a key
+   marked compromised (§4.5.1); and encrypted messages from rooms that are not
+   **both members-only and non-anonymous** are dropped before processing (§4.6.12,
+   which the reference clients also apply to legacy OMEMO). The 0.0.16 entry
+   states no wire change, so these are receiver behaviour, not format.
+
 ### G6: post-quantum authentication is a separate decision
 
 The gate asks what happens to the Curvesig signature on the signed prekey. The
