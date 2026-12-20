@@ -357,7 +357,29 @@ The port registry lives at `/etc/lunarwing/ports.json` (root-owned, world-readab
 
 ### Port blocks
 
-Each tenant gets a contiguous block of 10 ports from the range `10000-19999`, supporting up to 1000 tenants, plus a mirrored **extended block** of 10 ports in the range `20000-29999` (`extended_base = base_port + 10000`), a two-port Kimi block in `30000-39999` (`kimi_base = base_port + 20000`), a two-port LunarVoice block in `40000-49999` (`voice_base = base_port + 30000`), and a two-port OpenCode 2 block in `51000-51999` (`opencode2_base = base_port + 41000`). The host-global `health_metrics` slot lives at `50000`.
+Each tenant gets a contiguous block of 10 ports from the primary range
+`10000-19999` (1000 aligned primary slots), plus a mirrored **extended block**
+of 10 ports in `20000-29999` (`extended_base = base_port + 10000`), a two-port
+Kimi block in `30000-39999` (`kimi_base = base_port + 20000`), a two-port
+LunarVoice block in `40000-49999` (`voice_base = base_port + 30000`), a
+two-port OpenCode 2 block in `51000-51999` (`opencode2_base = base_port +
+41000`), and a two-port LunarDepth block in `52000-52999`
+(`lunardepth_base = base_port + 42000`). The host-global `health_metrics` slot
+lives at `50000`. The current registry schema is v19: v18 added LunarDepth;
+v19 records `vision.mode=disabled` for eligible tenants with no sidecar.
+
+**Capacity caveat:** with the default ranges, the full allocation layout
+currently fits only **100 tenants**, not the 1000 primary slots. The OpenCode 2
+and LunarDepth ranges are 1000 ports wide, while their bases advance by 10
+with each primary allocation; the worker ranges therefore represent 100
+consecutive primary bases. Tenant 100 uses primary base 10990 and worker pairs
+51990/51991 and 52990/52991. Tenant 101 would use base 11000, deriving
+52000/52001 and 53000/53001: both pairs are out of range and the OpenCode 2
+pair overlaps tenant 1's LunarDepth pair. Both pairs are reserved even when
+those workers are disabled. The allocator currently searches only the primary
+range and does not preflight the worker subranges; do not rely on the warning
+probe as a capacity or reservation guard. This existing runtime issue is
+tracked separately by WI #1250. Do not silently renumber existing tenants.
 
 Primary block (10000-19999):
 
@@ -410,18 +432,25 @@ OpenCode 2 block (51000-51999):
 | obase+0 | opencode2_wss | OpenCode 2 worker WebSocket |
 | obase+1 | opencode2_health | OpenCode 2 worker `/health` (host self-heal) |
 
+LunarDepth block (52000-52999):
+
+| Offset | Service | Description |
+|--------|---------|-------------|
+| lbase+0 | lunardepth_wss | LunarDepth worker WebSocket |
+| lbase+1 | lunardepth_health | LunarDepth worker `/health` (host self-heal) |
+
 The host-global `health_metrics` slot (50000) is not per-tenant.
 
 ### Example allocation
 
-| Tenant | Base | Gateway | HTTP | Bridge | PG | Proxy | Orchestrator | Legacy reserved | Pebble | Kimi WSS |
-|--------|------|---------|------|--------|----|-------|-------------|-----------------|--------|----------|
-| ruffles | 10000 | 10000 | 10001 | 10002 | 10003 | 10004 | 10006 | 10007 | 10008 | 30000 |
-| miyuki | 10010 | 10010 | 10011 | 10012 | 10013 | 10014 | 10016 | 10017 | 10018 | 30010 |
+| Tenant | Base | Gateway | HTTP | Bridge | PG | Proxy | Orchestrator | Legacy reserved | Pebble | Kimi WSS | OpenCode 2 WSS | LunarDepth WSS |
+|--------|------|---------|------|--------|----|-------|-------------|-----------------|--------|----------|----------------|----------------|
+| ruffles | 10000 | 10000 | 10001 | 10002 | 10003 | 10004 | 10006 | 10007 | 10008 | 30000 | 51000 | 52000 |
+| miyuki | 10010 | 10010 | 10011 | 10012 | 10013 | 10014 | 10016 | 10017 | 10018 | 30010 | 51010 | 52010 |
 
 ### Port collision warnings
 
-The registry only tracks what mt-admin itself allocated, so a freshly allocated block can still collide with a listener mt-admin does not know about — a stale container from a removed tenant, a dev server, or any hand-started process bound to `127.0.0.1`. Since v2.0.9.0, `add-tenant` probes every freshly assigned port (primary, extended, Kimi, Voice, and OpenCode 2 blocks) after allocation and prints a non-fatal `WARNING: port collision ...` naming the affected `slot=port` pairs. Heed it: the tenant's units will otherwise fail later with `EADDRINUSE`.
+The registry only tracks what mt-admin itself allocated, so a freshly allocated block can still collide with a listener mt-admin does not know about — a stale container from a removed tenant, a dev server, or any hand-started process bound to `127.0.0.1`. Since v2.0.9.0, `add-tenant` probes every freshly assigned port (primary, extended, Kimi, Voice, OpenCode 2, and LunarDepth blocks) after allocation and prints a non-fatal `WARNING: port collision ...` naming the affected `slot=port` pairs. This probe detects listeners, not duplicate registry reservations or capacity overflow; it does not prevent allocation. Heed it: the tenant's units will otherwise fail later with `EADDRINUSE`.
 
 Independently, `doctor` fails the `no duplicate ports in registry` check when any port number is assigned to more than one slot across the registry (including the host-global `health_metrics` slot), which catches hand-edited or badly migrated registries. The duplicate list is also available directly:
 
@@ -431,18 +460,27 @@ sudo ic/scripts/lunarwing-mt-admin.sh doctor    # includes the duplicate-port ch
 
 ### Registry schema
 
-The current schema is v14. In addition to ports and feature selections, it gives
-every DarkIRC-enabled tenant a stable, unique, non-secret `darkirc_scope_id`.
+The current schema is v19. The example shows the port ranges and allocated
+fields for a tenant with LunarDepth disabled. v19 also records explicit
+`vision.mode=disabled` for qualifying tenants with no sidecar; it does not
+change port assignments.
 
 ```json
 {
-  "version": 14,
+  "version": 19,
   "range": { "start": 10000, "end": 19999 },
   "block_size": 10,
   "extended_range": { "start": 20000, "end": 29999 },
   "extended_block_size": 10,
   "kimi_range": { "start": 30000, "end": 39999 },
   "kimi_block_size": 2,
+  "voice_range": { "start": 40000, "end": 49999 },
+  "voice_block_size": 2,
+  "opencode2_range": { "start": 51000, "end": 51999 },
+  "opencode2_block_size": 2,
+  "lunardepth_range": { "start": 52000, "end": 52999 },
+  "lunardepth_block_size": 2,
+  "health_metrics_port": 50000,
   "tenants": {
     "ruffles": {
       "base_port": 10000,
@@ -456,7 +494,9 @@ every DarkIRC-enabled tenant a stable, unique, non-secret `darkirc_scope_id`.
         "nanocode": false,
         "pebble": true,
         "opencode": false,
-        "kimi": false
+        "kimi": false,
+        "opencode2": false,
+        "lunardepth": false
       },
       "ports": {
         "gateway": 10000,
@@ -487,11 +527,33 @@ every DarkIRC-enabled tenant a stable, unique, non-secret `darkirc_scope_id`.
       "kimi_ports": {
         "kimi_wss": 30000,
         "kimi_health": 30001
+      },
+      "voice_base": 40000,
+      "voice_ports": {
+        "voice_service": 40000,
+        "voice_health": 40001
+      },
+      "opencode2_base": 51000,
+      "opencode2_ports": {
+        "opencode2_wss": 51000,
+        "opencode2_health": 51001
+      },
+      "lunardepth_base": 52000,
+      "lunardepth_ports": {
+        "lunardepth_wss": 52000,
+        "lunardepth_health": 52001
       }
     }
   }
 }
 ```
+
+The primary range alone advertises 1000 blocks, but the worker offset ranges
+reduce the safe complete-layout capacity to 100 tenants. The allocator and
+standalone v18 migration do not yet reject every derived out-of-range or
+colliding assignment; that runtime issue is tracked in WI #1250. The sample is
+tenant 1, whose derived worker ports are within range. Do not infer that the
+allocator validates tenant 101 from this example.
 
 ## Per-Tenant Directory Layout
 

@@ -27,8 +27,9 @@ Current changes at its boundaries include:
   through the daemon, with narrower memory-write policy described below.
 
 Implementation details and error/recovery contracts are in
-[the workspace spec](../../ic/src/workspace/README.md). V28 remains the latest
-SQL migration; its secret-grant cleanup does not alter memory search schema.
+[the workspace spec](../../ic/src/workspace/README.md). V29
+(`V29__conversation_message_order.sql`) is the latest SQL migration; like V28's
+secret-grant cleanup before it, it does not alter memory search schema.
 
 The system lives in `ic/src/workspace/`. General memory is exposed through
 `memory_search`, `memory_write`, `memory_read`, and `memory_tree` in

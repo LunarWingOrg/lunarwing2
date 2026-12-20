@@ -114,7 +114,13 @@ called: only `uuid.UUID` (a Qdrant id column) is reconstructed, via
 `object.__new__`, and everything else becomes a plain dict. `BUILD` applies both
 state shapes (the `__dict__` mapping and the `(dict_state, slot_state)` pair a
 `__slots__` class pickles), `POP`/`POP_MARK` really pop, and a stack underflow or
-a wrong-typed container target raises `UnsafePickleError`. An unreadable point
+a wrong-typed container target raises `UnsafePickleError`. `SETITEM` and
+`APPEND` both take the target **after** popping their operands — reading
+`stack[-1]` first would resolve the receiver to the operand instead of the
+container. That matters for `APPEND` in particular: CPython emits
+`EMPTY_LIST, <value>, APPEND` for a **one-element list** and only uses the
+`APPENDS` bulk path for two or more, so a single-tag Mem0 point is the common
+case, not an edge case. An unreadable point
 is counted in a warning; the rest of the collection still imports. Both readers
 open their database `mode=ro` and never write to the source.
 
@@ -322,7 +328,9 @@ for a lost veto / a changed version / missing source frontmatter);
 (collision rejection, idempotency, modes, path escapes) plus the
 selection-fidelity comparison; `memory_providers_tests` covers path
 confinement, the Enfold column predicates and real pickle fixtures (including a
-differential check against `pickle.loads` across protocols 2–5). Only true live
+differential check against `pickle.loads` across protocols 2–5, and single-
+`APPEND` round trips — one-element lists, single-tag points and a three-point
+collection that must keep every point). Only true live
 writes (real DB + mt-admin) are deferred to host rehearsal.
 
 The live `--apply` path is validated on a LunarWing host with root + container
