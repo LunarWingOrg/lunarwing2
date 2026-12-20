@@ -1,0 +1,14 @@
+WI#1243 evidence — kawarimi (hermes_kawarimi) Python unittest suite
+Host: applejack dev box (Arch Linux), source tree /home/applejack/lunarwing2_gitlab
+Commit: see 00-environment.txt
+
+Command:
+  python3 -m unittest discover -s hermes_kawarimi -p '*_tests.py' -t .
+
+Result:
+  Ran 223 tests in 0.442s
+  OK
+
+Scope: covers the v2.2.6.0 kawarimi work — memory-provider readers
+(Mem0/Enfold), the hardened read_pickle_safely APPEND handling (WI#1247),
+skills extract/mapper/install, loader, mapper, model, config, CLI.
