@@ -1,9 +1,15 @@
 # SSH Git ref handling and bare-remote HEAD diagnostics
 
 > **Overall status: PARTIALLY-FIXED (verified against current source on
-> 2026-08-25).** Null-like `ref` values are normalized. A bare repository whose
+> 2026-12-20).** Null-like `ref` values are normalized. A bare repository whose
 > remote HEAD points at a missing branch still produces an empty/unborn checkout
 > that `ssh_git` marks successful, with only Git's raw stderr warning.
+>
+> **Severity: Low.** The clone exits 0 and Git's own stderr warning is returned
+> in the tool output, so the failure is visible to an attentive reader; there is
+> no data loss and no wrong-result for an explicit `ref`. A tracking work item
+> exists for it as an open follow-up (see the README), but it was not rated
+> medium/high enough to open a new one in the 2026-12-20 pass.
 
 This consolidates `BUG-ssh-git-bare-repo-head-mismatch.md` and
 `BUG-ssh-git-null-ref-serialization.md`.
@@ -18,12 +24,12 @@ blank text, or whitespace after JSON serialization. Missing fields and JSON
 tool for serializing JSON null itself.
 
 Current normalization is centralized in
-`ic/src/tools/builtin/ssh_git.rs:68-74`: it trims the value and drops missing,
+`ic/src/tools/builtin/ssh_git.rs:72-78`: it trims the value and drops missing,
 JSON-null, empty, whitespace-only, and case-insensitive `"null"`. The execute
-path uses that result (`:140`, with option-injection validation at `:156-158`),
-and argv construction adds `--branch` only when a real ref is present
-(`:363-378`). Regression cases and preservation of
-`main` are covered at `:646-667`.
+path uses that result (`:145`, with option-injection and destructive-refspec
+validation at `:160` and the shared validators at `:480-500`), and argv
+construction adds `--branch` only when a real ref is present (`:435`).
+Regression cases and preservation of `main` are covered at `:777-800`.
 
 The fix commit `c8b277d` is contained in `HEAD` (`merge-base --is-ancestor`
 passed; the branch tip is an ancestor). The historical repro and workaround are
@@ -56,12 +62,13 @@ this exact Git sequence returned exit 0 with that warning (re-run again on
 ### Current code evidence
 
 `ref` remains optional in the tool schema
-(`ic/src/tools/builtin/ssh_git.rs:111-122`). With no ref, argv is ordinary
-`git clone` (`:363-376`), and result handling reports the process exit/stderr
-without checking whether the remote HEAD resolved to an actual branch
-(`:246-258`). The raw Git warning is returned in `stderr`, but `success` remains
-`true` (it is `code == 0` at `:255`, and Git exits 0 on this warning); no
-regression test or structured warning detector for this state was found.
+(`ic/src/tools/builtin/ssh_git.rs:116-119`). With no ref, argv is ordinary
+`git clone` (`:435` adds `--branch` only when a ref is present), and result
+handling reports the process exit/stderr without checking whether the remote
+HEAD resolved to an actual branch (`:247-259`). The raw Git warning is returned
+in `stderr`, but `success` remains `true` (it is `code == 0` at `:257`, and Git
+exits 0 on this warning); no regression test or structured warning detector for
+this state was found.
 
 ### Workarounds and follow-up
 
@@ -90,3 +97,16 @@ since the previous pass — `optional_git_ref` normalization (`:68-74`, used at
 (`:255` within `:246-258`), `--branch` argv construction (`:363-378`), the
 null-ref regression cases (`:646-667`), and the autonomous-execution override
 (`:267-271`) all still match. The bare-HEAD diagnostic gap remains open.
+
+Re-verified on 2026-12-20 (revision `39fac98a1`): both findings are unchanged in
+status — null-like `ref` normalization is still FIXED, the bare-remote HEAD
+diagnostic gap is still OPEN. Every cited line reference drifted, because
+`ssh_git.rs` gained the WI#818 destructive-refspec rejection, the WI#1052 KEX
+policy work, and the WI#1070 client-capability gating since the previous pass.
+The current references are: `optional_git_ref` at `:72-78` (used at `:145`),
+optional-`ref` schema at `:116-119`, option-injection/destructive-refspec
+validation at `:160` (validators at `:480-500`), `--branch` argv construction at
+`:435`, `code == 0` success reporting at `:257` (within `:247-259`), the
+null-ref regression cases at `:777-800`, and the autonomous-execution override
+at `:269-272`. No Cargo command or SSH service was run for this pass. Severity
+re-assessed as Low, so no new tracking work item was opened.
