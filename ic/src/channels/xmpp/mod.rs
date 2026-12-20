@@ -1848,25 +1848,27 @@ async fn handle_message_stanza(
         .is_some_and(|room| room_requires_encryption(config, room));
 
     let mut sender_device_id = None;
+    // Refuse a foreign-namespace container before anything else touches it. It
+    // must not reach the legacy session cipher, and it must not be mistaken
+    // for a plaintext message by either fallback below. This runs for every
+    // message type: an unencrypted groupchat would otherwise take the
+    // plaintext branch and deliver the body of an encrypted stanza as cleartext.
+    if let Some(foreign) = find_foreign_omemo_payload(&msg.payloads) {
+        let namespace = foreign.ns().to_string();
+        omemo
+            .record_error(format!(
+                "refused an encrypted payload in unsupported namespace {} from {}",
+                namespace, from_jid
+            ))
+            .await;
+        tracing::warn!(
+            from = %from_jid,
+            namespace = %namespace,
+            "Refusing encrypted payload in an unsupported OMEMO namespace"
+        );
+        return Ok(());
+    }
     let content = if !matches!(msg_type, MessageType::Groupchat) || encrypted_room {
-        // Refuse a foreign-namespace container before anything else touches
-        // it. It must not reach the legacy session cipher, and it must not be
-        // mistaken for a plaintext message by the fallback below.
-        if let Some(foreign) = find_foreign_omemo_payload(&msg.payloads) {
-            let namespace = foreign.ns().to_string();
-            omemo
-                .record_error(format!(
-                    "refused an encrypted payload in unsupported namespace {} from {}",
-                    namespace, from_jid
-                ))
-                .await;
-            tracing::warn!(
-                from = %from_jid,
-                namespace = %namespace,
-                "Refusing encrypted payload in an unsupported OMEMO namespace"
-            );
-            return Ok(());
-        }
         if let Some(encrypted_elem) = find_omemo_payload(&msg.payloads) {
             match Encrypted::try_from(encrypted_elem.clone()) {
                 Ok(encrypted) => {
@@ -6193,6 +6195,67 @@ mod tests {
         assert!(error.contains("unsupported namespace urn:xmpp:omemo:2"));
     }
 
+    #[tokio::test]
+    async fn foreign_namespace_payload_is_refused_in_an_unencrypted_groupchat() {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::{Lang, MessageType};
+
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        // A groupchat in a room that does not require encryption takes the
+        // plaintext branch, so without the refusal its body would be delivered
+        // as cleartext even though the stanza is encrypted.
+        let mut msg = xmpp_parsers::message::Message::groupchat(
+            "room@conference.example.com".parse::<Jid>().unwrap(),
+        );
+        msg.from = Some(
+            "room@conference.example.com/alice"
+                .parse::<Jid>()
+                .expect("valid jid"),
+        );
+        msg.type_ = MessageType::Groupchat;
+        msg.bodies.insert(
+            Lang::from(""),
+            "this body must never be delivered".to_string(),
+        );
+        msg.payloads.push(
+            "<encrypted xmlns='urn:monocles:omemo-pq:1'><header sid='7'/></encrypted>"
+                .parse::<Element>()
+                .expect("valid xml"),
+        );
+
+        handle_message_stanza(
+            msg,
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("message handled");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "a foreign-namespace encrypted payload must not be delivered as plaintext"
+        );
+        let diagnostics = channel.omemo.diagnostics().await;
+        let error = diagnostics
+            .last_omemo_error
+            .expect("last_omemo_error should be set");
+        assert!(error.contains("unsupported namespace urn:monocles:omemo-pq:1"));
+    }
+
     #[test]
     fn payload_finders_separate_legacy_from_foreign_namespaces() {
         let legacy: Element = "<encrypted xmlns='eu.siacs.conversations.axolotl'/>"
@@ -6202,7 +6265,6 @@ mod tests {
             .parse()
             .expect("valid xml");
         let unrelated: Element = "<x xmlns='urn:example:other'/>".parse().expect("valid xml");
-
         assert!(find_omemo_payload(std::slice::from_ref(&legacy)).is_some());
         assert!(find_foreign_omemo_payload(std::slice::from_ref(&legacy)).is_none());
 
