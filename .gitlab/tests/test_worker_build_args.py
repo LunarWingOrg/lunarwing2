@@ -64,6 +64,32 @@ state = pathlib.Path(os.environ["BUILDCTL_STATE"])
 count = int(state.read_text().strip()) + 1 if state.exists() else 1
 state.write_text(str(count))
 mode = os.environ.get("BUILDCTL_MODE", "ok")
+if count == int(os.environ.get("TOKEN_REFUSAL_CALL", "0")):
+    print("ERROR: failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://git.lunarwing.invalid/jwt/auth: " + os.environ["TOKEN_REFUSAL"], file=sys.stderr)
+    sys.exit(1)
+if mode.startswith("startup_"):
+    metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
+    if metadata.exists() and metadata.stat().st_size:
+        sys.exit("stale metadata on entry")
+    if count == 2 or (mode == "startup_always" and count > 2) or mode == "startup_candidate":
+        if mode == "startup_run_error":
+            print("#12 ERROR: process did not complete successfully: exit code: 2", file=sys.stderr)
+        if mode == "startup_metadata":
+            metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "0" * 64}}))
+        print("could not connect to unix:///run/user/1000/buildkit/buildkitd.sock after 10 trials", file=sys.stderr)
+        print("========== log ==========", file=sys.stderr)
+        if mode == "startup_nonempty":
+            print("invalid daemon configuration", file=sys.stderr)
+        sys.exit(1)
+    if count == 3 and mode == "startup_mismatch":
+        metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "f" * 64}}))
+        sys.exit(0)
+    if count == 3 and mode == "startup_no_digest":
+        sys.exit(0)
+if mode == "fail_push_with_metadata":
+    metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
+    metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "0" * 64}}))
+    mode = "fail_once"
 if mode == "fail_always" or (mode == "fail_once" and count == 1):
     print("#33 [auth] registry.invalid/example/worker/worker-opencode2:pull,push token for registry.invalid", file=sys.stderr)
     print("ERROR: failed to push registry.invalid/example/worker/worker-opencode2:tag: failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://git.lunarwing.invalid/jwt/auth: 429 Too Many Requests: Retry later", file=sys.stderr)
@@ -153,6 +179,66 @@ for index, argument in enumerate(args):
     @staticmethod
     def run_error(step, command, code=1):
         return f'#{step} ERROR: process "{command}" did not complete successfully: exit code: {code}\n'
+
+    def run_startup(self, mode, expected_calls, sleeps):
+        self.env["BUILDCTL_MODE"] = "startup_" + mode
+        pathlib.Path(self.env["BUILDCTL_STATE"]).unlink(missing_ok=True)
+        result = self.run_build()
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(len(calls), expected_calls, result.stderr)
+        self.assertNotIn("--no-cache", calls[0])
+        if len(calls) > 1:
+            self.assertIn("--no-cache", calls[1])
+            self.assertEqual(calls[1:], [calls[1]] * (len(calls) - 1))
+            self.assertNotEqual(calls[0][calls[0].index("--metadata-file") + 1],
+                                calls[1][calls[1].index("--metadata-file") + 1])
+        self.assertEqual(self.recorded_sleeps(), sleeps)
+        if mode != "once":
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.root / "worker-image.env").exists())
+        return result
+
+    def test_clean_rebuild_startup_recovers_without_repeating_candidate(self):
+        result = self.run_startup("once", 3, [47])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WORKER_IMAGE_DIGEST=sha256:" + "0" * 64,
+                      (self.root / "worker-image.env").read_text())
+        self.assertEqual((self.root / "opencode2-rootfs.tar").read_bytes(), b"fixture rootfs tar")
+
+    def test_clean_rebuild_startup_exhaustion_has_no_final_sleep(self):
+        result = self.run_startup("always", 4, [47, 92])
+        self.assertIn("not retrying", result.stderr)
+
+    def test_recovered_rebuild_requires_its_own_matching_digest(self):
+        for mode in ("mismatch", "no_digest"):
+            with self.subTest(mode=mode):
+                result = self.run_startup(mode, 3, [47])
+                self.assertIn("clean rebuild digest mismatch", result.stderr)
+
+    def test_startup_retry_requires_clean_pre_solve_failure(self):
+        for mode in ("candidate", "run_error", "nonempty", "metadata"):
+            with self.subTest(mode=mode):
+                result = self.run_startup(mode, 1 if mode == "candidate" else 2, [])
+                self.assertIn("not retrying", result.stderr)
+
+    def test_token_refusal_stops_candidate_rebuild_and_startup_retry(self):
+        for status in ("401 Unauthorized", "403 Forbidden", "404 Not Found"):
+            for call in (1, 2, 3):
+                with self.subTest(status=status, call=call):
+                    self.env.update(TOKEN_REFUSAL_CALL=str(call), TOKEN_REFUSAL=status)
+                    # On call 3 only, call 2 must first fail during daemon startup.
+                    result = self.run_startup("refusal", call, [47] if call == 3 else [])
+                    self.assertIn(status, result.stdout)
+                    self.assertIn("not retrying", result.stderr)
+
+    def test_failed_push_with_metadata_is_terminal_even_on_429(self):
+        self.env["BUILDCTL_MODE"] = "fail_push_with_metadata"
+        result = self.run_build()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("with metadata; not retrying", result.stderr)
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+        self.assertEqual(self.recorded_sleeps(), [])
+        self.assertFalse((self.root / "worker-image.env").exists())
 
     def test_checkout_digest_reaches_candidate_and_clean_rebuild(self):
         # Changing the checkout catches hardcoded/stale digests; inspect the
