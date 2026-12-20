@@ -197,3 +197,92 @@ again, and `VOICE_TTS_VOICES_JSON` is no longer present in the tenant env.
 `af_heart`-is-speaker-3 correction are confirmed live.** The single failure is a
 documentation/implementation mismatch in the unknown-voice *error code* — see
 Check 4.
+
+## Feature 4 — kawarimi exportable mounted volumes (WI#312)
+
+Shipped by !3398 (`614efdbaa`, `ic/scripts/kawarimi-volumes.sh`). The contract
+under test: optional **per-volume** inclusion in a kawarimi export bundle, with
+**no implicit "all"**, a hard error on an unknown name on **both** sides, one
+`volume-<name>.tar.gz` top-level bundle member per selected volume, and a
+`manifest-volumes.env` record.
+
+### Export-side selection
+
+A recognizable probe skill was seeded first, so a carried volume is observable:
+
+```
+/home/wi1248-test/lunarwing/state/skills/wi1248-volume-probe/SKILL.md
+  md5 ded01f28554e767343337131f55e78c6
+  marker token: WI1248_VOLUME_PROBE_MARKER
+```
+
+| Invocation | Result |
+|---|---|
+| plain `export-tenant.sh wi1248-test --dry-run` | `state.tar.gz` excludes `state/skills` **and** `state/installed_skills` — no volumes carried |
+| `--with-volume all` | enumerates all 7 catalog volumes; reports each absent on this tenant and "no selected volume exists on this host — nothing carried" |
+| `--with-volume bogus-volume` | `error: unknown volume 'bogus-volume' (known: opencode-workspace opencode2-workspace kimi-workspace pebble-workspace lunardepth-workspace skills installed-skills)` |
+| `--with-volume skills` | `would: tar czf volume-skills.tar.gz -C … state/skills (numeric-owner, hard-dereference)` + `would write manifest-volumes.env (1 volume(s))` |
+
+**PASS** — no implicit all, and an unknown name is a hard error rather than a
+silently smaller bundle.
+
+### Real export (bundle contract)
+
+Exported for real after stopping writers (PG left up for `pg_dump`):
+`export-tenant.sh wi1248-test --no-quiesce --no-encrypt --out-dir
+/var/lib/lunarwing-migrate-wi1248 --with-volume skills`.
+
+The two refused preconditions are themselves correct behaviour and were
+observed: `--no-quiesce` with live writers is refused ("stop them first for a
+consistent snapshot"), and an export with the PG container down is refused
+("start just the PG container so pg_dump can run"). An out-dir under `/tmp` is
+also refused for unsafe root-path permissions.
+
+Bundle members:
+
+```
+./db.dump  ./manifest-lunarwing.env  ./manifest-bridge.env
+./manifest-vision.env  ./state.tar.gz
+./volume-skills.tar.gz  ./manifest-volumes.env  ./meta.txt
+```
+
+`manifest-volumes.env` → `VOLUME_SKILLS=skills`
+`volume-skills.tar.gz` → `state/skills/`, `state/skills/wi1248-volume-probe/`,
+`state/skills/wi1248-volume-probe/SKILL.md`
+
+| Check | Result |
+|---|---|
+| Carried file byte-identical to source | **yes** — md5 `ded01f28554e767343337131f55e78c6` on both sides |
+| Marker token survives the carry | **yes** |
+| `state.tar.gz` excludes the skills trees | **yes** — no `skills` entry; skills travel only as the volume member |
+| One top-level member per selected volume | **yes** — exactly `volume-skills.tar.gz` |
+
+**PASS.**
+
+### Import-side validation
+
+The importer restores every `volume-<name>.tar.gz` member the bundle carries and
+leaves every omitted catalog volume empty — selection is deliberately an
+export-side decision, so the bundle alone is the record.
+
+A tampered copy of the real bundle was built with the member renamed to
+`volume-bogus-volume.tar.gz` (an operator typo or a member the importer cannot
+map). Import refuses it **before extracting or restoring anything**:
+
+```
+error: bundle contains volume member 'volume-bogus-volume.tar.gz'
+       that is not in the volume catalog
+exit 1
+```
+
+**PASS.** A full import into a *different* host was not performed: this is a
+single-host run and `wi1248-test` exists in the local port registry, so
+`import-tenant.sh --dry-run` correctly refuses ("tenant 'wi1248-test' already
+exists in /etc/lunarwing/ports.json"). The cross-host restore path is therefore
+**not covered by this run**; what is covered is the selection grammar, the
+bundle-member/manifest contract, byte-exact carry, the plain-export exclusion,
+and both sides' unknown-volume refusal.
+
+### Kawarimi volumes verdict
+
+**PASS** on every check reachable on a single host.
