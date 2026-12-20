@@ -1,0 +1,76 @@
+{
+ "phrase": "LunarWing voice check.",
+ "base_url": "http://127.0.0.1:40030",
+ "started_at": "2026-12-20T18:19:46Z",
+ "names": [],
+ "misc": [],
+ "speaker": {
+  "method": "Envelope correlation (mean absolute amplitude per 20 ms frame)",
+  "same_voice_threshold": 0.99,
+  "scores": {
+   "af_heart_vs_af_heart_repeat": 0.9999,
+   "af_heart_vs_id_3": 0.9999,
+   "af_heart_vs_id_0": 0.597,
+   "af_alloy_vs_id_0": 0.9997,
+   "af_alloy_vs_id_2": 0.479,
+   "af_bella_vs_id_2": 0.9999,
+   "em_santa_vs_id_53": 0.9997
+  },
+  "expectations_met": {
+   "af_heart_vs_id_3": true,
+   "af_alloy_vs_id_0": true,
+   "af_bella_vs_id_2": true,
+   "em_santa_vs_id_53": true,
+   "af_heart_vs_id_0": true,
+   "af_alloy_vs_id_2": true
+  },
+  "meta": {
+   "af_heart": {
+    "echoed_voice": "af_heart",
+    "duration_ms": 1309,
+    "pcm_bytes": 62854
+   },
+   "af_heart_repeat": {
+    "echoed_voice": "af_heart",
+    "duration_ms": 1309,
+    "pcm_bytes": 62850
+   },
+   "id_3": {
+    "echoed_voice": "3",
+    "duration_ms": 1309,
+    "pcm_bytes": 62854
+   },
+   "id_0": {
+    "echoed_voice": "0",
+    "duration_ms": 1818,
+    "pcm_bytes": 87308
+   },
+   "af_alloy": {
+    "echoed_voice": "af_alloy",
+    "duration_ms": 1819,
+    "pcm_bytes": 87316
+   },
+   "af_bella": {
+    "echoed_voice": "af_bella",
+    "duration_ms": 1292,
+    "pcm_bytes": 62030
+   },
+   "id_2": {
+    "echoed_voice": "2",
+    "duration_ms": 1291,
+    "pcm_bytes": 62014
+   },
+   "em_santa": {
+    "echoed_voice": "em_santa",
+    "duration_ms": 1600,
+    "pcm_bytes": 76800
+   },
+   "id_53": {
+    "echoed_voice": "53",
+    "duration_ms": 1600,
+    "pcm_bytes": 76800
+   }
+  },
+  "verdict": "PASS"
+ }
+}
