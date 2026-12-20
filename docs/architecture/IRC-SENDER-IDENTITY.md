@@ -1,6 +1,6 @@
 # IRC Sender Identity
 
-**Source revalidated 2026-12-13 for v2.2.5.0.** The full page was checked
+**Source revalidated 2026-12-19 for v2.2.6.0.** The full page was checked
 against the current tree; the principal formats, owner-actor precedence,
 retention policy, and every cited symbol still hold, and no behavioral change
 was found. The source of truth is:
