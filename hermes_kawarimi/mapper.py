@@ -7,6 +7,7 @@ duplicates. ``user_id`` (owner scope) is bound later by ``loader.py``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -120,6 +121,9 @@ def _map_provider_memory(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
     """
     for store in snap.memory_providers:
         out.warnings.extend(f"{store.provider}: {w}" for w in store.warnings)
+        # The store's own count, before per-fact dedup: this is what the
+        # provider actually holds, and reporting the post-dedup number would
+        # hide how many facts the import could not give a unique path.
         out.provider_facts[store.provider] = store.count
         if not store.facts:
             continue
@@ -129,8 +133,8 @@ def _map_provider_memory(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
             path = f"{PROVIDER_DOC_PREFIX}/{store.provider}/{_fact_slug(fact.source_id)}"
             if path in seen:
                 out.warnings.append(
-                    f"{store.provider}: duplicate fact id {fact.source_id!r} — "
-                    f"only the first copy is imported"
+                    f"{store.provider}: fact id {fact.source_id!r} collides with an "
+                    f"earlier fact at {path} — only the first copy is imported"
                 )
                 continue
             seen.add(path)
@@ -155,8 +159,17 @@ def _map_provider_memory(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
 
 
 def _fact_slug(source_id: str) -> str:
-    """A filesystem-safe, collision-free document name for a source id."""
+    """A filesystem-safe, collision-free document name for a source id.
+
+    Two ids that differ only in a character this replaces (``a/b`` vs ``a:b``)
+    would otherwise land on one path and one of them would be dropped, so the
+    slug is suffixed with a short digest of the *original* id whenever the
+    replacement changed anything.
+    """
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", source_id).strip("-.")
+    if slug != source_id:
+        digest = hashlib.sha256(source_id.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        slug = f"{slug[:111]}-{digest}" if slug else digest
     return slug[:120] or "fact"
 
 

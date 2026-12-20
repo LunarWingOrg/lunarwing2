@@ -41,6 +41,9 @@ ROOT_SUITES = [
     "hermes_kawarimi.config_tests",
     "hermes_kawarimi.loader_tests",
     "hermes_kawarimi.loader_populate_tests",
+    "hermes_kawarimi.loader_skills_tests",
+    "hermes_kawarimi.skills_install_tests",
+    "hermes_kawarimi.memory_providers_tests",
     "hermes_kawarimi.cli_tests",
 ]
 

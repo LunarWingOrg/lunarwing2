@@ -47,8 +47,10 @@ from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.model import MappedAgent
 from hermes_kawarimi.skills_install import (
     SkillInstallError,
+    compare_fields,
     install_skills,
     parse_installed_manifest,
+    source_manifest,
     verify_selection,
 )
 from lunarwing_mt_onboard import secrets_ops
@@ -314,23 +316,37 @@ def _install_skills(
 def _verify_installed_skill(
     name: str, path: str, mapped: MappedAgent, result: ImportResult
 ) -> None:
-    """Re-read the installed SKILL.md and score it against the mapped source."""
+    """Re-read the installed SKILL.md and score it against the Hermes source.
+
+    The comparison is source -> installed, never mapped -> installed: scoring
+    the text this importer just wrote only proves the write round-tripped, so a
+    lossy translation would pass every check. ``source_frontmatter`` carries the
+    original Hermes frontmatter for exactly this comparison.
+    """
     source = next((s for s in mapped.skills if s.name == name), None)
     if source is None:
         return
+    if not source.source_frontmatter:
+        result.warnings.append(
+            f"{name}: no original Hermes frontmatter available — "
+            f"installed skill could not be compared against its source"
+        )
+        return
     try:
-        intended = parse_installed_manifest(source.skill_md)
         on_disk = parse_installed_manifest(Path(path, "SKILL.md").read_text(encoding="utf-8"))
     except (OSError, SkillInstallError) as exc:
         result.warnings.append(f"{name}: could not re-read installed SKILL.md: {exc}")
         return
 
-    messages = _probe_messages(intended)
-    checks = verify_selection(intended, on_disk, messages)
+    original = source_manifest(source.source_frontmatter)
+    messages = _probe_messages(original)
+    checks = verify_selection(original, on_disk, messages)
+    differences = compare_fields(original, on_disk)
     result.skill_checks.append(
         {
             "name": name,
             "path": path,
+            "field_differences": differences,
             "checks": [
                 {
                     "message": c.message,
@@ -349,13 +365,18 @@ def _verify_installed_skill(
                 f"{name}: selection differs after install for {check.message!r} "
                 f"(source {check.source_score}, installed {check.installed_score})"
             )
+    for difference in differences:
+        result.warnings.append(f"{name}: field differs after install — {difference}")
 
 
 def _probe_messages(manifest: dict) -> list[tuple[str, bool]]:
     """One message that must select the skill and one that must not.
 
     The veto probe only exists when the source actually declares an exclusion —
-    a skill with no veto has nothing to prove there.
+    a skill with no veto has nothing to prove there. The positive probe uses a
+    keyword that does not contain an exclusion substring: reusing
+    ``keywords[0]`` when it does would make the "must select" probe fail for a
+    reason that has nothing to do with the import.
     """
     activation = manifest.get("activation") or {}
     if not isinstance(activation, dict):
@@ -363,11 +384,15 @@ def _probe_messages(manifest: dict) -> list[tuple[str, bool]]:
     keywords = [str(k) for k in activation.get("keywords") or []]
     excludes = [str(e) for e in activation.get("exclude_keywords") or []]
 
+    positive = next(
+        (kw for kw in keywords if not any(e and e in kw for e in excludes)),
+        None,
+    )
     probes: list[tuple[str, bool]] = []
-    if keywords:
-        probes.append((f"please use {keywords[0]} now", True))
+    if positive:
+        probes.append((f"please use {positive} now", True))
     if excludes:
-        probes.append((f"please use {keywords[0] if keywords else 'it'} {excludes[0]}", False))
+        probes.append((f"please use {positive or 'it'} {excludes[0]}", False))
     return probes
 
 

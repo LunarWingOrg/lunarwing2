@@ -204,6 +204,10 @@ class MappedSkill:
     keywords: list[str] = field(default_factory=list)
     # Notes about lossy translation (dropped keys, synthesized keywords, ...).
     warnings: list[str] = field(default_factory=list)
+    # The ORIGINAL Hermes frontmatter, verbatim. The installer's fidelity check
+    # compares the installed file against this rather than against the mapped
+    # text it just wrote, which would only prove the write round-tripped.
+    source_frontmatter: dict[str, Any] | None = None
 
     @property
     def sidecar_count(self) -> int:
