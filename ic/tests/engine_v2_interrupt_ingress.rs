@@ -225,9 +225,7 @@ async fn await_drain_progressing(rig: &support::test_rig::TestRig, expected: usi
     let mut seen = rig.captured_responses().len();
     while seen < expected {
         let progressed = rig
-            .wait_for_delivery(BARRIER_BOUND, |responses, _| {
-                responses.len() >= seen + 1
-            })
+            .wait_for_delivery(BARRIER_BOUND, |responses, _| responses.len() >= seen + 1)
             .await;
         assert!(
             progressed,
