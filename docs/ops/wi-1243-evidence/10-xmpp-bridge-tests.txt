@@ -1,0 +1,37 @@
+WI#1243 evidence — xmpp-bridge unit tests (WI#1240 OMEMO policy preservation)
+Run: 2026-12-20T13:05:14Z
+Command: cd ic/bridges/xmpp-bridge && taskset -c 0-11 cargo test -j12
+
+--- full test result ---
+test tests::drain_age_threshold_is_inclusive ... ok
+test tests::authorized_send_passes_middleware_and_reaches_handler ... ok
+test tests::messages_page_at_the_newest_message_keeps_cursor ... ok
+test tests::drain_with_age_bound_does_not_treat_an_empty_resync_as_delivery ... ok
+test tests::messages_page_with_no_new_messages_keeps_cursor ... ok
+test tests::drain_all_discards_even_the_unacknowledged_page ... ok
+test tests::acknowledged_history_is_not_pending_or_drained ... ok
+test tests::drain_with_age_bound_keeps_served_and_recent_messages ... ok
+test tests::invalid_or_unauthorized_drain_leaves_pending_messages ... ok
+test tests::messages_page_honors_limit_and_resumes_without_skipping ... ok
+test tests::messages_reset_poller_still_gets_messages_queued_while_down ... ok
+test tests::messages_unacknowledged_page_is_served_again ... ok
+test tests::non_loopback_peer_forbidden_before_buffering ... ok
+test tests::messages_reset_poller_resumes_after_the_acknowledged_cursor ... ok
+test tests::messages_page_defaults_below_emit_limit_and_advances_cursor ... ok
+test tests::stale_queue_policy_requires_zero_or_at_least_120_seconds ... ok
+test tests::send_body_stays_bounded_above_configured_limit ... ok
+test tests::messages_page_clamps_oversized_limit ... ok
+test tests::stale_queue_policy_can_be_disabled_explicitly ... ok
+test tests::non_send_routes_keep_default_body_limit ... ok
+test tests::stale_queue_policy_expires_pending_messages_only_after_poll_gap ... ok
+test tests::unauthorized_over_limit_body_rejected_before_buffering ... ok
+test tests::status_reports_bridge_version_and_build_commit ... ok
+test tests::messages_pages_cover_the_whole_backlog_in_order ... ok
+test tests::send_with_large_attachment_body_reaches_handler ... ok
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+EXIT=0
+
+NOTE: bridge reports version 2.2.6 / commit 39fac98a on the live ajtest tenant
+(status_reports_bridge_version_and_build_commit), and XMPP_DM_POLICY=allowlist survived
+both initial render and restart-tenant.
