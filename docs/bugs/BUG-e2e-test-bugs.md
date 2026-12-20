@@ -1,12 +1,17 @@
 # E2E test bugs and retired fixtures
 
 > **Overall status: PARTIALLY-FIXED / one item UNVERIFIED (verified against
-> current source on 2026-08-25).** The tool-execution failure is resolved in
+> current source on 2026-12-20).** The tool-execution failure is resolved in
 > the current test/code paths. The old Gmail OAuth fixture was retired. The
 > bootstrap greeting production path is fixed, but both E2E assertions are
-> currently `#[ignore]`'d due to a harness timing race. The clipboard test
-> remains in the suite, but its former permission diagnosis is not supported
-> by the current test and has not been reproduced.
+> still `#[ignore]`'d due to a harness timing race. The clipboard test remains
+> in the suite, but its former permission diagnosis is not supported by the
+> current test and has not been reproduced.
+>
+> **Severity: Low.** The remaining open items are test-suite gaps (two
+> `#[ignore]`'d assertions and one unexecuted browser test), not production
+> defects — the production bootstrap greeting path is fixed. No tracking work
+> item was opened.
 
 This consolidates the four `BUG-e2e-*` reports. Status is per section so a
 resolved test does not get reported as an active production failure.
@@ -34,17 +39,18 @@ race; the current explicit gateway broadcast resolves that divergence.
 ### Current path and evidence
 
 - `Agent::run` takes `Arc<Self>` and persists the greeting before channel start
-  (`ic/src/agent/agent_loop.rs:562-586`).
+  (`ic/src/agent/agent_loop.rs:732-745`).
 - After startup it registers the gateway thread, constructs an
   `OutgoingResponse`, sets `thread_id`, and broadcasts to the gateway
-  (`ic/src/agent/agent_loop.rs:1093-1099`).
+  (`ic/src/agent/agent_loop.rs:1245-1260`).
 - `TestRigBuilder::with_bootstrap()` preserves the pending flag and installs a
   gateway-named test channel
   (`ic/tests/support/test_rig.rs:559-563,726-730,920-927`).
 - The two tests remain at `ic/tests/e2e_advanced_traces.rs:760-786` and
   `:804-969`, but both carry `#[ignore = "known-deferred: bootstrap greeting
   broadcast races with test channel readiness; see
-  docs/proposals/CARGO_TESTS_FIX.md"]` (`:761`, `:805`). The greeting text
+  docs/proposals/CARGO_TESTS_FIX.md"]` (`:761`, `:805` in
+  `ic/tests/e2e_advanced_traces.rs`). The greeting text
   source is `ic/src/workspace/seeds/GREETING.md`.
 
 The production broadcast is sound and the underlying `seed_if_empty()` ->
@@ -174,3 +180,20 @@ clipboard item stays UNVERIFIED. Re-verified on 2026-08-25 (revision
 the previous pass, and the only drift was the work-item #73 self-repair
 insertions in `agent_loop.rs` moving the greeting-broadcast region to
 `:1093-1099` (the persist region now reads most accurately as `:562-586`).
+
+Re-verified on 2026-12-20 (revision `39fac98a1`): no status changed, but the
+verification basis improved since the previous pass. **Pytest is now importable
+in this environment** (9.1.1), so `python3 -m pytest scenarios/test_chat.py
+--collect-only -q` under `ic/tests/e2e` now collects cleanly — **9 tests
+collected** — where the previous passes could not begin collection at all. The
+clipboard test `test_copy_from_chat_forces_plain_text`
+(`ic/tests/e2e/scenarios/test_chat.py:79-118`) is among the collected tests. It
+still cannot be executed, because `playwright` remains unavailable
+(`ModuleNotFoundError: No module named 'playwright'`), so the clipboard item
+stays UNVERIFIED. Both bootstrap greeting assertions are still `#[ignore]`'d in
+`ic/tests/e2e_advanced_traces.rs` (`:761` for `bootstrap_greeting_fires`, `:805`
+for `bootstrap_onboarding_clears_bootstrap`); the `#[ignore]` reason string is
+unchanged. `agent_loop.rs` line references drifted and were refreshed: the
+bootstrap persist region is now `:732-745` and the greeting broadcast region is
+now `:1245-1260`. No Cargo command, daemon, browser, or test body was run.
+Severity re-assessed as Low, so no tracking work item was opened.
