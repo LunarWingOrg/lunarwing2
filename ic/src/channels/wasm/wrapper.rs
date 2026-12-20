@@ -4499,21 +4499,27 @@ mod tests {
     use crate::channels::OutgoingResponse;
     use crate::channels::wasm::capabilities::ChannelCapabilities;
     use crate::channels::wasm::error::WasmChannelError;
-    use crate::channels::wasm::host::{ChannelHostState, EmittedMessage, MAX_EMITS_PER_EXECUTION};
+    use crate::channels::wasm::host::{
+        ChannelHostState, EmittedMessage, MAX_EMITS_PER_EXECUTION, PendingWorkspaceWrite,
+    };
     use crate::channels::wasm::runtime::{
         PreparedChannelModule, WasmChannelRuntime, WasmChannelRuntimeConfig,
     };
     use crate::channels::wasm::schema::ChannelCapabilitiesFile;
     use crate::channels::wasm::wrapper::{
         ChannelStoreData, EmitDispatchContext, HttpResponse, POLL_FAILURE_HEALTH_THRESHOLD,
-        WasmChannel, WasmChannelHealthState, is_weechat_wait_endpoint,
-        resolve_owner_broadcast_target, status_to_wit, uses_owner_broadcast_target,
+        PollExecution, PollingContext, WasmChannel, WasmChannelHealthState,
+        dispatch_poll_execution, is_weechat_wait_endpoint, resolve_owner_broadcast_target,
+        status_to_wit, uses_owner_broadcast_target,
     };
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
-    use crate::tools::wasm::ResourceLimits;
+    use crate::tools::wasm::{ResourceLimits, WorkspaceReader};
 
-    use super::{SEND_AUTH_ESCALATION_THRESHOLD, SEND_AUTH_RETRY_INTERVAL, SendOutcome};
+    use super::{
+        DISPATCH_QUEUE_RESERVE_TIMEOUT, SEND_AUTH_ESCALATION_THRESHOLD, SEND_AUTH_RETRY_INTERVAL,
+        SendOutcome,
+    };
 
     async fn expire_send_auth_reprobe(channel: &WasmChannel) {
         let mut park = channel.send_auth_park.write().await;
@@ -5790,6 +5796,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             messages,
         )
@@ -5836,6 +5843,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             messages,
         )
@@ -5868,6 +5876,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             vec![EmittedMessage::new("user1", "Hello!")],
         )
@@ -5899,6 +5908,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             vec![
                 EmittedMessage::new("user1", "first"),
@@ -5912,6 +5922,350 @@ mod tests {
             Err(WasmChannelError::CallbackFailed { .. })
         ));
         assert!(rx.try_recv().is_err());
+        assert_eq!(rate_limiter.read().await.minute_count(), 0);
+    }
+
+    fn backpressure_filler() -> crate::channels::IncomingMessage {
+        crate::channels::IncomingMessage::new("test-channel", "filler", "filler")
+    }
+
+    /// A batch that cannot be reserved within the bounded wait is rejected as
+    /// backpressure instead of awaiting a stalled consumer forever (WI#1260).
+    #[tokio::test(start_paused = true)]
+    async fn test_dispatch_backpressure_times_out_with_nothing_queued() {
+        // Receiver kept open, so `reserve_many` waits instead of erroring.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tx_fill = tx.clone();
+        let message_tx = Arc::new(tokio::sync::RwLock::new(Some(tx)));
+        let rate_limiter = Arc::new(tokio::sync::RwLock::new(
+            crate::channels::wasm::host::ChannelEmitRateLimiter::new(
+                crate::channels::wasm::capabilities::EmitRateLimitConfig::default(),
+            ),
+        ));
+        let last_broadcast_metadata = Arc::new(tokio::sync::RwLock::new(None));
+
+        for _ in 0..4 {
+            tx_fill
+                .send(backpressure_filler())
+                .await
+                .expect("receiver should stay open");
+        }
+
+        // The page is smaller than the queue but larger than the free slots:
+        // the oversized-batch check cannot catch this.
+        let dispatch = EmitDispatchContext {
+            channel_name: "test-channel",
+            owner_scope_id: "default",
+            owner_actor_id: None,
+            message_tx: &message_tx,
+            rate_limiter: &rate_limiter,
+            last_broadcast_metadata: &last_broadcast_metadata,
+            settings_store: None,
+            queue_reserve_timeout: Duration::from_millis(200),
+        };
+        let batch = vec![
+            EmittedMessage::new("user1", "first"),
+            EmittedMessage::new("user2", "second"),
+        ];
+
+        let mut dispatch = Box::pin(WasmChannel::dispatch_emitted_messages(dispatch, batch));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, dispatch.as_mut())
+                .await
+                .is_err(),
+            "dispatch must still be awaiting queue capacity"
+        );
+
+        let result = dispatch.await;
+
+        assert!(
+            matches!(
+                result,
+                Err(WasmChannelError::DispatchQueueBackpressure {
+                    message_count: 2,
+                    ..
+                })
+            ),
+            "expected typed backpressure error, got: {result:?}"
+        );
+        for _ in 0..4 {
+            assert_eq!(rx.try_recv().expect("filler").content, "filler");
+        }
+        assert!(rx.try_recv().is_err(), "no partial page may be queued");
+        assert_eq!(
+            rate_limiter.read().await.minute_count(),
+            0,
+            "a rejected batch must not consume the emit budget"
+        );
+    }
+
+    /// Delivery resumes as soon as the consumer frees capacity, and the
+    /// rejected page arrives whole, in order, exactly once (WI#1260).
+    #[tokio::test(start_paused = true)]
+    async fn test_dispatch_backpressure_recovers_when_capacity_returns() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tx_fill = tx.clone();
+        let message_tx = Arc::new(tokio::sync::RwLock::new(Some(tx)));
+        let rate_limiter = Arc::new(tokio::sync::RwLock::new(
+            crate::channels::wasm::host::ChannelEmitRateLimiter::new(
+                crate::channels::wasm::capabilities::EmitRateLimitConfig::default(),
+            ),
+        ));
+        let last_broadcast_metadata = Arc::new(tokio::sync::RwLock::new(None));
+
+        for _ in 0..4 {
+            tx_fill
+                .send(backpressure_filler())
+                .await
+                .expect("receiver should stay open");
+        }
+
+        let batch = || {
+            vec![
+                EmittedMessage::new("user1", "first"),
+                EmittedMessage::new("user2", "second"),
+            ]
+        };
+
+        // Attempt 1 times out while the queue is full.
+        let result = WasmChannel::dispatch_emitted_messages(
+            EmitDispatchContext {
+                channel_name: "test-channel",
+                owner_scope_id: "default",
+                owner_actor_id: None,
+                message_tx: &message_tx,
+                rate_limiter: &rate_limiter,
+                last_broadcast_metadata: &last_broadcast_metadata,
+                settings_store: None,
+                queue_reserve_timeout: Duration::from_millis(200),
+            },
+            batch(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(WasmChannelError::DispatchQueueBackpressure { .. })
+        ));
+
+        // Attempt 2 waits past the deadline; capacity returns first.
+        let mut retry = Box::pin(WasmChannel::dispatch_emitted_messages(
+            EmitDispatchContext {
+                channel_name: "test-channel",
+                owner_scope_id: "default",
+                owner_actor_id: None,
+                message_tx: &message_tx,
+                rate_limiter: &rate_limiter,
+                last_broadcast_metadata: &last_broadcast_metadata,
+                settings_store: None,
+                queue_reserve_timeout: Duration::from_secs(60),
+            },
+            batch(),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, retry.as_mut())
+                .await
+                .is_err(),
+            "retry must still be awaiting queue capacity"
+        );
+        for _ in 0..4 {
+            assert_eq!(rx.recv().await.expect("filler").content, "filler");
+        }
+
+        let result = retry.await;
+        assert!(result.is_ok(), "retry should deliver once capacity frees");
+
+        let first = rx.try_recv().expect("first message");
+        let second = rx.try_recv().expect("second message");
+        assert_eq!(first.sender_id, "user1");
+        assert_eq!(first.content, "first");
+        assert_eq!(second.sender_id, "user2");
+        assert_eq!(second.content, "second");
+        assert!(
+            rx.try_recv().is_err(),
+            "page must be delivered exactly once"
+        );
+    }
+
+    /// Backpressure keeps the poll tick bounded, leaves the guest cursor
+    /// uncommitted, and does not advance the poll epoch (WI#1260).
+    #[tokio::test(start_paused = true)]
+    async fn test_poll_dispatch_backpressure_is_bounded_and_retryable() {
+        let channel = create_test_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tx_fill = tx.clone();
+        *channel.message_tx.write().await = Some(tx);
+        for _ in 0..4 {
+            tx_fill
+                .send(backpressure_filler())
+                .await
+                .expect("receiver should stay open");
+        }
+
+        let context = PollingContext {
+            channel_name: channel.name.clone(),
+            runtime: Arc::clone(&channel.runtime),
+            prepared: Arc::clone(&channel.prepared),
+            poll_capabilities: channel.capabilities.clone(),
+            capabilities: channel.capabilities.clone(),
+            message_tx: Arc::clone(&channel.message_tx),
+            rate_limiter: Arc::clone(&channel.rate_limiter),
+            credentials: Arc::clone(&channel.credentials),
+            pairing_store: Arc::clone(&channel.pairing_store),
+            allowed_bridge_origins: channel.allowed_bridge_origins.clone(),
+            callback_timeout: Duration::from_secs(5),
+            workspace_store: Arc::clone(&channel.workspace_store),
+            last_broadcast_metadata: Arc::clone(&channel.last_broadcast_metadata),
+            settings_store: None,
+            secrets_store: None,
+            owner_scope_id: channel.owner_scope_id.clone(),
+            owner_actor_id: None,
+            last_poll_epoch_ms: Arc::clone(&channel.last_poll_epoch_ms),
+            callback_health: Arc::clone(&channel.callback_health),
+            consecutive_poll_failures: Arc::clone(&channel.consecutive_poll_failures),
+            auth_failure_logged: Arc::clone(&channel.auth_failure_logged),
+            credential_updates: channel.credential_updates.clone(),
+            poll_auth_retry_interval: channel.poll_auth_retry_interval,
+            dispatch_queue_reserve_timeout: Duration::from_millis(200),
+        };
+        let execution = || PollExecution {
+            emitted_messages: vec![
+                EmittedMessage::new("user1", "first"),
+                EmittedMessage::new("user2", "second"),
+            ],
+            pending_writes: vec![PendingWorkspaceWrite {
+                path: "xmpp/cursor".to_string(),
+                content: "42".to_string(),
+            }],
+            degraded: false,
+            emits_dropped: 0,
+            auth_failed: false,
+        };
+
+        // A blocked reservation must resolve within the bounded wait instead
+        // of holding the poll task until the watchdog trips.
+        let blocked = dispatch_poll_execution(&context, execution());
+        tokio::time::timeout(Duration::from_secs(5), blocked)
+            .await
+            .expect("poll dispatch must not block past its bounded wait");
+
+        for _ in 0..4 {
+            assert_eq!(rx.try_recv().expect("filler").content, "filler");
+        }
+        assert!(rx.try_recv().is_err(), "no partial page may be queued");
+        assert_eq!(
+            channel
+                .workspace_store
+                .read("xmpp/cursor")
+                .as_deref()
+                .unwrap_or_default(),
+            "",
+            "guest cursor must not advance on backpressure"
+        );
+        assert_eq!(
+            channel
+                .last_poll_epoch_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "a rejected page must not refresh the poll epoch"
+        );
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+
+        // The next tick delivers the whole page and commits the cursor.
+        for _ in 0..4 {
+            rx.recv().await.expect("filler");
+        }
+        dispatch_poll_execution(&context, execution()).await;
+
+        assert_eq!(rx.try_recv().expect("first message").content, "first");
+        assert_eq!(rx.try_recv().expect("second message").content, "second");
+        assert!(
+            rx.try_recv().is_err(),
+            "page must be delivered exactly once"
+        );
+        assert_eq!(
+            channel.workspace_store.read("xmpp/cursor").as_deref(),
+            Some("42")
+        );
+        assert!(
+            channel
+                .last_poll_epoch_ms
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+        );
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    /// Sustained backpressure reports its own health reason (WI#1260).
+    #[tokio::test]
+    async fn test_poll_queue_backpressure_reports_distinct_health_reason() {
+        let channel = create_test_channel();
+        let _stream = channel.start().await.expect("Channel should start");
+
+        for _ in 0..POLL_FAILURE_HEALTH_THRESHOLD {
+            channel.record_poll_failure(WasmChannelHealthState::PollQueueBackpressure);
+        }
+
+        let err_msg = channel
+            .health_check()
+            .await
+            .expect_err("backpressure should fail the health check")
+            .to_string();
+        assert!(
+            err_msg.contains("agent queue backpressure"),
+            "Expected backpressure reason, got: {err_msg}"
+        );
+    }
+
+    /// A caller blocked on queue capacity stays cancellable, so explicit
+    /// shutdown stays prompt while the consumer is stalled (WI#1260).
+    #[tokio::test(start_paused = true)]
+    async fn test_dispatch_blocked_on_queue_capacity_is_cancellable() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let message_tx = Arc::new(tokio::sync::RwLock::new(Some(tx)));
+        let rate_limiter = Arc::new(tokio::sync::RwLock::new(
+            crate::channels::wasm::host::ChannelEmitRateLimiter::new(
+                crate::channels::wasm::capabilities::EmitRateLimitConfig::default(),
+            ),
+        ));
+        let last_broadcast_metadata = Arc::new(tokio::sync::RwLock::new(None));
+
+        let dispatch = WasmChannel::dispatch_emitted_messages(
+            EmitDispatchContext {
+                channel_name: "test-channel",
+                owner_scope_id: "default",
+                owner_actor_id: None,
+                message_tx: &message_tx,
+                rate_limiter: &rate_limiter,
+                last_broadcast_metadata: &last_broadcast_metadata,
+                settings_store: None,
+                queue_reserve_timeout: Duration::from_secs(3600),
+            },
+            vec![EmittedMessage::new("user1", "first")],
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut dispatch = Box::pin(dispatch);
+        tokio::select! {
+            result = &mut dispatch => panic!("dispatch should not complete: {result:?}"),
+            _ = shutdown_rx => {}
+        }
+        // Dropping the blocked future is what the supervisor's abort does.
+        drop(dispatch);
+        drop(shutdown_tx);
+
+        assert!(
+            rx.try_recv().is_err(),
+            "a cancelled dispatch must queue nothing"
+        );
         assert_eq!(rate_limiter.read().await.minute_count(), 0);
     }
 
@@ -7174,6 +7528,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             messages,
         )
@@ -7235,6 +7590,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             messages,
         )
@@ -7277,6 +7633,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             messages,
         )
@@ -7319,6 +7676,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             messages,
         )
@@ -7484,6 +7842,7 @@ mod tests {
                 rate_limiter: &rate_limiter,
                 last_broadcast_metadata: &last_broadcast_metadata,
                 settings_store: None,
+                queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             },
             messages,
         )
