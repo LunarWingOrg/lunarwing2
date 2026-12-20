@@ -509,6 +509,15 @@ results carry descending ordinal ranks.
 
 ## Hybrid Search (RRF)
 
+At startup, a background task repairs stale chunk projections in batches of
+100 before embedding backfill, even when heartbeat or embeddings are disabled.
+It advances by document ID, including past failed rows, so one failed batch
+does not block later documents. Failed documents remain stale for the next
+startup or heartbeat. Heartbeat still repairs a single newest-first batch.
+Search may be incomplete until the startup pass finishes. See the
+[Kawarimi recovery procedure](../../../hermes_kawarimi/README.md) for older
+imports whose stale chunks were incorrectly marked current.
+
 For a deep dive into the full semantic search pipeline (embedding providers, chunking, fusion strategies, database schema, and configuration), see `docs/architecture/SEMANTIC-MEMORY-SEARCH.md`.
 
 Combines full-text search and vector similarity using Reciprocal Rank Fusion:

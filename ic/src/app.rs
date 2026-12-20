@@ -1319,7 +1319,7 @@ impl AppBuilder {
                             tracing::warn!("Failed to purge mission index chunks: {}", e);
                         }
                     }
-                    match ws_bg.repair_stale_index(100).await {
+                    match ws_bg.repair_stale_index_at_boot(100).await {
                         Ok(count) if count > 0 => {
                             tracing::info!(
                                 repaired = count,
@@ -1359,7 +1359,7 @@ impl AppBuilder {
                             tracing::warn!("Failed to purge mission index chunks: {}", e);
                         }
                     }
-                    match ws_bg.repair_stale_index(100).await {
+                    match ws_bg.repair_stale_index_at_boot(100).await {
                         Ok(count) if count > 0 => {
                             tracing::info!(
                                 repaired = count,

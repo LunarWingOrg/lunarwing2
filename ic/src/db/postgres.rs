@@ -894,14 +894,15 @@ impl WorkspaceStore for PgBackend {
             .await
     }
 
-    async fn list_stale_index_documents(
+    async fn stale_index_page(
         &self,
         user_id: &str,
         agent_id: Option<Uuid>,
         limit: usize,
+        scan: crate::db::StaleIndexScan,
     ) -> Result<Vec<Uuid>, WorkspaceError> {
         self.repo
-            .list_stale_index_documents(user_id, agent_id, limit)
+            .stale_index_page(user_id, agent_id, limit, scan)
             .await
     }
 

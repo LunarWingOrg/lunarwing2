@@ -746,12 +746,14 @@ impl Repository {
     ///
     /// Engine runtime state is excluded — those documents are intentionally
     /// zero-chunk (`is_search_indexable_path`) and must never enter search.
-    pub async fn list_stale_index_documents(
+    pub async fn stale_index_page(
         &self,
         user_id: &str,
         agent_id: Option<Uuid>,
         limit: usize,
+        scan: crate::db::StaleIndexScan,
     ) -> Result<Vec<Uuid>, WorkspaceError> {
+        let (newest, after) = scan.parameters();
         let conn = self.conn().await?;
 
         let rows = conn
@@ -768,10 +770,11 @@ impl Repository {
                             SELECT 1 FROM memory_chunks c WHERE c.document_id = d.id
                         )
                   )
-                ORDER BY d.updated_at DESC
+                  AND ($4::uuid IS NULL OR d.id > $4)
+                ORDER BY CASE WHEN $5 THEN d.updated_at END DESC, d.id
                 LIMIT $3
                 "#,
-                &[&user_id, &agent_id, &(limit as i64)],
+                &[&user_id, &agent_id, &(limit as i64), &after, &newest],
             )
             .await
             .map_err(|e| WorkspaceError::SearchFailed {

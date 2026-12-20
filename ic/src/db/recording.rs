@@ -301,6 +301,7 @@ delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
         update_chunk_embedding( &self, chunk_id: Uuid, embedding: &[f32], ) -> Result<(), WorkspaceError>;
         get_chunks_without_embeddings( &self, user_id: &str, agent_id: Option<Uuid>, limit: usize, ) -> Result<Vec<MemoryChunk>, WorkspaceError>;
         list_stale_index_documents( &self, user_id: &str, agent_id: Option<Uuid>, limit: usize, ) -> Result<Vec<Uuid>, WorkspaceError>;
+        stale_index_page( &self, user_id: &str, agent_id: Option<Uuid>, limit: usize, scan: StaleIndexScan, ) -> Result<Vec<Uuid>, WorkspaceError>;
         purge_chunks_for_path_pattern( &self, user_id: &str, agent_id: Option<Uuid>, path_pattern: &str, ) -> Result<u64, WorkspaceError>;
         hybrid_search( &self, user_id: &str, agent_id: Option<Uuid>, query: &str, embedding: Option<&[f32]>, config: &SearchConfig, ) -> Result<Vec<SearchResult>, WorkspaceError>;
         update_document_metadata( &self, id: Uuid, metadata: &serde_json::Value, ) -> Result<(), crate::error::WorkspaceError>;

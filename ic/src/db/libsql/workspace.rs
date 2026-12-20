@@ -1194,12 +1194,15 @@ impl WorkspaceStore for LibSqlBackend {
         Ok(chunks)
     }
 
-    async fn list_stale_index_documents(
+    async fn stale_index_page(
         &self,
         user_id: &str,
         agent_id: Option<Uuid>,
         limit: usize,
+        scan: crate::db::StaleIndexScan,
     ) -> Result<Vec<Uuid>, WorkspaceError> {
+        let (newest, after) = scan.parameters();
+        let mut after = after.map(|id| id.to_string());
         let conn = self
             .connect()
             .await
@@ -1207,13 +1210,18 @@ impl WorkspaceStore for LibSqlBackend {
                 reason: e.to_string(),
             })?;
         let agent_id_str = agent_id.map(|id| id.to_string());
-        let mut rows = conn
-            .query(
-                // WI#1251: an empty replacement is repairable while it still
-                // owns chunks, so `replace_chunks` retires the old searchable
-                // text instead of leaving it behind. Empty documents that
-                // never held chunks stay out of the sweep.
-                r#"
+        let mut ids = Vec::new();
+        // A skipped malformed text ID must not look like the last boot page.
+        // Refill from the last raw key, still bounding every query by limit.
+        while ids.len() < limit {
+            let remaining = limit - ids.len();
+            let mut rows = conn
+                .query(
+                    // WI#1251: an empty replacement is repairable while it still
+                    // owns chunks, so `replace_chunks` retires the old searchable
+                    // text instead of leaving it behind. Empty documents that
+                    // never held chunks stay out of the sweep.
+                    r#"
                 SELECT d.id
                 FROM memory_documents d
                 WHERE d.user_id = ?1 AND d.agent_id IS ?2
@@ -1225,36 +1233,50 @@ impl WorkspaceStore for LibSqlBackend {
                             SELECT 1 FROM memory_chunks c WHERE c.document_id = d.id
                         )
                   )
-                ORDER BY d.updated_at DESC
+                  AND (?4 IS NULL OR d.id > ?4)
+                ORDER BY CASE WHEN ?5 THEN d.updated_at END DESC, d.id
                 LIMIT ?3
                 "#,
-                params![user_id, agent_id_str.as_deref(), limit as i64],
-            )
-            .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Stale index query failed: {}", e),
-            })?;
+                    params![
+                        user_id,
+                        agent_id_str.as_deref(),
+                        remaining as i64,
+                        after.as_deref(),
+                        newest as i64
+                    ],
+                )
+                .await
+                .map_err(|e| WorkspaceError::SearchFailed {
+                    reason: format!("Stale index query failed: {}", e),
+                })?;
 
-        let mut ids = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .await
-            .map_err(|e| WorkspaceError::SearchFailed {
-                reason: format!("Stale index query failed: {}", e),
-            })?
-        {
-            // Loud skip: a malformed id must not silently map to Uuid::nil
-            // (reindex would then fail per-pass forever while the doc stays
-            // stranded). Skip + warn so the sweep keeps healing the rest
-            // (MR !899 review finding).
-            match get_text(&row, 0).parse::<Uuid>() {
-                Ok(id) => ids.push(id),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "list_stale_index_documents: skipping document with malformed id"
-                    );
+            let mut fetched = 0;
+            while let Some(row) = rows
+                .next()
+                .await
+                .map_err(|e| WorkspaceError::SearchFailed {
+                    reason: format!("Stale index query failed: {}", e),
+                })?
+            {
+                // Loud skip: a malformed id must not silently map to Uuid::nil
+                // (reindex would then fail per-pass forever while the doc stays
+                // stranded). Skip + warn so the sweep keeps healing the rest
+                // (MR !899 review finding).
+                let raw = get_text(&row, 0);
+                fetched += 1;
+                match raw.parse::<Uuid>() {
+                    Ok(id) => ids.push(id),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "list_stale_index_documents: skipping document with malformed id"
+                        );
+                    }
                 }
+                after = Some(raw);
+            }
+            if newest || fetched < remaining {
+                break;
             }
         }
         Ok(ids)

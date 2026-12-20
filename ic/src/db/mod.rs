@@ -915,6 +915,23 @@ pub struct ReflexPatternRecord {
     pub embedding_model: Option<String>,
 }
 
+/// Heartbeats prioritize recent writes. Boot walks a stable key so a failed
+/// document cannot occupy the front of every subsequent batch.
+#[derive(Clone, Copy, Debug)]
+pub enum StaleIndexScan {
+    Newest,
+    Boot { after: Option<Uuid> },
+}
+
+impl StaleIndexScan {
+    pub(crate) fn parameters(self) -> (bool, Option<Uuid>) {
+        match self {
+            Self::Newest => (true, None),
+            Self::Boot { after } => (false, after),
+        }
+    }
+}
+
 #[async_trait]
 pub trait WorkspaceStore: Send + Sync {
     async fn get_document_by_path(
@@ -1038,6 +1055,17 @@ pub trait WorkspaceStore: Send + Sync {
         user_id: &str,
         agent_id: Option<Uuid>,
         limit: usize,
+    ) -> Result<Vec<Uuid>, WorkspaceError> {
+        self.stale_index_page(user_id, agent_id, limit, StaleIndexScan::Newest)
+            .await
+    }
+
+    async fn stale_index_page(
+        &self,
+        user_id: &str,
+        agent_id: Option<Uuid>,
+        limit: usize,
+        scan: StaleIndexScan,
     ) -> Result<Vec<Uuid>, WorkspaceError>;
 
     /// Delete every chunk whose document path matches `path_pattern`

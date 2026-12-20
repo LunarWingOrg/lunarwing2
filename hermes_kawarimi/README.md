@@ -1,6 +1,6 @@
 # hermes_kawarimi
 
-A **Kawarimi adapter**: import a [Hermes](../hermes-agent) agent into a LunarWing
+A **Kawarimi adapter**: import a Hermes agent into a LunarWing
 tenant. Hermes keeps its state mostly in markdown under `$HERMES_HOME`; LunarWing
 stores an agent as PostgreSQL rows + encrypted secrets + a state dir. This package
 reads the former and writes the latter via **provision-then-populate**.
@@ -354,9 +354,9 @@ sudo .venv-kawarimi/bin/python3 -m hermes_kawarimi import \
 `memory_chunks` is the **search projection** of `memory_documents`, and
 `indexed_at` (migration `V27__memory_index_outbox.sql`) is its outbox marker:
 `NULL` = content changed and chunks are not (yet) rebuilt; non-`NULL` = the
-projection is current. The daemon's repair sweep
-(`Workspace::repair_stale_index`, run at boot and on the heartbeat) re-chunks
-every row whose marker is `NULL`.
+projection is marked current. `Workspace::repair_stale_index_at_boot` rebuilds
+eligible rows with a `NULL` marker. Empty documents without chunks and
+internal engine runtime state are not eligible.
 
 `_populate`'s UPDATE used to write only `content`, `metadata` and `updated_at`.
 Overwriting an **already indexed** document therefore left the old chunks
@@ -369,37 +369,100 @@ before the import, and any changed re-import over an indexed provider fact
 
 The UPDATE now clears `indexed_at` and deletes that document's chunks in the
 same transaction, so content and index state move together (and roll back
-together). The next boot/heartbeat sweep re-chunks from the imported body.
-Empty replacements are covered too: the sweep now selects an empty document
-while it still owns chunks, so `replace_chunks` retires the old searchable
-text instead of leaving it behind.
+together). Every imported document carries `metadata.kawarimi_index_version =
+1`. A completely identical, versioned, indexed re-import keeps its current
+chunks; an unversioned row invalidates once even when the body is identical,
+because it may be a stamped row left by the pre-fix importer. Rows already
+marked stale are invalidated and have any old chunks retired too, whether or
+not their body matches. Thus the first fixed re-import also heals previously
+affected rows without unnecessarily invalidating known-current projections.
+
+The next tenant start drains the pending repair queue in bounded **100-row
+batches**, rather than relying on a single pass or enabling the tenant's
+heartbeat. Empty replacements are covered too: the sweep selects an empty
+document while it still owns chunks, so `replace_chunks` retires the old
+searchable text instead of leaving it behind. A row that fails to rebuild
+stays pending and is reported in the daemon log; startup follow-up does not
+silently treat it as complete.
 
 ### Reconciling an import that was already affected
 
 Imports performed **before** this fix are not repaired automatically: their
 rows are stamped (`indexed_at IS NOT NULL`) and still carry pre-import chunks,
-so no sweep touches them. To reconcile an existing tenant, re-clear the marker
-for the imported paths so the next boot/heartbeat rebuilds the projection:
+so no sweep touches them. Reconciliation must cover all imported path families
+— canonical markdown, `memories/**`, the config copy, and provider facts — not
+just the canonical and provider paths. The following statement is scoped to
+the affected owner's null-agent Hermes records and deletes the old projection
+in the **same transaction** as clearing the marker. Clearing only the marker
+would leave the previous text searchable until a rebuild completed.
 
 ```sql
--- Run against the tenant database with the daemon stopped (or accept that
--- the sweep picks the rows up on the next boot/heartbeat).
-UPDATE memory_documents
+-- Stop tenant writers via mt-admin, leaving PostgreSQL available. Keep the owner
+-- scope and imported_from predicate: unrelated tenant documents must not move.
+WITH affected AS MATERIALIZED (
+    SELECT id
+    FROM memory_documents
+    WHERE user_id = '<LUNARWING_OWNER_ID>'
+      AND agent_id IS NULL
+      AND metadata @> '{"imported_from":"hermes"}'::jsonb
+      AND NOT (metadata ? 'kawarimi_index_version')
+      AND (
+            path IN ('MEMORY.md', 'SOUL.md', 'USER.md')
+            OR path = 'imported/hermes-config.json'
+            OR path LIKE 'memories/%'
+            OR path LIKE 'imported/hermes-memory/%'
+      )
+), retired AS (
+    DELETE FROM memory_chunks c
+    USING affected a
+    WHERE c.document_id = a.id
+    RETURNING c.document_id
+)
+UPDATE memory_documents d
 SET indexed_at = NULL
-WHERE user_id = '<LUNARWING_OWNER_ID>'
-  AND agent_id IS NULL
-  AND indexed_at IS NOT NULL
-  AND (path IN ('MEMORY.md', 'SOUL.md', 'USER.md')
-       OR path LIKE 'imported/hermes-memory/%');
+FROM affected a
+WHERE d.id = a.id
+RETURNING d.id, d.path;
 ```
 
-Then start the tenant: `repair_stale_index` re-chunks every row and re-stamps
-the marker. Verify with a search for a distinctive word from the **current**
-body (must hit) and one from the **previous** body (must not hit).
+Start the tenant through mt-admin and let startup repair drain the backlog. A
+heartbeat is not required. Do not assume completion after 100 rows: verify
+that this completion query returns **zero rows** before considering recovery
+finished. Non-empty pending documents, and empty documents still holding old
+chunks, both count; a rebuild failure leaves its row pending for diagnosis and
+retry.
 
-A re-import with the fixed loader also heals these rows on its own — the
-UPDATE clears the marker and retires the chunks — so re-running the import is
-the simplest reconciliation when the Hermes source is still available.
+```sql
+SELECT d.id, d.path
+FROM memory_documents d
+WHERE d.user_id = '<LUNARWING_OWNER_ID>'
+  AND d.agent_id IS NULL
+  AND d.indexed_at IS NULL
+  AND d.metadata @> '{"imported_from":"hermes"}'::jsonb
+  AND (
+        d.path IN ('MEMORY.md', 'SOUL.md', 'USER.md')
+        OR d.path = 'imported/hermes-config.json'
+        OR d.path LIKE 'memories/%'
+        OR d.path LIKE 'imported/hermes-memory/%'
+  )
+  AND (
+        d.content <> ''
+        OR EXISTS (SELECT 1 FROM memory_chunks c WHERE c.document_id = d.id)
+  )
+ORDER BY d.path;
+```
+
+Then verify with a search for a distinctive word from the **current** body
+(must hit) and one from the **previous** body (must not hit). Preserve the
+original #1249 search evidence when comparing the repaired behavior.
+
+A fixed re-import is an alternative when the Hermes source is still available:
+unversioned imported rows invalidate on the first fixed re-import even if their
+body is equal. **Reuse requires the explicit `--force` flag**, and a re-import
+can overwrite later tenant changes to documents, conversations, messages,
+settings and same-named secrets. On a tenant with changes made after the
+original import, prefer the scoped SQL above over replaying a stale Hermes
+snapshot.
 
 ## Tuning
 
