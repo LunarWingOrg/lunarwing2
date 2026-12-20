@@ -29,6 +29,21 @@ pub enum WasmChannelError {
     #[error("Channel {name} emit rate limited")]
     EmitRateLimited { name: String },
 
+    /// The agent message queue had no room for a batch within the bounded
+    /// dispatch wait (WI#1260).
+    ///
+    /// Typed so the poll path reports queue backpressure as its own health
+    /// state instead of an opaque dispatch failure, and so the poll loop stays
+    /// responsive to shutdown while the consumer is stalled.
+    #[error(
+        "Channel {name} agent queue backpressure: no room for {message_count} messages within {waited_ms}ms"
+    )]
+    DispatchQueueBackpressure {
+        name: String,
+        message_count: usize,
+        waited_ms: u64,
+    },
+
     #[error("Channel {name} HTTP path not allowed: {path}")]
     PathNotAllowed { name: String, path: String },
 
