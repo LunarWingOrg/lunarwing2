@@ -1,6 +1,6 @@
 # WI#1248 — v2.2.6.0 new-feature live test (SweetieBot)
 
-Work item: <https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1248>
+Relates to #1248: <https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1248>
 
 > Make a new tenant (keep it alive after done) and thoroughly test all new
 > features from 2.2.6.0 so far.
@@ -211,7 +211,9 @@ that run did not prove playable audio or speaker identity.
 Subsequent verification is recorded in [WI #1252 note
 35277](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1252#note_35277)
 and its linked [live-check report](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/b19601471f1bf82f1ea46962774f1e9412b2b67c/docs/ops/WI1252_LIVE_VOICE_CHECKS.md).
-That run reports **5/5 PASS**: all 54 responses were decoded and validated as
+That run used sidecar build `f39835eeb` (image `f32af2db587e…`) with
+`kokoro-multi-lang-v1_0` mounted at `/models`. It reports **5/5 PASS**:
+all 54 responses were decoded and validated as
 playable, non-silent WAVs; audio-envelope comparisons identified `af_heart` as
 speaker 3; the corrected unknown-name result was HTTP 400 `unknown_voice`; and
 the temporary override was restored. The note records the actual sidecar build,
@@ -229,9 +231,9 @@ under test: optional **per-volume** inclusion in a kawarimi export bundle, with
 
 ### Export-side selection
 
-Selection was checked first with the skills directory absent, then repeated
-after seeding a recognizable probe skill so a carried volume was observable.
-Before seeding, the plain-export exclusion, `all`, and `skills` were checked:
+The original log did not establish the order of the dry runs. The table
+distinguishes the two filesystem states reproduced in [review 35137](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3433#note_35137).
+The real export used this probe:
 
 ```
 /home/wi1248-test/lunarwing/state/skills/wi1248-volume-probe/SKILL.md
@@ -244,11 +246,10 @@ Before seeding, the plain-export exclusion, `all`, and `skills` were checked:
 | plain `export-tenant.sh wi1248-test --dry-run` | `state.tar.gz` excludes `state/skills` **and** `state/installed_skills` — no volumes carried |
 | `--with-volume all` (before seeding) | enumerates all 7 catalog volumes; reports each absent on this tenant and "no selected volume exists on this host — nothing carried" |
 | `--with-volume bogus-volume` | `error: unknown volume 'bogus-volume' (known: opencode-workspace opencode2-workspace kimi-workspace pebble-workspace lunardepth-workspace skills installed-skills)` |
-| `--with-volume skills` (before seeding) | reports `skills` absent; no selected volume would be carried |
+| `--with-volume skills` (after seeding) | selects `state/skills` for `volume-skills.tar.gz` and a one-volume manifest |
 
-After the directory and probe skill were seeded, `--with-volume all` selected
-the existing `skills` volume (one selected, six absent); `--with-volume skills`
-selected one volume. The later real export used `--with-volume skills`.
+In the review reproduction, both `all` and `skills` selected zero volumes
+before seeding and one (`skills`) after seeding.
 
 **PASS** — no implicit all; missing volumes before seeding are distinct from
 the selected skill after seeding; and an unknown name is a hard error rather
@@ -351,26 +352,18 @@ tested, so this is not a pass claim for the full migration path.
   Export-side selection, bundle contract, byte-exact carry, plain-export
   exclusion and both sides' unknown-volume refusal *are* covered.
 - **The #1249/#252 kawarimi end-to-end Hermes migration rehearsal** is a separate
-  work item with its own tenant (`kawarimi-rehearsal`) and its own MR (!3430).
+  work item with its own MR (!3430).
 - Worker lanes (pebble / opencode / opencode2 / kimi / lunardepth) were not
   selected for this tenant; the #1231 / #1244 worker-pin decisions are recorded
   as holds and were not exercised.
 - OMEMO post-quantum extension (#1240) is still open with its own gates.
 
-- **Current-tenant access cleanup is pending operator confirmation.** At the
-  time this test report was written, a temporary environment credential copy
-  remained and the shell approval had been set to “always”. The report does not
-  confirm that the environment copy was removed, that encrypted tool
-  authentication remains the intended state, or that the shell policy was
-  restored to AskEachTime and verified after restart. Do not assume cleanup
-  occurred; see the restricted operator follow-up and report only redacted
-  pass/fail status when confirmed.
-
 ### Cleanup and tenant state
 
 - **Tenant `wi1248-test` is KEPT ALIVE** as the work item requires — all OpenRC
   services started, LunarVision healthy (20035/20036), LunarVoice active
-  (40030/40031), gateway healthy on 10030/10031, at commit `39fac98a`.
+  (40030/40031), gateway on 10030 and HTTP channel on 10031 at test close
+  (`39fac98a`).
 - Scratch issue **#1256** was used for the assignee test and has been **closed**.
   It has zero user-authored notes; GitLab system events and a mention event
   remain in its activity history. This supports that the `/assign` quick-action
@@ -378,8 +371,10 @@ tested, so this is not a pass claim for the full migration path.
 - Export bundles and the tampered test copy were deleted
   (`/var/lib/lunarwing-migrate-wi1248`, `/tmp/wi1248-*`). The probe skill
   `wi1248-volume-probe` is retained in the tenant's skills volume as evidence.
-- A temporary environment credential copy was recorded as present at test
-  close, alongside the encrypted tool secret; the cleanup/effective-auth state
-  needs operator confirmation. Do not publish the value or raw environment
-  output.
+- **Access cleanup pending operator confirmation.** At test close the temporary
+  environment credential copy remained. The operator should remove it, verify
+  encrypted tool authentication and restore the pre-test shell policy
+  (default `AskEachTime`) if the `always` grant persisted. After restart,
+  verify effective permissions, tool authentication and tenant health.
+  Report only pass/fail for each check.
 - No production tenant was touched.
