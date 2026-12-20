@@ -390,7 +390,7 @@ ports_migrate_v17() {
 ports_migrate_v18() {
   local tmp
   tmp="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
-  jq '
+  if ! jq -e '
     .version = 18
     | .lunardepth_range = ((.lunardepth_range) // {"start": 52000, "end": 52999})
     | .lunardepth_block_size = ((.lunardepth_block_size) // 2)
@@ -401,20 +401,33 @@ ports_migrate_v18() {
           if .base_port then
             ( .base_port - $rstart + $lstart ) as $lbase
             | .lunardepth_base = ((.lunardepth_base) // $lbase)
-            | .lunardepth_ports = ((.lunardepth_ports) // {
+            | if .lunardepth_ports == null then .lunardepth_ports = {
                 lunardepth_wss: ($lbase + 0),
                 lunardepth_health: ($lbase + 1)
-              })
+              } else . end
             | .workers.lunardepth = ((.workers.lunardepth) // false)
           else . end
         )
       )
-  ' "$PORTS_REGISTRY" >"$tmp"
-  # Same checks as ic/scripts/migrate-ports-v18.sh. The lane's block is derived
-  # from the tenant's base slot, so a registry with more than 100 slots would
-  # leave the range and meet another worker's ports. Refuse, and leave the
-  # registry as it was.
-  local collisions out_of_range health_metrics_conflict
+  ' "$PORTS_REGISTRY" >"$tmp"; then
+    rm -f -- "$tmp"
+    die "could not derive LunarDepth ports for v18; check the tenant bases and lunardepth_range in $PORTS_REGISTRY; the registry is unchanged"
+  fi
+  # Keep in sync with migrate-ports-v18.sh. Legacy repair entries without a
+  # primary base receive no pair, but always validate a prefilled map.
+  if ! jq -e '
+    def integer: type == "number" and . == floor;
+    def port($r): integer and . >= 1024 and . <= 65535 and . >= $r.start and . <= $r.end;
+    .lunardepth_range as $r
+    | ($r.start | integer) and ($r.end | integer) and $r.start < $r.end
+      and all(.tenants[] | select(.base_port != null or .lunardepth_ports != null); .lunardepth_ports
+        | type == "object" and length == 2
+          and (.lunardepth_wss | port($r)) and (.lunardepth_health | port($r)))
+  ' "$tmp" >/dev/null; then
+    rm -f -- "$tmp"
+    die "port registry v18 migration refused: each LunarDepth pair must contain two integer ports in 1024-65535 within lunardepth_range; the registry is unchanged. Check prefilled pairs and allow enough space for the highest tenant offset. A stored range takes precedence over the standalone script's LUNARDEPTH_RANGE_START."
+  fi
+  local collisions health_metrics_conflict
   collisions="$(jq -r '
     [ .tenants[]
       | ((.ports // {}) | to_entries[] | .value),
@@ -426,17 +439,12 @@ ports_migrate_v18() {
     ]
     | group_by(.) | map(select(length > 1)) | length
   ' "$tmp")" || collisions=""
-  out_of_range="$(jq -r '
-    (.lunardepth_range.start) as $lstart | (.lunardepth_range.end) as $lend
-    | [ .tenants[] | (.lunardepth_ports // {}) | to_entries[] | .value
-        | select(type == "number") | select(. < $lstart or . > $lend) ] | length
-  ' "$tmp")" || out_of_range=""
   health_metrics_conflict="$(jq -r '
     ((.health_metrics_port // 0) >= .lunardepth_range.start and (.health_metrics_port // 0) <= .lunardepth_range.end) | tostring
   ' "$tmp")" || health_metrics_conflict=""
-  if [[ "$collisions" != "0" || "$out_of_range" != "0" || "$health_metrics_conflict" != "false" ]]; then
+  if [[ "$collisions" != "0" || "$health_metrics_conflict" != "false" ]]; then
     rm -f -- "$tmp"
-    die "port registry v18 migration refused: LunarDepth ports would collide with existing ports or leave ${PORTS_REGISTRY}'s LunarDepth range (collisions=${collisions:-?}, outside the range=${out_of_range:-?}, health-metrics overlap=${health_metrics_conflict:-?}); the registry is unchanged. Run ic/scripts/migrate-ports-v18.sh with LUNARDEPTH_RANGE_START set to a free range."
+    die "port registry v18 migration refused (collisions=${collisions:-?}, health-metrics overlap=${health_metrics_conflict:-?}); the registry is unchanged. Check existing reservations and keep lunardepth_range disjoint from other ranges and health_metrics_port. LUNARDEPTH_RANGE_START only seeds a missing range in migrate-ports-v18.sh."
   fi
   chmod 0644 "$tmp"
   mv "$tmp" "$PORTS_REGISTRY"
@@ -826,119 +834,132 @@ ports_migrate_v15() {
 # The helpers below let ports_allocate() refuse such a block *before* the
 # registry is published, and report which range ran out.
 
-# One "<kind>:<port>" line per port that cannot be a valid reservation: a
-# tenant port outside every configured range, a non-assignable port number, or
-# the host-global health_metrics slot inside the LunarDepth range. Empty output
-# means every assignment is valid. Ranges are read from the registry, so a
-# moved range start is honoured. Non-numeric hand edits are ignored, and an
-# unparseable registry yields empty output — callers that must distinguish
-# that case check jq's status themselves (ports_allocate() refuses such a
-# candidate through ports_registry_collision_list's status instead).
+# Slot names are in offset order. Construct the candidate, check the staged
+# maps and explain capacity from the same layout. Only fixed jq filters are
+# passed here; caller data is supplied via --arg/--argjson.
+_ports_layout_jq() {  # <registry-file> <filter> [jq options...]
+  local registry="$1" filter="$2"
+  shift 2
+  jq "$@" --argjson stride "$PORT_BLOCK_SIZE" --argjson lo "$PORT_RANGE_START" --argjson hi "$PORT_RANGE_END" '
+    def integer: type == "number" and . == floor;
+    def usable: integer and . >= 1024 and . <= 65535;
+    def block($name; $range; $start; $end; $slots):
+      {name: $name, slots: $slots,
+       field: (if $name == "primary" then "ports" else $name + "_ports" end),
+       base: (if $name == "primary" then "base_port" else $name + "_base" end),
+       start: ($range.start // $start), end: ($range.end // $end)}
+      | if (.start | usable) and (.end | integer) then .
+        else error("invalid \(.name) port range") end
+      | (([.end, 65535] | min) - .start + 1 - ($slots | length)) as $spare
+      | .capacity = (if $spare < 0 then 0 else 1 + ($spare / $stride | floor) end);
+    def layout:
+      (.extended_block_size // 10) as $size
+      | if ($size | integer) and $size <= 65535 then .
+        else error("invalid extended_block_size") end
+      | [block("primary"; .range; $lo; $hi;
+            ["gateway", "http", "bridge", "postgres", "proxy", "weechat",
+             "orchestrator", "nanocode_wss", "pebble_wss", "weechat_adapter"]),
+         block("extended"; .extended_range; 20000; 29999;
+            ["darkirc_adapter", "darkirc_irc", "darkirc_rpc", "nanocode_health",
+             "pebble_health", "vision_service", "vision_health", "opencode_wss",
+             "opencode_health", "coord_admin"] + [range(10; $size) | "reserved_\(.)"]),
+         block("kimi"; .kimi_range; 30000; 39999; ["kimi_wss", "kimi_health"]),
+         block("voice"; .voice_range; 40000; 49999; ["voice_service", "voice_health"]),
+         block("opencode2"; .opencode2_range; 51000; 51999; ["opencode2_wss", "opencode2_health"]),
+         block("lunardepth"; .lunardepth_range; 52000; 52999; ["lunardepth_wss", "lunardepth_health"])];
+    def candidate($blocks; $offset):
+      reduce $blocks[] as $b ({};
+        ($b.start + $offset) as $base
+        | .[$b.base] = $base
+        | .[$b.field] = ($b.slots | to_entries
+            | map({key: .value, value: ($base + .key)}) | from_entries));
+    def ports($blocks):
+      . as $t | $blocks[] as $b | ($t[$b.field] // {})[];
+    # Include primary bases even for sparse entries. Normalize numeric strings
+    # and decimal spellings before using port numbers as object keys.
+    def reservations($blocks):
+      reduce ((.health_metrics_port, (.tenants[] | .base_port, ports($blocks)))
+              | tonumber? | . + 0 | tostring) as $p ({}; .[$p] = true);
+    def in_range($b): usable and . >= $b.start and . <= $b.end;
+    def distinct($blocks):
+      [ports($blocks)] as $ports | ($ports | length) == ($ports | unique | length);
+    def fits($blocks; $taken):
+      . as $t
+      | distinct($blocks) and all($blocks[];
+          . as $b | $t[$b.field] as $map
+          | ($map | length) == ($b.slots | length)
+            and all($b.slots[]; $map[.] | in_range($b) and ($taken[tostring] | not)));
+    layout as $blocks
+    | '"$filter" "$registry"
+}
+
 _ports_registry_range_violations() {  # <registry-file>
-  jq -r '
-    . as $reg
-    | [ .tenants[]
-        | ((.ports // {}) | to_entries[] | .value),
-          ((.extended_ports // {}) | to_entries[] | .value),
-          ((.kimi_ports // {}) | to_entries[] | .value),
-          ((.voice_ports // {}) | to_entries[] | .value),
-          ((.opencode2_ports // {}) | to_entries[] | .value),
-          ((.lunardepth_ports // {}) | to_entries[] | .value)
-      ]
-    | map(select(type == "number"))
-    | . as $ports
-    | [ $ports[]
-        | . as $p
-        | if $p < 1024 or $p > 65535 then "unassignable:\($p)"
-          elif ($p >= ($reg.range.start // 10000) and $p <= ($reg.range.end // 19999)) then empty
-          elif ($p >= ($reg.extended_range.start // 20000) and $p <= ($reg.extended_range.end // 29999)) then empty
-          elif ($p >= ($reg.kimi_range.start // 30000) and $p <= ($reg.kimi_range.end // 39999)) then empty
-          elif ($p >= ($reg.voice_range.start // 40000) and $p <= ($reg.voice_range.end // 49999)) then empty
-          elif ($p >= ($reg.opencode2_range.start // 51000) and $p <= ($reg.opencode2_range.end // 51999)) then empty
-          elif ($p >= ($reg.lunardepth_range.start // 52000) and $p <= ($reg.lunardepth_range.end // 52999)) then empty
-          else "out-of-range:\($p)" end
-      ]
-    | . + (
-        if ($reg.health_metrics_port | type) == "number"
-           and $reg.health_metrics_port >= ($reg.lunardepth_range.start // 52000)
-           and $reg.health_metrics_port <= ($reg.lunardepth_range.end // 52999)
-        then ["health_metrics:\($reg.health_metrics_port)"] else [] end
-      )
-    | .[]
-  ' "$1" 2>/dev/null || true
+  _ports_layout_jq "$1" '
+    (.tenants[] as $t | $blocks[] as $b | ($t[$b.field] // {})[]
+     | select(in_range($b) | not)
+     | if usable then "out-of-range:\(.)" else "unassignable:\(.)" end),
+    (($blocks[] | select(.name == "lunardepth")) as $depth
+     | .health_metrics_port | select(in_range($depth)) | "health_metrics:\(.)")
+  ' -r
 }
 
-# True when primary base $2 can be allocated in registry $1: every block the
-# allocator derives from it stays inside its configured range, and none of its
-# derived pairs duplicates a port another tenant already holds. A base another
-# tenant already owns is rejected here as well, so a caller may skip its own
-# "is this base taken" test.
-_ports_candidate_block_fits() {  # <registry-file> <base>
-  local registry="$1" base="$2"
-  # One jq pass: derive the block bases this primary base would produce, then
-  # require every one of them to (a) be a usable port number, (b) fit a
-  # two-port block entirely inside a configured range, and (c) for the worker
-  # pairs only, not duplicate a port another tenant — or the host-global
-  # health_metrics slot — already holds. The ten-port extended block overlaps
-  # its neighbours by design (its last slot is the next block's first) and the
-  # primary block is covered by the allocator's own scan, so neither gates a
-  # candidate here. `select(.base_port != $base)` skips the tenant that would
-  # be replaced by this very allocation (idempotent resume). An unparseable
-  # registry fails the check (jq status != 0) rather than letting an
-  # unverified block through.
-  jq -e --argjson base "$base" '
-    . as $reg
-    | ( .range.start // 10000 ) as $rstart
-    | ( .range.end // 19999 ) as $pe
-    | ( .extended_range.start // 20000 ) as $es | ( .extended_range.end // 29999 ) as $ee
-    | ( .kimi_range.start // 30000 ) as $ks | ( .kimi_range.end // 39999 ) as $ke
-    | ( .voice_range.start // 40000 ) as $vs | ( .voice_range.end // 49999 ) as $ve
-    | ( .opencode2_range.start // 51000 ) as $os | ( .opencode2_range.end // 51999 ) as $oe
-    | ( .lunardepth_range.start // 52000 ) as $ls | ( .lunardepth_range.end // 52999 ) as $le
-    | [ ( $base - $rstart + $es ), ( $base - $rstart + $ks ), ( $base - $rstart + $vs ),
-        ( $base - $rstart + $os ), ( $base - $rstart + $ls ) ] as $derived
-    | [ .tenants[]
-        | select((.base_port // -1) != $base)
-        | ((.ports // {}) | to_entries[] | .value),
-          ((.extended_ports // {}) | to_entries[] | .value),
-          ((.kimi_ports // {}) | to_entries[] | .value),
-          ((.voice_ports // {}) | to_entries[] | .value),
-          ((.opencode2_ports // {}) | to_entries[] | .value),
-          ((.lunardepth_ports // {}) | to_entries[] | .value)
-      ] | map(select(type == "number")) as $taken
-    | ( ( $taken
-          | map(select(. >= $ks and . <= $ke or . >= $vs and . <= $ve
-                       or . >= $os and . <= $oe or . >= $ls and . <= $le)) )
-        + [ ($reg.health_metrics_port | select(type == "number")) ] ) as $worker_taken
-    | all($derived[];
-        . as $b
-        | (($b >= 1024 and $b <= 65535)
-           and (($b >= $es and $b + 1 <= $ee) or ($b >= $ks and $b + 1 <= $ke)
-                or ($b >= $vs and $b + 1 <= $ve) or ($b >= $os and $b + 1 <= $oe)
-                or ($b >= $ls and $b + 1 <= $le) or ($b >= $rstart and $b + 1 <= $pe))
-           and (if ($b >= $ks and $b <= $ke) or ($b >= $vs and $b <= $ve)
-                  or ($b >= $os and $b <= $oe) or ($b >= $ls and $b <= $le)
-               then ($worker_taken | any(. == $b or . == $b + 1) | not)
-               else true end)))
-  ' "$registry" >/dev/null 2>&1
-}
-
-# Die with actionable capacity guidance when no primary slot can be
-# allocated: name the ranges that could not place a block and what to do.
-# Kept out of ports_allocate() so the guidance stays readable.
 ports_explain_no_capacity() {  # <tenant>
-  local name="$1" report=""
-  report="$(jq -r '
-    [ { key: "primary",    start: (.range.start // 10000),           end: (.range.end // 19999) },
-      { key: "extended",   start: (.extended_range.start // 20000),  end: (.extended_range.end // 29999) },
-      { key: "kimi",       start: (.kimi_range.start // 30000),      end: (.kimi_range.end // 39999) },
-      { key: "voice",      start: (.voice_range.start // 40000),     end: (.voice_range.end // 49999) },
-      { key: "opencode2",  start: (.opencode2_range.start // 51000), end: (.opencode2_range.end // 51999) },
-      { key: "lunardepth", start: (.lunardepth_range.start // 52000), end: (.lunardepth_range.end // 52999) } ]
-    | map(select((.end - .start) < 1998) | "\(.key) \(.start)-\(.end)")
-    | join(", ")
-  ' "$PORTS_REGISTRY" 2>/dev/null || true)"
-  die "no free port block for tenant '$name': every primary slot in $PORT_RANGE_START-$PORT_RANGE_END is taken, or its derived worker pairs would leave their configured range or duplicate an existing reservation. Narrow ranges: ${report:-none}. Free a tenant's ports with 'remove-tenant', or widen/move the narrowest range in $PORTS_REGISTRY (e.g. lunardepth_range) and retry; existing tenants are never renumbered."
+  local report
+  report="$(_ports_layout_jq "$PORTS_REGISTRY" '
+    ($blocks | map(.capacity) | min) as $count
+    | ($blocks | map(select(.capacity == $count) | "\(.name) \(.start)-\(.end)") | join(", ")) as $limits
+    | if $count == 0 then "no complete block fits. Widen \($limits)"
+      elif (candidate($blocks; 0) | distinct($blocks) | not) then
+        "configured blocks overlap within each tenant. Separate the overlapping blocks"
+      else "all \($count) slots are taken or conflict with existing reservations. "
+           + "Resolve conflicts, retire a tenant with remove-tenant, or widen all limiting ranges: \($limits)"
+      end
+  ' -r)"
+  die "no free port block for tenant '$1': $report. Keep ranges in $PORTS_REGISTRY disjoint and clear of health_metrics_port; existing tenants are never renumbered."
+}
+
+# Write the first complete free allocation to stdout, or nothing on exhaustion.
+_ports_stage_allocation() {  # <name> <darkirc> <proxy> <workers-json> <scope>
+  local name="$1" enable_darkirc="$2" enable_proxy="$3" workers_json="$4" requested_darkirc_scope="$5"
+  local darkirc_json="false" proxy_json="false" darkirc_scope=""
+  if [[ "$enable_darkirc" == true ]]; then
+    darkirc_json="true"
+    darkirc_scope="${requested_darkirc_scope:-$(generate_unique_darkirc_scope_id)}" || return 1
+  fi
+  [[ "$enable_proxy" == "true" ]] && proxy_json="true"
+  # Keep the retired nanocode field false so existing registry consumers retain
+  # a stable shape and no historical port or worker slot gets reused.
+  local workers_norm
+  workers_norm="$(jq -c '{
+      nanocode: false,
+      pebble:   (.pebble   // false),
+      opencode: (.opencode // false),
+      kimi:     (.kimi     // false),
+      opencode2: (.opencode2 // false),
+      lunardepth: (.lunardepth // false)
+    }' <<<"$workers_json" 2>/dev/null || echo '{"nanocode":false,"pebble":false,"opencode":false,"kimi":false,"opencode2":false,"lunardepth":false}')"
+
+  # Index all reservations once, including disabled workers and the host slot.
+  # Every block advances by the primary stride, even the two-port pairs.
+  _ports_layout_jq "$PORTS_REGISTRY" '
+    reservations($blocks) as $taken
+    | ($blocks | map(.capacity) | min) as $count
+    | first(range(0; $count) as $i
+            | candidate($blocks; $i * $stride)
+            | select(fits($blocks; $taken))) as $candidate
+    | .tenants[$name] = ($candidate + {
+        user: $name,
+        created_at: $ts,
+        enable_darkirc: $darkirc,
+        darkirc_scope_id: (if $darkirc then $scope else null end),
+        enable_proxy: $proxy,
+        enable_voice: false,
+        enable_weechat: true,
+        workers: $workers
+      })
+  ' --arg name "$name" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson darkirc "$darkirc_json" --arg scope "$darkirc_scope" \
+    --argjson proxy "$proxy_json" --argjson workers "$workers_norm"
 }
 
 ports_allocate() {
@@ -1002,158 +1023,26 @@ ports_allocate() {
     return 0
   fi
 
-  local base=-1
-  local p
-  for ((p = PORT_RANGE_START; p <= PORT_RANGE_END - PORT_BLOCK_SIZE + 1; p += PORT_BLOCK_SIZE)); do
-    if ! jq -e ".tenants | to_entries[] | select(.value.base_port == $p)" "$PORTS_REGISTRY" >/dev/null 2>&1; then
-      # WI#1250: a free primary slot is not enough — every derived block
-      # (extended, kimi, voice, opencode2, lunardepth) must also fit its own
-      # configured range, and the derived pairs must not collide with what
-      # earlier tenants already hold. Workers reserve their pair even when
-      # disabled, so a disabled worker cannot be skipped here.
-      if _ports_candidate_block_fits "$PORTS_REGISTRY" "$p"; then
-        base=$p
-        break
-      fi
-    fi
-  done
-
-  if [[ $base -lt 0 ]]; then
+  local tmp base
+  tmp="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
+  if ! _ports_stage_allocation "$name" "$enable_darkirc" "$enable_proxy" "$workers_json" "$requested_darkirc_scope" >"$tmp"; then
+    rm -f -- "$tmp"
+    die "could not allocate ports for '$name': check the ranges and reservations in $PORTS_REGISTRY; the registry is unchanged"
+  fi
+  if [[ ! -s "$tmp" ]]; then
+    rm -f -- "$tmp"
     ports_explain_no_capacity "$name"
   fi
 
-  local tmp
-  tmp="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
-  local darkirc_json="false"
-  [[ "$enable_darkirc" == "true" ]] && darkirc_json="true"
-  local proxy_json="false"
-  [[ "$enable_proxy" == "true" ]] && proxy_json="true"
-  # Keep the retired nanocode field false so existing registry consumers retain
-  # a stable shape and no historical port or worker slot gets reused.
-  local workers_norm
-  workers_norm="$(jq -c '{
-      nanocode: false,
-      pebble:   (.pebble   // false),
-      opencode: (.opencode // false),
-      kimi:     (.kimi     // false),
-      opencode2: (.opencode2 // false),
-      lunardepth: (.lunardepth // false)
-    }' <<<"$workers_json" 2>/dev/null || echo '{"nanocode":false,"pebble":false,"opencode":false,"kimi":false,"opencode2":false,"lunardepth":false}')"
-  local darkirc_scope=""
-  if [[ "$enable_darkirc" == true ]]; then
-    darkirc_scope="${requested_darkirc_scope:-$(generate_unique_darkirc_scope_id)}"
-  fi
-  jq --arg name "$name" --argjson base "$base" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson darkirc "$darkirc_json" --arg scope "$darkirc_scope" --argjson proxy "$proxy_json" --argjson workers "$workers_norm" '
-    ( .range.start // 10000 ) as $rstart
-    | ( .extended_range.start // 20000 ) as $estart
-    | ( .extended_block_size // 10 ) as $ebs
-    | ( .kimi_range.start // 30000 ) as $kstart
-    | ( .voice_range.start // 40000 ) as $vstart
-    | ( .opencode2_range.start // 51000 ) as $ostart
-    | ( .lunardepth_range.start // 52000 ) as $lstart
-    | ( $base - $rstart + $estart ) as $ebase
-    | ( $base - $rstart + $kstart ) as $kbase
-    | ( $base - $rstart + $vstart ) as $vbase
-    | ( $base - $rstart + $ostart ) as $obase
-    | ( $base - $rstart + $lstart ) as $lbase
-    | .tenants[$name] = {
-        base_port: $base,
-        user: $name,
-        created_at: $ts,
-        enable_darkirc: $darkirc,
-        darkirc_scope_id: (if $darkirc then $scope else null end),
-        enable_proxy: $proxy,
-        enable_voice: false,
-        enable_weechat: true,
-        workers: $workers,
-        ports: {
-          gateway:          ($base + 0),
-          http:             ($base + 1),
-          bridge:           ($base + 2),
-          postgres:         ($base + 3),
-          proxy:            ($base + 4),
-          weechat:          ($base + 5),
-          orchestrator:     ($base + 6),
-          nanocode_wss:     ($base + 7),
-          pebble_wss:       ($base + 8),
-          weechat_adapter:  ($base + 9)
-        },
-        extended_base: $ebase,
-        extended_ports: (
-          {
-            darkirc_adapter: $ebase,
-            darkirc_irc: ($ebase + 1),
-            darkirc_rpc: ($ebase + 2),
-            nanocode_health: ($ebase + 3),
-            pebble_health: ($ebase + 4),
-            vision_service: ($ebase + 5),
-            vision_health: ($ebase + 6),
-            opencode_wss: ($ebase + 7),
-            opencode_health: ($ebase + 8),
-            coord_admin: ($ebase + 9)
-          }
-          + (reduce range(10; $ebs) as $i ({}; . + { ("reserved_\($i)"): ($ebase + $i) }))
-        ),
-        kimi_base: $kbase,
-        kimi_ports: {
-          kimi_wss: ($kbase + 0),
-          kimi_health: ($kbase + 1)
-        },
-        voice_base: $vbase,
-        voice_ports: {
-          voice_service: ($vbase + 0),
-          voice_health: ($vbase + 1)
-        },
-        opencode2_base: $obase,
-        opencode2_ports: {
-          opencode2_wss: ($obase + 0),
-          opencode2_health: ($obase + 1)
-        },
-        lunardepth_base: $lbase,
-        lunardepth_ports: {
-          lunardepth_wss: ($lbase + 0),
-          lunardepth_health: ($lbase + 1)
-        }
-      }
-  ' "$PORTS_REGISTRY" >"$tmp"
-  # WI#1250: never publish a reservation another slot already holds or one
-  # that leaves its configured range. The candidate was derived from the
-  # registry we read; verify the written candidate too, so a hand-edited
-  # registry, a pre-existing duplicate, or a stale range config leaves the
-  # registry byte-identical instead of adding a second colliding tenant.
-  local candidate_collisions candidate_out_of_range
-  if ! candidate_collisions="$(ports_registry_collision_list "$tmp")"; then
+  # Recheck the written maps against every other owner. An old duplicate is
+  # harmless to an unrelated allocation, but must never acquire a third owner.
+  if ! base="$(_ports_layout_jq "$tmp" '
+    (del(.tenants[$name]) | reservations($blocks)) as $taken
+    | .tenants[$name] | select(fits($blocks; $taken))
+    | .base_port | select(usable)
+  ' -er --arg name "$name")" || [[ ! "$base" =~ ^[0-9]+$ ]]; then
     rm -f -- "$tmp"
-    die "refusing to allocate ports for '$name': could not re-read the candidate registry; $PORTS_REGISTRY is unchanged"
-  fi
-  # Only a collision this candidate created is fatal: a registry that already
-  # carries duplicates (an affected host) must not block every later tenant.
-  if [[ -n "$candidate_collisions" ]]; then
-    local preexisting
-    preexisting="$(ports_registry_collision_list "$PORTS_REGISTRY" || true)"
-    candidate_collisions="$(jq -rn --arg new "$candidate_collisions" --arg old "$preexisting" '
-      ($old | split(", ") | map(select(length > 0))) as $o
-      | ($new | split(", ") | map(select(length > 0)))
-      | map(select(($o | index(.)) | not)) | join(", ")')"
-  fi
-  # Only this tenant's own block is checked for range membership: a
-  # pre-existing violation elsewhere (an already-affected registry, or a host
-  # whose health_metrics slot was hand-moved into a worker range) must not
-  # block an unrelated, valid allocation.
-  candidate_out_of_range="$(jq -r --arg name "$name" '
-    .tenants[$name] as $t
-    | [ ((($t.ports // {}) | to_entries[] | .value)),
-        ((($t.extended_ports // {}) | to_entries[] | .value)),
-        ((($t.kimi_ports // {}) | to_entries[] | .value)),
-        ((($t.voice_ports // {}) | to_entries[] | .value)),
-        ((($t.opencode2_ports // {}) | to_entries[] | .value)),
-        ((($t.lunardepth_ports // {}) | to_entries[] | .value)) ]
-    | map(select(type == "number"))
-    | map(select(. < 1024 or . > 65535)) | length
-  ' "$tmp" 2>/dev/null || echo "?")"
-  if [[ -n "$candidate_collisions" || "$candidate_out_of_range" != "0" ]]; then
-    rm -f -- "$tmp"
-    die "refusing to allocate ports for '$name' at base $base: the candidate block duplicates an existing reservation (${candidate_collisions:-none}) or assigns ${candidate_out_of_range} port(s) outside every configured range; $PORTS_REGISTRY is unchanged. Free or widen a range (see 'ports' / docs/ops/MULTITENANCY-PRODUCTION.md) and retry."
+    die "refusing to allocate ports for '$name': staged ports are invalid, out of range or already reserved; $PORTS_REGISTRY is unchanged"
   fi
   chmod 0644 "$tmp"
   mv "$tmp" "$PORTS_REGISTRY"

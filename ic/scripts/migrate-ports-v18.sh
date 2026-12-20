@@ -39,14 +39,17 @@ backup="${PORTS_REGISTRY}.bak.$(date -u +%Y%m%d%H%M%S)"
 cp -p "$PORTS_REGISTRY" "$backup"
 echo "backed up registry to $backup"
 
-# The registry's own lunardepth_range wins when it is already configured; the
-# environment override only seeds a registry that has none (same precedence as
-# the in-library migration). range_end is only the fallback for that seed.
-range_end=$((LUNARDEPTH_RANGE_START + 999))
+refuse() {  # <message>
+  echo "error: $1; registry unchanged. LUNARDEPTH_RANGE_START only seeds a missing lunardepth_range." >&2
+  exit 1
+}
+
+# The environment seeds a 1000-port range only when there is no stored range.
 tmp="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
-jq --argjson lstart "$LUNARDEPTH_RANGE_START" --argjson lend "$range_end" '
+trap 'rm -f -- "$tmp"' EXIT
+jq -e --arg seed "$LUNARDEPTH_RANGE_START" '
     .version = 18
-    | .lunardepth_range = ((.lunardepth_range) // {"start": $lstart, "end": $lend})
+    | .lunardepth_range //= ($seed | tonumber | {start: ., end: (. + 999)})
     | .lunardepth_block_size = ((.lunardepth_block_size) // 2)
     | ( .range.start // 10000 ) as $rstart
     | ( .lunardepth_range.start ) as $lstart
@@ -55,15 +58,31 @@ jq --argjson lstart "$LUNARDEPTH_RANGE_START" --argjson lend "$range_end" '
           if .base_port then
             ( .base_port - $rstart + $lstart ) as $lbase
             | .lunardepth_base = ((.lunardepth_base) // $lbase)
-            | .lunardepth_ports = ((.lunardepth_ports) // {
+            | if .lunardepth_ports == null then .lunardepth_ports = {
                 lunardepth_wss: ($lbase + 0),
                 lunardepth_health: ($lbase + 1)
-              })
+              } else . end
             | .workers.lunardepth = ((.workers.lunardepth) // false)
           else . end
         )
       )
-  ' "$PORTS_REGISTRY" >"$tmp"
+  ' "$PORTS_REGISTRY" >"$tmp" || refuse "could not derive LunarDepth ports; check tenant bases and lunardepth_range"
+
+effective_start="$(jq -r '.lunardepth_range.start' "$tmp")"
+effective_end="$(jq -r '.lunardepth_range.end' "$tmp")"
+# Keep in sync with ports_migrate_v18. Legacy repair entries without a
+# primary base receive no pair, but always validate a prefilled map.
+if ! jq -e '
+  def integer: type == "number" and . == floor;
+  def port($r): integer and . >= 1024 and . <= 65535 and . >= $r.start and . <= $r.end;
+  .lunardepth_range as $r
+  | ($r.start | integer) and ($r.end | integer) and $r.start < $r.end
+    and all(.tenants[] | select(.base_port != null or .lunardepth_ports != null); .lunardepth_ports
+      | type == "object" and length == 2
+        and (.lunardepth_wss | port($r)) and (.lunardepth_health | port($r)))
+' "$tmp" >/dev/null; then
+  refuse "a LunarDepth pair is missing, contains invalid ports (expected integers in 1024-65535), or would fall outside the configured range ${effective_start}-${effective_end}. Check prefilled pairs and allow enough space for the highest tenant offset"
+fi
 
 collisions="$(jq -r '
   [ .tenants[]
@@ -76,30 +95,11 @@ collisions="$(jq -r '
   ]
   | group_by(.) | map(select(length > 1)) | length
 ' "$tmp")"
-# Every derived LunarDepth port must stay inside the *effective* range — the
-# registry's configured one when present, the environment seed otherwise. A
-# tenant whose base sits past the range would otherwise be handed ports that
-# another range already owns.
-out_of_range="$(jq -r '
-  (.lunardepth_range.start) as $lstart | (.lunardepth_range.end) as $lend
-  | [ .tenants[] | (.lunardepth_ports // {}) | to_entries[] | .value
-      | select(type == "number") | select(. < $lstart or . > $lend) ] | length
-' "$tmp")"
 health_metrics_conflict="$(jq -r '
   ((.health_metrics_port // 0) >= .lunardepth_range.start and (.health_metrics_port // 0) <= .lunardepth_range.end) | tostring
 ' "$tmp")"
-effective_start="$(jq -r '.lunardepth_range.start' "$tmp")"
-effective_end="$(jq -r '.lunardepth_range.end' "$tmp")"
-refuse() {  # <message>
-  echo "error: $1; registry unchanged" >&2
-  rm -f -- "$tmp"
-  exit 1
-}
 if [[ "$collisions" -ne 0 ]]; then
   refuse "migration would create $collisions colliding port(s)"
-fi
-if [[ "$out_of_range" -ne 0 ]]; then
-  refuse "$out_of_range LunarDepth port(s) would fall outside the configured range ${effective_start}-${effective_end}"
 fi
 if [[ "$health_metrics_conflict" == "true" ]]; then
   refuse "lunardepth range ${effective_start}-${effective_end} overlaps the health_metrics slot"
@@ -107,5 +107,6 @@ fi
 
 chmod 0644 "$tmp"
 mv "$tmp" "$PORTS_REGISTRY"
+trap - EXIT
 echo "port registry migrated to v18 (lunardepth range ${effective_start}-${effective_end})"
 echo "rollback if needed: cp $backup $PORTS_REGISTRY"

@@ -369,7 +369,7 @@ lives at `50000`. The current registry schema is v19: v18 added LunarDepth;
 v19 records `vision.mode=disabled` for eligible tenants with no sidecar.
 
 **Capacity (enforced since WI #1250):** with the default ranges, the full
-allocation layout fits **100 tenants**, not the 1000 primary slots. The
+allocation layout fits **100 tenants**. The
 OpenCode 2 and LunarDepth ranges are 1000 ports wide, while their bases
 advance by 10 with each primary allocation; the worker ranges therefore
 represent 100 consecutive primary bases. Tenant 100 uses primary base 10990
@@ -378,31 +378,34 @@ and worker pairs 51990/51991 and 52990/52991. Tenant 101 would use base
 the OpenCode 2 pair overlaps tenant 1's LunarDepth pair. Both pairs are
 reserved even when those workers are disabled.
 
-`add-tenant` now refuses such a block **before** the registry is published:
-a candidate primary slot is taken only when every block derived from it fits
-its own configured range and its worker pairs duplicate no existing
-reservation, and the written candidate is re-checked before the atomic
-rename. A refusal leaves `/etc/lunarwing/ports.json` byte-identical, and the
-error names the ranges that ran out. The post-allocation listener probe is
-still only a warning for listeners mt-admin does not own; it is not the
-capacity guard.
+`add-tenant` tries aligned slots in order, starting at `range.start`. Each
+block must fit its own range. All 28 default ports must be distinct and free
+across all tenants and `health_metrics_port`. The allocator skips conflicts
+and checks the staged maps again before the atomic rename. If no slot fits,
+the allocation leaves the registry byte-for-byte unchanged and reports the
+limiting ranges or an overlap. The later listener probe warns about processes
+outside the registry.
 
-**Operator recovery.** Do not silently renumber existing tenants — their
-units, container ports and health probes are wired to the recorded numbers.
-In order of preference:
+**Operator recovery.** Existing units, container ports and health probes
+depend on recorded assignments. Back up `/etc/lunarwing/ports.json` and
+pause registry changes before editing it.
 
-1. Free capacity: `remove-tenant <name>` releases the block, and the freed
-   slot is reused by the next `add-tenant`.
-2. Widen or move the narrowest range in `/etc/lunarwing/ports.json` (usually
-   `lunardepth_range`, then `opencode2_range`) into free space above the
-   existing ranges, keeping `health_metrics_port` outside it. New tenants
-   then derive from the new starts; existing tenants keep their assignments.
-3. On a host already affected (a registry that carries duplicate or
-   out-of-range worker ports), `mt-admin doctor` reports the duplicates
-   (`[FAIL] no duplicate ports in registry`) and the allocator keeps
-   provisioning unrelated, valid blocks. Repair the affected tenant by hand
-   after stopping its worker units; the registry is the source of truth and
-   mt-admin never renumbers it on its own.
+1. If retiring a tenant, `remove-tenant <name>` stops its services and
+   releases its block. `add-tenant` reuses the first valid free slot.
+2. To grow past 100 slots, widen **both** `opencode2_range` and
+   `lunardepth_range`. Each needs at least `10 × (N − 1) + 2` ports for
+   slot N (1002 ports for slot 101). Moving a range at the same width
+   leaves its capacity unchanged. Keep all ranges disjoint, within
+   1024–65535 and clear of `health_metrics_port`. The default worker ranges
+   are adjacent: extending OpenCode 2 in place would overlap LunarDepth.
+   Choose free space for the wider ranges and preserve all existing
+   reservations. New tenants use the configured starts; changing a range
+   never moves an existing tenant.
+3. Run `mt-admin doctor` to identify duplicate ports. An existing conflict
+   still allows unrelated allocations. For a duplicate or out-of-range
+   assignment, stop the affected tenants with `stop-tenant`, reconcile their
+   reservations and service configuration, then verify with `doctor` before
+   restarting them.
 
 Primary block (10000-19999):
 
@@ -571,12 +574,14 @@ change port assignments.
 }
 ```
 
-The primary range alone advertises 1000 blocks, but the worker offset ranges
-reduce the safe complete-layout capacity to 100 tenants. The allocator and
-standalone v18 migration do not yet reject every derived out-of-range or
-colliding assignment; that runtime issue is tracked in WI #1250. The sample is
-tenant 1, whose derived worker ports are within range. Do not infer that the
-allocator validates tenant 101 from this example.
+For a v17 registry, both `mt-admin` and `ic/scripts/migrate-ports-v18.sh`
+check generated and prefilled LunarDepth pairs before writing v18. Each
+port must be an integer in 1024–65535 and within `lunardepth_range`. Both
+paths reject duplicate assignments and a host metrics slot anywhere in
+that range. The stored range takes precedence. When it is absent, the
+standalone script uses `LUNARDEPTH_RANGE_START` (default 52000) to seed a
+1000-port range. For a sparse registry, size the range for the highest
+primary offset plus two ports, even if only a few tenants remain.
 
 ## Per-Tenant Directory Layout
 

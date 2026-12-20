@@ -15,10 +15,10 @@
 # Covers:
 #   - allocation: the last valid default slot, the next one, a freed slot,
 #     workers disabled, idempotent resume, host-global reservations, and
-#     configured range starts.
+#     configured range starts, complete blocks and existing duplicates.
 #   - both v18 migration paths (in-library and standalone) on a sparse high
-#     base, a collision, and an ordinary registry — they must agree, and a
-#     refusal must preserve the registry byte for byte.
+#     base, a collision, invalid pairs, and an ordinary registry. They must
+#     agree, and a refusal must preserve the registry byte for byte.
 #
 # Sources lunarwing-mt-admin.sh (its BASH_SOURCE guard skips main() when
 # sourced) and runs entirely against fixture registries in a mktemp dir.
@@ -84,6 +84,16 @@ refute() {  # <label> <command...>
   else
     echo "  PASS: $label"
   fi
+}
+
+assert_refusal_unchanged() {  # <label> <command...>
+  local label="$1" before
+  shift
+  before="$(sha256sum "$PORTS_REGISTRY")"
+  refute "$label" "$@"
+  assert_eq "$label: registry unchanged" "$(sha256sum "$PORTS_REGISTRY")" "$before"
+  assert_eq "$label: no staged registry" \
+    "$(find "$TMP" -maxdepth 1 -name "$(basename "$PORTS_REGISTRY").tmp.*" -print -quit)" ""
 }
 
 # A v19 registry with the default ranges and the given tenants (as JSON).
@@ -160,6 +170,10 @@ assert_eq "slot 100 opencode2 pair is in range" \
   "$(jq -r '.tenants.t100.opencode2_ports.opencode2_wss' "$PORTS_REGISTRY")" "51990"
 assert_eq "slot 100 lunardepth pair is in range" \
   "$(jq -r '.tenants.t100.lunardepth_ports.lunardepth_wss' "$PORTS_REGISTRY")" "52990"
+assert_eq "all six maps keep their established slot names and offsets" \
+  "$(jq -cS '.tenants.t100 | del(.user, .created_at, .enable_darkirc, .darkirc_scope_id,
+      .enable_proxy, .enable_voice, .enable_weechat)' "$PORTS_REGISTRY")" \
+  "$(tenant_entry t100 10990 | jq -cS .t100)"
 assert_eq "no duplicate reservation after slot 100" \
   "$(ports_registry_collision_list "$PORTS_REGISTRY")" ""
 assert_eq "no out-of-range assignment after slot 100" \
@@ -181,6 +195,21 @@ assert_eq "refused allocation leaves no candidate temp file" \
   "$(find "$TMP" -maxdepth 1 -name 'ports.json.tmp.*' -print -quit)" ""
 assert_eq "refused tenant is not in the registry" \
   "$(jq -r '.tenants.t101 // "absent"' "$PORTS_REGISTRY")" "absent"
+
+# Both two-port ranges need offsets 1000 and 1001 for slot 101. Moving just
+# one to wider free space leaves the other as the limiting range.
+PORTS_REGISTRY="$TMP/wider.json"
+jq '.opencode2_range = {start:53000, end:54001}' "$TMP/ports.json" >"$PORTS_REGISTRY"
+assert_refusal_unchanged "widening only OpenCode 2 still limits capacity to 100" ports_allocate t101
+assert_contains "LunarDepth still limits capacity" "$(<"$TMP/attempt.err")" "lunardepth 52000-52999"
+jq '.lunardepth_range = {start:55000, end:56001}' "$TMP/wider.json" >"$TMP/wider-both.json"
+PORTS_REGISTRY="$TMP/wider-both.json"
+assert_eq "two disjoint 1002-port ranges allow slot 101" "$(ports_allocate t101)" "11000"
+assert_eq "new worker pairs fit exactly" \
+  "$(jq -c '.tenants.t101 | [.opencode2_ports.opencode2_health, .lunardepth_ports.lunardepth_health]' "$PORTS_REGISTRY")" \
+  "[54001,56001]"
+assert_eq "widening preserves all old assignments" \
+  "$(jq -cS '.tenants | del(.t101)' "$PORTS_REGISTRY")" "$(jq -cS '.tenants' "$TMP/ports.json")"
 
 echo "=== workers disabled: the pair is still reserved ==="
 
@@ -243,8 +272,79 @@ assert_eq "an already-affected registry reports its duplicates" \
   "$(ports_registry_collision_list "$PORTS_REGISTRY")" "52000, 52001"
 assert_contains "an already-affected registry reports out-of-range ports" \
   "$(_ports_registry_range_violations "$PORTS_REGISTRY")" "out-of-range:53000"
+assert_contains "OpenCode 2 cannot borrow a port from the LunarDepth range" \
+  "$(_ports_registry_range_violations "$PORTS_REGISTRY")" "out-of-range:52000"
 base="$(ports_allocate t101 false false '{}' '')"
 assert_eq "an affected tenant keeps its assignment on resume" "$base" "11000"
+
+echo "=== collisions anywhere in the candidate, including on affected hosts ==="
+
+# The next extended block ends at the host slot. An unrelated old duplicate
+# must neither hide the new conflict nor prevent using the following slot.
+jq '.health_metrics_port = 20019' "$TMP/affected.json" >"$TMP/old-duplicates.json"
+PORTS_REGISTRY="$TMP/old-duplicates.json"
+old="$(jq -cS '.tenants' "$PORTS_REGISTRY")"
+assert_eq "skip a conflicting coord_admin despite existing duplicates" \
+  "$(ports_allocate fresh)" "10020"
+assert_eq "the existing assignments are intact" \
+  "$(jq -cS '.tenants | del(.fresh)' "$PORTS_REGISTRY")" "$old"
+assert_eq "no new duplicate numbers" "$(ports_registry_collision_list "$PORTS_REGISTRY")" "52000, 52001"
+
+jq 'del(.tenants.t101, .tenants.fresh)' "$TMP/old-duplicates.json" >"$TMP/clean.json"
+PORTS_REGISTRY="$TMP/clean.json"
+assert_eq "skip the same conflicting coord_admin on a clean host" \
+  "$(ports_allocate fresh)" "10020"
+assert_eq "clean host stays collision free" "$(ports_registry_collision_list "$PORTS_REGISTRY")" ""
+
+jq '.tenants[].ports.weechat_adapter = 10019' "$TMP/affected.json" >"$TMP/triple.json"
+PORTS_REGISTRY="$TMP/triple.json"
+assert_eq "never add a third reservation of a duplicated primary port" \
+  "$(ports_allocate fresh)" "10020"
+assert_eq "the old duplicate still has exactly two owners" \
+  "$(jq '[.tenants[].ports[] | select(. == 10019)] | length' "$PORTS_REGISTRY")" "2"
+
+# Simulate a bad write after selection. Only the pre-rename guard can catch
+# these; attempt() contains the stub in a subshell.
+allocate_bad_stage() {
+  local change="$1"
+  _ports_stage_allocation() { jq "$change" "$TMP/triple.json"; }
+  ports_allocate fresh
+}
+PORTS_REGISTRY="$TMP/staged.json"
+jq 'del(.tenants.fresh)' "$TMP/triple.json" >"$PORTS_REGISTRY"
+assert_refusal_unchanged "staged third use of an existing duplicate" \
+  allocate_bad_stage '.tenants.fresh.ports.weechat_adapter = 10019'
+assert_refusal_unchanged "staged port inside a different worker range" \
+  allocate_bad_stage '.tenants.fresh.opencode2_ports.opencode2_health = 52099'
+assert_refusal_unchanged "staged internal duplicate" \
+  allocate_bad_stage '.tenants.fresh.ports.http = .tenants.fresh.ports.gateway'
+
+echo "=== each complete block must fit its own range ==="
+
+seed_registry "$TMP/defaults.json" '{}'
+PORTS_REGISTRY="$TMP/narrow.json"
+jq '.opencode2_range.end = 51009 | .lunardepth_range = {start:51010, end:52009}' \
+  "$TMP/defaults.json" >"$PORTS_REGISTRY"
+assert_eq "first tenant fits the short OpenCode 2 range" "$(ports_allocate first)" "10000"
+assert_refusal_unchanged "second OpenCode 2 pair cannot spill into LunarDepth" ports_allocate second
+assert_contains "refusal names the limiting OpenCode 2 range" "$(<"$TMP/attempt.err")" "opencode2 51000-51009"
+
+jq '.range.end = 10004' "$TMP/defaults.json" >"$PORTS_REGISTRY"
+assert_refusal_unchanged "primary offsets 5-9 exceed the primary range" ports_allocate fresh
+assert_contains "refusal names the short primary range" "$(<"$TMP/attempt.err")" "primary 10000-10004"
+jq '.extended_range.end = 20004' "$TMP/defaults.json" >"$PORTS_REGISTRY"
+assert_refusal_unchanged "extended offsets 5-9 exceed the extended range" ports_allocate fresh
+assert_contains "refusal names the short extended range" "$(<"$TMP/attempt.err")" "extended 20000-20004"
+jq '.extended_range.end = 20009 | .extended_block_size = 11' "$TMP/defaults.json" >"$PORTS_REGISTRY"
+assert_refusal_unchanged "extra reserved extended slots count too" ports_allocate fresh
+jq '.extended_range.start = 10009' "$TMP/defaults.json" >"$PORTS_REGISTRY"
+assert_refusal_unchanged "primary and extended maps cannot share a candidate port" ports_allocate fresh
+assert_contains "overlap refusal identifies a conflict" "$(<"$TMP/attempt.err")" "overlap"
+
+jq '.range = {start:12005, end:12014}' "$TMP/defaults.json" >"$PORTS_REGISTRY"
+assert_eq "scan is aligned to the configured primary start" "$(ports_allocate shifted)" "12005"
+assert_eq "shifted primary slot uses the first extended block" \
+  "$(jq '.tenants.shifted.extended_ports.coord_admin' "$PORTS_REGISTRY")" "20009"
 
 echo "=== host-global reservations and configured range starts ==="
 
@@ -402,11 +502,12 @@ assert_contains "standalone refusal names the collision" "$standalone_out" "coll
 assert_eq "standalone collision refusal preserves the registry" \
   "$(sha256sum "$TMP/collision-standalone.json")" "$checksum"
 
-# 4. a preconfigured lunardepth_range wins over the environment seed, and the
-#    success message reports the range actually selected.
+# 4. A preconfigured lunardepth_range wins over the environment seed. A host
+#    slot inside only the seed range must not block either path.
 ordinary_v17 "$TMP/preconfigured.json"
-jq '.lunardepth_range = {start: 54000, end: 54999}' "$TMP/preconfigured.json" >"$TMP/pre.tmp" \
+jq '.lunardepth_range = {start: 54000, end: 54999} | .health_metrics_port = 52000' "$TMP/preconfigured.json" >"$TMP/pre.tmp" \
   && mv "$TMP/pre.tmp" "$TMP/preconfigured.json"
+cp "$TMP/preconfigured.json" "$TMP/lib-preconfigured.json"
 out="$(PORTS_REGISTRY="$TMP/preconfigured.json" bash "$STANDALONE" 2>&1)"
 assert_eq "a preconfigured range wins over the environment seed" \
   "$(jq -r '.tenants.t001.lunardepth_ports.lunardepth_wss' "$TMP/preconfigured.json")" "54000"
@@ -415,13 +516,50 @@ refute "the success message no longer prints the default range" \
   bash -c 'printf "%s" "$1" | grep -q "52000-52999"' _ "$out"
 
 # 5. the in-library success message reports the effective range too.
-ordinary_v17 "$TMP/lib-preconfigured.json"
-jq '.lunardepth_range = {start: 54000, end: 54999}' "$TMP/lib-preconfigured.json" >"$TMP/lpre.tmp" \
-  && mv "$TMP/lpre.tmp" "$TMP/lib-preconfigured.json"
 PORTS_REGISTRY="$TMP/lib-preconfigured.json"
 lib_msg="$(ports_migrate_v18 2>&1)"
 [[ "$lib_msg" == *"54000-54999"* ]] || echo "        library message: $lib_msg"
 assert_contains "the library success message reports the selected range" "$lib_msg" "54000-54999"
+
+echo "=== v18 migration parity: usable integer pairs and effective bounds ==="
+
+ordinary_v17 "$TMP/v17.json"
+refuse_both_v18() {  # <label> <fixture filter>
+  local PORTS_REGISTRY="$TMP/invalid-lib.json"
+  jq "$2" "$TMP/v17.json" >"$PORTS_REGISTRY"
+  cp "$PORTS_REGISTRY" "$TMP/invalid-standalone.json"
+  assert_refusal_unchanged "library refuses $1" ports_migrate_v18
+  PORTS_REGISTRY="$TMP/invalid-standalone.json"
+  assert_refusal_unchanged "standalone refuses $1" env PORTS_REGISTRY="$PORTS_REGISTRY" bash "$STANDALONE"
+}
+refuse_both_v18 "host slot in the stored range" \
+  '.lunardepth_range = {start:54000, end:54999} | .health_metrics_port = 54000'
+refuse_both_v18 "port 65536" '.lunardepth_range = {start:65535, end:66534}'
+refuse_both_v18 "port 1023" '.lunardepth_range = {start:1023, end:2022}'
+refuse_both_v18 "string port" \
+  '.tenants.t001.lunardepth_ports = {lunardepth_wss:"53000", lunardepth_health:52001}'
+refuse_both_v18 "fractional port" \
+  '.tenants.t001.lunardepth_ports = {lunardepth_wss:52000, lunardepth_health:52001.5}'
+refuse_both_v18 "incomplete pair" '.tenants.t001.lunardepth_ports = {lunardepth_wss:52000}'
+refuse_both_v18 "invalid prefilled pair on a legacy entry" \
+  '.tenants.legacy = {lunardepth_ports:{lunardepth_wss:52010, lunardepth_health:null}}'
+
+PORTS_REGISTRY="$TMP/env-start.json"
+cp "$TMP/v17.json" "$PORTS_REGISTRY"
+assert_refusal_unchanged "standalone refuses unusable environment seed" \
+  env PORTS_REGISTRY="$PORTS_REGISTRY" LUNARDEPTH_RANGE_START=65535 bash "$STANDALONE"
+
+jq '.lunardepth_range = {start:65534, end:65535}
+    | .tenants.legacy = {extended_ports:{darkirc_adapter:20010}}' "$TMP/v17.json" >"$PORTS_REGISTRY"
+cp "$PORTS_REGISTRY" "$TMP/boundary.json"
+ports_migrate_v18 >/dev/null
+PORTS_REGISTRY="$TMP/boundary.json" bash "$STANDALONE" >/dev/null
+assert_eq "last usable port is accepted" \
+  "$(jq '.tenants.t001.lunardepth_ports.lunardepth_health' "$PORTS_REGISTRY")" "65535"
+assert_eq "legacy entry without a primary base receives no new reservation" \
+  "$(jq '.tenants.legacy | has("lunardepth_ports")' "$PORTS_REGISTRY")" "false"
+assert_eq "both paths agree at the upper bound" \
+  "$(jq -cS . "$PORTS_REGISTRY")" "$(jq -cS . "$TMP/boundary.json")"
 
 echo ""
 if [[ "$failures" -eq 0 ]]; then
