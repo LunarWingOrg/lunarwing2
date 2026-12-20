@@ -1,12 +1,16 @@
 # Multi-tenant external-worker configuration
 
 > **Status: FIXED in source and unit tests (verified against current source on
-> 2026-08-25); live runtime re-check not yet run.** Tenant provisioning
+> 2026-12-20); live runtime re-check not yet run.** Tenant provisioning
 > generates Pebble, OpenCode, and Kimi endpoint blocks, in-memory settings
 > merges preserve their bearer tokens, and `Settings::save_toml` now re-injects
 > worker and endpoint `auth_token` values into every full TOML rewrite, with
 > round-trip tests to prove it. A live daemon restart plus worker auth check
 > has not been executed; once that passes, this report can move to `history/`.
+>
+> **Severity: Low.** The remaining item is a verification step (a live
+> daemon/worker auth re-check), not a known defect. No tracking work item was
+> opened.
 
 This tracks the current config round-trip finding. Historical Nanocode config
 coverage moved to `history/MISSING-CONFIG-FOR-NANOCODE.md` after retirement.
@@ -24,9 +28,9 @@ operator edited `config.toml`. Current generation is idempotent and writes each
 selected supported worker's per-tenant WSS URL, timeout, and gateway token:
 
 - `ensure_external_worker_config`
-  (`ic/scripts/mt-admin-lib/09-worker-config.sh:213-292`)
-- `add-tenant` calls it for Pebble, OpenCode, and Kimi
-  (`ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:513-515`)
+  (`ic/scripts/mt-admin-lib/09-worker-config.sh`)
+- `add-tenant` calls it for Pebble, OpenCode, Kimi, OpenCode2, and LunarDepth
+  (`ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:643-651`)
 - retrofit calls are present in `patch-env`
   (`ic/scripts/mt-admin-lib/06-env-generation.sh:1944-1946`)
 - TOML shape is covered by `ic/src/config/sandbox.rs:146-158,168-176`
@@ -118,3 +122,16 @@ at `lunarwing-mt-admin.sh:498-500`; every other reference (including the
 `ensure_external_worker_config` at `09-worker-config.sh:213-292`) still matches
 exactly. The `settings.rs` re-injection path and its round-trip tests are
 unchanged.
+
+Re-verified on 2026-12-20 (revision `39fac98a1`): status unchanged — still
+FIXED in source and unit tests, with the live daemon/worker auth re-check still
+outstanding. The worker fleet grew again since the previous pass: `add-tenant`
+now calls `ensure_external_worker_config` for **five** workers — Pebble, OpenCode,
+Kimi, OpenCode2, and LunarDepth
+(`ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:643-651`), and `patch-env`
+carries the matching retrofit calls
+(`ic/scripts/mt-admin-lib/06-env-generation.sh:3533-3541`; the append-only note
+is at `:2697`). `Settings::save_toml` is at `ic/src/settings.rs:1418` and still
+performs the worker/endpoint `auth_token` re-injection. No Cargo command, daemon
+restart, or worker connection was run for this pass. Severity re-assessed as Low,
+so no tracking work item was opened.
