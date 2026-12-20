@@ -534,15 +534,34 @@ refuse_both_v18() {  # <label> <fixture filter>
 }
 refuse_both_v18 "host slot in the stored range" \
   '.lunardepth_range = {start:54000, end:54999} | .health_metrics_port = 54000'
+refuse_both_v18 "quoted host slot at the new WSS port" '.health_metrics_port = "52000"'
+refuse_both_v18 "quoted host slot elsewhere in the stored range" \
+  '.lunardepth_range = {start:54000, end:54999} | .health_metrics_port = "54999"'
+refuse_both_v18 "quoted OpenCode 2 reservation at the new WSS port" \
+  '.tenants.t001.opencode2_ports.opencode2_wss = "52000"'
 refuse_both_v18 "port 65536" '.lunardepth_range = {start:65535, end:66534}'
 refuse_both_v18 "port 1023" '.lunardepth_range = {start:1023, end:2022}'
 refuse_both_v18 "string port" \
   '.tenants.t001.lunardepth_ports = {lunardepth_wss:"53000", lunardepth_health:52001}'
+refuse_both_v18 "quoted LunarDepth port even within bounds" \
+  '.tenants.t001.lunardepth_ports = {lunardepth_wss:"52000", lunardepth_health:52001}'
 refuse_both_v18 "fractional port" \
   '.tenants.t001.lunardepth_ports = {lunardepth_wss:52000, lunardepth_health:52001.5}'
 refuse_both_v18 "incomplete pair" '.tenants.t001.lunardepth_ports = {lunardepth_wss:52000}'
 refuse_both_v18 "invalid prefilled pair on a legacy entry" \
   '.tenants.legacy = {lunardepth_ports:{lunardepth_wss:52010, lunardepth_health:null}}'
+
+PORTS_REGISTRY="$TMP/quoted-lib.json"
+jq '.health_metrics_port = "50000" | .tenants.t001.opencode2_ports.opencode2_wss = "51000"' \
+  "$TMP/v17.json" >"$PORTS_REGISTRY"
+cp "$PORTS_REGISTRY" "$TMP/quoted-standalone.json"
+ports_migrate_v18 >/dev/null
+PORTS_REGISTRY="$TMP/quoted-standalone.json" bash "$STANDALONE" >/dev/null
+for registry in "$PORTS_REGISTRY" "$TMP/quoted-standalone.json"; do
+  assert_eq "migration preserves nonconflicting legacy strings in ${registry##*/}" \
+    "$(jq -c '[.version, .health_metrics_port, .tenants.t001.opencode2_ports.opencode2_wss]' "$registry")" \
+    '[18,"50000","51000"]'
+done
 
 PORTS_REGISTRY="$TMP/env-start.json"
 cp "$TMP/v17.json" "$PORTS_REGISTRY"

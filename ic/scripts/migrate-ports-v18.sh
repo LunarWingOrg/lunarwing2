@@ -84,6 +84,7 @@ if ! jq -e '
   refuse "a LunarDepth pair is missing, contains invalid ports (expected integers in 1024-65535), or would fall outside the configured range ${effective_start}-${effective_end}. Check prefilled pairs and allow enough space for the highest tenant offset"
 fi
 
+# Compare quoted legacy reservations numerically without rewriting them.
 collisions="$(jq -r '
   [ .tenants[]
     | ((.ports // {}) | to_entries[] | .value),
@@ -93,10 +94,11 @@ collisions="$(jq -r '
       ((.opencode2_ports // {}) | to_entries[] | .value),
       ((.lunardepth_ports // {}) | to_entries[] | .value)
   ]
-  | group_by(.) | map(select(length > 1)) | length
+  | group_by(tonumber? // .) | map(select(length > 1)) | length
 ' "$tmp")"
 health_metrics_conflict="$(jq -r '
-  ((.health_metrics_port // 0) >= .lunardepth_range.start and (.health_metrics_port // 0) <= .lunardepth_range.end) | tostring
+  (.health_metrics_port | tonumber? // 0) as $port
+  | $port >= .lunardepth_range.start and $port <= .lunardepth_range.end
 ' "$tmp")"
 if [[ "$collisions" -ne 0 ]]; then
   refuse "migration would create $collisions colliding port(s)"

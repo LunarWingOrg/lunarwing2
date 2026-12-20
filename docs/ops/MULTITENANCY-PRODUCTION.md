@@ -578,7 +578,10 @@ For a v17 registry, both `mt-admin` and `ic/scripts/migrate-ports-v18.sh`
 check generated and prefilled LunarDepth pairs before writing v18. Each
 port must be an integer in 1024–65535 and within `lunardepth_range`. Both
 paths reject duplicate assignments and a host metrics slot anywhere in
-that range. The stored range takes precedence. When it is absent, the
+that range. They compare older tenant and host reservations such as `"52000"`
+by port number and preserve their stored representation.
+
+The stored range takes precedence. When it is absent, the
 standalone script uses `LUNARDEPTH_RANGE_START` (default 52000) to seed a
 1000-port range. For a sparse registry, size the range for the highest
 primary offset plus two ports, even if only a few tenants remain.

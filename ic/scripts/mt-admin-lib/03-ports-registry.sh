@@ -427,6 +427,7 @@ ports_migrate_v18() {
     rm -f -- "$tmp"
     die "port registry v18 migration refused: each LunarDepth pair must contain two integer ports in 1024-65535 within lunardepth_range; the registry is unchanged. Check prefilled pairs and allow enough space for the highest tenant offset. A stored range takes precedence over the standalone script's LUNARDEPTH_RANGE_START."
   fi
+  # Compare quoted legacy reservations numerically without rewriting them.
   local collisions health_metrics_conflict
   collisions="$(jq -r '
     [ .tenants[]
@@ -437,10 +438,11 @@ ports_migrate_v18() {
         ((.opencode2_ports // {}) | to_entries[] | .value),
         ((.lunardepth_ports // {}) | to_entries[] | .value)
     ]
-    | group_by(.) | map(select(length > 1)) | length
+    | group_by(tonumber? // .) | map(select(length > 1)) | length
   ' "$tmp")" || collisions=""
   health_metrics_conflict="$(jq -r '
-    ((.health_metrics_port // 0) >= .lunardepth_range.start and (.health_metrics_port // 0) <= .lunardepth_range.end) | tostring
+    (.health_metrics_port | tonumber? // 0) as $port
+    | $port >= .lunardepth_range.start and $port <= .lunardepth_range.end
   ' "$tmp")" || health_metrics_conflict=""
   if [[ "$collisions" != "0" || "$health_metrics_conflict" != "false" ]]; then
     rm -f -- "$tmp"
@@ -843,11 +845,11 @@ _ports_layout_jq() {  # <registry-file> <filter> [jq options...]
   jq "$@" --argjson stride "$PORT_BLOCK_SIZE" --argjson lo "$PORT_RANGE_START" --argjson hi "$PORT_RANGE_END" '
     def integer: type == "number" and . == floor;
     def usable: integer and . >= 1024 and . <= 65535;
-    def block($name; $range; $start; $end; $slots):
+    def block($name; $range; $default_start; $default_end; $slots):
       {name: $name, slots: $slots,
        field: (if $name == "primary" then "ports" else $name + "_ports" end),
        base: (if $name == "primary" then "base_port" else $name + "_base" end),
-       start: ($range.start // $start), end: ($range.end // $end)}
+       start: ($range.start // $default_start), end: ($range.end // $default_end)}
       | if (.start | usable) and (.end | integer) then .
         else error("invalid \(.name) port range") end
       | (([.end, 65535] | min) - .start + 1 - ($slots | length)) as $spare
