@@ -1,9 +1,38 @@
 # Bug tracker
 
-Reconciled against current source (revision `57e8a36f`) on **2026-08-25**
-(prior passes against revision `2d10832a` on 2026-08-20, `7e813db4` on
-2026-08-13, `94dfd58` on 2026-08-03, on 2026-07-28, and against revision
-`51ae5a8` on 2026-07-20). The 2026-08-25 pass re-verified every active
+Reconciled against current source (revision `39fac98a1`) on **2026-12-20**
+(prior passes against revision `57e8a36f` on 2026-08-25, `2d10832a` on
+2026-08-20, `7e813db4` on 2026-08-13, `94dfd58` on 2026-08-03, on 2026-07-28,
+and against revision `51ae5a8` on 2026-07-20).
+
+## 2026-12-20 pass summary
+
+Every active canonical report was re-verified against current source. **No
+status changed** — all nine active reports hold the disposition they had on
+2026-08-25. What changed:
+
+- **Line references drifted widely.** `agent_loop.rs` (39 commits),
+  `ssh_git.rs` (WI#818/#1052/#1070), `job.rs`, `import-tenant.sh` (lunardepth,
+  opencode2, toolchains flags), `weechat_relay/src/lib.rs` (~300 lines of
+  WI#929/#933/#1170/#1191 work) and `external_worker.rs` all moved. Every cited
+  reference was re-confirmed and refreshed in place.
+- **Verification basis improved for the E2E report.** Pytest is now importable
+  in this environment, so `ic/tests/e2e` collection succeeds (**9 tests
+  collected**) where prior passes could not begin collection. Playwright is
+  still absent, so the clipboard item stays UNVERIFIED.
+- **Severity was assigned to every active report** and two medium-severity
+  findings were given tracking work items assigned to cmc:
+  [WI#1259](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1259)
+  (`wait=true` turn blocking) and
+  [WI#1260](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1260)
+  (XMPP dispatch-queue backpressure). The other seven reports are Low.
+- **`BUG-workload-scope-podman-userns.md` was added to the index.** It was
+  written after the 2026-08-25 pass and had never been listed here; it is
+  STRUCTURALLY FIXED (WI#181, with the WI#991 `PrivateTmp` follow-up).
+
+No source, script, test, or file outside `docs/bugs/**` was changed in this
+pass, and no Cargo build, daemon run, container, or live host reproduction was
+performed — verification was source inspection plus a pytest collection run. The 2026-08-25 pass re-verified every active
 canonical report against code: no status changed. Line references were
 refreshed where source drifted since 2026-08-20 — the work-item #73
 self-repair changes inserted lines into `agent_loop.rs` (moving the deferred
@@ -31,33 +60,36 @@ Some superseded files remain as compatibility pointers, including pointers in
 
 ## Active canonical reports
 
-| Document | Status | Current finding | Verification |
-|---|---|---|---|
-| [BUG-agent-worker-lifecycle.md](BUG-agent-worker-lifecycle.md) | PARTIAL | `wait=true` (sandbox default; external workers default to `wait=false`) still occupies the originating turn; priority interrupts are handled and ordinary messages are deferred in a bounded FIFO; the old completion race is fixed | `job.rs`, `agent_loop.rs`, `dispatch.rs`, `job_monitor.rs`, interrupt regressions; source-only |
-| [BUG-e2e-test-bugs.md](BUG-e2e-test-bugs.md) | PARTIAL | Bootstrap/tool tests fixed; Gmail OAuth fixture retired; bootstrap E2E tests are now `#[ignore]`'d (harness race); clipboard test remains unverified | `agent_loop.rs`, E2E scenarios; current environment lacks both Pytest and Playwright |
-| [BUG-external-worker-config-persistence.md](BUG-external-worker-config-persistence.md) | FIXED* | Provisioning, in-memory merges, and `save_toml` token re-injection all work, with round-trip tests; *live daemon/worker auth re-check still pending | `scripts/mt-admin-lib/*` (modularized `lunarwing-mt-admin.sh`), `settings.rs`, `commands.rs`, `config/sandbox.rs` |
-| [BUG-kawarimi-import-flag-parity.md](BUG-kawarimi-import-flag-parity.md) | OPEN | Import rejects an explicit `--with-wasm` although it adds the flag internally | `ic/scripts/import-tenant.sh:85-105,1043`; related flag harness |
-| [BUG-ssh-git-ref-and-remote-head.md](BUG-ssh-git-ref-and-remote-head.md) | PARTIAL | Null-like refs fixed; bare remote HEAD mismatch still reports success for an empty checkout, with only raw Git stderr | `ssh_git.rs`, null-ref tests, local bare-Git reproduction |
-| [BUG-weechat-relay-rand-check.md](BUG-weechat-relay-rand-check.md) | PARTIAL | Unused import fixed; `rand_check` still always returns false | `lunarwing_weechat_wss/weechat_relay/src/lib.rs:46-50,2243-2251` |
-| [BUG-worker-workspace-path-expansion.md](BUG-worker-workspace-path-expansion.md) | PARTIAL | Structured OpenCode project paths expand `~`; prompt-generated paths and Pebble remain open | worker TypeScript/Rust files; Node self-check re-run green on 2026-08-20 |
-| [BUG-xmpp-polling-and-backpressure.md](BUG-xmpp-polling-and-backpressure.md) | PARTIAL | Poll-loop supervision/health is implemented; an unbounded send await on a full downstream queue remains a residual risk, now visible to the stall detector/watchdog | WASM wrapper, active-turn dispatcher, channel manager, watchdog, XMPP bridge source |
-| [BUG-xmpp-omemo-warmup-and-processing.md](BUG-xmpp-omemo-warmup-and-processing.md) | UNVERIFIED | Historical MUC fallback-spam has no current live verification; generic stuck-`Processing` recovery is fixed | XMPP config/tests, release v1.0.7, agent timeout path; source-only |
+| Document | Status | Severity | Current finding | Verification |
+|---|---|---|---|---|
+| [BUG-agent-worker-lifecycle.md](BUG-agent-worker-lifecycle.md) | PARTIAL | **Medium — [WI#1259](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1259)** | `wait=true` (sandbox default; external workers default to `wait=false`) still occupies the originating turn; priority interrupts are handled and ordinary messages are deferred in a bounded FIFO; the old completion race is fixed | `job.rs`, `agent_loop.rs`, `dispatch.rs`, `job_monitor.rs`, interrupt regressions; source-only |
+| [BUG-e2e-test-bugs.md](BUG-e2e-test-bugs.md) | PARTIAL | Low | Bootstrap/tool tests fixed; Gmail OAuth fixture retired; bootstrap E2E tests are still `#[ignore]`'d (harness race); clipboard test now collects under pytest but remains unexecuted | `agent_loop.rs`, E2E scenarios; pytest collection succeeds (9 tests), Playwright still absent |
+| [BUG-external-worker-config-persistence.md](BUG-external-worker-config-persistence.md) | FIXED* | Low | Provisioning (now five workers), in-memory merges, and `save_toml` token re-injection all work, with round-trip tests; *live daemon/worker auth re-check still pending | `scripts/mt-admin-lib/*` (modularized `lunarwing-mt-admin.sh`), `settings.rs`, `commands.rs`, `config/sandbox.rs` |
+| [BUG-kawarimi-import-flag-parity.md](BUG-kawarimi-import-flag-parity.md) | OPEN | Low | Import rejects an explicit `--with-wasm` although it adds the flag internally | `ic/scripts/import-tenant.sh:146-174,1290`; related flag harness |
+| [BUG-ssh-git-ref-and-remote-head.md](BUG-ssh-git-ref-and-remote-head.md) | PARTIAL | Low | Null-like refs fixed; bare remote HEAD mismatch still reports success for an empty checkout, with only raw Git stderr | `ssh_git.rs:72-78,116-119,257,435,777-800`; null-ref tests; local bare-Git reproduction (not re-run in this pass) |
+| [BUG-weechat-relay-rand-check.md](BUG-weechat-relay-rand-check.md) | PARTIAL | Low | Unused import fixed; `rand_check` still always returns false, still has no call site | `lunarwing_weechat_wss/weechat_relay/src/lib.rs:2546-2554` |
+| [BUG-worker-workspace-path-expansion.md](BUG-worker-workspace-path-expansion.md) | PARTIAL | Low | Structured OpenCode project paths expand `~`; prompt-generated paths and Pebble remain open | worker TypeScript/Rust files; `external_worker.rs:148-157`; Node self-check not re-run in this pass |
+| [BUG-workload-scope-podman-userns.md](BUG-workload-scope-podman-userns.md) | FIXED | Low (resolved) | Structurally fixed by manager-forked transient services (WI#181); tenant daemons no longer run in an implied userns (WI#991 `PrivateTmp` off); `fix-podman-userns` remains the recovery path for pre-existing breakage | `ic/src/tools/process.rs:187-188`, `mt-admin-lib/06-env-generation.sh:474`; source-only |
+| [BUG-xmpp-polling-and-backpressure.md](BUG-xmpp-polling-and-backpressure.md) | PARTIAL | **Medium — [WI#1260](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1260)** | Poll-loop supervision/health is implemented; an unbounded `reserve_many` await on a full downstream queue remains a residual risk, now visible to the stall detector/watchdog | `ic/src/channels/wasm/wrapper.rs:2984-2990`, XMPP bridge `main.rs:544,765`; source-only |
+| [BUG-xmpp-omemo-warmup-and-processing.md](BUG-xmpp-omemo-warmup-and-processing.md) | UNVERIFIED | Low | Historical MUC fallback-spam has no current live verification; generic stuck-`Processing` recovery is fixed | XMPP config/tests (`channels-src/xmpp/src/lib.rs:307`), release v1.0.7, agent timeout path (`agent_loop.rs:1640,1718`); source-only |
 
 ## Open follow-ups
 
-These are the unresolved pieces inside grouped reports:
+These are the unresolved pieces inside grouped reports. Every active report now
+carries an explicit severity; the two Medium items have tracking work items
+assigned to cmc, opened in the 2026-12-20 pass.
 
-| Follow-up | Report |
-|---|---|
-| Concurrent ordinary-turn scheduling or an async/session registry for default `wait=true` calls | [agent/worker lifecycle](BUG-agent-worker-lifecycle.md#1-synchronous-worker-jobs-built-in-and-external) |
-| Clipboard test runtime behavior | [E2E test bugs](BUG-e2e-test-bugs.md#2-clipboard-copy-test) |
-| Run a live daemon/worker token-auth re-check, then archive the report | [external-worker config](BUG-external-worker-config-persistence.md#2-auth-token-loss-on-settings-rewrites) |
-| Detect bare remote HEAD mismatch after `ssh_git clone` | [SSH Git](BUG-ssh-git-ref-and-remote-head.md#2-bare-remote-head-mismatch) |
-| Implement or remove WeeChat `rand_check` | [WeeChat relay](BUG-weechat-relay-rand-check.md#open-latent-behavior-bug) |
-| Normalize prompt-generated worker paths and Pebble `project_dir` | [worker paths](BUG-worker-workspace-path-expansion.md#remaining-gaps) |
-| Detect/mitigate WASM queue backpressure | [XMPP polling](BUG-xmpp-polling-and-backpressure.md#residual-backpressure-path) |
-| Accept or clearly reject operator-supplied `--with-wasm` during Kawarimi import | [Kawarimi parity](BUG-kawarimi-import-flag-parity.md) |
-| Reproduce or close OMEMO MUC fallback-spam | [OMEMO](BUG-xmpp-omemo-warmup-and-processing.md#1-omemo-fallback-spam) |
+| Follow-up | Severity | Tracking | Report |
+|---|---|---|---|
+| Concurrent ordinary-turn scheduling or an async/session registry for default `wait=true` calls | Medium | [WI#1259](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1259) | [agent/worker lifecycle](BUG-agent-worker-lifecycle.md#1-synchronous-worker-jobs-built-in-and-external) |
+| Detect/mitigate WASM queue backpressure | Medium | [WI#1260](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1260) | [XMPP polling](BUG-xmpp-polling-and-backpressure.md#residual-backpressure-path) |
+| Clipboard test runtime behavior | Low | — | [E2E test bugs](BUG-e2e-test-bugs.md#2-clipboard-copy-test) |
+| Run a live daemon/worker token-auth re-check, then archive the report | Low | — | [external-worker config](BUG-external-worker-config-persistence.md#2-auth-token-loss-on-settings-rewrites) |
+| Detect bare remote HEAD mismatch after `ssh_git clone` | Low | — | [SSH Git](BUG-ssh-git-ref-and-remote-head.md#2-bare-remote-head-mismatch) |
+| Implement or remove WeeChat `rand_check` | Low | — | [WeeChat relay](BUG-weechat-relay-rand-check.md#open-latent-behavior-bug) |
+| Normalize prompt-generated worker paths and Pebble `project_dir` | Low | — | [worker paths](BUG-worker-workspace-path-expansion.md#remaining-gaps) |
+| Accept or clearly reject operator-supplied `--with-wasm` during Kawarimi import | Low | — | [Kawarimi parity](BUG-kawarimi-import-flag-parity.md) |
+| Reproduce or close OMEMO MUC fallback-spam | Low | — | [OMEMO](BUG-xmpp-omemo-warmup-and-processing.md#1-omemo-fallback-spam) |
 
 ## Archived and resolved reports
 
@@ -131,13 +163,22 @@ reports as follows:
 - `history/BUG-FIXED-WEECHAT-WARNINGS.md` -> active WeeChat `rand_check` report
 - `history/XMPP-OMEMO-BUG-TO-DO.md` -> active OMEMO fallback/processing report
 
-No source, script, test, or file outside `docs/bugs/**` was changed.
+No source, script, test, or file outside `docs/bugs/**` was changed. The
+`BUG-workload-scope-podman-userns.md` report was written after the 2026-08-25
+pass and is consolidated only by reference here — it has no compatibility
+pointer and no superseded original file.
 
 ## Reconciliation tally
 
 Counting the 23 original bug write-ups (15 root reports plus 8 historical
 reports, excluding both README files) by the primary/headline disposition in
 the table above: **14 FIXED/retired/invalidated, 2 OPEN, 5 PARTIAL, and 2
-UNVERIFIED**. Grouping exposes **10 current open follow-ups**, including the
+UNVERIFIED**. Grouping exposes **9 current open follow-ups**, including the
 OMEMO reproduction item; some live inside a `PARTIAL` canonical
 document rather than having a separate file.
+
+The 2026-12-20 pass changed no disposition, so this tally is unchanged from
+2026-08-25. Severity across the 10 active canonical documents (the nine above
+plus `BUG-workload-scope-podman-userns.md`, which is resolved): **2 Medium, both
+tracked as work items assigned to cmc — WI#1259 and WI#1260 — and 8 Low.** No
+high-severity open finding remains in this tracker.
