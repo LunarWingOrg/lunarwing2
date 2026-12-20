@@ -826,53 +826,46 @@ ports_migrate_v15() {
 # The helpers below let ports_allocate() refuse such a block *before* the
 # registry is published, and report which range ran out.
 
-# Every per-tenant port map a registry can hold, as a stream of port numbers.
-# Shared by the range check and the collision check so both read the same
-# shape (a new port map must be added here, once).
-_ports_all_tenant_port_values() {
-  cat <<'JQ'
-  [ .tenants[]
-    | ((.ports // {}) | to_entries[] | .value),
-      ((.extended_ports // {}) | to_entries[] | .value),
-      ((.kimi_ports // {}) | to_entries[] | .value),
-      ((.voice_ports // {}) | to_entries[] | .value),
-      ((.opencode2_ports // {}) | to_entries[] | .value),
-      ((.lunardepth_ports // {}) | to_entries[] | .value)
-  ]
-JQ
-}
-
-# One "<range-key>:<port>" line per tenant port that falls outside the range
-# its block belongs to (empty output = every assignment is in range). The
-# primary, extended, kimi, voice, opencode2 and lunardepth ranges are all
-# checked, plus the host-global health_metrics slot against the Lunardepth
-# range it can be moved into by an operator. Non-numeric hand edits are
-# ignored. An unparseable registry yields empty output; callers that must
-# distinguish that case check jq's status themselves.
+# One "<kind>:<port>" line per port that cannot be a valid reservation: a
+# tenant port outside every configured range, a non-assignable port number, or
+# the host-global health_metrics slot inside the LunarDepth range. Empty output
+# means every assignment is valid. Ranges are read from the registry, so a
+# moved range start is honoured. Non-numeric hand edits are ignored, and an
+# unparseable registry yields empty output — callers that must distinguish
+# that case check jq's status themselves (ports_allocate() refuses such a
+# candidate through ports_registry_collision_list's status instead).
 _ports_registry_range_violations() {  # <registry-file>
-  local jq_ports
-  jq_ports="$(_ports_all_tenant_port_values)"
-  jq -r --argjson ports "$jq_ports" '
-    def inrange($s; $e): . >= $s and . <= $e;
-    [ $ports[]
-      | select(type == "number")
-      | . as $p
-      | if $p < 1024 or $p > 65535 then "unassignable:\($p)"
-        elif inrange((.range.start // 10000); (.range.end // 19999)) then empty
-        elif inrange((.extended_range.start // 20000); (.extended_range.end // 29999)) then empty
-        elif inrange((.kimi_range.start // 30000); (.kimi_range.end // 39999)) then empty
-        elif inrange((.voice_range.start // 40000); (.voice_range.end // 49999)) then empty
-        elif inrange((.opencode2_range.start // 51000); (.opencode2_range.end // 51999)) then empty
-        elif inrange((.lunardepth_range.start // 52000); (.lunardepth_range.end // 52999)) then empty
-        else "out-of-range:\($p)" end
-    ]
+  jq -r '
+    . as $reg
+    | [ .tenants[]
+        | ((.ports // {}) | to_entries[] | .value),
+          ((.extended_ports // {}) | to_entries[] | .value),
+          ((.kimi_ports // {}) | to_entries[] | .value),
+          ((.voice_ports // {}) | to_entries[] | .value),
+          ((.opencode2_ports // {}) | to_entries[] | .value),
+          ((.lunardepth_ports // {}) | to_entries[] | .value)
+      ]
+    | map(select(type == "number"))
+    | . as $ports
+    | [ $ports[]
+        | . as $p
+        | if $p < 1024 or $p > 65535 then "unassignable:\($p)"
+          elif ($p >= ($reg.range.start // 10000) and $p <= ($reg.range.end // 19999)) then empty
+          elif ($p >= ($reg.extended_range.start // 20000) and $p <= ($reg.extended_range.end // 29999)) then empty
+          elif ($p >= ($reg.kimi_range.start // 30000) and $p <= ($reg.kimi_range.end // 39999)) then empty
+          elif ($p >= ($reg.voice_range.start // 40000) and $p <= ($reg.voice_range.end // 49999)) then empty
+          elif ($p >= ($reg.opencode2_range.start // 51000) and $p <= ($reg.opencode2_range.end // 51999)) then empty
+          elif ($p >= ($reg.lunardepth_range.start // 52000) and $p <= ($reg.lunardepth_range.end // 52999)) then empty
+          else "out-of-range:\($p)" end
+      ]
     | . + (
-        ((.health_metrics_port // empty) | select(type == "number")) as $hm
-        | if ($hm | inrange((.lunardepth_range.start // 52000); (.lunardepth_range.end // 52999)))
-          then ["health_metrics:\($hm)"] else [] end
+        if ($reg.health_metrics_port | type) == "number"
+           and $reg.health_metrics_port >= ($reg.lunardepth_range.start // 52000)
+           and $reg.health_metrics_port <= ($reg.lunardepth_range.end // 52999)
+        then ["health_metrics:\($reg.health_metrics_port)"] else [] end
       )
     | .[]
-  ' "$1" 2>/dev/null
+  ' "$1" 2>/dev/null || true
 }
 
 # True when primary base $2 can be allocated in registry $1: every block the
@@ -884,13 +877,18 @@ _ports_candidate_block_fits() {  # <registry-file> <base>
   local registry="$1" base="$2"
   # One jq pass: derive the block bases this primary base would produce, then
   # require every one of them to (a) be a usable port number, (b) fit a
-  # two-port block entirely inside a configured range, and (c) not duplicate a
-  # port another tenant already holds. `select(.base_port != $base)` skips the
-  # tenant that would be replaced by this very allocation (idempotent resume).
-  # An unparseable registry fails the check (jq status != 0) rather than
-  # letting an unverified block through.
+  # two-port block entirely inside a configured range, and (c) for the worker
+  # pairs only, not duplicate a port another tenant — or the host-global
+  # health_metrics slot — already holds. The ten-port extended block overlaps
+  # its neighbours by design (its last slot is the next block's first) and the
+  # primary block is covered by the allocator's own scan, so neither gates a
+  # candidate here. `select(.base_port != $base)` skips the tenant that would
+  # be replaced by this very allocation (idempotent resume). An unparseable
+  # registry fails the check (jq status != 0) rather than letting an
+  # unverified block through.
   jq -e --argjson base "$base" '
-    ( .range.start // 10000 ) as $rstart
+    . as $reg
+    | ( .range.start // 10000 ) as $rstart
     | ( .range.end // 19999 ) as $pe
     | ( .extended_range.start // 20000 ) as $es | ( .extended_range.end // 29999 ) as $ee
     | ( .kimi_range.start // 30000 ) as $ks | ( .kimi_range.end // 39999 ) as $ke
@@ -908,13 +906,20 @@ _ports_candidate_block_fits() {  # <registry-file> <base>
           ((.opencode2_ports // {}) | to_entries[] | .value),
           ((.lunardepth_ports // {}) | to_entries[] | .value)
       ] | map(select(type == "number")) as $taken
+    | ( ( $taken
+          | map(select(. >= $ks and . <= $ke or . >= $vs and . <= $ve
+                       or . >= $os and . <= $oe or . >= $ls and . <= $le)) )
+        + [ ($reg.health_metrics_port | select(type == "number")) ] ) as $worker_taken
     | all($derived[];
         . as $b
         | (($b >= 1024 and $b <= 65535)
            and (($b >= $es and $b + 1 <= $ee) or ($b >= $ks and $b + 1 <= $ke)
                 or ($b >= $vs and $b + 1 <= $ve) or ($b >= $os and $b + 1 <= $oe)
                 or ($b >= $ls and $b + 1 <= $le) or ($b >= $rstart and $b + 1 <= $pe))
-           and ($taken | any(. == $b or . == $b + 1) | not)))
+           and (if ($b >= $ks and $b <= $ke) or ($b >= $vs and $b <= $ve)
+                  or ($b >= $os and $b <= $oe) or ($b >= $ls and $b <= $le)
+               then ($worker_taken | any(. == $b or . == $b + 1) | not)
+               else true end)))
   ' "$registry" >/dev/null 2>&1
 }
 
@@ -1121,10 +1126,34 @@ ports_allocate() {
     rm -f -- "$tmp"
     die "refusing to allocate ports for '$name': could not re-read the candidate registry; $PORTS_REGISTRY is unchanged"
   fi
-  candidate_out_of_range="$(_ports_registry_range_violations "$tmp")"
-  if [[ -n "$candidate_collisions" || -n "$candidate_out_of_range" ]]; then
+  # Only a collision this candidate created is fatal: a registry that already
+  # carries duplicates (an affected host) must not block every later tenant.
+  if [[ -n "$candidate_collisions" ]]; then
+    local preexisting
+    preexisting="$(ports_registry_collision_list "$PORTS_REGISTRY" || true)"
+    candidate_collisions="$(jq -rn --arg new "$candidate_collisions" --arg old "$preexisting" '
+      ($old | split(", ") | map(select(length > 0))) as $o
+      | ($new | split(", ") | map(select(length > 0)))
+      | map(select(($o | index(.)) | not)) | join(", ")')"
+  fi
+  # Only this tenant's own block is checked for range membership: a
+  # pre-existing violation elsewhere (an already-affected registry, or a host
+  # whose health_metrics slot was hand-moved into a worker range) must not
+  # block an unrelated, valid allocation.
+  candidate_out_of_range="$(jq -r --arg name "$name" '
+    .tenants[$name] as $t
+    | [ ((($t.ports // {}) | to_entries[] | .value)),
+        ((($t.extended_ports // {}) | to_entries[] | .value)),
+        ((($t.kimi_ports // {}) | to_entries[] | .value)),
+        ((($t.voice_ports // {}) | to_entries[] | .value)),
+        ((($t.opencode2_ports // {}) | to_entries[] | .value)),
+        ((($t.lunardepth_ports // {}) | to_entries[] | .value)) ]
+    | map(select(type == "number"))
+    | map(select(. < 1024 or . > 65535)) | length
+  ' "$tmp" 2>/dev/null || echo "?")"
+  if [[ -n "$candidate_collisions" || "$candidate_out_of_range" != "0" ]]; then
     rm -f -- "$tmp"
-    die "refusing to allocate ports for '$name' at base $base: the candidate block duplicates an existing reservation (${candidate_collisions:-none}) or leaves its configured range (${candidate_out_of_range:-none}); $PORTS_REGISTRY is unchanged. Free or widen a range (see 'ports' / docs/ops/MULTITENANCY-PRODUCTION.md) and retry."
+    die "refusing to allocate ports for '$name' at base $base: the candidate block duplicates an existing reservation (${candidate_collisions:-none}) or assigns ${candidate_out_of_range} port(s) outside every configured range; $PORTS_REGISTRY is unchanged. Free or widen a range (see 'ports' / docs/ops/MULTITENANCY-PRODUCTION.md) and retry."
   fi
   chmod 0644 "$tmp"
   mv "$tmp" "$PORTS_REGISTRY"
