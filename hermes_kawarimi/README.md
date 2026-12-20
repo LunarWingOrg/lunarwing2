@@ -349,6 +349,58 @@ sudo .venv-kawarimi/bin/python3 -m hermes_kawarimi import \
   --source /path/to/hermes/home --tenant kageho --apply
 ```
 
+## Search index consistency (WI#1251)
+
+`memory_chunks` is the **search projection** of `memory_documents`, and
+`indexed_at` (migration `V27__memory_index_outbox.sql`) is its outbox marker:
+`NULL` = content changed and chunks are not (yet) rebuilt; non-`NULL` = the
+projection is current. The daemon's repair sweep
+(`Workspace::repair_stale_index`, run at boot and on the heartbeat) re-chunks
+every row whose marker is `NULL`.
+
+`_populate`'s UPDATE used to write only `content`, `metadata` and `updated_at`.
+Overwriting an **already indexed** document therefore left the old chunks
+searchable *and* left `indexed_at` stamped, so the sweep never repaired it:
+direct reads served the imported body while search kept returning pre-import
+text and could not find the new text. On a fresh tenant this hits the seeded
+owner documents (`MEMORY.md`, `SOUL.md`, `USER.md`) whenever seeding finishes
+before the import, and any changed re-import over an indexed provider fact
+(`imported/hermes-memory/mem0/<point-id>` reuses its path).
+
+The UPDATE now clears `indexed_at` and deletes that document's chunks in the
+same transaction, so content and index state move together (and roll back
+together). The next boot/heartbeat sweep re-chunks from the imported body.
+Empty replacements are covered too: the sweep now selects an empty document
+while it still owns chunks, so `replace_chunks` retires the old searchable
+text instead of leaving it behind.
+
+### Reconciling an import that was already affected
+
+Imports performed **before** this fix are not repaired automatically: their
+rows are stamped (`indexed_at IS NOT NULL`) and still carry pre-import chunks,
+so no sweep touches them. To reconcile an existing tenant, re-clear the marker
+for the imported paths so the next boot/heartbeat rebuilds the projection:
+
+```sql
+-- Run against the tenant database with the daemon stopped (or accept that
+-- the sweep picks the rows up on the next boot/heartbeat).
+UPDATE memory_documents
+SET indexed_at = NULL
+WHERE user_id = '<LUNARWING_OWNER_ID>'
+  AND agent_id IS NULL
+  AND indexed_at IS NOT NULL
+  AND (path IN ('MEMORY.md', 'SOUL.md', 'USER.md')
+       OR path LIKE 'imported/hermes-memory/%');
+```
+
+Then start the tenant: `repair_stale_index` re-chunks every row and re-stamps
+the marker. Verify with a search for a distinctive word from the **current**
+body (must hit) and one from the **previous** body (must not hit).
+
+A re-import with the fixed loader also heals these rows on its own — the
+UPDATE clears the marker and retires the chunks — so re-running the import is
+the simplest reconciliation when the Hermes source is still available.
+
 ## Tuning
 
 - `KAWARIMI_SCHEMA_WAIT_SECONDS` — how long `loader._wait_for_schema` polls
