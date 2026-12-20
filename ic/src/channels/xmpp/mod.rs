@@ -55,7 +55,7 @@ use crate::channels::{
 use crate::config::XmppConfig;
 use crate::error::ChannelError;
 use crate::pairing::PairingStore;
-use omemo::{OmemoManager, RemoteDeviceBundle};
+use omemo::{OmemoManager, RemoteDeviceBundle, pq};
 use spool::{OutboundSpool, SpooledMessage};
 
 use config::{bare_jid, is_jid_allowed, thread_id_from_jid};
@@ -1849,6 +1849,24 @@ async fn handle_message_stanza(
 
     let mut sender_device_id = None;
     let content = if !matches!(msg_type, MessageType::Groupchat) || encrypted_room {
+        // Refuse a foreign-namespace container before anything else touches
+        // it. It must not reach the legacy session cipher, and it must not be
+        // mistaken for a plaintext message by the fallback below.
+        if let Some(foreign) = find_foreign_omemo_payload(&msg.payloads) {
+            let namespace = foreign.ns().to_string();
+            omemo
+                .record_error(format!(
+                    "refused an encrypted payload in unsupported namespace {} from {}",
+                    namespace, from_jid
+                ))
+                .await;
+            tracing::warn!(
+                from = %from_jid,
+                namespace = %namespace,
+                "Refusing encrypted payload in an unsupported OMEMO namespace"
+            );
+            return Ok(());
+        }
         if let Some(encrypted_elem) = find_omemo_payload(&msg.payloads) {
             match Encrypted::try_from(encrypted_elem.clone()) {
                 Ok(encrypted) => {
@@ -3311,12 +3329,28 @@ fn jid_resource(jid: &str) -> Option<&str> {
 }
 
 /// Find an OMEMO `<encrypted>` element in the message's extension payloads.
+///
+/// Returns the element only when its namespace routes to the legacy stack.
+/// An `<encrypted>` element in any other namespace is reported separately by
+/// [`find_foreign_omemo_payload`] so the caller refuses it rather than
+/// treating the message as plaintext.
 fn find_omemo_payload(
     payloads: &[tokio_xmpp::minidom::Element],
 ) -> Option<&tokio_xmpp::minidom::Element> {
-    payloads
-        .iter()
-        .find(|p| p.name() == "encrypted" && p.ns() == "eu.siacs.conversations.axolotl")
+    payloads.iter().find(|p| {
+        p.name() == "encrypted"
+            && pq::route_encrypted_namespace(&p.ns()) == pq::EncryptedRoute::Legacy
+    })
+}
+
+/// Find an `<encrypted>` element whose namespace this path must not process.
+fn find_foreign_omemo_payload(
+    payloads: &[tokio_xmpp::minidom::Element],
+) -> Option<&tokio_xmpp::minidom::Element> {
+    payloads.iter().find(|p| {
+        p.name() == "encrypted"
+            && pq::route_encrypted_namespace(&p.ns()) == pq::EncryptedRoute::Unsupported
+    })
 }
 
 /// Extract plain text body from an xmpp-parsers Message.
@@ -6050,6 +6084,146 @@ mod tests {
             .last_omemo_error
             .expect("last_omemo_error should be set");
         assert!(error.contains("OMEMO payload parse failed from alice@example.com"));
+    }
+
+    #[tokio::test]
+    async fn foreign_namespace_omemo_payload_is_refused_and_never_falls_back() {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        // Plaintext fallback is deliberately ON: the refusal must hold even
+        // when the channel would otherwise accept a cleartext body, because a
+        // container in an unknown namespace is not a plaintext message.
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        let mut msg =
+            xmpp_parsers::message::Message::chat(Some("bot@example.com".parse::<Jid>().unwrap()));
+        msg.from = Some("alice@example.com/phone".parse::<Jid>().expect("valid jid"));
+        msg.bodies.insert(
+            Lang::from(""),
+            "this body must never be delivered".to_string(),
+        );
+        msg.payloads.push(
+            "<encrypted xmlns='urn:monocles:omemo-pq:1'><header sid='7'/></encrypted>"
+                .parse::<Element>()
+                .expect("valid xml"),
+        );
+
+        handle_message_stanza(
+            msg,
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("message handled");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "a foreign-namespace encrypted payload must not emit an incoming message"
+        );
+        let diagnostics = channel.omemo.diagnostics().await;
+        let error = diagnostics
+            .last_omemo_error
+            .expect("last_omemo_error should be set");
+        assert!(error.contains("unsupported namespace urn:monocles:omemo-pq:1"));
+        assert!(error.contains("alice@example.com"));
+    }
+
+    #[tokio::test]
+    async fn foreign_namespace_payload_is_refused_even_with_a_legacy_payload_present() {
+        use xmpp_parsers::jid::Jid;
+
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        // A stanza carrying both containers must be refused outright rather
+        // than processed through whichever one the finder reaches first.
+        let mut msg =
+            xmpp_parsers::message::Message::chat(Some("bot@example.com".parse::<Jid>().unwrap()));
+        msg.from = Some("alice@example.com/phone".parse::<Jid>().expect("valid jid"));
+        msg.payloads.push(
+            "<encrypted xmlns='eu.siacs.conversations.axolotl'><broken/></encrypted>"
+                .parse::<Element>()
+                .expect("valid xml"),
+        );
+        msg.payloads.push(
+            "<encrypted xmlns='urn:xmpp:omemo:2'><header sid='7'/></encrypted>"
+                .parse::<Element>()
+                .expect("valid xml"),
+        );
+
+        handle_message_stanza(
+            msg,
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("message handled");
+
+        assert!(rx.try_recv().is_err());
+        let diagnostics = channel.omemo.diagnostics().await;
+        let error = diagnostics
+            .last_omemo_error
+            .expect("last_omemo_error should be set");
+        assert!(error.contains("unsupported namespace urn:xmpp:omemo:2"));
+    }
+
+    #[test]
+    fn payload_finders_separate_legacy_from_foreign_namespaces() {
+        let legacy: Element = "<encrypted xmlns='eu.siacs.conversations.axolotl'/>"
+            .parse()
+            .expect("valid xml");
+        let foreign: Element = "<encrypted xmlns='urn:monocles:omemo-pq:1'/>"
+            .parse()
+            .expect("valid xml");
+        let unrelated: Element = "<x xmlns='urn:example:other'/>"
+            .parse()
+            .expect("valid xml");
+
+        assert!(find_omemo_payload(std::slice::from_ref(&legacy)).is_some());
+        assert!(find_foreign_omemo_payload(std::slice::from_ref(&legacy)).is_none());
+
+        assert!(find_omemo_payload(std::slice::from_ref(&foreign)).is_none());
+        assert!(find_foreign_omemo_payload(std::slice::from_ref(&foreign)).is_some());
+
+        // An element that is not `<encrypted>` at all is neither.
+        assert!(find_omemo_payload(std::slice::from_ref(&unrelated)).is_none());
+        assert!(find_foreign_omemo_payload(std::slice::from_ref(&unrelated)).is_none());
+
+        let both = [legacy.clone(), foreign.clone()];
+        assert_eq!(
+            find_omemo_payload(&both).map(|p| p.ns()),
+            Some("eu.siacs.conversations.axolotl")
+        );
+        assert_eq!(
+            find_foreign_omemo_payload(&both).map(|p| p.ns()),
+            Some("urn:monocles:omemo-pq:1")
+        );
     }
 
     #[tokio::test]
