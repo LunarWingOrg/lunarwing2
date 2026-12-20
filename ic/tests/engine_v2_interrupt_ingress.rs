@@ -205,6 +205,38 @@ async fn await_barrier(notify: &Notify, what: &str) {
         .unwrap_or_else(|_| panic!("{what} did not start within {BARRIER_BOUND:?}"));
 }
 
+/// Wait for a long serial drain, re-arming the bound on every delivered response.
+///
+/// [`await_responses`] applies [`BARRIER_BOUND`] to the *whole* wait, so a drain
+/// of N deferred messages has to fit inside it. That is a throughput budget, not
+/// the stall guard the bound is documented to be: the deferred queue holds
+/// non-`UserInput` submissions, which get no parallel key, so
+/// `MessageScheduler::next_ready` hands them out one at a time behind
+/// `exclusive_active`, and each one is a full supervised task doing a
+/// libSQL-backed `handle_clear`. Under runner load that serial drain legitimately
+/// takes longer than any fixed bound while still making steady progress, which
+/// turns a slow runner into a red pipeline (WI#1239, jobs 268914 and 270408).
+///
+/// This waits for one *more* response at a time, so [`BARRIER_BOUND`] measures
+/// the gap between two deliveries — a genuine stall — instead of the total drain
+/// time. The count itself is still asserted by the caller, so nothing is
+/// weakened: only the wait stops assuming a drain rate.
+async fn await_drain_progressing(rig: &support::test_rig::TestRig, expected: usize, what: &str) {
+    let mut seen = rig.captured_responses().len();
+    while seen < expected {
+        let progressed = rig
+            .wait_for_delivery(BARRIER_BOUND, |responses, _| {
+                responses.len() >= seen + 1
+            })
+            .await;
+        assert!(
+            progressed,
+            "{what}: stalled at {seen}/{expected} responses, no new delivery within {BARRIER_BOUND:?}"
+        );
+        seen = rig.captured_responses().len();
+    }
+}
+
 /// Wait for at least `n` responses, failing if they never arrive.
 ///
 /// `TestRig::wait_for_responses` returns whatever has been captured when its
@@ -522,13 +554,10 @@ async fn deferred_queue_overflow_gets_one_explicit_busy_response() {
     // earlier clear has responded, however long the loaded runner needed to
     // drain. No fixed sleep or drain deadline; the bound only covers a stuck
     // dispatcher.
-    let delivered = rig
-        .wait_for_delivery(BARRIER_BOUND, |responses, _| responses.len() >= 258)
-        .await;
-    assert!(
-        delivered,
-        "the sentinel and every deferred clear should have responded"
-    );
+    //
+    // The drain is serial (see `await_drain_progressing`), so the bound is
+    // re-armed per delivery rather than covering all 258 at once.
+    await_drain_progressing(&rig, 258, "the sentinel and every deferred clear").await;
     let responses = rig.captured_responses();
     assert_eq!(responses.len(), 258);
     assert!(
