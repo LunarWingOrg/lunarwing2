@@ -515,6 +515,10 @@ fn weechat_dm_line(id: i64, text: &str) -> serde_json::Value {
 /// within 15 s" (WI#1239; job 268914).
 const FIXTURE_STALL_BOUND: Duration = Duration::from_secs(30);
 
+/// Hard ceiling on a re-armed fixture wait, so a fixture that keeps growing
+/// without ever satisfying the condition cannot hang the lane.
+const FIXTURE_TOTAL_CEILING: Duration = Duration::from_secs(300);
+
 /// Poll `fixture` until `found` accepts it, re-arming the bound on every new entry.
 ///
 /// `count` reports how many records the fixture holds, so growth restarts the
@@ -525,6 +529,7 @@ where
     F: FnMut() -> bool,
     C: FnMut() -> usize,
 {
+    let ceiling = tokio::time::Instant::now() + FIXTURE_TOTAL_CEILING;
     let mut seen = 0usize;
     let mut deadline = tokio::time::Instant::now() + FIXTURE_STALL_BOUND;
     loop {
@@ -539,6 +544,10 @@ where
         assert!(
             tokio::time::Instant::now() < deadline,
             "{what}: fixture did not progress within {FIXTURE_STALL_BOUND:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < ceiling,
+            "{what}: condition still unmet after {FIXTURE_TOTAL_CEILING:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

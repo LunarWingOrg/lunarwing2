@@ -205,6 +205,14 @@ async fn await_barrier(notify: &Notify, what: &str) {
         .unwrap_or_else(|_| panic!("{what} did not start within {BARRIER_BOUND:?}"));
 }
 
+/// Hard ceiling on a re-armed drain wait, so a pathological case cannot hang a lane.
+///
+/// The per-delivery bound below only catches a *stall*; a drain that keeps
+/// delivering the wrong thing forever would re-arm indefinitely. This ceiling is
+/// far above any measured drain (job 268914's slowest sibling took 508 s for the
+/// whole binary) and is only ever reached by a genuine defect.
+const DRAIN_TOTAL_CEILING: Duration = Duration::from_secs(600);
+
 /// Wait for a long serial drain, re-arming the bound on every delivered response.
 ///
 /// [`await_responses`] applies [`BARRIER_BOUND`] to the *whole* wait, so a drain
@@ -222,6 +230,7 @@ async fn await_barrier(notify: &Notify, what: &str) {
 /// time. The count itself is still asserted by the caller, so nothing is
 /// weakened: only the wait stops assuming a drain rate.
 async fn await_drain_progressing(rig: &support::test_rig::TestRig, expected: usize, what: &str) {
+    let ceiling = tokio::time::Instant::now() + DRAIN_TOTAL_CEILING;
     let mut seen = rig.captured_responses().len();
     while seen < expected {
         let progressed = rig
@@ -232,6 +241,10 @@ async fn await_drain_progressing(rig: &support::test_rig::TestRig, expected: usi
             "{what}: stalled at {seen}/{expected} responses, no new delivery within {BARRIER_BOUND:?}"
         );
         seen = rig.captured_responses().len();
+        assert!(
+            tokio::time::Instant::now() < ceiling,
+            "{what}: only {seen}/{expected} responses after {DRAIN_TOTAL_CEILING:?}"
+        );
     }
 }
 
