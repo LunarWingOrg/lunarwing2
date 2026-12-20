@@ -1,0 +1,29 @@
+WI#1243 evidence — add-tenant env-flag / tenant credential resolution harness
+Run: 2026-12-20T12:12:22Z
+Command: bash ic/scripts/tests/test-add-tenant-env-flags.sh
+Scope: v2.2.6.0 changes to ic/scripts/mt-admin-lib/06-env-generation.sh
+(scoped worker tokens, study-notes home reads, JID resolution, pg.secret refusals, WI#423 foreign-env refusals)
+
+--- final section of output ---
+  PASS: resolver returns the scoped worker token
+  PASS: resolver mints and persists the scoped token
+  PASS: resolver refuses a foreign-linked env path
+  PASS: study-notes home read refuses a foreign-linked env
+  PASS: JID resolver refuses a foreign-linked env loudly
+  PASS: WI#423 refusals leave the foreign env untouched
+=== run-166 LF-1: first add_tenant pass (no account yet) reads as absent ===
+  PASS: pre-account read reads as absent
+  PASS: pre-account JID resolution keeps the default
+  PASS: present target without an account still refuses
+=== run-166 LF-3: multi-line/blank-line pg.secret refuses fatally ===
+  PASS: two-line pg.secret dies as not-a-single-password-line
+  PASS: leading-blank-line pg.secret refuses
+  PASS: env render aborts on a refused pg.secret
+=== run-166 LF-7: untraversable ancestor refuses; empty credential dies ===
+  PASS: untraversable ancestor refuses instead of reading as absent
+  PASS: absent-under-searchable reads as absent
+  PASS: resolver dies on an empty credential
+
+ALL TESTS PASSED
+
+RESULT: ALL TESTS PASSED
