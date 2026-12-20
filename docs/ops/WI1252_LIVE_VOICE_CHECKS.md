@@ -41,9 +41,9 @@ This run:
    (non-zero sample count and peak amplitude recorded per name).
 2. **Identifies speakers by audio content.** Kokoro synthesis is stochastic —
    two `af_heart` requests are *not* byte-identical (raw PCM correlation
-   0.87–0.94). Identity is therefore asserted on a 20 ms RMS envelope
-   correlation, where the same voice scores ≥ 0.9997 and different voices fall
-   to 0.48–0.60.
+   0.87–0.94). The checker computes the mean absolute amplitude in each 20 ms
+   frame and correlates the resulting envelopes. In this run the same voice
+   scored ≥ 0.9997 and different voices scored 0.48–0.60.
 3. **Distinguishes source-verified mapping from live audio.** The map is
    verified in source (`config.rs` unit tests, 32 lib tests pass); the audio
    checks below are separate live observations.
@@ -119,11 +119,13 @@ independently verified with `ffprobe` (`pcm_s16le`, 24000 Hz, mono, 16-bit,
 
 | Case | Status | Echoed `voice` | Decoded audio |
 |---|---|---|---|
-| `voice` omitted | 200 | `af_heart` | 62,904 B, playable |
-| `voice: ""` | 200 | `af_heart` | 62,900 B, playable |
+| `voice` omitted | 200 | `af_heart` | 62,778 B, playable |
+| `voice: ""` | 200 | `af_heart` | 62,898 B, playable |
 
 **PASS.** Both resolve to `af_heart` (the configured
-`VOICE_TTS_DEFAULT_VOICE`), never to `af_alloy`.
+`VOICE_TTS_DEFAULT_VOICE`). In the original [misc.json](wi1252/misc.json),
+`case` distinguishes the two requests; the checker recorded `requested` as
+`"<omitted>"` for both. New runs preserve the empty string.
 
 ### Audio-level speaker identity (`--mode speaker`, threshold 0.99)
 
@@ -213,6 +215,10 @@ python3 projects/voice-sidecar/scripts/live-voice-check.py \
 ```
 
 The token is read from a file so it never appears in argv or the artifact.
+`--mode all` runs `names` and `misc`, reports each group's pass count and
+exits with status 1 if any case fails. `misc` expects playable HTTP 200 audio
+echoing `af_heart` for both default requests and HTTP 400 `unknown_voice`
+for the unknown name. Run `--mode speaker` separately for the audio comparisons.
 
 ## Scope note
 

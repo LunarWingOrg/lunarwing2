@@ -5,7 +5,7 @@
  "names": [],
  "misc": [],
  "speaker": {
-  "method": "20ms RMS envelope correlation",
+  "method": "Envelope correlation (mean absolute amplitude per 20 ms frame)",
   "same_voice_threshold": 0.99,
   "scores": {
    "af_heart_vs_af_heart_repeat": 0.9999,

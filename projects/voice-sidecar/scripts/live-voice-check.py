@@ -30,6 +30,7 @@ import urllib.request
 from pathlib import Path
 
 PHRASE = "LunarWing voice check."
+DEFAULT_VOICE = "af_heart"
 WAV_HEADER_BYTES = 44
 FRAME_SAMPLES = 480  # 20 ms at the sidecar's 24 kHz TTS sample rate
 SAME_VOICE_THRESHOLD = 0.99
@@ -52,15 +53,17 @@ def post_synthesize(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", errors="replace")
-            return response.status, json.loads(raw), raw
+        response = urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as error:
-        raw = error.read().decode("utf-8", errors="replace")
-        try:
-            return error.code, json.loads(raw), raw
-        except json.JSONDecodeError:
-            return error.code, None, raw
+        response = error
+    with response:
+        status = response.status
+        raw = response.read().decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        payload = None
+    return status, payload if isinstance(payload, dict) else None, raw
 
 
 def decode_wav(payload: bytes) -> dict[str, object]:
@@ -133,7 +136,10 @@ def evaluate(
         record["error"] = (payload or {}).get("error", "<unparsed>")
         record["detail"] = (payload or {}).get("detail", "")
         record["playable"] = False
-        record["verdict"] = "PASS" if not expect_ok else "FAIL"
+        expected_error = (
+            not expect_ok and status == 400 and record["error"] == "unknown_voice"
+        )
+        record["verdict"] = "PASS" if expected_error else "FAIL"
         return record
     audio_b64 = str(payload.get("audio", ""))
     try:
@@ -150,10 +156,9 @@ def evaluate(
     record["duration_ms"] = payload.get("duration_ms")
     record["wav"] = wav
     record["playable"] = bool(wav["pcm_ok"])
-    record["echo_ok"] = (
-        True if requested is None else payload.get("voice") == requested
-    )
-    record["verdict"] = "PASS" if (record["playable"] and record["echo_ok"]) else "FAIL"
+    record["echo_ok"] = payload.get("voice") == (requested or DEFAULT_VOICE)
+    passed = expect_ok and record["playable"] and record["echo_ok"]
+    record["verdict"] = "PASS" if passed else "FAIL"
     return record
 
 
@@ -165,7 +170,6 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--rate-limit-per-sec", type=float, default=4.0)
-    parser.add_argument("--save-audio-dir", default="")
     parser.add_argument(
         "--mode", default="all", choices=["all", "names", "misc", "speaker"]
     )
@@ -186,7 +190,10 @@ def main() -> int:
         "misc": [],
     }
 
-    def run(body: dict[str, object], requested: str | None, expect_ok: bool) -> dict:
+    def run(requested: str | None, *, expect_ok: bool = True) -> dict:
+        body: dict[str, object] = {"text": PHRASE}
+        if requested is not None:
+            body["voice"] = requested
         status, payload, _ = post_synthesize(
             args.base_url, token, body, args.timeout
         )
@@ -196,10 +203,7 @@ def main() -> int:
 
     if args.mode in ("all", "names"):
         for name in voices:
-            record = run({"text": PHRASE, "voice": name}, name, True)
-            if args.save_audio_dir and record.get("playable"):
-                # Re-request is unnecessary; audio is not retained in the record.
-                pass
+            record = run(name)
             results["names"].append(record)
             print(
                 f"{record['verdict']:4} {record['status']} "
@@ -212,8 +216,7 @@ def main() -> int:
         # Resolve name -> speaker id by comparing the decoded audio of a name
         # request against raw numeric speaker-id requests. Kokoro synthesis is
         # stochastic (same-voice repeats are not byte-identical), so identity is
-        # asserted on a 20 ms RMS envelope correlation: same voice scores ~1.0,
-        # different voices score well below it.
+        # checked by correlating mean absolute amplitudes over 20 ms frames.
         requests: list[tuple[str, dict[str, object]]] = [
             ("af_heart", {"text": PHRASE, "voice": "af_heart"}),
             ("af_heart_repeat", {"text": PHRASE, "voice": "af_heart"}),
@@ -289,7 +292,7 @@ def main() -> int:
             for key, want in expected.items()
         }
         results["speaker"] = {
-            "method": "20ms RMS envelope correlation",
+            "method": "Envelope correlation (mean absolute amplitude per 20 ms frame)",
             "same_voice_threshold": SAME_VOICE_THRESHOLD,
             "scores": {key: round(value, 4) for key, value in scores.items()},
             "expectations_met": matches,
@@ -301,12 +304,11 @@ def main() -> int:
         return 0 if results["speaker"]["verdict"] == "PASS" else 1
 
     if args.mode in ("all", "misc"):
-        misc: list[dict[str, object]] = []
-        misc.append(("omitted", run({"text": PHRASE}, None, True)))
-        misc.append(("empty", run({"text": PHRASE, "voice": ""}, None, True)))
-        misc.append(
-            ("unknown", run({"text": PHRASE, "voice": "no_such_voice_xyz"}, "no_such_voice_xyz", False))
-        )
+        misc = [
+            ("omitted", run(None)),
+            ("empty", run("")),
+            ("unknown", run("no_such_voice_xyz", expect_ok=False)),
+        ]
         results["misc"] = [{"case": case, **record} for case, record in misc]
         for case, record in misc:
             print(
@@ -316,13 +318,18 @@ def main() -> int:
             )
 
     Path(args.out).write_text(json.dumps(results, indent=1), encoding="utf-8")
-    names = results["names"]
-    failed = [r for r in names if r["verdict"] != "PASS"]
-    print(f"\nnames: {len(names) - len(failed)}/{len(names)} PASS")
-    if failed:
-        for record in failed:
-            print(f"  FAIL {record['requested']} status={record['status']}")
-    return 0 if not failed else 1
+    failed = []
+    for group in ("names", "misc"):
+        if args.mode not in ("all", group):
+            continue
+        rows = results[group]
+        failures = [row for row in rows if row["verdict"] != "PASS"]
+        print(f"{group}: {len(rows) - len(failures)}/{len(rows)} PASS")
+        failed.extend(failures)
+    for record in failed:
+        label = record.get("case", record["requested"])
+        print(f"  FAIL {label} status={record['status']}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
