@@ -23,6 +23,12 @@
 > user namespace at all, which removes the namespace context this incident
 > was about; the manager-forked transient-service launcher remains the
 > supported workload path and is unchanged.
+>
+> **Severity: Low (resolved).** The structural fix is landed and the remaining
+> `fix-podman-userns` verb is an operator-side recovery path for pairings broken
+> before the fix. No tracking work item was opened. This report is not listed in
+> the `docs/bugs/README.md` active table; it is tracked here and referenced from
+> the README's 2026-12-20 reconciliation notes.
 
 ## Symptom
 
@@ -262,3 +268,15 @@ post-deployment worker/export/restart evidence.
   surviving writers, stale deselected OpenRC supervisors, and ordinary
   stop/export remaining fail-closed.
 - `ic/scripts/check-mt-admin.sh` (shellcheck over root + all modules) green.
+
+Re-verified on 2026-12-20 (revision `39fac98a1`): status unchanged —
+STRUCTURALLY FIXED. The WI#181 launcher is still the current workload path:
+`ic/src/tools/process.rs` still builds `systemd-run --user --wait --pipe --quiet
+--collect` transient services (`:187-188`) and still hands the scrubbed
+environment and working directory over via `EnvironmentFile=` and
+`--working-directory=` (`:17-36`, `:122`, `:218`). The WI#991 follow-up is also
+still in place: tenant daemon units render without `PrivateTmp=`
+(`ic/scripts/mt-admin-lib/06-env-generation.sh:474`, with the related scratch-space
+and write-path notes at `:1221`, `:1622`, `:3377`, and the explanatory comment at
+`00-common.sh:717`), so the daemon no longer runs in an implied user namespace.
+No Cargo command, container, or live host reproduction was run for this pass.
