@@ -31,6 +31,8 @@ from pathlib import Path
 
 PHRASE = "LunarWing voice check."
 WAV_HEADER_BYTES = 44
+FRAME_SAMPLES = 480  # 20 ms at the sidecar's 24 kHz TTS sample rate
+SAME_VOICE_THRESHOLD = 0.99
 
 
 def post_synthesize(
@@ -207,47 +209,92 @@ def main() -> int:
             )
 
     if args.mode == "speaker":
-        # Resolve name -> speaker id by comparing the decoded PCM of a name
-        # request against raw numeric speaker-id requests. A name matches the
-        # speaker whose PCM is byte-identical, which identifies the resolved
-        # speaker without relying on payload length.
-        raw: dict[str, bytes] = {}
-        for label, body, requested in [
-            ("name", {"text": PHRASE, "voice": "af_heart"}, "af_heart"),
-            ("id_3", {"text": PHRASE, "voice": "3"}, "3"),
-            ("id_0", {"text": PHRASE, "voice": "0"}, "0"),
-            ("name_alloy", {"text": PHRASE, "voice": "af_alloy"}, "af_alloy"),
-        ]:
+        # Resolve name -> speaker id by comparing the decoded audio of a name
+        # request against raw numeric speaker-id requests. Kokoro synthesis is
+        # stochastic (same-voice repeats are not byte-identical), so identity is
+        # asserted on a 20 ms RMS envelope correlation: same voice scores ~1.0,
+        # different voices score well below it.
+        requests: list[tuple[str, dict[str, object]]] = [
+            ("af_heart", {"text": PHRASE, "voice": "af_heart"}),
+            ("af_heart_repeat", {"text": PHRASE, "voice": "af_heart"}),
+            ("id_3", {"text": PHRASE, "voice": "3"}),
+            ("id_0", {"text": PHRASE, "voice": "0"}),
+            ("af_alloy", {"text": PHRASE, "voice": "af_alloy"}),
+            ("af_bella", {"text": PHRASE, "voice": "af_bella"}),
+            ("id_2", {"text": PHRASE, "voice": "2"}),
+            ("em_santa", {"text": PHRASE, "voice": "em_santa"}),
+            ("id_53", {"text": PHRASE, "voice": "53"}),
+        ]
+        pcm: dict[str, bytes] = {}
+        meta: dict[str, dict[str, object]] = {}
+        for label, body in requests:
             status, payload, _ = post_synthesize(
                 args.base_url, token, body, args.timeout
             )
             if status != 200 or payload is None:
-                results["speaker"] = {
-                    "label": label,
-                    "status": status,
-                    "verdict": "FAIL",
-                }
+                results["speaker"] = {"label": label, "status": status, "verdict": "FAIL"}
                 Path(args.out).write_text(
                     json.dumps(results, indent=1), encoding="utf-8"
                 )
                 print(f"FAIL {label} status={status}")
                 return 1
-            raw[label] = base64.b64decode(str(payload["audio"]))
-            results.setdefault("speaker_pcm", {})[label] = len(raw[label])
+            pcm[label] = base64.b64decode(str(payload["audio"]))[WAV_HEADER_BYTES:]
+            meta[label] = {
+                "echoed_voice": payload.get("voice"),
+                "duration_ms": payload.get("duration_ms"),
+                "pcm_bytes": len(pcm[label]),
+            }
             time.sleep(interval)
-        name_pcm = raw["name"]
-        matched = [label for label in ("id_3", "id_0") if raw[label] == name_pcm]
-        alloy_matches_id0 = raw["name_alloy"] == raw["id_0"]
-        heart_matches_id3 = raw["name"] == raw["id_3"]
-        heart_matches_id0 = raw["name"] == raw["id_0"]
+
+        def envelope(payload_bytes: bytes) -> list[float]:
+            count = len(payload_bytes) // 2
+            samples = struct.unpack_from(f"<{count}h", payload_bytes, 0)
+            return [
+                sum(abs(v) for v in samples[i : i + FRAME_SAMPLES]) / FRAME_SAMPLES
+                for i in range(0, count - FRAME_SAMPLES, FRAME_SAMPLES)
+            ]
+
+        def correlation(left: bytes, right: bytes) -> float:
+            ea, eb = envelope(left), envelope(right)
+            n = min(len(ea), len(eb))
+            if n < 5:
+                return 0.0
+            ea, eb = ea[:n], eb[:n]
+            mean_a, mean_b = sum(ea) / n, sum(eb) / n
+            cov = sum((p - mean_a) * (q - mean_b) for p, q in zip(ea, eb))
+            dev_a = sum((p - mean_a) ** 2 for p in ea) ** 0.5
+            dev_b = sum((q - mean_b) ** 2 for q in eb) ** 0.5
+            return cov / (dev_a * dev_b) if dev_a and dev_b else 0.0
+
+        pairs = {
+            "af_heart_vs_af_heart_repeat": ("af_heart", "af_heart_repeat"),
+            "af_heart_vs_id_3": ("af_heart", "id_3"),
+            "af_heart_vs_id_0": ("af_heart", "id_0"),
+            "af_alloy_vs_id_0": ("af_alloy", "id_0"),
+            "af_alloy_vs_id_2": ("af_alloy", "id_2"),
+            "af_bella_vs_id_2": ("af_bella", "id_2"),
+            "em_santa_vs_id_53": ("em_santa", "id_53"),
+        }
+        scores = {key: correlation(pcm[a], pcm[b]) for key, (a, b) in pairs.items()}
+        expected = {
+            "af_heart_vs_id_3": True,
+            "af_alloy_vs_id_0": True,
+            "af_bella_vs_id_2": True,
+            "em_santa_vs_id_53": True,
+            "af_heart_vs_id_0": False,
+            "af_alloy_vs_id_2": False,
+        }
+        matches = {
+            key: (scores[key] >= SAME_VOICE_THRESHOLD) == want
+            for key, want in expected.items()
+        }
         results["speaker"] = {
-            "af_heart_matches_speaker_3": heart_matches_id3,
-            "af_heart_matches_speaker_0": heart_matches_id0,
-            "af_alloy_matches_speaker_0": alloy_matches_id0,
-            "pcm_identical_matches": matched,
-            "verdict": "PASS"
-            if (heart_matches_id3 and not heart_matches_id0 and alloy_matches_id0)
-            else "FAIL",
+            "method": "20ms RMS envelope correlation",
+            "same_voice_threshold": SAME_VOICE_THRESHOLD,
+            "scores": {key: round(value, 4) for key, value in scores.items()},
+            "expectations_met": matches,
+            "meta": meta,
+            "verdict": "PASS" if all(matches.values()) else "FAIL",
         }
         Path(args.out).write_text(json.dumps(results, indent=1), encoding="utf-8")
         print(json.dumps(results["speaker"], indent=1))
