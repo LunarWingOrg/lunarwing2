@@ -1183,13 +1183,18 @@ Each tenant gets a 10-port primary block from `/etc/lunarwing/ports.json`
 (range 10000-19999), a mirrored 10-port extended block in 20000-29999
 (`extended_base = base_port + 10000`), a two-port Kimi block in 30000-39999
 (`kimi_base = base_port + 20000`), a two-port LunarVoice block in
-40000-49999 (`voice_base = base_port + 30000`), and a two-port OpenCode 2
-block in 51000-51999 (`opencode2_base = base_port + 41000`); the host-global
-`health_metrics` slot lives at 50000. The current registry schema is v17.
+40000-49999 (`voice_base = base_port + 30000`), a two-port OpenCode 2 block in
+51000-51999 (`opencode2_base = base_port + 41000`), and a two-port LunarDepth
+block in 52000-52999 (`lunardepth_base = base_port + 42000`). The host-global
+`health_metrics` slot lives at 50000. The current registry schema is v19.
 Schema v14 gave every DarkIRC-enabled tenant a unique, stable, non-secret
 `darkirc_scope_id`; v15 added the voice block, v16 the health_metrics slot,
-and v17 the OpenCode 2 block. mt-admin creates or migrates that identity and
-rejects invalid or duplicate values.
+v17 the OpenCode 2 block, v18 the LunarDepth block, and v19 explicit disabled
+vision mode for eligible tenants without a sidecar. mt-admin creates or
+migrates these fields. Port probing after allocation is a non-fatal warning
+for listeners; it is not a capacity or duplicate-reservation guard. See the
+capacity caveat below before assuming worker subranges can serve every primary
+allocation.
 
 Primary block:
 
@@ -1241,3 +1246,28 @@ OpenCode 2 block:
 |--------|---------|
 | obase+0 | OpenCode 2 worker WSS |
 | obase+1 | OpenCode 2 worker health |
+
+LunarDepth block:
+
+| Offset | Service |
+|--------|---------|
+| lbase+0 | LunarDepth WSS |
+| lbase+1 | LunarDepth health |
+
+### Capacity and collision warning
+
+The primary range has 1000 aligned 10-port blocks (bases 10000 through 19990),
+but the effective capacity for the full default layout is **100 tenants**.
+OpenCode 2 uses `base_port + 41000` in 51000-51999 and LunarDepth uses
+`base_port + 42000` in 52000-52999. Since primary bases advance by 10, each
+1000-port worker range can represent only 100 consecutive primary bases. At
+tenant 100 (base 10990), the worker pairs are 51990/51991 and 52990/52991.
+At tenant 101 (base 11000), they become 52000/52001 and 53000/53001: outside
+their configured ranges, with the OpenCode 2 pair overlapping tenant 1's
+LunarDepth pair. Ports for these workers are reserved even when the worker is
+disabled. The allocator currently searches only the primary range and does
+not preflight worker subrange capacity; listener warnings are non-fatal and do
+not guarantee registry uniqueness or in-range assignments. Until allocator
+and migration validation is fixed (tracked separately by WI #1250), do not
+provision beyond 100 tenants with the default ranges. Do not silently renumber
+existing tenant assignments; see WI #1250 for the separate runtime remediation.

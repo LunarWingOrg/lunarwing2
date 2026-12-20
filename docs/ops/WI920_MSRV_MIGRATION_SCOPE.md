@@ -152,7 +152,10 @@ checks and the existing advisory policy intact. `refresh-vendor.sh` carries no
 secret-history check. The blocking `secret-history` gate and its baseline
 tooling were removed in v2.2.5.1 (`56ebf2ceb`). Later, !3401 added the separate
 non-blocking, scheduled-only `secret-history-advisory` scan in
-`.gitlab/ci/security.yml` (WI#1238); it keeps no baseline to refresh. No project
-schedule is defined in the repository, so a schedule must be configured
-separately for that scan to run. The two candidate
+`.gitlab/ci/security.yml` (WI#1238); it keeps no baseline to refresh. Its
+companion `secret-history-advisory-regression` job runs
+`.gitlab/tests/test-secret-history.sh` on merge requests and schedules,
+non-blocking, over synthetic fixtures only. No project pipeline schedule is
+defined in the repository, so a schedule must still be configured separately
+for the advisory scan to run. The two candidate
 MSRVs above are declarations, not claims of a successful LunarWing build.
