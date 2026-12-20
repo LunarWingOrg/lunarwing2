@@ -1,0 +1,35 @@
+WI#1243 evidence — DarkIRC migration safeguards harness
+Run: 2026-12-20T12:44:11Z
+Command: bash ic/scripts/tests/test-darkirc-migration-safeguards.sh
+Scope: v2.2.6.0 changes to export-tenant.sh / import-tenant.sh DarkIRC migration path
+
+  PASS: settled Installed ledger clears the unresolved-ledger preflight
+  PASS: export rejects PeerVerified ledger state the helper would reject
+  PASS: export rejects Revoked ledger state the helper would reject
+  PASS: export rejects Expired ledger state the helper would reject
+  PASS: export rejects Cancelled ledger state the helper would reject
+=== structured DarkIRC import is contact-only and same-scope ===
+  PASS: structured import preserves source scope
+  PASS: structured import restores manifest under one lock
+  PASS: structured dry-run reports deferred typed validation
+  PASS: structured import dry-run does not install or build the DarkIRC helper
+  PASS: encrypted structured import preserves source scope
+  PASS: encrypted structured import keeps manifest out of extraction
+  PASS: import rejects group/world-readable bundle source before archive processing
+  PASS: import accepts bundle owned by validated invoking SUDO_UID
+  PASS: import rejects unsafe bundle owner before archive processing
+  PASS: resume accepts exact existing DarkIRC scope
+  PASS: resume uses one restore transaction
+  PASS: resume rejects partial tenant with active writers
+  PASS: resume refuses a writers-active precondition error (FL-5)
+  PASS: resume names the unverifiable writer state (FL-5)
+  PASS: resume refusal carries the writers-active stderr cause (GR-2)
+  PASS: non-dry-run resume skips add-tenant and reaches restore-migration
+  PASS: resume rejects matching tenant without trusted partial marker
+  PASS: resume rejects mismatched existing DarkIRC scope
+  PASS: DarkIRC scope import requires --old-stopped
+  PASS: old-source gate occurs before mt-admin mutation
+  PASS: structured DarkIRC clone is rejected
+  PASS: structured DarkIRC clone rejection occurs before mt-admin mutation
+=== result ===
+ALL TESTS PASSED
