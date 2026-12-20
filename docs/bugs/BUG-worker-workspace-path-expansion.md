@@ -1,9 +1,14 @@
 # Worker workspace path expansion
 
-> **Status: PARTIALLY-FIXED (verified against current source on 2026-08-25;
+> **Status: PARTIALLY-FIXED (verified against current source on 2026-12-20;
 > Pebble project_dir confinement added 2026-09-15).** Structured worker
 > project directories now normalize `~`; prompt text and the executor still
 > pass user-supplied paths without that normalization.
+>
+> **Severity: Low.** The remaining gaps affect only paths the model writes into
+> prompt text (an easily corrected placement) and have no security boundary
+> impact — Pebble `project_dir` confinement is in place. No tracking work item
+> was opened.
 
 This consolidates `BUG-opencode-worker-tilde-expansion.md`. Historical Nanocode
 coverage became obsolete when that worker was retired.
@@ -79,3 +84,17 @@ Re-verified on 2026-08-25 (revision `57e8a36f`): `opencode4lunarwing/`,
 unchanged since the previous pass, so every cited reference still matches
 exactly; `bef99a3` remains an ancestor of `HEAD`. Runtime prompt behavior
 remains unverified; no worker container or Cargo command was run.
+
+Re-verified on 2026-12-20 (revision `39fac98a1`): status unchanged — PARTIAL.
+The structured-path fix is still present and both remaining gaps are still open.
+`opencode4lunarwing/scripts/workspace_path.ts` still exports
+`expandWorkspacePath`, which maps `~` to `workspaceRoot` and `~/...` to
+`${workspaceRoot}/...` (`:6-8`); the self-check file
+`opencode4lunarwing/scripts/path_expand_test.ts` exists and was not re-run for
+this pass. `pebble4lunarwing/src/workspace_path.rs` is present. The daemon side
+still maps `project_dir` verbatim: `build_task_context` is at
+`ic/src/orchestrator/external_worker.rs:148-157` (with `project_dir` at `:133`
+and `:157`), so prompt-generated paths and Pebble `project_dir` are still
+unnormalized. Runtime prompt behavior remains unverified; no worker container or
+Cargo command was run. Severity re-assessed as Low, so no tracking work item was
+opened.
