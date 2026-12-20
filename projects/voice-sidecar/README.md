@@ -41,6 +41,14 @@ map or as a raw integer speaker ID. Omitting it (or sending `""`) uses
 `VOICE_TTS_DEFAULT_VOICE`, and the response `voice` field echoes the voice that
 was actually used. An unknown name returns **400** (`unknown_voice`).
 
+`unknown_voice` is distinct from `bad_request`, which covers malformed input
+such as an out-of-range `speed` or an undecodable `audio` payload. An unknown
+name is never silently substituted with another speaker. **Compatibility:**
+releases before this distinction returned `bad_request` for an unknown voice
+name; callers that compare `error == "bad_request"` for that case must now
+accept `unknown_voice`. The gateway's own `/voice` routes keep their separate,
+generic error boundary and do not forward this code.
+
 With `VOICE_TTS_VOICES_JSON` unset, the default map exposes every voice of
 `kokoro-multi-lang-v1_0` under its model speaker name, using the model's own
 `speaker2id` numbering (54 voices, IDs 0..=53). Names are `af_*`/`am_*` (US
