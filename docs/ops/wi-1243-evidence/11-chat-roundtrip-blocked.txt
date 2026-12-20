@@ -1,0 +1,19 @@
+WI#1243 evidence — live chat round-trip on ajtest (BLOCKED)
+Run: 2026-12-20T13:06:19Z
+
+--- gateway results (thread identifier omitted) ---
+POST /api/chat/thread/new -> 200 state=Idle
+POST /api/chat/send     -> 202 {"status":"accepted"}
+GET  /api/chat/history  -> 200 turn 0 recorded, state=Failed, response=null
+
+--- daemon log summary (upstream address omitted) ---
+13:06:05 UTC: retry before first chunk, attempt 1 of 3; the TensorZero
+provider reported an HTTP client error sending the chat completion request.
+
+--- host-side request to the configured LLM_BASE_URL models endpoint ---
+curl: (28) Connection timed out after 15001 milliseconds
+http_code=000 time_total=15.001508
+
+The gateway accepted and persisted the turn, but no reply arrived. The
+separate timeout supports an upstream reachability problem. After operator
+restoration, require a completed turn and a non-null reply to pass check 11.

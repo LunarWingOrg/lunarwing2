@@ -1,0 +1,30 @@
+WI#1243 evidence — kawarimi import/export flag harness
+Run: 2026-12-20T13:06:56Z
+Command: bash ic/scripts/tests/test-kawarimi-import-flags.sh
+Scope: v2.2.6.0 worker-endpoint inheritance/provenance rules in export-tenant.sh / import-tenant.sh
+
+  PASS: production export preserves custom OpenCode 2 endpoint
+  PASS: LunarDepth key stays out of export and import output
+  PASS: encrypted Kimi round-trip does not log plaintext key
+  PASS: encrypted manifest preserves Kimi API key
+  PASS: encrypted manifest preserves web-written master key quoting
+  PASS: encrypted manifest omits retired Nanocode model
+  PASS: encrypted manifest omits retired Nanocode base URL
+  PASS: encrypted manifest omits LunarDepth route and key
+  PASS: production export drops host-local endpoint https://localhost:7443/openai/v1
+  PASS: production export drops host-local endpoint https://127.0.0.2:7443/openai/v1
+  PASS: production export drops host-local endpoint https://[::1]:7443/openai/v1
+=== worker endpoint provenance survives production export (WI#330) ===
+  PASS: export omits inherited OPENCODE endpoint
+  PASS: export omits OPENCODE provenance marker
+  PASS: export omits inherited OPENCODE2 endpoint
+  PASS: export omits OPENCODE2 provenance marker
+  PASS: export omits inherited KIMI endpoint
+  PASS: export omits KIMI provenance marker
+  PASS: export carries explicit OPENCODE endpoint
+  PASS: export omits OPENCODE provenance marker
+  PASS: export carries explicit OPENCODE2 endpoint
+  PASS: export omits OPENCODE2 provenance marker
+  PASS: export carries explicit KIMI endpoint
+  PASS: export omits KIMI provenance marker
+ALL TESTS PASSED
