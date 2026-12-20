@@ -128,7 +128,7 @@ Two possible peers have been identified:
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
-| G7 | Test plan with a real second implementation | **Open, blocked** | Named peer: monocles chat. The transcript bytes both sides must agree on are now written down in [G7](#g7-test-plan-the-transcript-both-sides-must-agree-on), with the peer's own known-answer vectors — but LunarWing cannot produce one. See below. |
+| G7 | Test plan with a real second implementation | **Open, blocked** | Named peer: monocles chat. The transcript bytes both sides must agree on are now written down in [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on), with the peer's own known-answer vectors — but LunarWing cannot produce one. See below. |
 
 A gate marked **design written** has the artefact its row in
 [Gates before implementation](#gates-before-implementation) asks for. It is not
@@ -250,7 +250,9 @@ constrains code yet.
 Not discharged — this section records what the format *is*, so the gate's
 requirement is concrete rather than abstract. A `<bundle xmlns='urn:monocles:omemo-pq:1' rev='4'>`
 carries the existing OMEMO2 elements (`<spk id>`, `<spks>`, `<ik>`, `<prekeys>`)
-plus seven new children:
+plus six new direct children: `<kem-spk>`, `<kem-spks>`, `<kem-prekeys>`,
+`<pq-ik>`, `<pq-sig>` and `<ik-sig>`. The `<kem-pk>` entries are nested
+inside `<kem-prekeys>` (§4.3).
 
 | Element | Content | Signed by |
 |---|---|---|

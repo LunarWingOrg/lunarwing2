@@ -147,11 +147,13 @@ The shipped stack is classical. `hybrid-first` (default, alias
 encryption attempt. The channel's plaintext DM fallback is separate and
 can apply before encryption is attempted.
 
-When mt-admin regenerates `xmpp-bridge.env`, it preserves recognized names,
-trimming whitespace and lowercasing the name. Blank or unset values stay
+When mt-admin regenerates `xmpp-bridge.env`, it preserves recognized names
+using the bridge's rules: trim surrounding Unicode whitespace and lowercase
+ASCII letters, independent of the host locale. Blank or unset values stay
 unconfigured. Invalid input triggers a warning without its value and is
-omitted on regeneration. The bridge itself also warns on invalid input
-and uses `hybrid-first`.
+omitted on regeneration. If normalization itself fails, mt-admin leaves the
+file untouched. The bridge itself also warns on invalid input and uses
+`hybrid-first`.
 
 ## Delayed deliveries and MUC history
 

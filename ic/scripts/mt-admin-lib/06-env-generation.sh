@@ -2066,16 +2066,23 @@ write_tenant_bridge_env() {
   _snapshot_tenant_env "$name" "$path" bridge_snapshot
   stale_queue_secs="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
   stale_queue_pinned="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
-  omemo_policy="$(_read_env_value "$bridge_snapshot" LUNARWING_OMEMO_KEX_POLICY)"
+  omemo_policy="$(LC_ALL=C _read_env_value "$bridge_snapshot" LUNARWING_OMEMO_KEX_POLICY)"
   rm -f -- "$bridge_snapshot"
-  # WI#1240: the bridge constructs the OMEMO manager. Preserve only policy
-  # names accepted by omemo/pq.rs; never copy or log an unrecognised value.
+  # WI#1240: match Rust's trim().to_ascii_lowercase() regardless of the host
+  # locale. Read quotes bytewise above, then trim Unicode White_Space only
+  # at the edges. Invalid UTF-8 cannot match any of the ASCII names below.
   local omemo_policy_line=""
-  if [[ "${omemo_policy,,}" =~ ^[[:space:]]*(hybrid-first|hybrid-preferred|hybrid-required|classical-only)[[:space:]]*$ ]]; then
-    printf -v omemo_policy_line '\nLUNARWING_OMEMO_KEX_POLICY=%s' "${BASH_REMATCH[1]}"
-  elif [[ "$omemo_policy" =~ [^[:space:]] ]]; then
-    warn_err "invalid LUNARWING_OMEMO_KEX_POLICY for '$name'; using the bridge default (hybrid-first)"
+  if [[ -n "$omemo_policy" ]]; then
+    omemo_policy="$(
+      jq -eRrs 'gsub("\\A\\p{White_Space}+|\\p{White_Space}+\\z"; "") | ascii_downcase' <<<"$omemo_policy"
+    )" || die "could not normalize LUNARWING_OMEMO_KEX_POLICY; refusing to replace $path"
   fi
+  case "$omemo_policy" in
+    '') ;;
+    hybrid-first|hybrid-preferred|hybrid-required|classical-only)
+      printf -v omemo_policy_line '\nLUNARWING_OMEMO_KEX_POLICY=%s' "$omemo_policy" ;;
+    *) warn_err "invalid LUNARWING_OMEMO_KEX_POLICY for '$name'; using the bridge default (hybrid-first)" ;;
+  esac
   if [[ -n "$stale_queue_secs" && ! "$stale_queue_secs" =~ ^[0-9]+$ ]]; then
     warn_err "invalid XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'; using the default expiry"
     stale_queue_secs=3600
