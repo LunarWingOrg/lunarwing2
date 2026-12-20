@@ -6175,8 +6175,14 @@ mod tests {
             1
         );
 
-        // The next tick delivers the whole page and commits the cursor. The
-        // receiver is held open but never read, so this tick also rejects.
+        // A second blocked tick rejects the same way: the queue is refilled
+        // first, so no waiter can be released by an earlier drain.
+        for _ in 0..4 {
+            tx_fill
+                .send(backpressure_filler())
+                .await
+                .expect("receiver should stay open");
+        }
         tokio::time::timeout(
             Duration::from_secs(5),
             dispatch_poll_execution(&context, execution()),
@@ -6195,6 +6201,44 @@ mod tests {
                 .unwrap_or_default(),
             "",
             "guest cursor must still not advance on backpressure"
+        );
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+
+        // With the queue drained and no waiter in flight, the next tick
+        // delivers the whole page and commits the cursor.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dispatch_poll_execution(&context, execution()),
+        )
+        .await
+        .expect("poll dispatch must not block past its bounded wait");
+
+        assert_eq!(rx.try_recv().expect("first message").content, "first");
+        assert_eq!(rx.try_recv().expect("second message").content, "second");
+        assert!(
+            rx.try_recv().is_err(),
+            "page must be delivered exactly once"
+        );
+        assert_eq!(
+            channel.workspace_store.read("xmpp/cursor").as_deref(),
+            Some("42")
+        );
+        assert!(
+            channel
+                .last_poll_epoch_ms
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+        );
+        assert_eq!(
+            channel
+                .consecutive_poll_failures
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
         );
     }
 
