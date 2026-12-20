@@ -29,10 +29,7 @@ class WorkerBuildArgsTests(unittest.TestCase):
         self.bin.mkdir()
         # Keep the PATH closed so this cannot contact a real builder or
         # registry even if the production script changes.
-        for name in (
-            "sh", "sha256sum", "cut", "tr", "base64", "mkdir", "awk", "grep", "tee", "rm",
-            "sed", "cat",
-        ):
+        for name in ("sh", "sha256sum", "cut", "tr", "base64", "mkdir", "awk", "grep", "tee", "rm"):
             tool = shutil.which(name)
             self.assertIsNotNone(tool, f"required tool {name!r} not found")
             (self.bin / name).symlink_to(tool)
@@ -52,50 +49,6 @@ class WorkerBuildArgsTests(unittest.TestCase):
         )
         self.wrapper = self.root / "opencode2.4lunarwing/scripts/opencode-exposure-guard.sh"
         self.write_shim("git", "#!/bin/sh\nprintf '%s\\n' 1700000000\n")
-        # WI#1235: a hermetic registry stand-in for the post-push digest
-        # verification. It answers from files, never the network: the token
-        # request writes REGISTRY_TOKEN_FILE to stdout, the manifest request
-        # writes REGISTRY_MANIFEST_FILE to its -O target and the configured
-        # headers to stderr, mirroring wget -S. Any URL it does not recognize
-        # is a refusal, so an unexpected registry call fails closed. The token
-        # and manifest files do not exist by default, which keeps every
-        # existing fixture hermetic — the verification then finds no token and
-        # fails closed without changing their behavior.
-        self.wget_calls = self.root / "wget-calls.txt"
-        self.write_shim(
-            "wget",
-            "#!/bin/sh\n"
-            "output=\n"
-            "url=\n"
-            "headers=\n"
-            "while [ \"$#\" -gt 0 ]; do\n"
-            "    case \"$1\" in\n"
-            "        -O) output=$2; shift 2 ;;\n"
-            "        -T) shift 2 ;;\n"
-            "        -S) shift ;;\n"
-            "        --header) shift 2 ;;\n"
-            "        -q) shift ;;\n"
-            "        http*) url=$1; shift ;;\n"
-            "        *) shift ;;\n"
-            "    esac\n"
-            "done\n"
-            f"printf '%s\\n' \"$url\" >> '{self.wget_calls}'\n"
-            "case \"$url\" in\n"
-            "    */jwt/auth*)\n"
-            "        [ -f \"$REGISTRY_TOKEN_FILE\" ] && cat \"$REGISTRY_TOKEN_FILE\"\n"
-            "        ;;\n"
-            "    */manifests/*)\n"
-            "        [ -n \"$REGISTRY_HEADERS\" ] && printf '%s\\n' \"$REGISTRY_HEADERS\" >&2\n"
-            "        [ -f \"$REGISTRY_MANIFEST_FILE\" ] || exit 1\n"
-            "        if [ -n \"$output\" ]; then\n"
-            "            cat \"$REGISTRY_MANIFEST_FILE\" >\"$output\"\n"
-            "        else\n"
-            "            cat \"$REGISTRY_MANIFEST_FILE\"\n"
-            "        fi\n"
-            "        ;;\n"
-            "    *) exit 1 ;;\n"
-            "esac\n",
-        )
         # BUILDCTL_MODE steers failure injection without contacting a builder
         # or registry. Each failure mode emits the job-trace signature that the
         # production retry classifier must accept or reject.
@@ -110,12 +63,30 @@ with open(os.environ["BUILD_CALLS"], "a") as log:
 state = pathlib.Path(os.environ["BUILDCTL_STATE"])
 count = int(state.read_text().strip()) + 1 if state.exists() else 1
 state.write_text(str(count))
-# WI#1235: the production loop truncates the metadata file before every
-# attempt, so record what buildctl found on entry.
-metadata_argument = args[args.index("--metadata-file") + 1]
-with open(os.environ["METADATA_STATES"], "a") as states:
-    states.write("%d %s\\n" % (count, "populated" if os.path.exists(metadata_argument) and os.path.getsize(metadata_argument) else "empty"))
 mode = os.environ.get("BUILDCTL_MODE", "ok")
+if mode.startswith("startup_"):
+    metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
+    if metadata.exists() and metadata.stat().st_size:
+        sys.exit("stale metadata on entry")
+    if count == 2 or (mode == "startup_always" and count > 2) or mode == "startup_candidate":
+        if mode == "startup_run_error":
+            print("#12 ERROR: process did not complete successfully: exit code: 2", file=sys.stderr)
+        if mode == "startup_metadata":
+            metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "0" * 64}}))
+        print("could not connect to unix:///run/user/1000/buildkit/buildkitd.sock after 10 trials", file=sys.stderr)
+        print("========== log ==========", file=sys.stderr)
+        if mode == "startup_nonempty":
+            print("invalid daemon configuration", file=sys.stderr)
+        sys.exit(1)
+    if count == 3 and mode == "startup_mismatch":
+        metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "f" * 64}}))
+        sys.exit(0)
+    if count == 3 and mode == "startup_no_digest":
+        sys.exit(0)
+if mode == "fail_push_with_metadata":
+    metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
+    metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "0" * 64}}))
+    mode = "fail_once"
 if mode == "fail_always" or (mode == "fail_once" and count == 1):
     print("#33 [auth] registry.invalid/example/worker/worker-opencode2:pull,push token for registry.invalid", file=sys.stderr)
     print("ERROR: failed to push registry.invalid/example/worker/worker-opencode2:tag: failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://git.lunarwing.invalid/jwt/auth: 429 Too Many Requests: Retry later", file=sys.stderr)
@@ -152,35 +123,6 @@ if mode == "fail_download" and os.environ["DOWNLOAD_FAIL_CALL"] in ("all", str(c
 if mode == "fail_compile":
     print("ERROR: failed to solve: process \\"/bin/sh -c make\\" did not complete successfully: exit code: 2", file=sys.stderr)
     sys.exit(1)
-# WI#1235: the pipeline 10257 job 270185 shape. The push finished and the
-# daemonless wrapper lost its rootless buildkitd eight seconds later; whether
-# buildctl had already flushed the metadata file is the shim's switch.
-if mode in ("post_push_socket_loss", "post_push_socket_loss_no_metadata") and count == 1:
-    print("#44 exporting to image", file=sys.stderr)
-    print("#44 pushing layers 3.2s done", file=sys.stderr)
-    print("#44 pushing manifest for registry.invalid/example/worker/worker-opencode2:tag@sha256:" + "0" * 64 + " 1.3s done", file=sys.stderr)
-    print("#44 DONE 41.4s", file=sys.stderr)
-    print("could not connect to unix:///run/user/1000/buildkit/buildkitd.sock after 10 trials", file=sys.stderr)
-    print("========== log ==========", file=sys.stderr)
-    if mode == "post_push_socket_loss":
-        metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
-        metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "0" * 64}}))
-        # Job 270185 uploaded its *rootfs.tar, so the export completed too.
-        for index, argument in enumerate(args):
-            if argument == "--output" and args[index + 1].startswith("type=tar,dest="):
-                pathlib.Path(args[index + 1].split("dest=", 1)[1]).write_bytes(b"fixture rootfs tar")
-    sys.exit(1)
-# WI#1235: attempt 1 fails transiently and leaves a metadata file behind,
-# attempt 2 fails for real without writing one. The verification must not
-# accept the stale digest from attempt 1.
-if mode == "fail_once_stale_metadata":
-    if count == 1:
-        print("ERROR: failed to push registry.invalid/example/worker/worker-opencode2:tag: failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://git.lunarwing.invalid/jwt/auth: 429 Too Many Requests: Retry later", file=sys.stderr)
-        metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
-        metadata.write_text(json.dumps({{"containerimage.digest": "sha256:" + "0" * 64}}))
-        sys.exit(1)
-    print("ERROR: failed to solve: process \\"/bin/sh -c make\\" did not complete successfully: exit code: 2", file=sys.stderr)
-    sys.exit(1)
 if mode == "fail_package":
     print("E: Unable to locate package definitely-not-a-real-package", file=sys.stderr)
     sys.exit(100)
@@ -205,11 +147,6 @@ for index, argument in enumerate(args):
             "CI_REGISTRY_IMAGE": "registry.invalid/example/worker",
             "CI_REGISTRY_USER": "fixture",
             "CI_REGISTRY_PASSWORD": "fixture",
-            "CI_SERVER_HOST": "git.lunarwing.invalid",
-            "REGISTRY_TOKEN_FILE": str(self.root / "registry-token"),
-            "REGISTRY_MANIFEST_FILE": str(self.root / "registry-manifest"),
-            "REGISTRY_HEADERS": "",
-            "METADATA_STATES": str(self.root / "metadata-states.txt"),
         }
 
     def write_shim(self, name, source):
@@ -221,7 +158,6 @@ for index, argument in enumerate(args):
     def run_build(self):
         self.log.unlink(missing_ok=True)
         self.sleeps.unlink(missing_ok=True)
-        pathlib.Path(self.env["METADATA_STATES"]).unlink(missing_ok=True)
         return subprocess.run(
             ["sh", str(self.script), "opencode2"], cwd=self.root, env=self.env,
             capture_output=True, text=True, timeout=30,
@@ -241,160 +177,55 @@ for index, argument in enumerate(args):
     def run_error(step, command, code=1):
         return f'#{step} ERROR: process "{command}" did not complete successfully: exit code: {code}\n'
 
-    # WI#1235 helpers. The pushed digest is the one the buildctl shim writes
-    # into the metadata file, so a test that wants the verification to succeed
-    # must make the registry serve exactly that digest.
-    PUSHED_DIGEST = "sha256:" + "0" * 64
-    CANDIDATE_REF = "registry.invalid/example/worker/worker-opencode2:" + "1" * 40 + "-3-2"
-
-    def serve_registry(self, digest=None, headers=True, manifest=True):
-        if manifest:
-            pathlib.Path(self.env["REGISTRY_MANIFEST_FILE"]).write_text(
-                json.dumps({
-                    "schemaVersion": 2,
-                    "config": {"digest": "sha256:" + "8" * 64, "size": 1},
-                    "layers": [],
-                }),
-                encoding="utf-8",
-            )
-        if headers:
-            self.env["REGISTRY_HEADERS"] = (
-                "  HTTP/1.1 200 OK\r\n"
-                f"  Docker-Content-Digest: {digest or self.PUSHED_DIGEST}\r\n"
-            )
-
-    def serve_token(self):
-        pathlib.Path(self.env["REGISTRY_TOKEN_FILE"]).write_text(
-            json.dumps({"token": "fixture-pull-token"}), encoding="utf-8",
-        )
-
-    def registry_urls(self) -> list[str]:
-        if not self.wget_calls.exists():
-            return []
-        return self.wget_calls.read_text().splitlines()
-
-    def run_post_push(self, mode, **registry):
-        """Run the build with the post-push daemon death on the first attempt."""
+    def run_startup(self, mode, expected_calls, sleeps):
+        self.env["BUILDCTL_MODE"] = "startup_" + mode
         pathlib.Path(self.env["BUILDCTL_STATE"]).unlink(missing_ok=True)
-        self.wget_calls.unlink(missing_ok=True)
-        self.env["BUILDCTL_MODE"] = mode
-        self.serve_token()
-        self.serve_registry(**registry)
-        return self.run_build()
-
-    def test_post_push_socket_loss_with_published_digest_succeeds(self):
-        # Pipeline 10257 job 270185: the image was fully built and pushed, then
-        # the rootless buildkitd died. The registry still serves the recorded
-        # digest, so the attempt must count as successful — no rebuild, no
-        # retry, and the clean rebuild still runs.
-        result = self.run_post_push("post_push_socket_loss")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_build()
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        # The failed candidate attempt and the clean rebuild, nothing between.
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), expected_calls, result.stderr)
         self.assertNotIn("--no-cache", calls[0])
-        self.assertIn("--no-cache", calls[1])
-        self.assertIn("the registry still serves that digest", result.stderr)
-        self.assertNotIn("not retrying", result.stderr)
-        self.assertEqual(self.recorded_sleeps(), [])
-        self.assertIn(f"Published reproducible candidate {self.CANDIDATE_REF}@{self.PUSHED_DIGEST}",
-                      result.stdout + result.stderr)
-        # The published digest reaches the env file the downstream jobs read.
-        env_file = self.root / "worker-image.env"
-        self.assertIn(f"WORKER_IMAGE_DIGEST={self.PUSHED_DIGEST}", env_file.read_text())
+        if len(calls) > 1:
+            self.assertIn("--no-cache", calls[1])
+            self.assertEqual(calls[1:], [calls[1]] * (len(calls) - 1))
+            self.assertNotEqual(calls[0][calls[0].index("--metadata-file") + 1],
+                                calls[1][calls[1].index("--metadata-file") + 1])
+        self.assertEqual(self.recorded_sleeps(), sleeps)
+        if mode != "once":
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.root / "worker-image.env").exists())
+        return result
 
-    def test_post_push_socket_loss_verifies_the_candidate_tag(self):
-        # The verification must ask for the reference the attempt pushed, not
-        # an arbitrary tag, and must use a pull-scoped token for its repository.
-        result = self.run_post_push("post_push_socket_loss")
+    def test_clean_rebuild_startup_recovers_without_repeating_candidate(self):
+        result = self.run_startup("once", 3, [47])
         self.assertEqual(result.returncode, 0, result.stderr)
-        urls = self.registry_urls()
-        self.assertEqual(len(urls), 2, urls)
-        self.assertIn("scope=repository:example/worker/worker-opencode2:pull", urls[0])
-        self.assertTrue(
-            urls[1].endswith(f"/v2/example/worker/worker-opencode2/manifests/{'1' * 40}-3-2"),
-            urls[1],
-        )
+        self.assertIn("WORKER_IMAGE_DIGEST=sha256:" + "0" * 64,
+                      (self.root / "worker-image.env").read_text())
+        self.assertEqual((self.root / "opencode2-rootfs.tar").read_bytes(), b"fixture rootfs tar")
 
-    def test_post_push_socket_loss_with_mismatched_digest_fails_closed(self):
-        # A registry that serves some other digest proves nothing about this
-        # attempt: the verification must refuse and the ladder must take over.
-        result = self.run_post_push(
-            "post_push_socket_loss", digest="sha256:" + "f" * 64,
-        )
-        self.assertNotEqual(result.returncode, 0)
+    def test_clean_rebuild_startup_exhaustion_has_no_final_sleep(self):
+        result = self.run_startup("always", 4, [47, 92])
         self.assertIn("not retrying", result.stderr)
-        self.assertIn("the registry serves sha256:" + "f" * 64, result.stderr)
-        self.assertEqual(self.recorded_sleeps(), [])
 
-    def test_post_push_socket_loss_with_registry_refusal_fails_closed(self):
-        # 401/403/404 shape: no manifest comes back, so nothing is proven and
-        # the job must fail on the first attempt.
-        result = self.run_post_push("post_push_socket_loss", manifest=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not retrying", result.stderr)
-        self.assertIn("did not return a manifest", result.stderr)
-        self.assertEqual(self.recorded_sleeps(), [])
+    def test_recovered_rebuild_requires_its_own_matching_digest(self):
+        for mode in ("mismatch", "no_digest"):
+            with self.subTest(mode=mode):
+                result = self.run_startup(mode, 3, [47])
+                self.assertIn("clean rebuild digest mismatch", result.stderr)
 
-    def test_post_push_socket_loss_without_a_token_fails_closed(self):
-        pathlib.Path(self.env["BUILDCTL_STATE"]).unlink(missing_ok=True)
-        self.wget_calls.unlink(missing_ok=True)
-        self.env["BUILDCTL_MODE"] = "post_push_socket_loss"
-        self.env["REGISTRY_HEADERS"] = ""
-        self.env["REGISTRY_TOKEN_FILE"] = str(self.root / "absent-token")
+    def test_startup_retry_requires_clean_pre_solve_failure(self):
+        for mode in ("candidate", "run_error", "nonempty", "metadata"):
+            with self.subTest(mode=mode):
+                result = self.run_startup(mode, 1 if mode == "candidate" else 2, [])
+                self.assertIn("not retrying", result.stderr)
+
+    def test_failed_push_with_metadata_is_terminal_even_on_429(self):
+        self.env["BUILDCTL_MODE"] = "fail_push_with_metadata"
         result = self.run_build()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not obtain a registry pull token", result.stderr)
-        self.assertIn("not retrying", result.stderr)
-        self.assertEqual(self.recorded_sleeps(), [])
-
-    def test_post_push_socket_loss_without_metadata_fails_closed(self):
-        # The daemon died before buildctl flushed the metadata file, so nothing
-        # proves the image was published. There is no blanket socket-loss retry
-        # ladder: an unprovable attempt fails closed and recovery is a manual
-        # retry, as it was for job 270185's sibling 270315.
-        result = self.run_post_push("post_push_socket_loss_no_metadata")
-        self.assertNotEqual(result.returncode, 0)
-        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual(len(calls), 1)
-        self.assertIn("not retrying", result.stderr)
-        self.assertNotIn("the registry still serves that digest", result.stderr)
-        self.assertEqual(self.recorded_sleeps(), [])
-        # The registry must not even be consulted without a recorded digest.
-        self.assertEqual(self.registry_urls(), [])
-
-    def test_metadata_is_truncated_before_every_attempt(self):
-        # Attempt 1 fails transiently and leaves a digest behind; attempt 2
-        # fails for real. The retry must not be able to verify a digest an
-        # earlier attempt wrote, so the loop truncates the metadata file first
-        # and attempt 2 starts with an empty one.
-        pathlib.Path(self.env["BUILDCTL_STATE"]).unlink(missing_ok=True)
-        self.wget_calls.unlink(missing_ok=True)
-        self.env["BUILDCTL_MODE"] = "fail_once_stale_metadata"
-        result = self.run_build()
-        self.assertNotEqual(result.returncode, 0)
-        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual(len(calls), 2)
-        states = pathlib.Path(self.env["METADATA_STATES"]).read_text().split()
-        self.assertEqual(states, ["1", "empty", "2", "empty"])
-        self.assertIn("transient registry push error", result.stderr)
-        self.assertIn("not retrying", result.stderr)
-        self.assertNotIn("the registry still serves that digest", result.stderr)
-        self.assertEqual(self.recorded_sleeps(), [47])
-
-    def test_socket_loss_inside_a_failing_step_is_not_retried(self):
-        # A genuine RUN failure whose command merely mentions the socket path
-        # must still exit on the first attempt: nothing classifies the socket
-        # path on its own.
-        trace = (
-            "#9 1.234 connecting to unix:///run/user/1000/buildkit/buildkitd.sock\n"
-            + self.run_error(9, "/bin/sh -c curl unix:///run/user/1000/buildkit/buildkitd.sock")
-        )
-        result = self.run_with_download_trace(trace)
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("with metadata; not retrying", result.stderr)
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
-        self.assertIn("not retrying", result.stderr)
         self.assertEqual(self.recorded_sleeps(), [])
+        self.assertFalse((self.root / "worker-image.env").exists())
 
     def test_checkout_digest_reaches_candidate_and_clean_rebuild(self):
         # Changing the checkout catches hardcoded/stale digests; inspect the
