@@ -210,6 +210,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
 | OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:167`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
 | OMEMO (startup) | `pq::log_omemo_kex_startup`, from `OmemoManager::new` | `env`, `policy`, and a fixed `reason` (`invalid-input`) for invalid settings |
+| OMEMO (namespace refusal) | `handle_message_stanza`, from `find_foreign_omemo_payload` | `from`, `namespace` — names only, no payload bytes |
 
 The OMEMO row is *classification* telemetry, not negotiated telemetry:
 libsignal-protocol-c exposes a session version but no algorithm identifier, so
@@ -222,6 +223,15 @@ material.
 
 The recipient-skip warnings in `ic/src/channels/xmpp/omemo/mod.rs` carry `jid`,
 `device_id` and `error`.
+
+Inbound routing is also enforced and logged. `pq::route_encrypted_namespace`
+classifies an `<encrypted>` element by its namespace alone; anything that is
+not `eu.siacs.conversations.axolotl` is refused before parsing, decrypting or
+plaintext fallback, and the refusal records `from` and `namespace` only. Before
+this rule the payload finder simply did not match a foreign namespace, so such a
+stanza fell through to the plaintext branch and its body was delivered as
+cleartext whenever `allow_plaintext_fallback` was enabled.
+
 The tests cover three narrower claims:
 
 - `omemo::tests::established_session_negotiates_the_version_the_profile_assumes`
