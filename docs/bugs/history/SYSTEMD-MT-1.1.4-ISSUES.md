@@ -14,10 +14,11 @@ systemd units). New tenant `springfeather` provisioned with
 
 **Status legend:** 🔴 open · 🟡 workaround applied, code fix pending · 🟢 fixed (code)
 
-**Current-document note (`51ae5a8`, 2026-07-20):** F1-F10 and F12 are
-historical resolved findings. F11 remains an active capacity issue and is tracked in
-[`BUG-mt-nanocode-image-size.md`](BUG-mt-nanocode-image-size.md); the
-discovery detail stays here for provenance.
+**Current status (2026-12-20, `39fac98a1`):** All findings are resolved.
+F11 was still open at the July 20 cross-check. Nanocode retirement
+(`0c796b13a`) removed the image build and distribution path, closing
+[the capacity issue](BUG-mt-nanocode-image-size.md). The incident and
+validation notes below describe the system as it ran in June.
 
 **Fix status (2026-06-17):** all six fixed in code on `1.1.4-staging-goals`, then a
 6-agent adversarial review (see below) returned NO-GO and a second hardening pass
@@ -302,7 +303,7 @@ succeeded on retry) and **F12** (worker Quadlet `KillMode=process` rejected by t
 generator → no `.service`). With F8 + F12 fixed (and the images distributed), the **full
 tenant is all-green: 8/8 units healthy** — `pg`, `proxy`, daemon, `weechat`,
 `weechat-adapter`, `xmpp-bridge`, **nanocode**, **pebble**. F7 (telegram) is now moot — the
-telegram tool source was removed. Only the F11 image-size follow-up remains.
+telegram tool source was removed. At the end of this run only F11 remained.
 
 ## Historical validation plan (completed for the 1.1.4 pass)
 
@@ -315,7 +316,7 @@ telegram tool source was removed. Only the F11 image-size follow-up remains.
 4. Re-run ICHC: expect all springfeather units `healthy`, overall `healthy`.
 5. Confirm F3: between add and start, the new tenant no longer flips the report to `critical`.
 
-## Current source cross-check (`51ae5a8`, 2026-07-20)
+## Historical source cross-check (`51ae5a8`, 2026-07-20)
 
 - `PG_IMAGE` is fully qualified and used by both imperative and Quadlet paths
   (`ic/scripts/lunarwing-mt-admin.sh:85,4608,4841`).
@@ -326,8 +327,8 @@ telegram tool source was removed. Only the F11 image-size follow-up remains.
   `ic-infrastructure-health-check/tests/test-health-systemd.sh`.
 - Tenant purge/resume logic is present in
   `lunarwing-mt-admin.sh:1220-1263,1488-1714,6202-6321`.
-- The large-image `save|load` path remains at `lunarwing-mt-admin.sh:606-649`,
-  which is why F11 is not archived as fixed.
+- The large-image `save|load` path still existed at
+  `lunarwing-mt-admin.sh:606-649`, so F11 was open at this cross-check.
 
 No live systemd provisioning, image build, or Cargo command was run in this
 documentation audit.

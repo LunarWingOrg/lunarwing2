@@ -1,9 +1,14 @@
 # SSH Git ref handling and bare-remote HEAD diagnostics
 
 > **Overall status: PARTIALLY-FIXED (verified against current source on
-> 2026-08-25).** Null-like `ref` values are normalized. A bare repository whose
+> 2026-12-20).** Null-like `ref` values are normalized. A bare repository whose
 > remote HEAD points at a missing branch still produces an empty/unborn checkout
 > that `ssh_git` marks successful, with only Git's raw stderr warning.
+>
+> **Severity: Low.** The clone exits 0 and Git's own stderr warning is returned
+> in the tool output, so the failure is visible to an attentive reader; there is
+> no data loss and an explicit valid `ref` works. The bare-HEAD diagnostic is
+> a [README follow-up](README.md#open-follow-ups) without a separate work item.
 
 This consolidates `BUG-ssh-git-bare-repo-head-mismatch.md` and
 `BUG-ssh-git-null-ref-serialization.md`.
@@ -18,12 +23,12 @@ blank text, or whitespace after JSON serialization. Missing fields and JSON
 tool for serializing JSON null itself.
 
 Current normalization is centralized in
-`ic/src/tools/builtin/ssh_git.rs:68-74`: it trims the value and drops missing,
+`ic/src/tools/builtin/ssh_git.rs:72-78`: it trims the value and drops missing,
 JSON-null, empty, whitespace-only, and case-insensitive `"null"`. The execute
-path uses that result (`:140`, with option-injection validation at `:156-158`),
-and argv construction adds `--branch` only when a real ref is present
-(`:363-378`). Regression cases and preservation of
-`main` are covered at `:646-667`.
+path uses that result (`:145`, with option-injection and destructive-refspec
+validation at `:160` and the shared validators at `:480-500`), and argv
+construction adds `--branch` only when a real ref is present (`:435`).
+Regression cases and preservation of `main` are covered at `:777-800`.
 
 The fix commit `c8b277d` is contained in `HEAD` (`merge-base --is-ancestor`
 passed; the branch tip is an ancestor). The historical repro and workaround are
@@ -36,13 +41,13 @@ kept for context, but no longer describe current behavior.
 ### Reproduction
 
 ```bash
-git init --bare test-repo.git
+git init --bare --initial-branch=master test-repo.git
 git clone test-repo.git seed
-cd seed
-echo test > README.md
-git add README.md && git commit -m initial
-git branch -M main
-git push origin main
+echo test > seed/README.md
+git -C seed add README.md
+git -C seed commit -m initial
+git -C seed branch -M main
+git -C seed push origin main
 git clone test-repo.git clone-test
 ```
 
@@ -56,12 +61,13 @@ this exact Git sequence returned exit 0 with that warning (re-run again on
 ### Current code evidence
 
 `ref` remains optional in the tool schema
-(`ic/src/tools/builtin/ssh_git.rs:111-122`). With no ref, argv is ordinary
-`git clone` (`:363-376`), and result handling reports the process exit/stderr
-without checking whether the remote HEAD resolved to an actual branch
-(`:246-258`). The raw Git warning is returned in `stderr`, but `success` remains
-`true` (it is `code == 0` at `:255`, and Git exits 0 on this warning); no
-regression test or structured warning detector for this state was found.
+(`ic/src/tools/builtin/ssh_git.rs:116-119`). With no ref, argv is ordinary
+`git clone` (`:435` adds `--branch` only when a ref is present), and result
+handling reports the process exit/stderr without checking whether the remote
+HEAD resolved to an actual branch (`:247-259`). The raw Git warning is returned
+in `stderr`, but `success` remains `true` (it is `code == 0` at `:257`, and Git
+exits 0 on this warning); no regression test or structured warning detector for
+this state was found.
 
 ### Workarounds and follow-up
 
@@ -76,17 +82,10 @@ return a specific warning, but making `ref` mandatory is not current behavior.
 
 ## Verification record
 
-Verification used current Rust source/tests, Git ancestry for `c8b277d`, and a
-local bare-Git reproduction (re-run on 2026-08-13 against revision `7e813db4`
-and re-run again on 2026-08-20 against revision `2d10832a`:
-exit 0, `warning: remote HEAD refers to nonexistent ref, unable to checkout`,
-empty checkout). No Cargo command or SSH service was run. The only source
-change since the previous pass is an added `allows_autonomous_execution() ->
-false` override (`ssh_git.rs:267-271`), which does not affect either finding.
-All cited line references were re-confirmed unchanged on 2026-08-20.
-Re-verified on 2026-08-25 (revision `57e8a36f`): `ssh_git.rs` is unchanged
-since the previous pass — `optional_git_ref` normalization (`:68-74`, used at
-`:140`), optional-`ref` schema (`:111-122`), `code == 0` success reporting
-(`:255` within `:246-258`), `--branch` argv construction (`:363-378`), the
-null-ref regression cases (`:646-667`), and the autonomous-execution override
-(`:267-271`) all still match. The bare-HEAD diagnostic gap remains open.
+The August 2026 checks (`7e813db4`, `2d10832a`, `57e8a36f`) established the
+two dispositions above. On 2026-12-20 (`39fac98a1`), source inspection
+confirmed the normalization and exit-code handling. In a disposable local
+repository the final clone exited 0 with `warning: remote HEAD refers to
+nonexistent ref, unable to checkout` and no `README.md`. Both `--branch main`
+and correcting the bare repository's `HEAD` restored the file. No SSH
+service was used.
