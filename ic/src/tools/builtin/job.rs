@@ -1892,8 +1892,9 @@ impl Tool for CreateJobTool {
              'opencode'). External workers are job execution backends, not extensions, MCP servers, \
              skills, routines, or SSH hosts; do not search for or install them. Put the complete task \
              in description. External jobs default to asynchronous dispatch so long tasks outlive \
-             the current conversation turn; set wait=true only when a synchronous result is \
-             required. Local and Docker workers default to 200 iterations; use max_iterations=300 \
+             the current conversation turn; wait=true asks for a synchronous result, which is \
+             delivered to this conversation when the job finishes rather than blocking this turn. \
+             Local and Docker workers default to 200 iterations; use max_iterations=300 \
              or higher for large multi-fix write tasks. External worker deadlines come from worker \
              configuration and are returned as timeout_ms; the 30-second local-job default does \
              not apply."
@@ -1903,8 +1904,9 @@ impl Tool for CreateJobTool {
              whenever the user asks you to build, create, or work on something. The task \
              description should be detailed enough for the sub-agent to work independently. \
              Jobs default to 200 iterations; use max_iterations=300 or higher for large multi-fix work. \
-             Jobs default to wait=true so the conversation blocks until the container exits. \
-             Set wait=false if you want the conversation to stay responsive while they stream progress. \
+             Jobs default to wait=true: the job's result is delivered to this conversation when the \
+             container exits, so this turn returns as soon as the job is dispatched and stays \
+             responsive. Set wait=false to stream worker progress into the conversation instead. \
              Use mode='harness' to add tmpfs secret files (worker_secrets), read-only workspace \
              injection (inject_files), and staged write-back into workspace memory (write_back); \
              harness jobs default to wait=false."
@@ -1930,7 +1932,10 @@ impl Tool for CreateJobTool {
                     "type": "boolean",
                     "description": "If true, wait for the job to complete and return results. \
                                     If false, start the job and return the job_id immediately. \
-                                    Defaults to false for external workers and true for the Docker sandbox."
+                                    Defaults to false for external workers and true for the Docker sandbox. \
+                                    A wait=true job still returns as soon as it is dispatched when its \
+                                    result can be routed back: the job's terminal result is delivered to \
+                                    this conversation when it finishes, so do not poll or re-run it."
                 }
             });
 
