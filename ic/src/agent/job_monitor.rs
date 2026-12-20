@@ -241,6 +241,14 @@ impl DeferredReply {
             .with_sender_id(ctx.requester_id.as_deref().unwrap_or(&ctx.user_id))
             .with_metadata(ctx.metadata["notify_metadata"].clone())
             .into_internal();
+        // The gateway treats a stamped message as a foreground turn. The job
+        // result is an independent notice, even when its chat turn had IDs.
+        if channel == "gateway"
+            && let Some(metadata) = message.metadata.as_object_mut()
+        {
+            metadata.remove("message_id");
+            metadata.remove("client_turn_id");
+        }
         if target.is_some_and(|id| message.routing_target().as_deref() != Some(id)) {
             return None;
         }
@@ -816,7 +824,8 @@ mod tests {
         let mut ctx = JobContext::with_user("owner", "chat", "test").with_requester_id("actor");
         ctx.metadata = serde_json::json!({
             "notify_channel": "xmpp", "notify_user": "room", "notify_thread_id": "thread",
-            "notify_conversation_scope": "room/thread", "notify_metadata": {"xmpp_target":"room"},
+            "notify_conversation_scope": "room/thread",
+            "notify_metadata": {"xmpp_target":"room", "message_id":"stanza", "client_turn_id":"local"},
         });
         let reply = DeferredReply::reserve(&ctx, &tx).unwrap();
         assert!(DeferredReply::reserve(&ctx, &tx).is_none());
@@ -826,6 +835,7 @@ mod tests {
         assert!(message.is_internal);
         assert_eq!(message.user_id, "owner");
         assert_eq!(message.sender_id, "actor");
+        assert_eq!(message.metadata, ctx.metadata["notify_metadata"]);
         assert_eq!(message.routing_target().as_deref(), Some("room"));
         assert_eq!(message.thread_id.as_deref(), Some("thread"));
         assert_eq!(message.conversation_scope(), Some("room/thread"));
