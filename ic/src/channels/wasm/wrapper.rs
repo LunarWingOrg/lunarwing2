@@ -928,8 +928,19 @@ enum WasmChannelHealthState {
     StartupDegraded,
     PollFailed,
     PollDispatchFailed,
+    PollQueueBackpressure,
     PollAuthFailed,
 }
+
+/// Bounded wait for agent-queue capacity in the emit dispatch path (WI#1260).
+///
+/// A page that cannot be reserved within this window is rejected as explicit
+/// backpressure. The poll tick keeps running, the guest cursor is not
+/// committed, and the bridge re-serves the same page on the next tick, so a
+/// stalled consumer delays delivery instead of wedging the poll task until the
+/// watchdog trips. Comfortably above a healthy consumer's drain time for a
+/// full page and far below the poll stall threshold.
+const DISPATCH_QUEUE_RESERVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CALLBACK_HEALTH_PREFIX: &str = "[health]";
 const POLL_FAILURE_HEALTH_THRESHOLD: u32 = 3;
@@ -943,6 +954,7 @@ impl WasmChannelHealthState {
             value if value == Self::StartupDegraded as u8 => Self::StartupDegraded,
             value if value == Self::PollFailed as u8 => Self::PollFailed,
             value if value == Self::PollDispatchFailed as u8 => Self::PollDispatchFailed,
+            value if value == Self::PollQueueBackpressure as u8 => Self::PollQueueBackpressure,
             value if value == Self::PollAuthFailed as u8 => Self::PollAuthFailed,
             _ => Self::StartupFailed,
         }
@@ -955,6 +967,9 @@ impl WasmChannelHealthState {
             Self::StartupDegraded => Some("startup callback reported a warning or error"),
             Self::PollFailed => Some("polling callback persistently failing"),
             Self::PollDispatchFailed => Some("polling callback output could not be delivered"),
+            Self::PollQueueBackpressure => {
+                Some("polling callback output rejected: agent queue backpressure")
+            }
             Self::PollAuthFailed => {
                 Some("polling authentication rejected; credentials need refresh")
             }
@@ -1049,6 +1064,11 @@ pub struct WasmChannel {
 
     /// Delay before re-probing an authentication-rejected polling endpoint.
     poll_auth_retry_interval: Duration,
+
+    /// Bounded wait for agent-queue capacity before an emitted batch is
+    /// rejected as backpressure instead of awaiting a stalled consumer
+    /// forever (WI#1260).
+    dispatch_queue_reserve_timeout: Duration,
 
     /// Latest callback-level health state, shared with the polling supervisor.
     callback_health: Arc<std::sync::atomic::AtomicU8>,
@@ -1312,6 +1332,7 @@ impl WasmChannel {
             last_poll_epoch_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             poll_stall_threshold_ms: std::sync::atomic::AtomicU64::new(0),
             poll_auth_retry_interval: POLL_AUTH_RETRY_INTERVAL,
+            dispatch_queue_reserve_timeout: DISPATCH_QUEUE_RESERVE_TIMEOUT,
             callback_health: Arc::new(std::sync::atomic::AtomicU8::new(
                 WasmChannelHealthState::Healthy as u8,
             )),
@@ -2195,7 +2216,7 @@ impl WasmChannel {
         // and the guest cursor write must survive so the next poll resumes
         // instead of replaying the same backlog (WI#850).
         if let Err(error) = self.process_emitted_messages(emitted_messages).await {
-            self.record_poll_failure(WasmChannelHealthState::PollDispatchFailed);
+            self.record_poll_failure(poll_dispatch_health_state(&error));
             return Err(error);
         }
         self.workspace_store.commit_writes(&pending_writes);
@@ -2295,7 +2316,7 @@ impl WasmChannel {
                 self.finish_poll_callback(&channel_name, host_state).await
             }
             Ok(Err(error)) => {
-                self.record_poll_failure(WasmChannelHealthState::PollFailed);
+                self.record_poll_failure(poll_failure_health_state(&error));
                 Err(error)
             }
             Err(_) => {
@@ -2808,6 +2829,7 @@ impl WasmChannel {
             last_broadcast_metadata: self.last_broadcast_metadata.clone(),
             settings_store: self.settings_store.clone(),
             workspace_store: self.workspace_store.clone(),
+            queue_reserve_timeout: self.dispatch_queue_reserve_timeout,
         }
     }
 
@@ -2844,6 +2866,7 @@ impl WasmChannel {
             auth_failure_logged: Arc::clone(&self.auth_failure_logged),
             credential_updates: self.credential_updates.clone(),
             poll_auth_retry_interval: self.poll_auth_retry_interval,
+            dispatch_queue_reserve_timeout: self.dispatch_queue_reserve_timeout,
         };
         let handle = tokio::spawn(supervise_polling(context, interval, shutdown_rx));
         *self.poll_task.write().await = Some(handle);
@@ -2981,13 +3004,35 @@ impl WasmChannel {
             queued_messages.push(Self::prepare_emitted_message(&dispatch, emitted).await);
         }
 
-        let permits =
-            tx.reserve_many(message_count)
-                .await
-                .map_err(|_| WasmChannelError::CallbackFailed {
+        let permits = match tokio::time::timeout(
+            dispatch.queue_reserve_timeout,
+            tx.reserve_many(message_count),
+        )
+        .await
+        {
+            Ok(Ok(permits)) => permits,
+            Ok(Err(_)) => {
+                return Err(WasmChannelError::CallbackFailed {
                     name: dispatch.channel_name.to_string(),
                     reason: "agent message queue closed before dispatch".to_string(),
-                })?;
+                });
+            }
+            Err(_) => {
+                // No permit was handed out, so nothing was enqueued and the
+                // caller keeps its page for a later retry (WI#1260).
+                tracing::warn!(
+                    channel = %dispatch.channel_name,
+                    message_count,
+                    waited_ms = dispatch.queue_reserve_timeout.as_millis() as u64,
+                    "Agent message queue backpressure: no room for the emitted batch"
+                );
+                return Err(WasmChannelError::DispatchQueueBackpressure {
+                    name: dispatch.channel_name.to_string(),
+                    message_count,
+                    waited_ms: dispatch.queue_reserve_timeout.as_millis() as u64,
+                });
+            }
+        };
 
         {
             let mut limiter = dispatch.rate_limiter.write().await;
@@ -3177,6 +3222,7 @@ struct CallbackDelivery {
     last_broadcast_metadata: Arc<RwLock<Option<String>>>,
     settings_store: Option<Arc<dyn crate::db::SettingsStore>>,
     workspace_store: Arc<ChannelWorkspaceStore>,
+    queue_reserve_timeout: Duration,
 }
 
 impl CallbackDelivery {
@@ -3220,6 +3266,7 @@ impl CallbackDelivery {
                 rate_limiter: &self.rate_limiter,
                 last_broadcast_metadata: &self.last_broadcast_metadata,
                 settings_store: self.settings_store.as_ref(),
+                queue_reserve_timeout: self.queue_reserve_timeout,
             },
             messages,
         )
@@ -3252,6 +3299,7 @@ struct PollingContext {
     auth_failure_logged: Arc<std::sync::atomic::AtomicBool>,
     credential_updates: watch::Sender<u64>,
     poll_auth_retry_interval: Duration,
+    dispatch_queue_reserve_timeout: Duration,
 }
 
 struct EmitDispatchContext<'a> {
@@ -3262,6 +3310,9 @@ struct EmitDispatchContext<'a> {
     rate_limiter: &'a RwLock<ChannelEmitRateLimiter>,
     last_broadcast_metadata: &'a tokio::sync::RwLock<Option<String>>,
     settings_store: Option<&'a Arc<dyn crate::db::SettingsStore>>,
+    /// Bounded wait for agent-queue capacity before the batch is rejected as
+    /// backpressure instead of awaiting a stalled consumer forever (WI#1260).
+    queue_reserve_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -3314,7 +3365,7 @@ async fn run_poll_tick(context: &PollingContext) -> bool {
             WasmChannel::record_poll_failure_shared(
                 &context.consecutive_poll_failures,
                 &context.callback_health,
-                WasmChannelHealthState::PollFailed,
+                poll_failure_health_state(&error),
             );
             tracing::warn!(
                 channel = %context.channel_name,
@@ -3323,6 +3374,29 @@ async fn run_poll_tick(context: &PollingContext) -> bool {
             );
             false
         }
+    }
+}
+
+/// Health state for a failed poll callback.
+///
+/// Queue backpressure is a dispatch condition, not a callback failure: the
+/// guest ran fine and the page is still retryable (WI#1260).
+fn poll_failure_health_state(error: &WasmChannelError) -> WasmChannelHealthState {
+    match error {
+        WasmChannelError::DispatchQueueBackpressure { .. } => {
+            WasmChannelHealthState::PollQueueBackpressure
+        }
+        _ => WasmChannelHealthState::PollFailed,
+    }
+}
+
+/// Health state for a poll dispatch that could not deliver its page.
+fn poll_dispatch_health_state(error: &WasmChannelError) -> WasmChannelHealthState {
+    match error {
+        WasmChannelError::DispatchQueueBackpressure { .. } => {
+            WasmChannelHealthState::PollQueueBackpressure
+        }
+        _ => WasmChannelHealthState::PollDispatchFailed,
     }
 }
 
@@ -3346,6 +3420,7 @@ async fn dispatch_poll_execution(context: &PollingContext, execution: PollExecut
                 rate_limiter: &context.rate_limiter,
                 last_broadcast_metadata: &context.last_broadcast_metadata,
                 settings_store: context.settings_store.as_ref(),
+                queue_reserve_timeout: context.dispatch_queue_reserve_timeout,
             },
             emitted_messages,
         )
@@ -3380,7 +3455,7 @@ async fn dispatch_poll_execution(context: &PollingContext, execution: PollExecut
             WasmChannel::record_poll_failure_shared(
                 &context.consecutive_poll_failures,
                 &context.callback_health,
-                WasmChannelHealthState::PollDispatchFailed,
+                poll_dispatch_health_state(&error),
             );
             tracing::warn!(
                 channel = %context.channel_name,
