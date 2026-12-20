@@ -27,6 +27,43 @@ No PQ wire code was written. The one code change in this pass closes a review
 finding against the G4 slice: a set-but-unparseable `LUNARWING_OMEMO_KEX_POLICY`
 is now reported once at construction instead of defaulting silently.
 
+**Status as of 2026-12-20, third #1240 pass:** **no gate moved.** This pass is a
+verification and correction pass, not an implementation pass, and it is worth
+being blunt about why: the work item asks for G1–G7 to be discharged and the
+versioned extension implemented, and **that is not possible in this tree.** G2
+and G7 are blocked by the vendored session library, which has no KEM, no
+post-quantum ratchet and no way to carry PQ material into a session. G1 and G6
+need maintainer decisions that no agent should take. G3 and G5 are design-written
+but untestable while G2 and G7 are blocked. So the honest outcome of this pass is
+a sharper record, not new wire code.
+
+What this pass did do, all against the peer's specification re-read at revision
+0.0.16 (commit `f2bfba88d`, fetched and checked in this pass — it is still the
+current revision):
+
+- **Re-verified every claim in the plan against the peer's specification and its
+  fork.** The §1.2 legacy-v0.3 incompatibility, §4.9.4 mandatory hybrid identity,
+  §7.1 API mapping, §7.5 `pq_kem_binding` sharing advice, §7.6 retained-key
+  purge and the §11 diagnostic disco features all hold as written.
+- **Reproduced all three G7 known-answer vectors byte-exactly** from this plan's
+  own prose, independently of the peer's specification and fork. See
+  [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on). This validates the
+  transcription; it does not discharge the gate.
+- **Recorded the peer's payload layer (§5.4, §5.5), which the written designs did
+  not cover** and which is a second, independent wire incompatibility. See
+  [Scope of the peer's profile](#scope-of-the-peers-profile-and-what-the-designs-below-do-not-cover).
+- **Corrected the scope of "the building block exists".** `ml-kem` 0.3.8 is one
+  of five primitives a compatible stack needs and the only one present; ML-DSA-87
+  and KMAC256 are absent from the tree entirely. See
+  [What a LunarWing stack would have to add](#what-a-lunarwing-stack-would-have-to-add).
+- **Recorded two requirements the designs omitted**: the peer's §7.7 MUST to
+  serialise session access per account, and the 0.0.16 heal and members-only
+  receiver rules. See [G5](#g5-migration-of-existing-sessions-and-persisted-state).
+- **Corrected the `DeviceId` widening claim** against the fork's own source.
+
+No PQ wire code was written and no gate moved to Discharged. The shipped path is
+unchanged and remains classical at every layer.
+
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
 remaining post-quantum directions after the SSH, outbound-TLS and PostgreSQL
