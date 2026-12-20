@@ -164,7 +164,9 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--rate-limit-per-sec", type=float, default=4.0)
     parser.add_argument("--save-audio-dir", default="")
-    parser.add_argument("--mode", default="all", choices=["all", "names", "misc"])
+    parser.add_argument(
+        "--mode", default="all", choices=["all", "names", "misc", "speaker"]
+    )
     args = parser.parse_args()
 
     token = Path(args.token_file).read_text(encoding="utf-8").strip()
@@ -203,6 +205,53 @@ def main() -> int:
                 f"bytes={record.get('wav', {}).get('bytes')}",
                 flush=True,
             )
+
+    if args.mode == "speaker":
+        # Resolve name -> speaker id by comparing the decoded PCM of a name
+        # request against raw numeric speaker-id requests. A name matches the
+        # speaker whose PCM is byte-identical, which identifies the resolved
+        # speaker without relying on payload length.
+        raw: dict[str, bytes] = {}
+        for label, body, requested in [
+            ("name", {"text": PHRASE, "voice": "af_heart"}, "af_heart"),
+            ("id_3", {"text": PHRASE, "voice": "3"}, "3"),
+            ("id_0", {"text": PHRASE, "voice": "0"}, "0"),
+            ("name_alloy", {"text": PHRASE, "voice": "af_alloy"}, "af_alloy"),
+        ]:
+            status, payload, _ = post_synthesize(
+                args.base_url, token, body, args.timeout
+            )
+            if status != 200 or payload is None:
+                results["speaker"] = {
+                    "label": label,
+                    "status": status,
+                    "verdict": "FAIL",
+                }
+                Path(args.out).write_text(
+                    json.dumps(results, indent=1), encoding="utf-8"
+                )
+                print(f"FAIL {label} status={status}")
+                return 1
+            raw[label] = base64.b64decode(str(payload["audio"]))
+            results.setdefault("speaker_pcm", {})[label] = len(raw[label])
+            time.sleep(interval)
+        name_pcm = raw["name"]
+        matched = [label for label in ("id_3", "id_0") if raw[label] == name_pcm]
+        alloy_matches_id0 = raw["name_alloy"] == raw["id_0"]
+        heart_matches_id3 = raw["name"] == raw["id_3"]
+        heart_matches_id0 = raw["name"] == raw["id_0"]
+        results["speaker"] = {
+            "af_heart_matches_speaker_3": heart_matches_id3,
+            "af_heart_matches_speaker_0": heart_matches_id0,
+            "af_alloy_matches_speaker_0": alloy_matches_id0,
+            "pcm_identical_matches": matched,
+            "verdict": "PASS"
+            if (heart_matches_id3 and not heart_matches_id0 and alloy_matches_id0)
+            else "FAIL",
+        }
+        Path(args.out).write_text(json.dumps(results, indent=1), encoding="utf-8")
+        print(json.dumps(results["speaker"], indent=1))
+        return 0 if results["speaker"]["verdict"] == "PASS" else 1
 
     if args.mode in ("all", "misc"):
         misc: list[dict[str, object]] = []
