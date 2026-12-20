@@ -4,6 +4,12 @@ Command: bash ic/scripts/tests/test-add-tenant-env-flags.sh
 Scope: v2.2.6.0 changes to ic/scripts/mt-admin-lib/06-env-generation.sh
 (scoped worker tokens, study-notes home reads, JID resolution, pg.secret refusals, WI#423 foreign-env refusals)
 
+WI#1240 fixture coverage (test-add-tenant-env-flags.sh:1595–1649, outside the
+tail below): the bridge writer leaves LUNARWING_OMEMO_KEX_POLICY unset by
+default, preserves an explicit policy across two renders, normalizes Unicode
+whitespace and ASCII case, and warns without echoing invalid input.
+These are temporary fixture files. No live ajtest policy values were captured.
+
 --- final section of output ---
   PASS: resolver returns the scoped worker token
   PASS: resolver mints and persists the scoped token

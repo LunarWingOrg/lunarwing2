@@ -3,15 +3,8 @@ Run: 2026-12-20T12:55:32Z
 Command: sudo ic/scripts/lunarwing-mt-admin.sh restart-tenant ajtest
 Result: EXIT=0, gateway /api/health -> {"status":"healthy","channel":"gateway"}
 
---- restart log tail ---
+--- restart log excerpt (SSH readiness details omitted) ---
 lunardepth worker not selected for ajtest (skipping; enable with 'add-tenant ajtest --with-lunardepth')
-
---- SSH readiness ---
-  hosts:        127.0.0.1
-  agent:        keys_loaded= — if a key upload just failed, re-run '/home/applejack/lunarwing2_gitlab/ic/scripts/lunarwing-mt-admin.sh start-tenant ajtest'
-  wasm ssh:     installed (activate it in the web panel: Settings → Extensions → ssh)
-  verify:       curl -s http://127.0.0.1:10001/agent/status | jq
-EXIT=0
 
 --- post-restart service states ---
 lunarwing-ajtest.service active running

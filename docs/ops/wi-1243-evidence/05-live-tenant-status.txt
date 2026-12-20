@@ -1,27 +1,8 @@
 WI#1243 evidence — live tenant ajtest status + gateway capability probe
 Run: 2026-12-20T12:43:00Z
 
-=== mt-admin status ajtest ===
+=== mt-admin status ajtest (redacted excerpts) ===
 === Tenant: ajtest ===
-
-Ports:
-  gateway:          10000
-  http:             10001
-  bridge:           10002
-  postgres:         10003
-  proxy:            10004
-  weechat:          10005
-  orchestrator:     10006
-  nanocode_wss:     10007 (reserved legacy slot)
-  pebble_wss:       10008
-  opencode_wss:     20007
-  opencode2_wss:    51000
-  kimi_wss:         30000
-  vision_service:   20005
-  vision_health:    20006
-  voice_service:    40000
-  voice_health:     40001
-  weechat_adapter:  10009
 
 PostgreSQL: running (lunarwing-pg-ajtest)
 Nanocode (retired): no container in active runtime store
@@ -36,8 +17,8 @@ Worker images:
   lunarwing-worker-opencode2:latest: not selected for tenant
   lunarwing-worker-lunardepth:latest: not selected for tenant
   lunarwing-worker-kimi:latest: not selected for tenant
-Worker config: pebble disabled in registry but still configured in /home/ajtest/lunarwing/state/config.toml — the daemon will dial a lane the operator disabled
-Worker config: opencode disabled in registry but still configured in /home/ajtest/lunarwing/state/config.toml — the daemon will dial a lane the operator disabled
+Worker config: pebble disabled in registry but still configured in [tenant config.toml] — the daemon will dial a lane the operator disabled
+Worker config: opencode disabled in registry but still configured in [tenant config.toml] — the daemon will dial a lane the operator disabled
 LunarVision: healthy (lunarwing-vision-ajtest, API/health ports 20005/20006)
 LunarVoice: not created (enabled=false)
 
@@ -45,26 +26,25 @@ Services (systemd):
   lunarwing-ajtest.service: active
   xmpp-bridge-ajtest.service: active
   lunarwing-proxy-ajtest.service: inactive
-inactive
   lunarwing-weechat-ajtest.service: active
   lunarwing-weechat-adapter-ajtest.service: active
   lunarwing-vision-ajtest.service: active
   lunarwing-pg-ajtest.service: active
   lunarwing-pebble-ajtest.service: inactive
-inactive
   lunarwing-opencode-ajtest.service: inactive
-inactive
   lunarwing-opencode2-ajtest.service: inactive
-inactive
   lunarwing-kimi-ajtest.service: inactive
-inactive
 
 === gateway /api/health (unauthenticated) ===
 {"status":"healthy","channel":"gateway"}
 
-=== gateway /api/chat/capabilities (master token) ===
-{"api_version":1,"server_version":"2.2.6","engine":"v2","features":["status","attachments","transcribe","stream"],"limits":{"max_content_bytes":100000,"max_attachments":5,"max_attachment_bytes":5242880,"max_total_attachment_bytes":7340032,"attachment_mime_types":["image/png","image/jpeg","image/gif","image/webp"],"max_transcribe_b64_bytes":25165824,"transcribe_formats":["wav","ogg","opus","mp3","mp4","webm","flac","m4a","aac"],"messages_per_minute":30,"transcribes_per_minute":10,"max_request_bytes":10485760},"voice":{"provider":"lunarvoice","stt":true,"tts":true},"credential":"master"}
+=== gateway /api/chat/capabilities (selected fields) ===
+{"api_version":1,"server_version":"2.2.6","engine":"v2","features":["status","attachments","transcribe","stream"],"voice":{"provider":"lunarvoice","stt":true,"tts":true}}
 
-=== build provenance ===
+=== tenant checkout and daemon binary (path shortened) ===
 39fac98a161d451b646a20c71bbdc5da2c07837e
--rwxr-xr-x 2 ajtest ajtest 118461704 Dec 20 12:22 /home/ajtest/lunarwing/ic/target/release/lunarwing
+-rwxr-xr-x 2 ajtest ajtest 118461704 Dec 20 12:22 ic/target/release/lunarwing
+
+Assessment: inactive unselected workers were expected. The two daemon
+configuration warnings are the pre-existing mismatch tracked in WI#1257.
+The gateway advertised voice support; no working sidecar was demonstrated.

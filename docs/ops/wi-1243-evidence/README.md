@@ -1,141 +1,92 @@
-# WI#1243 — v2.2.6.0 new-feature test pass (AJ)
+# WI#1243 — v2.2.6.0 feature tests on `ajtest` (2026-12-20)
 
-Work item: https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1243
-"test 2.2.6.0 new features - AJ"
-
-Acceptance (from the 2026-12-20 close-out audit note on the WI): provision a
-**retained** v2.2.6.0 tenant, keep it alive after testing, exercise the features
-and fixes merged for v2.2.6.0, and record host/tenant, build SHA, checks run,
-pass/fail results and follow-up defects.
+**Partial result.** The gateway was healthy and six services were running
+after restart. The status check also exposed two worker configuration warnings
+tracked in [#1257](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1257).
+Chat failed before a reply arrived. Keep `ajtest` running and
+[#1243](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1243)
+open for the remaining live checks.
 
 ## Host and tenant
 
-| Item | Value |
+| Item | Recorded value |
 | --- | --- |
-| Host | `ajhermes-z`, Arch Linux, kernel 6.18.54-2-lts, x86_64, 12 cores, 23 GiB RAM |
-| Init system | systemd (tenant units run under `systemctl --user`) |
-| Operator checkout | `/home/applejack/lunarwing2_gitlab` |
+| Host | `ajhermes-z`, Arch Linux, kernel 6.18.54-2-lts, x86_64, 12 cores, 23 GiB RAM; systemd user units |
 | Test branch | `aj/kimi-wi1243-20261220-1200` |
-| Tenant | **`ajtest`** (retained, left running) |
-| Tenant base port | 10000 (gateway 10000, http 10001, bridge 10002, pg 10003, weechat 10005, adapter 10009) |
-| Tenant checkout HEAD | `39fac98a161d451b646a20c71bbdc5da2c07837e` |
-| Daemon build | release, `taskset`-limited to 12 threads, 15m25s |
-| Build SHA reported by running bridge | `39fac98a`, version `2.2.6` |
-| Tenant user | `ajtest` (uid from `/etc/lunarwing/ports.json`) |
-| Pre-existing tenant (untouched) | `hermes` |
+| Tenant | `ajtest`, gateway port 10000, reported left running at the end of testing |
+| Tenant checkout | `39fac98a161d451b646a20c71bbdc5da2c07837e` |
+| Daemon build | Release with WASM, limited to 12 threads, reported duration 15m25s |
 
-Provisioned with:
+The operator reported provisioning `ajtest` with `mt-admin add-tenant`,
+then running `build-tenant ajtest --with-wasm` and `start-tenant ajtest`.
+The [environment snapshot](00-environment.txt) already lists `ajtest` at
+12:04:50 UTC, before the 12:43 status check. The evidence includes no earlier
+tenant list or timestamped creation log to establish the exact creation time.
 
-```
-sudo LUNARWING_MT_SOURCE_REPO=/home/applejack/lunarwing2_gitlab \
-  ic/scripts/lunarwing-mt-admin.sh add-tenant ajtest \
-  --llm-base-url http://192.168.1.157:3000/openai/v1 --no-weechat-bootstrap
-sudo ic/scripts/lunarwing-mt-admin.sh build-tenant ajtest --with-wasm
-sudo ic/scripts/lunarwing-mt-admin.sh start-tenant ajtest
-```
+## Live observations
 
-## Checks run and results
+The numbered links point to redacted captures, excerpts and test summaries.
+All times are UTC.
 
-| # | Check | Command | Result |
-| --- | --- | --- | --- |
-| 01 | kawarimi Python suite (Mem0/Enfold readers, hardened pickle APPEND, skills) | `python3 -m unittest discover -s hermes_kawarimi -p '*_tests.py' -t .` | **PASS** — 223 tests |
-| 02 | kawarimi volume export/import (WI#312 follow-on) | `bash ic/scripts/tests/test-kawarimi-volume-export-import.sh` | **PASS** — ALL TESTS PASSED |
-| 03 | OMEMO-PQ transcript known-answer vectors (WI#1240) | `python3 ic/scripts/verify-omemo-pq-transcripts.py` | **PASS** — 3/3 vectors match (fixture-only; does **not** discharge gate G7) |
-| 04 | add-tenant env-flag / tenant credential resolution | `bash ic/scripts/tests/test-add-tenant-env-flags.sh` | **PASS** — ALL TESTS PASSED |
-| 05 | Live tenant status + gateway capability probe | `mt-admin status ajtest`, `GET /api/health`, `GET /api/chat/capabilities` | **PASS** — all services active; gateway healthy; server_version 2.2.6, engine v2 |
-| 06 | Installed WASM extension verification (WI#1085 gate) | `mt-admin verify-extensions ajtest` | **PASS** — 12/12 verified against release 2.2.6 |
-| 07 | gitlab-tool unit tests (WI#1241 assignee_ids, WI#1242 blob-SHA search hit) | `cd ic/tools-src/gitlab && taskset -c 0-11 cargo test -j12` | **PASS** — 88 tests |
-| 08 | DarkIRC migration safeguards | `bash ic/scripts/tests/test-darkirc-migration-safeguards.sh` | **PASS** — ALL TESTS PASSED |
-| 09 | Tenant restart resilience | `mt-admin restart-tenant ajtest` | **PASS** — EXIT=0, gateway healthy after restart |
-| 10 | xmpp-bridge unit tests (WI#1240 OMEMO policy preservation) | `cd ic/bridges/xmpp-bridge && taskset -c 0-11 cargo test -j12` | **PASS** — 25 tests |
-| 11 | Live chat round-trip through the gateway | `POST /api/chat/thread/new`, `POST /api/chat/send`, `GET /api/chat/history` | **BLOCKED** — gateway path OK; LLM upstream unreachable (see below) |
-| 12 | Gateway API surface sweep | `GET /api/gateway/status`, `/api/extensions`, `/api/memory/tree`, `/api/estimates/llm`, `/api/chat/pending-gates` | **PASS** — all respond correctly |
-| 13 | kawarimi import/export worker-endpoint flags | `bash ic/scripts/tests/test-kawarimi-import-flags.sh` | **PASS** — ALL TESTS PASSED |
+| Check | Result | Evidence and limits |
+| --- | --- | --- |
+| [05 — Tenant status and capabilities](05-live-tenant-status.txt) | **Warnings** | Healthy gateway, version `2.2.6`, engine `v2`. Six units active. Pebble and OpenCode configuration disagreed with the registry. LunarVoice was disabled and absent. |
+| [06 — Installed WASM artifacts](06-wasm-extension-verify.txt) | **Pass** | `verify-extensions` verified 12/12 against release `2.2.6`. This checks artifacts only. |
+| [09 — Restart](09-tenant-restart.txt) | **Pass** | `restart-tenant` exited 0. The gateway returned healthy and the six listed units were running. |
+| [11 — Chat round-trip](11-chat-roundtrip-blocked.txt) | **Blocked** | The gateway accepted the turn (HTTP 202). History returned `Failed` with `response: null`. A separate host request to the configured upstream timed out. |
+| [12 — Gateway API sweep](12-gateway-api-sweep.txt) | **Partial** | Six response bodies were recorded without HTTP status codes. Three were truncated at 900 characters. The status excerpt includes a Multica configuration error. |
 
-**No v2.2.6.0 defect was found by any check in this pass.**
+**Worker configuration (#1257).** No worker was selected. Missing worker
+containers and inactive optional units were expected. The pre-existing defect
+was that the daemon still had entries for Pebble and OpenCode. `mt-admin status`
+prints the consistency warnings even when the command succeeds
+(`ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:2666–2669`). The reviewer
+reproduced the mismatch on `39fac98a1` during initial rendering and re-rendering
+in a temporary registry. No live worker dispatch or subsequent repair on
+`ajtest` was verified.
 
-## v2.2.6.0 features exercised
+**Voice.** The gateway advertised `transcribe`, `stt: true` and `tts: true`
+based on configured voice support (`ic/src/channels/web/server.rs:1517–1524,1566–1569`).
+The status capture shows `LunarVoice: not created (enabled=false)`. Speech
+recognition and synthesis remain unverified.
 
-- **Kawarimi memory-provider readers** — Mem0 and Enfold store reads, plus the
-  WI#1247-hardened `read_pickle_safely` single-APPEND handling (223 tests).
-- **Kawarimi skills install/verify** — extract, mapper, install write path.
-- **Kawarimi volume export/import** — catalog confinement, traversal refusal,
-  unknown-volume refusal, tenant ownership of restored skills.
-- **Kawarimi worker-endpoint flags** — inherited vs explicit OPENCODE /
-  OPENCODE2 / KIMI endpoints and provenance markers on export.
-- **gitlab-tool 0.1.28** — WI#1241 `update_issue` `assignee_ids` (schema,
-  params, dispatch, PUT payload) and WI#1242 `search_blobs` accepting a blob
-  SHA string in `SearchHitFields.id` (88 tests).
-- **OMEMO policy preservation (WI#1240)** — bridge Unicode-whitespace / ASCII
-  case-fold normalization, invalid-policy redaction, policy preserved across
-  tenant re-renders; live tenant kept `XMPP_DM_POLICY=allowlist` across
-  `add-tenant`, `start-tenant` and `restart-tenant`.
-- **OMEMO-PQ transcript vectors** — 3 known-answer vectors reproduce.
-- **DarkIRC migration safeguards** — bundle-ownership gates, `--old-stopped`
-  enforcement, structured-clone rejection, resume preconditions.
-- **Tenant provisioning/credential path** — scoped worker tokens, study-notes
-  home reads, JID resolution, `pg.secret` refusals, WI#423 foreign-env refusals.
-- **WASM extension baseline** — 12 extensions verified against release 2.2.6,
-  including cavepony-tool 0.4.20 (CI version-check alignment).
-- **Engine v2 gateway** — live tenant serves engine v2 with `status`,
-  `attachments`, `transcribe`, `stream` features advertised.
+## Offline tests and CI
 
-## Blocker: LLM upstream unreachable (environment, not a v2.2.6.0 defect)
+| Check | Result | Scope |
+| --- | --- | --- |
+| [01 — Kawarimi Python suite](01-kawarimi-unittest.txt) | **223 passed** | Mem0 and Enfold readers, pickle APPEND handling (#1247), skills and configuration |
+| [02 — Kawarimi volume export/import](02-kawarimi-volume-export-import.txt) | **Pass** | Volume selection, catalog confinement and restored skills |
+| [03 — OMEMO-PQ transcripts](03-omemo-pq-transcripts.txt) | **3/3 matched** | Embedded known-answer fixtures only; G7 still requires real-client interoperability |
+| [04 — Tenant environment rendering](04-add-tenant-env-flags.txt) | **Pass** | Credential resolution and refusal cases; bridge OMEMO policy preservation, normalization and invalid-value redaction |
+| [07 — GitLab tool 0.1.28](07-gitlab-tool-tests.txt) | **88 passed** | Includes `update_issue` assignees (#1241) and string blob IDs in `search_blobs` (#1242) |
+| [08 — DarkIRC migration](08-darkirc-migration-safeguards.txt) | **Pass** | Ownership, `--old-stopped`, structured clone rejection and resume safeguards |
+| [10 — XMPP bridge](10-xmpp-bridge-tests.txt) | **25 passed** | Fixture router, queue handling, pagination, request limits and status metadata |
+| [13 — Kawarimi import/export flags](13-kawarimi-import-flags.txt) | **Pass** | Inherited and explicit worker endpoints and export provenance |
 
-The tenant's configured `LLM_BASE_URL` upstream `http://192.168.1.157:3000`
-is **unreachable from this host** — TCP connect times out after 15 s and the
-host does not answer ICMP. The daemon log shows:
+For #1240, check 04 exercises `LUNARWING_OMEMO_KEX_POLICY` across repeated
+bridge environment renders. `XMPP_DM_POLICY` controls direct-message admission
+separately. Check 10 uses `test_state()` for the version and build assertion.
+The running bridge's version and commit are **unverified**. Neither policy
+has live readings from before and after restart.
 
-```
-WARN Retrying stream before first chunk (tools)
-  provider=tensorzero::function_name::lunarwing attempt=1 max_retries=3
-  error=ProviderError: Http client error: error sending request for url
-  (http://192.168.1.157:3000/openai/v1/chat/completions)
-```
+[Release job 273870](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/273870)
+at `39fac98a1` and [MR job 274122](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/274122)
+at `67c19ae67` each passed 16 Rust `omemo::pq` policy and profile tests.
+[MR pipeline 10356](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10356)
+passed 41/41 jobs at 13:40:08 UTC. It also covered the
+[25 bridge cases](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/274121),
+[223 Kawarimi cases](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/274127)
+and [all four cited shell harnesses](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/274128).
 
-Verified working up to the LLM call: `POST /api/chat/thread/new` → 200,
-`POST /api/chat/send` → 202 `{"status":"accepted"}`, `GET /api/chat/history`
-→ 200 with turn 0 persisted and `state: "Failed"`, `response: null`.
-`/api/estimates/llm` shows `calls_started=1, completions=0`.
+## Remaining live checks for #1243
 
-**Consequence:** any v2.2.6.0 feature check that needs a live LLM completion
-(agent tool loop, routines, skill selection at runtime, memory-write
-inference, vision/voice tool invocation through the model) could **not** be
-exercised in this pass. Every check above is LLM-independent.
-
-### Follow-up needed to close the WI fully
-
-1. Restore reachability to the TensorZero upstream (`192.168.1.157:3000`) or
-   repoint `ajtest` at a reachable LLM endpoint
-   (`mt-admin patch-env ajtest` / `--llm-base-url`), then re-run the
-   LLM-dependent feature checks.
-2. Re-run the chat round-trip to confirm `state: "Idle"` → completed turn with
-   a non-null response.
-
-## Tenant retention
-
-`ajtest` is **deliberately left running** per the WI requirement. It is a
-retained v2.2.6.0 tenant on base port 10000; the pre-existing `hermes` tenant
-was not modified. Do not remove `ajtest` without checking this report first —
-closing WI#1243 depends on it remaining alive.
-
-## Evidence files
-
-Raw outputs for each numbered check are in this directory:
-
-```
-00-environment.txt                     host, kernel, init, toolchain, tenant list
-01-kawarimi-unittest.txt               223 tests OK
-02-kawarimi-volume-export-import.txt   ALL TESTS PASSED
-03-omemo-pq-transcripts.txt            3/3 vectors match
-04-add-tenant-env-flags.txt            ALL TESTS PASSED
-05-live-tenant-status.txt              mt-admin status + health + capabilities
-06-wasm-extension-verify.txt           12/12 verified
-07-gitlab-tool-tests.txt               88 tests
-08-darkirc-migration-safeguards.txt    ALL TESTS PASSED
-09-tenant-restart.txt                  restart EXIT=0, healthy
-10-xmpp-bridge-tests.txt               25 tests
-11-chat-roundtrip-blocked.txt          gateway OK, LLM unreachable
-12-gateway-api-sweep.txt               API surfaces respond
-13-kawarimi-import-flags.txt           ALL TESTS PASSED
-```
+1. Have the operator restore upstream reachability. Repeat check 11 and count
+   it as passed only when history shows a **completed turn with a non-null
+   reply**. Thread creation, acceptance and persistence alone are insufficient.
+2. Exercise the agent tool loop, routines, runtime skill selection, model-driven
+   memory writes and vision/voice tool invocation once the required services
+   are available. Record results separately from the fixture tests.
+3. Capture the live bridge version and build commit, redacted before/after
+   policy observations, and a fresh worker consistency result. For check 12,
+   record each HTTP status and validate the complete response before retaining
+   only the relevant redacted fields.

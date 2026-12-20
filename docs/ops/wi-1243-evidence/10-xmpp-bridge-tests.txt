@@ -1,4 +1,4 @@
-WI#1243 evidence — xmpp-bridge unit tests (WI#1240 OMEMO policy preservation)
+WI#1243 evidence — xmpp-bridge unit tests (fixture router)
 Run: 2026-12-20T13:05:14Z
 Command: cd ic/bridges/xmpp-bridge && taskset -c 0-11 cargo test -j12
 
@@ -32,6 +32,9 @@ test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 EXIT=0
 
-NOTE: bridge reports version 2.2.6 / commit 39fac98a on the live ajtest tenant
-(status_reports_bridge_version_and_build_commit), and XMPP_DM_POLICY=allowlist survived
-both initial render and restart-tenant.
+Scope: status_reports_bridge_version_and_build_commit uses test_state() and
+checks the fixture response against build metadata
+(ic/bridges/xmpp-bridge/src/main.rs:1454–1459). The running bridge's version
+and commit are unverified.
+XMPP_DM_POLICY controls DM admission. Check 04 covers re-rendering the separate
+LUNARWING_OMEMO_KEX_POLICY setting. Neither policy has live before/after evidence.

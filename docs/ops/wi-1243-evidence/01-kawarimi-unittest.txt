@@ -1,6 +1,5 @@
 WI#1243 evidence — kawarimi (hermes_kawarimi) Python unittest suite
-Host: applejack dev box (Arch Linux), source tree /home/applejack/lunarwing2_gitlab
-Commit: see 00-environment.txt
+Host and operator checkout snapshot: see 00-environment.txt
 
 Command:
   python3 -m unittest discover -s hermes_kawarimi -p '*_tests.py' -t .

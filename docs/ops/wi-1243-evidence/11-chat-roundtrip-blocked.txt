@@ -1,20 +1,19 @@
-WI#1243 evidence — live chat round-trip on ajtest (BLOCKED: LLM upstream unreachable)
+WI#1243 evidence — live chat round-trip on ajtest (BLOCKED)
 Run: 2026-12-20T13:06:19Z
 
---- gateway path works end to end up to the LLM call ---
-POST /api/chat/thread/new -> 200 {"id":"c1c36328-17f0-4cc9-8b2c-2a9cb30eae34","state":"Idle"}
+--- gateway results (thread identifier omitted) ---
+POST /api/chat/thread/new -> 200 state=Idle
 POST /api/chat/send     -> 202 {"status":"accepted"}
 GET  /api/chat/history  -> 200 turn 0 recorded, state=Failed, response=null
 
---- daemon log (redacted upstream host is operator-configured, not a secret) ---
-Dec 20 13:06:05 ajhermes-z python3[2109134]: 2026-12-20T13:06:05.145237Z  WARN Retrying stream before first chunk (tools) provider=tensorzero::function_name::lunarwing attempt=1 max_retries=3 delay_ms=1147 error=Provider tensorzero::function_name::lunarwing request failed: ProviderError: Http client error: error sending request for url (http://192.168.1.157:3000/openai/v1/chat/completions) empty_attempt_input_tokens=0 empty_...[536B total]
+--- daemon log summary (upstream address omitted) ---
+13:06:05 UTC: retry before first chunk, attempt 1 of 3; the TensorZero
+provider reported an HTTP client error sending the chat completion request.
 
---- host-side reachability of the configured LLM_BASE_URL ---
-curl -m 15 http://192.168.1.157:3000/openai/v1/models
+--- host-side request to the configured LLM_BASE_URL models endpoint ---
 curl: (28) Connection timed out after 15001 milliseconds
 http_code=000 time_total=15.001508
 
-CONCLUSION: not a v2.2.6.0 defect. The tenant's LLM_BASE_URL upstream (192.168.1.157:3000)
-is unreachable from this host (TCP timeout, no ICMP reply). Chat-level feature checks that
-need a live LLM completion could not be run in this pass; the pre-LLM gateway path
-(thread create, message accept, turn persistence, failure surfacing) is verified working.
+The gateway accepted and persisted the turn, but no reply arrived. The
+separate timeout supports an upstream reachability problem. After operator
+restoration, require a completed turn and a non-null reply to pass check 11.
