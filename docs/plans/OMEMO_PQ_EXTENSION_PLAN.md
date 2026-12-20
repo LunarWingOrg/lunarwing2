@@ -150,13 +150,34 @@ no way to carry PQ material into a session.
 The reference clients use the monocles fork based on libsignal >= 0.94.1
 (§7.1). Its implementation choices include:
 
-- `libsignal-protocol::pqid` — ML-DSA-87 identity keys and signatures;
-- `PreKeyBundle::with_pq_identity` / `pq_identity` and a `pq_bundle_transcript`
-  binding the post-quantum identity to the classical identity key and signed
-  prekey;
+- `libsignal-protocol::pqid` — ML-DSA-87 identity keys and signatures
+  (`PqIdentityKey`, `PqIdentityKeyPair`, `PqSignature`);
+- `PreKeyBundle::with_pq_identity` and `pq_bundle_transcript` /
+  `pq_bundle_verify` in `state::bundle`, binding the post-quantum identity to
+  the classical identity key and signed prekey, with `pq_kem_binding` alongside;
+- `pqauth::pq_kex_auth_transcript` and `pq_kex_auth_verify` for the handshake;
 - an ML-DSA-87 verification in `process_prekey_bundle` that aborts session
   establishment when it fails;
-- a `DeviceId` widened past Signal's 1..=127 because OMEMO device ids are 31-bit.
+- a `DeviceId` widened past Signal's 1..=127 for XMPP OMEMO device ids.
+
+The `DeviceId` widening is stated loosely above and the fork's own source is more
+precise, so the precise form is recorded here rather than left as a paraphrase:
+`rust/core/src/address.rs` keeps `MAX_VALID_DEVICE_ID = u32::MAX` and accepts
+the whole non-zero `u32` range, because XEP-0384 device ids are 32-bit unsigned
+integers and Java's signed `int` caps them at 2^31-1. Its doc comment separately
+describes the type as "extended from Signal's 1–127 range to 1–2^24", which
+disagrees with its own constant; the constant is the operative one. The fork
+states there is no wire-format impact, because the only paths that serialise a
+`DeviceId` as a byte (sealed sender, `ws/messages`) operate on Signal
+service-ID addresses, and XMPP JID names fail
+`ServiceId::parse_from_service_id_string` before that point.
+
+This is a fork implementation detail, not a profile requirement: §11 point 3
+specifies capabilities rather than library versions, and the spec itself does not
+name a device-id range. It matters only as a data point for anyone porting the
+fork's assumptions — a LunarWing implementation must accept 32-bit OMEMO device
+ids regardless of which stack it uses, and must not inherit a 127 cap from an
+upstream Signal assumption.
 
 The profile specifies capabilities independently of library versions (§11,
 point 3). These include FIPS 203 ML-KEM-1024 with key tag `0x0A` (incompatible
