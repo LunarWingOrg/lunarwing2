@@ -98,3 +98,102 @@ output limit. That is an output-size ceiling on large result pages, not the
 (`per_page=1`) returns them cleanly. Worth a follow-up work item if unpaginated
 blob search should degrade to truncation rather than an error; it does not block
 #1242's acceptance.
+
+## Feature 3 — LunarVoice shipped 54-voice map (WI#256 / #1245 / #1252)
+
+Shipped by !3407 (`e08ccdd1c`, merge `8e54036bd`). The claim under test was that
+the default `VOICE_TTS_VOICES_JSON` map exposes all 54 `kokoro-multi-lang-v1_0`
+voices under their model speaker names, and that `af_heart` is speaker **3**,
+not 0.
+
+Sidecar brought up on the test tenant with
+`build-voice-sidecar` → `install-voice` → `configure-voice --stt-engine parakeet
+--stt-model parakeet-tdt-0.6b-v3-int8 --enable-tts` → `activate-voice`.
+
+| Field | Value |
+|---|---|
+| Sidecar | `lunarwing-voice-wi1248-test`, ports 40030 (API) / 40031 (health) |
+| `/health` | `{"status":"ok","models_loaded":["stt","vad","tts"]}` |
+| `/ready` | `ready:true`, `stt_engine=parakeet-tdt-0.6b-v3-int8`, `tts_engine=kokoro`, `vad_engine=silero-v5` |
+| Model | `/var/lib/lunarwing/voice-models/kokoro-multi-lang-v1_0` (shared, verified) |
+| Phrase | `LunarWing voice check.` |
+| Endpoint | `POST /v1/voice/synthesize` |
+
+### Check 1 — all 54 shipped names synthesize
+
+**54/54 PASS.** Every name returned HTTP 200, a non-empty audio payload, and an
+echoed `voice` field equal to the requested name. Audio payloads ranged
+58,250–92,502 bytes (distinct per voice).
+
+### Check 2 — omitted and empty `voice` use `af_heart`
+
+| Case | Status | Echoed `voice` | Audio |
+|---|---|---|---|
+| `voice` omitted | 200 | `af_heart` | 62,904 B |
+| `voice: ""` | 200 | `af_heart` | 62,900 B |
+
+**PASS.**
+
+### Check 3 — `af_heart` is speaker 3, not speaker 0 (the #256 correction)
+
+Raw speaker IDs were synthesized for the same phrase and compared by payload:
+
+| Request | Echoed | Audio bytes |
+|---|---|---|
+| `af_heart` | `af_heart` | 62,898 |
+| `3` (raw ID) | `3` | 62,902 |
+| `0` (raw ID) | `0` | 87,356 |
+| `af_alloy` | `af_alloy` | 87,162 |
+
+`af_heart` matches speaker **3** (≈62.9 kB) and does **not** match speaker 0
+(≈87.3 kB), which is `af_alloy`. The historical `"af_heart": 0` map would have
+selected `af_alloy`; the shipped map is correct.
+
+**PASS.**
+
+### Check 4 — unknown voice name
+
+```
+POST {"text":"LunarWing voice check.","voice":"no_such_voice_xyz"}
+→ HTTP 400  {"error":"bad_request","detail":"unknown TTS voice"}
+```
+
+**FAIL against the documented contract.** `projects/voice-sidecar/README.md:42`
+states an unknown name returns **400** (`unknown_voice`). The status code is
+correct; the **error code is not**. Root cause, source-verified:
+
+- `projects/voice-sidecar/src/engine.rs:69-70` defines `EngineError::UnknownVoice`
+  (`"unknown TTS voice"`).
+- `projects/voice-sidecar/src/api.rs:181-189` maps `ApiError` → `(status, error)`.
+  There is **no `unknown_voice` variant**: `InvalidBase64 | InvalidRequest(_)`
+  both become `("bad_request")`, and the engine's `UnknownVoice` reaches the
+  client through `InvalidRequest`, so the wire code is `bad_request`.
+
+The behaviour is safe (it rejects rather than silently substituting a voice), but
+a caller keying on `error == "unknown_voice"` per the README will not match.
+**New defect — recommended follow-up work item.** Not fixed here: this run is a
+feature test, and the fix touches the voice-sidecar error contract (a separate
+crate outside `ic/`) plus its README.
+
+### Check 5 — `VOICE_TTS_VOICES_JSON` override replaces the default map
+
+With `VOICE_TTS_VOICES_JSON={"af_heart":3,"af_bella":2}` applied and the sidecar
+recreated:
+
+| Request | Status | Echoed | Result |
+|---|---|---|---|
+| `af_heart` (in override) | 200 | `af_heart` | works |
+| `af_bella` (in override) | 200 | `af_bella` | works |
+| `af_alloy` (built-in, omitted from override) | 400 | — | rejected |
+
+**PASS** — the override replaces the default map entirely rather than merging, as
+documented. The original `voice.env` was restored afterwards and re-verified:
+`af_heart`, `af_alloy`, `em_santa` and the omitted-voice default all return 200
+again, and `VOICE_TTS_VOICES_JSON` is no longer present in the tenant env.
+
+### LunarVoice verdict
+
+5 of 6 checks pass on a live tenant. **The shipped 54-voice map and the
+`af_heart`-is-speaker-3 correction are confirmed live.** The single failure is a
+documentation/implementation mismatch in the unknown-voice *error code* — see
+Check 4.
