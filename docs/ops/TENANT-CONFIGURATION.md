@@ -1254,7 +1254,7 @@ LunarDepth block:
 | lbase+0 | LunarDepth WSS |
 | lbase+1 | LunarDepth health |
 
-### Capacity and collision warning
+### Capacity and collision enforcement
 
 The primary range has 1000 aligned 10-port blocks (bases 10000 through 19990),
 but the effective capacity for the full default layout is **100 tenants**.
@@ -1262,12 +1262,29 @@ OpenCode 2 uses `base_port + 41000` in 51000-51999 and LunarDepth uses
 `base_port + 42000` in 52000-52999. Since primary bases advance by 10, each
 1000-port worker range can represent only 100 consecutive primary bases. At
 tenant 100 (base 10990), the worker pairs are 51990/51991 and 52990/52991.
-At tenant 101 (base 11000), they become 52000/52001 and 53000/53001: outside
-their configured ranges, with the OpenCode 2 pair overlapping tenant 1's
-LunarDepth pair. Ports for these workers are reserved even when the worker is
-disabled. The allocator currently searches only the primary range and does
-not preflight worker subrange capacity; listener warnings are non-fatal and do
-not guarantee registry uniqueness or in-range assignments. Until allocator
-and migration validation is fixed (tracked separately by WI #1250), do not
-provision beyond 100 tenants with the default ranges. Do not silently renumber
-existing tenant assignments; see WI #1250 for the separate runtime remediation.
+At tenant 101 (base 11000), they would become 52000/52001 and 53000/53001:
+outside their configured ranges, with the OpenCode 2 pair overlapping tenant
+1's LunarDepth pair. Ports for these workers are reserved even when the
+worker is disabled.
+
+`add-tenant` enforces this now (WI #1250): a primary slot is allocated only
+when every block derived from it stays inside its configured range and its
+worker pairs duplicate no existing reservation or the host-global
+`health_metrics` slot, and the candidate is verified again before the
+registry is published. A refusal leaves the registry unchanged and names the
+ranges that ran out. The listener probe after allocation remains a
+non-fatal warning for processes mt-admin does not own.
+
+Both v18 migration paths — `mt-admin` and
+`ic/scripts/migrate-ports-v18.sh` — now validate collisions, out-of-range
+results and the `health_metrics` overlap against the registry's *effective*
+LunarDepth range, and refuse without touching the registry.
+
+**Recovery:** never silently renumber existing tenants. Free a block with
+`remove-tenant` (the freed slot is reused), or widen/move the narrowest range
+in `/etc/lunarwing/ports.json` into free space above the existing ranges,
+keeping `health_metrics_port` outside it. A host whose registry already
+carries duplicate or out-of-range worker ports keeps working — `mt-admin
+doctor` reports the duplicates and unrelated allocations still succeed — but
+the affected tenant must be repaired by hand after stopping its worker
+units. See `docs/ops/MULTITENANCY-PRODUCTION.md` for the full procedure.
