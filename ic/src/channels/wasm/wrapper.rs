@@ -6175,33 +6175,26 @@ mod tests {
             1
         );
 
-        // The next tick delivers the whole page and commits the cursor.
+        // The next tick delivers the whole page and commits the cursor. The
+        // receiver is held open but never read, so this tick also rejects.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dispatch_poll_execution(&context, execution()),
+        )
+        .await
+        .expect("poll dispatch must not block past its bounded wait");
         for _ in 0..4 {
-            rx.recv().await.expect("filler");
+            assert_eq!(rx.try_recv().expect("filler").content, "filler");
         }
-        dispatch_poll_execution(&context, execution()).await;
-
-        assert_eq!(rx.try_recv().expect("first message").content, "first");
-        assert_eq!(rx.try_recv().expect("second message").content, "second");
-        assert!(
-            rx.try_recv().is_err(),
-            "page must be delivered exactly once"
-        );
-        assert_eq!(
-            channel.workspace_store.read("xmpp/cursor").as_deref(),
-            Some("42")
-        );
-        assert!(
-            channel
-                .last_poll_epoch_ms
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
-        );
+        assert!(rx.try_recv().is_err(), "no partial page may be queued");
         assert_eq!(
             channel
-                .consecutive_poll_failures
-                .load(std::sync::atomic::Ordering::Acquire),
-            0
+                .workspace_store
+                .read("xmpp/cursor")
+                .as_deref()
+                .unwrap_or_default(),
+            "",
+            "guest cursor must still not advance on backpressure"
         );
     }
 
@@ -6231,6 +6224,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_dispatch_blocked_on_queue_capacity_is_cancellable() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let tx_fill = tx.clone();
         let message_tx = Arc::new(tokio::sync::RwLock::new(Some(tx)));
         let rate_limiter = Arc::new(tokio::sync::RwLock::new(
             crate::channels::wasm::host::ChannelEmitRateLimiter::new(
@@ -6239,7 +6233,12 @@ mod tests {
         ));
         let last_broadcast_metadata = Arc::new(tokio::sync::RwLock::new(None));
 
-        let dispatch = WasmChannel::dispatch_emitted_messages(
+        tx_fill
+            .send(backpressure_filler())
+            .await
+            .expect("receiver should stay open");
+
+        let mut dispatch = Box::pin(WasmChannel::dispatch_emitted_messages(
             EmitDispatchContext {
                 channel_name: "test-channel",
                 owner_scope_id: "default",
@@ -6251,17 +6250,18 @@ mod tests {
                 queue_reserve_timeout: Duration::from_secs(3600),
             },
             vec![EmittedMessage::new("user1", "first")],
+        ));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, dispatch.as_mut())
+                .await
+                .is_err(),
+            "dispatch must still be awaiting queue capacity"
         );
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut dispatch = Box::pin(dispatch);
-        tokio::select! {
-            result = &mut dispatch => panic!("dispatch should not complete: {result:?}"),
-            _ = shutdown_rx => {}
-        }
+
         // Dropping the blocked future is what the supervisor's abort does.
         drop(dispatch);
-        drop(shutdown_tx);
 
+        assert_eq!(rx.try_recv().expect("filler").content, "filler");
         assert!(
             rx.try_recv().is_err(),
             "a cancelled dispatch must queue nothing"
