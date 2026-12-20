@@ -506,10 +506,56 @@ fn weechat_dm_line(id: i64, text: &str) -> serde_json::Value {
     })
 }
 
+/// Bound for a fixture wait, re-armed every time the fixture is seen to advance.
+///
+/// A single fixed budget over the whole wait is a throughput deadline: the path
+/// behind these fixtures is a serial sequence of WASM channel polls plus Engine
+/// V2 turns, and a loaded runner stalls between events. Re-arming per observed
+/// delivery keeps the bound meaning "genuinely stuck" rather than "finished
+/// within 15 s" (WI#1239; job 268914).
+const FIXTURE_STALL_BOUND: Duration = Duration::from_secs(30);
+
+/// Poll `fixture` until `found` accepts it, re-arming the bound on every new entry.
+///
+/// `count` reports how many records the fixture holds, so growth restarts the
+/// stall bound. The wait only ends early when the condition is actually met, so
+/// the assertion is never weakened — only its deadline stops assuming a rate.
+async fn await_fixture<F, C>(what: &str, mut count: C, mut found: F)
+where
+    F: FnMut() -> bool,
+    C: FnMut() -> usize,
+{
+    let mut seen = 0usize;
+    let mut deadline = tokio::time::Instant::now() + FIXTURE_STALL_BOUND;
+    loop {
+        if found() {
+            return;
+        }
+        let now_seen = count();
+        if now_seen > seen {
+            seen = now_seen;
+            deadline = tokio::time::Instant::now() + FIXTURE_STALL_BOUND;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: fixture did not progress within {FIXTURE_STALL_BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn wait_for_darkirc_text(fixture: &Arc<Mutex<DarkircFixtureState>>, expected: &str) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let found = fixture
+    await_fixture(
+        &format!("DarkIRC fixture did not receive text containing {expected:?}"),
+        || {
+            fixture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .sends
+                .len()
+        },
+        || {
+            fixture
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .sends
@@ -518,21 +564,24 @@ async fn wait_for_darkirc_text(fixture: &Arc<Mutex<DarkircFixtureState>>, expect
                     request.payload["text"]
                         .as_str()
                         .is_some_and(|text| text.contains(expected))
-                });
-            if found {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("DarkIRC fixture did not receive text containing {expected:?}"));
+                })
+        },
+    )
+    .await;
 }
 
 async fn wait_for_weechat_command(fixture: &Arc<Mutex<WeechatFixtureState>>, expected: &str) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let found = fixture
+    await_fixture(
+        &format!("WeeChat fixture did not receive text containing {expected:?}"),
+        || {
+            fixture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .inputs
+                .len()
+        },
+        || {
+            fixture
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .inputs
@@ -541,15 +590,10 @@ async fn wait_for_weechat_command(fixture: &Arc<Mutex<WeechatFixtureState>>, exp
                     request.payload["command"]
                         .as_str()
                         .is_some_and(|command| command.contains(expected))
-                });
-            if found {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("WeeChat fixture did not receive text containing {expected:?}"));
+                })
+        },
+    )
+    .await;
 }
 
 async fn assert_engine_history_excludes(user_id: &str, sentinel: &str) {
@@ -1681,21 +1725,25 @@ async fn real_weechat_component_routes_engine_v2_status_and_proactive_delivery()
         .call_on_poll()
         .await
         .expect("WeeChat poll callback should execute");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let count = fixture
+    await_fixture(
+        "Engine V2 should respond through the WeeChat relay",
+        || {
+            fixture
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .inputs
-                .len();
-            if count >= 2 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("Engine V2 should respond through the WeeChat relay");
+                .len()
+        },
+        || {
+            fixture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .inputs
+                .len()
+                >= 2
+        },
+    )
+    .await;
 
     for (scope, user_id) in [
         ("weechat:dm:v2:account:libera:trusteduser", "default"),
