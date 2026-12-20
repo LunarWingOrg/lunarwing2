@@ -207,8 +207,12 @@ def _step(
         key = stack.pop()
         stack[-1][key] = value  # type: ignore[index]
     elif name == "APPEND":
-        target = stack[-1]
+        # Same ordering trap as SETITEM: resolve the receiver only after the
+        # value is off the stack, or a one-element list reads its own value as
+        # the container. Real streams emit APPEND (not APPENDS) for every
+        # single-element list, so this arm is the common case.
         value = stack.pop()
+        target = stack[-1]
         if not isinstance(target, list):
             raise UnsafePickleError(f"APPEND target is {type(target).__name__}, not a list")
         target.append(value)
