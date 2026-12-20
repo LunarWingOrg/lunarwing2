@@ -605,9 +605,7 @@ impl CreateJobTool {
     /// deferred watcher has nowhere to deliver, so the caller must keep the
     /// documented blocking behaviour instead of losing the result.
     fn can_release_wait_turn(&self, ctx: &JobContext) -> bool {
-        self.event_tx.is_some()
-            && self.inject_tx.is_some()
-            && monitor_route_from_ctx(ctx).is_some()
+        self.event_tx.is_some() && self.inject_tx.is_some() && monitor_route_from_ctx(ctx).is_some()
     }
 
     /// Arm the deferred-result watcher for a released `wait=true` turn.
@@ -3719,8 +3717,7 @@ mod tests {
     fn release_tool() -> CreateJobTool {
         let (event_tx, _event_rx) = tokio::sync::broadcast::channel(16);
         let (inject_tx, _inject_rx) = tokio::sync::mpsc::channel(16);
-        CreateJobTool::new(Arc::new(ContextManager::new(5)))
-            .with_monitor_deps(event_tx, inject_tx)
+        CreateJobTool::new(Arc::new(ContextManager::new(5))).with_monitor_deps(event_tx, inject_tx)
     }
 
     #[test]

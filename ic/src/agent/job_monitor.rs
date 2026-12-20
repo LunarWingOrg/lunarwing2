@@ -958,7 +958,9 @@ mod tests {
             "intermediate worker output must not reach the released turn"
         );
 
-        event_tx.send(job_result_event(job_id, "completed")).unwrap();
+        event_tx
+            .send(job_result_event(job_id, "completed"))
+            .unwrap();
 
         let notice = next_injected(&mut inject_rx)
             .await
