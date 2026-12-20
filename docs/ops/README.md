@@ -97,16 +97,20 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   `2.2.6`, bumped by WI#1226). The 2026-12-13 crate security audit for WI#1156 is
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/a7dae1e7efcd33dc72daceea461ba2cd4cb8e7d3/docs/ops/v2.2.5.0_CARGO_DENY_AUDIT.md)
   ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263));
-  the v2.2.6.0 sweep follow-up audit (WI#1227) is still open and has no
-  document here yet. The maintainer-chosen codename and its release-notes
+  the v2.2.6.0 sweep follow-up audit is tracked by
+  [WI #1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227)
+  and its report MR [!3411](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3411).
+  The maintainer-chosen codename and its release-notes
   text for v2.2.5.0 are recorded in
   [`v2.2.5.0_CODENAME.md`](v2.2.5.0_CODENAME.md) (WI#1160); the v2.2.6.0
   codename (WI#1232) and release notes (WI#1229) are still open.
 - **Published release as of 2026-12-19: v2.2.5.1** (tag `084732319`, cut
-  2026-12-19). See the [release notes](../releases/RELEASE-v2.2.5.1.md) and
+  2026-12-19). It immediately follows v2.2.5.0 (tag `ae394c0f4`, also cut
+  2026-12-19). See the [v2.2.5.1 release notes](../releases/RELEASE-v2.2.5.1.md),
+  the [v2.2.5.0 release notes](../releases/RELEASE-v2.2.5.0.md), and
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](v2.2.5.0_CARGO_DENY_AUDIT.md) (dependency
-  advisory audit and accepted-findings dispositions, WI#1156). The release
-  before it, v2.2.4.1, is in
+  advisory audit and accepted-findings dispositions, WI#1156). Older release
+  v2.2.4.1 is in
   [its release notes](../releases/RELEASE-v2.2.4.1.md) with
   [`v2.2.4.0_CARGO_DENY_AUDIT.md`](v2.2.4.0_CARGO_DENY_AUDIT.md) (WI#1027) and
   [`v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md`](v2.2.4.0_WI1112_P521_KEY_ROTATION_DECISION.md)

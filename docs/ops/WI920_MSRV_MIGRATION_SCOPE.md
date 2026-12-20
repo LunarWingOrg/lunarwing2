@@ -149,8 +149,10 @@ For each approved migration, renew only the affected pins, resolve and check
 both lock roots at the agreed Rust floor, and regenerate sources with
 [`refresh-vendor.sh`](../../ic/scripts/refresh-vendor.sh). Keep its vendor
 checks and the existing advisory policy intact. `refresh-vendor.sh` carries no
-secret-history check: the blocking `secret-history` gate and its baseline
-tooling were retired in v2.2.5.1 and replaced by the non-blocking
-`secret-history-advisory` scan in `.gitlab/ci/security.yml`, which keeps no
-baseline to refresh (WI#1238). The two candidate
+secret-history check. The blocking `secret-history` gate and its baseline
+tooling were removed in v2.2.5.1 (`56ebf2ceb`). Later, !3401 added the separate
+non-blocking, scheduled-only `secret-history-advisory` scan in
+`.gitlab/ci/security.yml` (WI#1238); it keeps no baseline to refresh. No project
+schedule is defined in the repository, so a schedule must be configured
+separately for that scan to run. The two candidate
 MSRVs above are declarations, not claims of a successful LunarWing build.

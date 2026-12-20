@@ -258,11 +258,10 @@ score(d) = (fts_weight * fts_score) + (vector_weight * vector_score)
 ```
 
 - Converts ranks to scores via `1/rank`
-- Combines with configurable weights. The defaults are per-strategy: RRF uses
-  0.5/0.5, `weighted` uses 0.3 FTS / 0.7 vector (vector-biased), applied by
-  `WorkspaceSearchConfig::resolve()`. The struct's `Default` impl carries
-  0.5/0.5, so a caller that constructs the config directly rather than
-  resolving it does not get the vector-biased pair.
+- Combines with configurable weights. `WorkspaceSearchConfig::resolve()` sets
+  the fields to 0.5/0.5 for RRF and 0.3 FTS / 0.7 vector for `weighted`
+  (vector-biased). RRF ignores both fields; only `WeightedScore` uses them.
+  The `SearchConfig::default()` values are 0.5/0.5 as well.
 - Normalizes by max score
 
 Source: `ic/src/workspace/search.rs`
@@ -541,8 +540,8 @@ SearchConfig {
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL |
 | `SEARCH_FUSION_STRATEGY` | `rrf` | `rrf` or `weighted` |
 | `SEARCH_RRF_K` | `60` | RRF ranking constant |
-| `SEARCH_FTS_WEIGHT` | `0.5` (RRF), `0.3` (weighted) | FTS weight |
-| `SEARCH_VECTOR_WEIGHT` | `0.5` (RRF), `0.7` (weighted) | Vector weight |
+| `SEARCH_FTS_WEIGHT` | `0.5` (RRF), `0.3` (weighted) | FTS weight; RRF ignores it |
+| `SEARCH_VECTOR_WEIGHT` | `0.5` (RRF), `0.7` (weighted) | Vector weight; RRF ignores it |
 | `KNOWLEDGE_SWEEP_ENABLED` | `true` | Run the background Study Notes lifecycle sweep |
 | `KNOWLEDGE_STALE_AFTER_DAYS` | `30` | Fallback age before an active note is marked stale |
 | `KNOWLEDGE_SWEEP_CADENCE_HOURS` | `24` | Minimum interval between sweeps |
