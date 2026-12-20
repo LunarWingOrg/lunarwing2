@@ -98,6 +98,38 @@ pub const EXPECTED_SESSION_VERSION: u32 = 3;
 /// one place to flip rather than a silent behaviour change.
 pub const OFFERS_POST_QUANTUM: bool = false;
 
+/// How an inbound `<encrypted>` element must be routed.
+///
+/// Gate G3 in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` states the rule: a
+/// legacy container is processed by the legacy stack only, and a container in
+/// any other namespace is never handed to it. The plan records the peer's
+/// reason, which is an attack rather than a preference: handing a foreign
+/// container to the legacy session cipher lets anyone who can inject a stanza
+/// from the peer's JID re-wrap a captured key blob in a legacy container and
+/// drive a ratchet with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptedRoute {
+    /// This path's own namespace; the legacy stack may process it.
+    Legacy,
+    /// Any other namespace. Refuse: do not decrypt, and do not fall back to
+    /// plaintext or to a legacy session.
+    Unsupported,
+}
+
+/// Route one inbound `<encrypted>` element by its namespace.
+///
+/// Matching is on the namespace alone. A same-named element in another
+/// namespace is never treated as a legacy payload, and an element under the
+/// legacy namespace is never refused for being a shape this path cannot parse
+/// — that is a parse failure, reported by the caller, not a routing decision.
+pub fn route_encrypted_namespace(namespace: &str) -> EncryptedRoute {
+    if namespace == WIRE_NAMESPACE {
+        EncryptedRoute::Legacy
+    } else {
+        EncryptedRoute::Unsupported
+    }
+}
+
 /// Static description of the legacy OMEMO algorithms, not session telemetry.
 ///
 /// This is the only data the module carries; there is no session state, no key
@@ -419,6 +451,53 @@ mod tests {
         assert_eq!(PROFILE.curve, "Curve25519");
         // `post_quantum` is guarded by the const assertion next to `PROFILE`,
         // which fails the build rather than a test if it is ever flipped.
+    }
+
+    #[test]
+    fn routing_accepts_only_the_legacy_namespace() {
+        assert_eq!(
+            route_encrypted_namespace("eu.siacs.conversations.axolotl"),
+            EncryptedRoute::Legacy
+        );
+    }
+
+    #[test]
+    fn routing_refuses_every_foreign_omemo_namespace() {
+        // The namespaces a peer could plausibly send. Each must refuse rather
+        // than reach the legacy session cipher or fall back to plaintext.
+        for namespace in [
+            "urn:xmpp:omemo:2",
+            "urn:monocles:omemo-pq:1",
+            "urn:xmpp:omemo:1",
+            "eu.siacs.conversations.axolotl.devicelist",
+            "eu.siacs.conversations.axolotl.bundles",
+            "urn:lunarwing:omemo-pq:1",
+            "",
+        ] {
+            assert_eq!(
+                route_encrypted_namespace(namespace),
+                EncryptedRoute::Unsupported,
+                "namespace {namespace:?} must not route to the legacy stack"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_is_exact_and_not_a_prefix_or_suffix_match() {
+        // A namespace that merely contains the legacy one must not be routed
+        // to the legacy stack, in either direction.
+        assert_eq!(
+            route_encrypted_namespace("eu.siacs.conversations.axolotl "),
+            EncryptedRoute::Unsupported
+        );
+        assert_eq!(
+            route_encrypted_namespace("x.eu.siacs.conversations.axolotl"),
+            EncryptedRoute::Unsupported
+        );
+        assert_eq!(
+            route_encrypted_namespace("EU.SIACS.CONVERSATIONS.AXOLOTL"),
+            EncryptedRoute::Unsupported
+        );
     }
 
     #[test]

@@ -33,6 +33,15 @@ exchange. G1 and G6 need maintainer decisions; the G3 and G5 designs need
 review and testing. This pass added a standalone verifier and made no runtime
 changes.
 
+**Status as of 2026-12-20, fourth #1240 pass:** the G3 routing property is now
+enforced in code. An inbound `<encrypted>` element whose namespace is not the
+legacy one is refused before parsing, decrypting or plaintext fallback, instead
+of falling through the payload finder and being delivered as cleartext. G4
+remains the only gate marked Discharged; G2 and G7 are still blocked on a
+compatible session stack and a real client exchange, and G1 and G6 are still
+maintainer decisions. No PQ wire code was written and the shipped path remains
+classical at every layer.
+
 - **Checked design inputs** against [revision 0.0.16][monocles-spec]
   (`f2bfba88d`) and the peer's fork. The §1.2 legacy-v0.3 incompatibility,
   §4.9.4 mandatory hybrid identity,
@@ -159,7 +168,7 @@ Two possible peers have been identified:
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
-| G3 | Capability discovery with the downgrade rule written down | **Design written** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4); discovery itself is not implemented because there is no stack to discover. |
+| G3 | Capability discovery with the downgrade rule written down | **Design written; routing half enforced** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4) and the namespace-routing half is now code too: [`route_encrypted_namespace`] refuses every foreign namespace on the receive path. Discovery itself is not implemented because there is no stack to discover. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
@@ -459,6 +468,32 @@ discovery, bundle verification or negotiation exists here yet. XMPP can also
 send a plaintext DM before reaching `encrypt` when its separate fallback
 setting allows it. G4 alone gives no channel-wide delivery guarantee.
 
+**Property 2 is now enforced on the shipped receive path.** The rule is code:
+[`route_encrypted_namespace`] classifies an inbound `<encrypted>` element by
+its namespace alone, and `handle_message_stanza` refuses any element it routes
+as [`EncryptedRoute::Unsupported`] before parsing, decrypting or falling back.
+`find_omemo_payload` matches only the legacy namespace, so a foreign container
+can no longer reach the legacy session cipher.
+
+This closed a gap the earlier passes did not test for, and it is worth stating
+plainly because it was a *silent* failure rather than a refused one: before this
+change, an `<encrypted xmlns='urn:monocles:omemo-pq:1'>` stanza was not matched
+by `find_omemo_payload` at all, so it fell through to the `else` branch and the
+message was handled as **plaintext**. With `allow_plaintext_fallback` enabled —
+which is the default in `test_config` and a supported operator setting — a peer
+speaking the PQ namespace had its ciphertext body delivered to the model as if
+it were cleartext, with no diagnostic. That is precisely the "never silently
+reinterprets" property G4 is named for, on the receive side rather than the
+send side.
+
+What this is not: there is still no PQ stack. `route_encrypted_namespace`
+returns `Unsupported` for **every** foreign namespace, because this path speaks
+exactly one. A future PQ stack routes by namespace to *itself*, not to the
+legacy cipher. Discovery, bundle verification and negotiation remain unwritten.
+
+[`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+
 ### G5: migration of existing sessions and persisted state
 
 LunarWing's persisted state is `XmppConfig::omemo_store_dir`, written by
@@ -756,6 +791,9 @@ fixture verifier and documented the peer's payload layer (§§5.4–5.5), sessio
 serialisation (§7.7) and receiver rules, checked the dependency inventory and
 distinguished device-ID generation from the fork's accepted range. G4 remains
 the sole completed gate.
+
+The 2026-12-20 fourth pass made one runtime change: [`route_encrypted_namespace`]
+and the receive-path refusal above. G4 remains the sole completed gate.
 
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
