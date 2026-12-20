@@ -60,28 +60,39 @@ def _mapped() -> MappedAgent:
 
 
 class _FakeCursor:
-    def __init__(self) -> None:
+    def __init__(self, update_hits: int = 0) -> None:
         self.executed: list[tuple[str, tuple]] = []
         self.rowcount = 0
+        # How many memory_documents UPDATEs match an existing row. The old
+        # fixture forced every UPDATE to miss, so the UPDATE-hit path (the
+        # WI#1251 re-import case) was never exercised.
+        self.update_hits = update_hits
 
     def execute(self, sql: str, params: tuple) -> None:
         self.executed.append((sql, params))
         # Simulate the UPDATE-then-INSERT idempotency shape in _populate:
-        # any UPDATE statement reports 0 rows so the INSERT path runs.
-        if "UPDATE" in sql.upper():
+        # an UPDATE reports the number of rows it matched, so the INSERT
+        # path only runs on a miss.
+        if "UPDATE MEMORY_DOCUMENTS" in sql.upper():
+            self.rowcount = 1 if self.update_hits > 0 else 0
+            if self.update_hits > 0:
+                self.update_hits -= 1
+        elif "UPDATE" in sql.upper():
             self.rowcount = 0
+        else:
+            self.rowcount = 1
 
     def fetchone(self) -> tuple[object,] | None:
         return None
 
 
 class _FakeConn:
-    def __init__(self) -> None:
+    def __init__(self, update_hits: int = 0) -> None:
         self.autocommit = False
         self.committed = False
         self.rolled_back = False
         self.closed = False
-        self._cursor = _FakeCursor()
+        self._cursor = _FakeCursor(update_hits=update_hits)
 
     def cursor(self) -> _FakeCursor:
         return self._cursor
@@ -137,8 +148,7 @@ class PopulateTest(unittest.TestCase):
         self.assertTrue(fake.closed)
 
     def test_update_hit_skips_insert(self) -> None:
-        fake = _FakeConn()
-        fake._cursor.rowcount = 1  # UPDATE matched → INSERT must NOT fire
+        fake = _FakeConn(update_hits=1)  # UPDATE matched → INSERT must NOT fire
 
         with mock.patch("psycopg2.connect", return_value=fake):
             _populate("dsn", "owner-1", _mapped())
@@ -149,6 +159,86 @@ class PopulateTest(unittest.TestCase):
             if "INSERT INTO memory_documents" in s.upper()
         ]
         self.assertEqual(inserts, [])
+
+    # ── WI#1251: an UPDATE-hit must not leave the old search projection ──
+
+    def _memory_doc_statements(
+        self, fake: _FakeConn
+    ) -> list[tuple[str, tuple]]:
+        return [
+            (sql, params)
+            for sql, params in fake._cursor.executed
+            if "memory_documents" in sql.lower()
+            or "memory_chunks" in sql.lower()
+        ]
+
+    def test_update_hit_invalidates_index_marker(self) -> None:
+        fake = _FakeConn(update_hits=1)
+
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        updates = [
+            sql
+            for sql, _ in self._memory_doc_statements(fake)
+            if sql.lstrip().upper().startswith("UPDATE MEMORY_DOCUMENTS")
+        ]
+        self.assertEqual(len(updates), 1)
+        normalized = " ".join(updates[0].upper().split())
+        self.assertIn("INDEXED_AT = NULL", normalized)
+
+    def test_update_hit_retires_chunks_for_same_document(self) -> None:
+        fake = _FakeConn(update_hits=1)
+
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        deletes = [
+            (sql, params)
+            for sql, params in self._memory_doc_statements(fake)
+            if sql.lstrip().upper().startswith("DELETE FROM MEMORY_CHUNKS")
+        ]
+        self.assertEqual(len(deletes), 1, "UPDATE-hit must retire the old chunks")
+        sql, params = deletes[0]
+        self.assertIn("document_id", sql.lower())
+        # Scoped to the imported document only: never a blanket chunk purge.
+        self.assertEqual(params, ("owner-1", "SOUL.md"))
+
+    def test_update_miss_does_not_touch_chunks(self) -> None:
+        fake = _FakeConn(update_hits=0)
+
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        deletes = [
+            sql
+            for sql, _ in self._memory_doc_statements(fake)
+            if sql.lstrip().upper().startswith("DELETE FROM MEMORY_CHUNKS")
+        ]
+        self.assertEqual(deletes, [], "a freshly inserted document owns no chunks")
+
+    def test_update_hit_rollback_discards_marker_and_chunks(self) -> None:
+        fake = _FakeConn(update_hits=1)
+        calls = {"n": 0}
+        original = fake._cursor.execute
+
+        def fail_on_chunk_delete(sql: str, params: tuple) -> None:
+            calls["n"] += 1
+            original(sql, params)
+            if sql.lstrip().upper().startswith("DELETE FROM MEMORY_CHUNKS"):
+                raise RuntimeError("chunk delete failed")
+
+        fake._cursor.execute = fail_on_chunk_delete  # type: ignore[assignment]
+        with mock.patch("psycopg2.connect", return_value=fake):
+            with self.assertRaises(RuntimeError):
+                _populate("dsn", "owner-1", _mapped())
+
+        # Content, marker and chunk retirement share one transaction, so a
+        # failure rolls all three back together (no half-applied import).
+        self.assertTrue(fake.rolled_back)
+        self.assertFalse(fake.committed)
+        self.assertTrue(fake.closed)
+        self.assertGreater(calls["n"], 0)
 
 
 class InsertSecretsTest(unittest.TestCase):
