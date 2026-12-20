@@ -173,6 +173,25 @@ discharged: G1 and G6 also need a maintainer decision, and none of G1, G3, G5 or
 G6 can be *tested* while G2 and G7 are blocked. No gate moved to Discharged in
 this pass, and no PQ wire code exists.
 
+**Re-verified 2026-12-20.** The table above was re-checked against the peer's
+specification re-read at revision 0.0.16 and against its fork's source; every
+status in it stands, and no gate moved. Two cells gained evidence and one
+gained a correction rather than a status change:
+
+- **G2** — the bundle format is written down, and this pass added the payload
+  layer the format depends on, which the written designs had not covered. The
+  gate stays **Open, blocked**: LunarWing can neither produce nor parse either
+  layer with what it vendors, and two of the primitives a parser would need
+  (ML-DSA-87, KMAC256) are absent from the tree. See
+  [Scope of the peer's profile](#scope-of-the-peers-profile-and-what-the-designs-below-do-not-cover).
+- **G5** — the design now also records the peer's §7.7 MUST to serialise session
+  access per account, and the 0.0.16 heal and members-only receiver rules. The
+  gate stays **Design written**: these are requirements a future stack inherits,
+  not defects in the shipped path.
+- **G7** — the three known-answer vectors now reproduce byte-exactly from this
+  plan's prose. That confirms the transcripts are written unambiguously; it is
+  not interoperability evidence, and the gate stays **Open, blocked**.
+
 ### Why the extension is still not implemented
 
 G2 and G7 are blocked by the session library, not by the absence of a peer.
