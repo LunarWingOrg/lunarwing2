@@ -1,0 +1,29 @@
+WI#1243 evidence — gateway API surface sweep on live ajtest
+Run: 2026-12-20T13:06:44Z
+
+--- GET /api/gateway/status ---
+{"version":"2.2.6","sse_connections":0,"ws_connections":0,"total_connections":0,"uptime_secs":685,"restart_enabled":false,"daily_cost":"0.0000","actions_this_hour":0,"model_usage":[],"llm_backend":"openai_compatible","llm_model":"tensorzero::function_name::lunarwing","enabled_channels":["unix_socket_repl","weechat","xmpp","http","gateway"],"skills_enabled":true,"skills_max_active":3,"skills_max_context_tokens":4000,"channel_health":{"http":{"healthy":true},"xmpp":{"healthy":true},"weechat":{"healthy":true},"gateway":{"healthy":true},"unix_socket_repl":{"healthy":true}},"channel_config_errors":{"multica":"invalid multica config: required field 'multica_url' is not configured; set 'multica_url' in Extensions setup for 'multica' (member of the settings object extensions.multica.setup_fields; use saved setup for hot activation), or the MULTICA_URL environment variable (startup only; restart 
+
+--- GET /api/extensions ---
+{"extensions":[{"name":"cavepony-tool","display_name":"Cavepony","kind":"wasm_tool","description":null,"authenticated":false,"active":true,"recovering":false,"tools":["cavepony-tool"],"needs_setup":false,"has_auth":false,"version":"0.4.20"},{"name":"gitlab-tool","kind":"wasm_tool","description":null,"authenticated":false,"active":true,"recovering":false,"tools":["gitlab-tool"],"needs_setup":true,"has_auth":true,"version":"0.1.28"},{"name":"gotify-tool","kind":"wasm_tool","description":null,"authenticated":true,"active":true,"recovering":false,"tools":["gotify-tool"],"needs_setup":false,"has_auth":true,"version":"0.1.12"},{"name":"llm-context-tool","kind":"wasm_tool","description":null,"authenticated":false,"active":true,"recovering":false,"tools":["llm-context-tool"],"needs_setup":true,"has_auth":true,"version":"0.1.18"},{"name":"multica-bridge-tool","kind":"wasm_tool","description":null
+
+--- GET /api/memory/tree ---
+{"entries":[{"path":"AGENTS.md","is_dir":false},{"path":"HEARTBEAT.md","is_dir":false},{"path":"IDENTITY.md","is_dir":false},{"path":"MEMORY.md","is_dir":false},{"path":"README.md","is_dir":false},{"path":"SOUL.md","is_dir":false},{"path":"TOOLS.md","is_dir":false},{"path":"USER.md","is_dir":false},{"path":"daily","is_dir":true},{"path":"daily/2026-12-19.md","is_dir":false},{"path":"daily/2026-12-20.md","is_dir":false},{"path":"engine","is_dir":true},{"path":"engine/.runtime","is_dir":true},{"path":"engine/.runtime/conversations","is_dir":true},{"path":"engine/.runtime/conversations/57b2f177-1c64-47a0-928c-f13fffaf01f9.json","is_dir":false},{"path":"engine/.runtime/events","is_dir":true},{"path":"engine/.runtime/events/c1c36328-17f0-4cc9-8b2c-2a9cb30eae34.json","is_dir":false},{"path":"engine/.runtime/leases","is_dir":true},{"path":"engine/.runtime/leases/6bfe040c-a119-4b4e-88ed-42b8edc8
+
+--- GET /api/estimates/llm ---
+{"mode":"observe","min_samples":5,"counters":{"calls_started":1,"provider_attempts":0,"completions":0,"failures":0,"cancellations":0,"retried_calls":0,"retry_attempts":0,"provider_switches":0,"first_chunk_samples":0,"first_chunk_sum_ms":0},"models":[]}
+
+--- GET /api/chat/pending-gates ---
+{"gates":[]}
+
+--- GET /api/chat/capabilities ---
+{"api_version":1,"server_version":"2.2.6","engine":"v2","features":["status","attachments","transcribe","stream"],"limits":{"max_content_bytes":100000,"max_attachments":5,"max_attachment_bytes":5242880,"max_total_attachment_bytes":7340032,"attachment_mime_types":["image/png","image/jpeg","image/gif","image/webp"],"max_transcribe_b64_bytes":25165824,"transcribe_formats":["wav","ogg","opus","mp3","mp4","webm","flac","m4a","aac"],"messages_per_minute":30,"transcribes_per_minute":10,"max_request_bytes":10485760},"voice":{"provider":"lunarvoice","stt":true,"tts":true},"credential":"master"}
+
+OBSERVATIONS:
+  - /api/gateway/status reports version 2.2.6, llm_backend=openai_compatible,
+    enabled_channels=[unix_socket_repl, weechat, xmpp, http, gateway].
+  - /api/extensions lists the WASM tools as active (cavepony-tool 0.4.20, gitlab-tool 0.1.28 ...).
+  - /api/memory/tree returns the seeded workspace (AGENTS.md, IDENTITY.md, SOUL.md, daily/ ...).
+  - /api/estimates/llm shows calls_started=1 with completions=0, consistent with the
+    unreachable LLM upstream recorded in 11-chat-roundtrip-blocked.txt.
+  - /api/chat/pending-gates is empty (no stuck approval gates).
