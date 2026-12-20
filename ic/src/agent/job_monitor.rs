@@ -203,6 +203,158 @@ pub fn spawn_job_monitor_with_context(
     })
 }
 
+/// One terminal event of a `wait=true` job whose originating turn was released.
+///
+/// Every terminal path of a synchronous job resolves to exactly one of these:
+/// the worker's own `JobResult`, a broadcast channel that closed, or the
+/// watcher deadline. A deferred-result watcher injects exactly one notice and
+/// then exits, so a released turn never receives a duplicate or zero results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredJobOutcome {
+    /// The job reported a terminal `JobResult` with this status.
+    Reported(&'static str),
+    /// The event broadcast closed before the job reported a result.
+    BroadcastClosed,
+    /// The watcher deadline elapsed before the job reported a result.
+    TimedOut,
+}
+
+impl DeferredJobOutcome {
+    /// The wire status this outcome reports to the released turn.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Reported(status) => status,
+            Self::BroadcastClosed => "failed",
+            Self::TimedOut => "failed",
+        }
+    }
+
+    /// Whether the job itself reported a successful terminal result.
+    pub fn success(self) -> bool {
+        matches!(self, Self::Reported("completed"))
+    }
+}
+
+fn deferred_job_outcome(
+    event: Result<(Uuid, String, SseEvent), broadcast::error::RecvError>,
+    job_id: Uuid,
+) -> Option<DeferredJobOutcome> {
+    match event {
+        Ok((ev_job_id, _user_id, SseEvent::JobResult { status, .. })) if ev_job_id == job_id => {
+            Some(DeferredJobOutcome::Reported(terminal_job_status(&status)))
+        }
+        Ok(_) => None,
+        Err(broadcast::error::RecvError::Lagged(_)) => None,
+        Err(broadcast::error::RecvError::Closed) => Some(DeferredJobOutcome::BroadcastClosed),
+    }
+}
+
+/// Map a worker-reported terminal status onto the watcher's bounded vocabulary.
+///
+/// The status travels into the released turn's context, so an unrecognized
+/// worker string is normalized instead of forwarded verbatim.
+fn terminal_job_status(status: &str) -> &'static str {
+    match status {
+        "completed" => "completed",
+        "cancelled" => "cancelled",
+        "stuck" | "approval_required" => "stuck",
+        "timed_out" => "timed_out",
+        _ => "failed",
+    }
+}
+
+/// The single notice a released turn receives when its deferred job resolves.
+fn deferred_result_notice(short_id: &str, outcome: DeferredJobOutcome) -> String {
+    let detail = match outcome {
+        DeferredJobOutcome::Reported(status) => format!("status: {status}"),
+        DeferredJobOutcome::BroadcastClosed => {
+            "status: failed (job event stream closed before a result)".to_string()
+        }
+        DeferredJobOutcome::TimedOut => {
+            "status: failed (no result before the deferred-result deadline)".to_string()
+        }
+    };
+    format!(
+        "[Job {short_id}] Deferred result for the job you started (wait=true). \
+         It finished with {detail}. Read the output with job_events or job_status \
+         and report it to the user on this thread. Do not re-run the job."
+    )
+}
+
+fn deferred_result_message(
+    route: &JobMonitorRoute,
+    short_id: &str,
+    outcome: DeferredJobOutcome,
+) -> IncomingMessage {
+    let mut msg = IncomingMessage::new(
+        route.channel.clone(),
+        route.user_id.clone(),
+        deferred_result_notice(short_id, outcome),
+    )
+    .into_internal();
+    if let Some(ref thread_id) = route.thread_id {
+        msg = msg.with_thread(thread_id.clone());
+    }
+    msg
+}
+
+/// Watch a `wait=true` job whose originating turn was released, and deliver
+/// exactly one terminal result notice back to that turn's channel and thread.
+///
+/// WI#1259: a synchronous worker job no longer occupies its originating turn
+/// when a route exists. This watcher is what makes the released turn whole —
+/// the job's own terminal `JobResult` (or a closed stream, or the deadline)
+/// produces one injected notice routed to the original owner and thread, and
+/// the watcher then exits. It deliberately forwards no intermediate assistant
+/// messages: the released turn already answered the user, so only the terminal
+/// result needs to reopen the conversation.
+///
+/// The caller subscribes before dispatch, so a job that finishes immediately
+/// cannot be missed. State transitions stay with the job's own producers; this
+/// watcher only routes the result.
+pub fn spawn_deferred_result_watcher(
+    job_id: Uuid,
+    mut event_rx: broadcast::Receiver<(Uuid, String, SseEvent)>,
+    inject_tx: mpsc::Sender<IncomingMessage>,
+    route: JobMonitorRoute,
+    monitor_timeout: Duration,
+) -> JoinHandle<()> {
+    let short_id = job_id.to_string()[..8].to_string();
+
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + monitor_timeout;
+        let outcome = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, event_rx.recv()).await {
+                Ok(event) => {
+                    if let Some(outcome) = deferred_job_outcome(event, job_id) {
+                        break outcome;
+                    }
+                }
+                Err(_elapsed) => break DeferredJobOutcome::TimedOut,
+            }
+        };
+
+        tracing::info!(
+            job_id = %short_id,
+            status = outcome.status(),
+            success = outcome.success(),
+            "Deferred job result resolved; notifying the released turn"
+        );
+
+        if inject_tx
+            .send(deferred_result_message(&route, &short_id, outcome))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                job_id = %short_id,
+                "Inject channel closed; deferred job result could not be delivered"
+            );
+        }
+    })
+}
+
 /// Lightweight watcher that only transitions ContextManager state on job
 /// completion. Used when monitor routing metadata is absent (no channel to
 /// inject messages into) but we still need to free the `max_jobs` slot.
@@ -698,6 +850,184 @@ mod tests {
 
         let ctx = cm.get_context(job_id).await.unwrap();
         assert_eq!(ctx.state, JobState::Failed);
+    }
+
+    // === WI#1259: a released turn gets exactly one terminal result ===
+
+    fn job_result_event(job_id: Uuid, status: &str) -> (Uuid, String, SseEvent) {
+        (
+            job_id,
+            "test-user".to_string(),
+            SseEvent::JobResult {
+                event_id: None,
+                job_id: job_id.to_string(),
+                status: status.to_string(),
+                success: Some(status == "completed"),
+                session_id: None,
+                fallback_deliverable: None,
+            },
+        )
+    }
+
+    async fn next_injected(rx: &mut mpsc::Receiver<IncomingMessage>) -> Option<IncomingMessage> {
+        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[test]
+    fn deferred_outcome_only_resolves_on_this_jobs_terminal_result() {
+        let job_id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        assert_eq!(
+            deferred_job_outcome(Ok(job_result_event(job_id, "completed")), job_id),
+            Some(DeferredJobOutcome::Reported("completed"))
+        );
+        assert_eq!(
+            deferred_job_outcome(Ok(job_result_event(other, "completed")), job_id),
+            None
+        );
+        assert_eq!(
+            deferred_job_outcome(
+                Ok((
+                    job_id,
+                    "test-user".to_string(),
+                    SseEvent::JobStatus {
+                        event_id: None,
+                        job_id: job_id.to_string(),
+                        message: "still running".to_string(),
+                    },
+                )),
+                job_id
+            ),
+            None
+        );
+        assert_eq!(
+            deferred_job_outcome(Err(broadcast::error::RecvError::Lagged(3)), job_id),
+            None
+        );
+        assert_eq!(
+            deferred_job_outcome(Err(broadcast::error::RecvError::Closed), job_id),
+            Some(DeferredJobOutcome::BroadcastClosed)
+        );
+    }
+
+    #[test]
+    fn deferred_outcome_normalizes_worker_reported_statuses() {
+        assert_eq!(terminal_job_status("completed"), "completed");
+        assert_eq!(terminal_job_status("cancelled"), "cancelled");
+        assert_eq!(terminal_job_status("approval_required"), "stuck");
+        assert_eq!(terminal_job_status("timed_out"), "timed_out");
+        assert_eq!(terminal_job_status("anything-else"), "failed");
+        assert!(DeferredJobOutcome::Reported("completed").success());
+        assert!(!DeferredJobOutcome::TimedOut.success());
+        assert!(!DeferredJobOutcome::BroadcastClosed.success());
+    }
+
+    #[tokio::test]
+    async fn deferred_watcher_delivers_exactly_one_terminal_notice() {
+        let (event_tx, _) = broadcast::channel::<(Uuid, String, SseEvent)>(16);
+        let (inject_tx, mut inject_rx) = mpsc::channel::<IncomingMessage>(16);
+        let job_id = Uuid::new_v4();
+
+        let handle = spawn_deferred_result_watcher(
+            job_id,
+            event_tx.subscribe(),
+            inject_tx,
+            test_route(),
+            Duration::from_secs(10),
+        );
+
+        // An intermediate worker message must not reopen the released turn.
+        event_tx
+            .send((
+                job_id,
+                "test-user".to_string(),
+                SseEvent::JobMessage {
+                    event_id: None,
+                    job_id: job_id.to_string(),
+                    role: "assistant".to_string(),
+                    content: "half done".to_string(),
+                },
+            ))
+            .unwrap();
+        assert!(
+            next_injected(&mut inject_rx).await.is_none(),
+            "intermediate worker output must not reach the released turn"
+        );
+
+        event_tx.send(job_result_event(job_id, "completed")).unwrap();
+
+        let notice = next_injected(&mut inject_rx)
+            .await
+            .expect("terminal result must reach the released turn");
+        assert_eq!(notice.channel, "cli");
+        assert_eq!(notice.user_id, "user-1");
+        assert_eq!(notice.thread_id.as_deref(), Some("thread-1"));
+        assert!(notice.is_internal, "deferred notices must stay internal");
+        assert!(notice.content.contains("completed"));
+        assert!(notice.content.contains(&job_id.to_string()[..8]));
+
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("watcher should exit")
+            .expect("watcher should not panic");
+        assert!(
+            next_injected(&mut inject_rx).await.is_none(),
+            "exactly one terminal notice per released job"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_watcher_reports_timeout_once() {
+        let (event_tx, _) = broadcast::channel::<(Uuid, String, SseEvent)>(16);
+        let (inject_tx, mut inject_rx) = mpsc::channel::<IncomingMessage>(16);
+        let job_id = Uuid::new_v4();
+
+        let handle = spawn_deferred_result_watcher(
+            job_id,
+            event_tx.subscribe(),
+            inject_tx,
+            test_route(),
+            Duration::from_millis(100),
+        );
+
+        let notice = next_injected(&mut inject_rx)
+            .await
+            .expect("deadline must still produce one notice");
+        assert!(notice.content.contains("failed"));
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("watcher should exit")
+            .expect("watcher should not panic");
+    }
+
+    #[tokio::test]
+    async fn deferred_watcher_reports_closed_stream_once() {
+        let (event_tx, _) = broadcast::channel::<(Uuid, String, SseEvent)>(16);
+        let (inject_tx, mut inject_rx) = mpsc::channel::<IncomingMessage>(16);
+        let job_id = Uuid::new_v4();
+
+        let handle = spawn_deferred_result_watcher(
+            job_id,
+            event_tx.subscribe(),
+            inject_tx,
+            test_route(),
+            Duration::from_secs(10),
+        );
+
+        drop(event_tx);
+
+        let notice = next_injected(&mut inject_rx)
+            .await
+            .expect("a closed stream must still produce one notice");
+        assert!(notice.content.contains("failed"));
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("watcher should exit")
+            .expect("watcher should not panic");
     }
 
     #[tokio::test]
