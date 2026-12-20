@@ -12,14 +12,12 @@ On v1.1.8 migration testing, `import-tenant.sh <bundle> --with-opencode`
 returned `unknown arg: --with-opencode`, forcing a separate worker build after
 import. The old report's parser/build line ranges are historical.
 
-## Current fix
+## Fix verified at `39fac98a1` (2026-12-20)
 
-- The parser accepts `--with-opencode` at
-  `ic/scripts/import-tenant.sh:51-70` (line 60).
-- The option is forwarded to `add-tenant` at `:255-274` (line 273).
-- It is forwarded to `build-tenant` at `:283-289` (line 287).
+- The parser accepts `--with-opencode` at `ic/scripts/import-tenant.sh:154`.
+- The option is forwarded to `add-tenant` at `:1264` and `build-tenant` at `:1292`.
 - The shell regression harness asserts both forwarding paths at
-  `ic/scripts/tests/test-kawarimi-import-flags.sh:149-176`; a fresh run ended
+  `ic/scripts/tests/test-kawarimi-import-flags.sh:240-242`; a fresh run ended
   `ALL TESTS PASSED`.
 
 The feature fix is present in the v2 snapshot and the later worker-selection

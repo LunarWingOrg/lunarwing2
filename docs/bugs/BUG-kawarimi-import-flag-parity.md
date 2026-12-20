@@ -4,9 +4,9 @@
 > `import-tenant.sh` always adds `--with-wasm` internally but rejects an
 > operator-supplied `--with-wasm`, unlike `build-tenant`.
 >
-> **Severity: Low.** CLI/documentation parity defect — the import still succeeds
-> and WASM is always built; only an operator who mirrors the `build-tenant`
-> flag surface gets an unexplained rejection. No tracking work item was opened.
+> **Severity: Low.** Import aborts if the operator explicitly passes the flag.
+> Omitting it lets the build step include WASM as usual. No tracking work
+> item was opened.
 
 ## Current behavior
 
@@ -29,43 +29,18 @@ sudo ic/scripts/import-tenant.sh /path/to/bundle.tar --with-wasm
 # unknown arg: --with-wasm
 ```
 
-The normal import command without the flag still builds WASM because the script
-adds it internally. The import flag surface has since grown: `--with-kimi` was
-added with full parity (`import-tenant.sh:155,1265,1293`), `--with-vision` is
-also accepted (`import-tenant.sh:166`), `--with-lunardepth` and
-`--with-opencode2` are accepted as well (`import-tenant.sh:158-163`), and the
-retired `--with-nanocode` flag demonstrates a third resolution option —
-recognize the flag and reject it with an explicit explanation
-(`import-tenant.sh:152`). A future fix should accept and ignore/record
-`--with-wasm`, reject it with a clear "WASM is always built" message, or remove
-it from the documented import surface. No code change is made in this
-documentation task.
+The parser accepts `--with-kimi` (`import-tenant.sh:155,1265,1293`),
+`--with-opencode2` (`:156,1266,1294`), `--with-lunardepth` (`:159,1267,1295`)
+and `--with-vision` (`:166`). It explicitly explains why it rejects the
+retired `--with-nanocode` flag (`:152`). The usage blocks (`:30-33,935-938`)
+omit `--with-wasm`. A future fix could accept the redundant flag or explain
+that import already includes WASM.
 
 ## Verification record
 
-Verified by current parser/build-argument inspection. A fresh run of the
-Kawarimi flag harness (`ic/scripts/tests/test-kawarimi-import-flags.sh`) passed
-all cases, including the related worker-flag forwarding paths, but it does not
-exercise an explicit `--with-wasm` argument. No tenant import or Cargo command
-was run. Re-verified on 2026-08-13 (revision `7e813db4`): the parser
-(`import-tenant.sh:85-105`, reject arm `:102`), unconditional
-`--with-wasm` build argument (`:1043`), and `--with-kimi` parity (`:94,1046`)
-are all unchanged since the previous pass. Re-verified on 2026-08-20 (revision
-`2d10832a`): parser arms, reject arm, unconditional `--with-wasm` build
-argument, and `--with-kimi`/`--with-vision`/`--with-nanocode` arms are all
-unchanged; the defect remains exactly as described. Re-verified on 2026-08-25
-(revision `57e8a36f`): `import-tenant.sh` is byte-unchanged since the previous
-pass — parser at `:85-105` (reject arm `:102`), unconditional `--with-wasm`
-build argument at `:1043`, and the `--with-kimi` (`:94,1046`), `--with-vision`
-(`:96`), and retired `--with-nanocode` (`:91`) arms all still match. The defect
-remains open.
-
-Re-verified on 2026-12-20 (revision `39fac98a1`): the defect remains open and
-the behavior is unchanged, but every line reference drifted because the script
-grew substantially (lunardepth, opencode2, and toolchains flags were added).
-The parser now spans `:146-174` with the reject arm at `:172`; the unconditional
-`--with-wasm` build argument is at `:1290`; `--with-kimi` is at `:155,1265,1293`;
-`--with-vision` is at `:166`; `--with-lunardepth`/`--with-opencode2` at
-`:158-163`; and the retired `--with-nanocode` rejection at `:152`. The usage
-blocks at `:30-33` and `:935-938` still do not document `--with-wasm`. Severity
-assessed as Low, so no separate tracking work item was opened.
+The August 2026 checks (`7e813db4`, `2d10832a`, `57e8a36f`) found the same
+mismatch. On 2026-12-20 (`39fac98a1`), all 97 assertions in
+`ic/scripts/tests/test-kawarimi-import-flags.sh` passed. A separate check
+ran just the argument parser (`import-tenant.sh:146-175`): it accepted all
+five worker switches and rejected explicit `--with-wasm` with exit 2 and
+the message above. No tenant was imported.

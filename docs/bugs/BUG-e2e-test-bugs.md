@@ -1,27 +1,21 @@
 # E2E test bugs and retired fixtures
 
-> **Overall status: PARTIALLY-FIXED / one item UNVERIFIED (verified against
-> current source on 2026-12-20).** The tool-execution failure is resolved in
-> the current test/code paths. The old Gmail OAuth fixture was retired. The
-> bootstrap greeting production path is fixed, but both E2E assertions are
-> still `#[ignore]`'d due to a harness timing race. The clipboard test remains
-> in the suite, but its former permission diagnosis is not supported by the
-> current test and has not been reproduced.
+> **Overall status: PARTIAL (2026-12-20, `39fac98a1`).** The production
+> greeting and tool-test cleanup fixes are in the tree. The Gmail OAuth
+> fixture was retired.
 >
-> **Severity: Low.** The remaining open items are test-suite gaps (two
-> `#[ignore]`'d assertions and one unexecuted browser test), not production
-> defects — the production bootstrap greeting path is fixed. No tracking work
-> item was opened.
+> **Severity: Low.** Both bootstrap tests remain ignored. The clipboard
+> test collected, but browser behavior remains unverified. No new work item
+> was opened.
 
 This consolidates the four `BUG-e2e-*` reports. Status is per section so a
 resolved test does not get reported as an active production failure.
 
 ## 1. Bootstrap greeting tests
 
-**Status: PARTIAL (static verification; test execution not run).** The
-production bootstrap path persists and broadcasts the greeting correctly, but
-both E2E tests that assert it are currently `#[ignore]`'d because the greeting
-broadcast races with test-channel readiness in the rig.
+**Status: PARTIAL (source inspection).** The production greeting fix is in
+place. Both E2E tests remain ignored because the broadcast can race with
+test-channel readiness.
 
 ### Former failure
 
@@ -38,26 +32,21 @@ race; the current explicit gateway broadcast resolves that divergence.
 
 ### Current path and evidence
 
-- `Agent::run` takes `Arc<Self>` and persists the greeting before channel start
-  (`ic/src/agent/agent_loop.rs:732-745`).
-- After startup it registers the gateway thread, constructs an
-  `OutgoingResponse`, sets `thread_id`, and broadcasts to the gateway
-  (`ic/src/agent/agent_loop.rs:1245-1260`).
+- For a pending bootstrap with a store and conversation ID, `Agent::run`
+  persists the greeting before starting channels
+  (`ic/src/agent/agent_loop.rs:731-759`).
+- After startup it registers that thread and broadcasts the greeting with
+  its `thread_id` to the gateway (`ic/src/agent/agent_loop.rs:1250-1267`).
 - `TestRigBuilder::with_bootstrap()` preserves the pending flag and installs a
   gateway-named test channel
-  (`ic/tests/support/test_rig.rs:559-563,726-730,920-927`).
-- The two tests remain at `ic/tests/e2e_advanced_traces.rs:760-786` and
-  `:804-969`, but both carry `#[ignore = "known-deferred: bootstrap greeting
-  broadcast races with test channel readiness; see
-  docs/proposals/CARGO_TESTS_FIX.md"]` (`:761`, `:805` in
-  `ic/tests/e2e_advanced_traces.rs`). The greeting text
-  source is `ic/src/workspace/seeds/GREETING.md`.
+  (`ic/tests/support/test_rig.rs:595-599,763-767,964-971`).
+- `bootstrap_greeting_fires` and `bootstrap_onboarding_clears_bootstrap`
+  both carry `#[ignore]` (`ic/tests/e2e_advanced_traces.rs:761-762,805-806`).
+  The greeting text comes from `ic/src/workspace/seeds/GREETING.md`.
 
-The production broadcast is sound and the underlying `seed_if_empty()` ->
-`bootstrap_pending` -> `take_bootstrap_pending()` flow is unit-tested in
-`src/workspace/mod.rs`. The race is a test-harness timing issue, not a
-production regression. The old DB/SSE-only hypothesis and startup-ordering
-workaround are historical, not current action items.
+Unit tests check the pending flag after `seed_if_empty()`
+(`ic/src/workspace/mod.rs:6424-6483`). Verifying delivery in the rig still
+requires resolving the readiness race and re-enabling both tests.
 
 ## 2. Clipboard copy test
 
@@ -69,15 +58,14 @@ event with an in-memory `clipboardData` object
 (`test_chat.py:95-109`); it does not call `navigator.clipboard` or request
 browser clipboard permissions. The production handler only requires a selected
 chat range and event clipboard data, then writes `text/plain`
-(`ic/src/channels/web/static/app.js:1065-1080`; it also validates that both
+(`ic/src/channels/web/static/app.js:1314-1327`; it also validates that both
 selection endpoints lie inside `#chat-messages`).
 
 Consequently, the old claim that setup fails because headless Chromium lacks
-clipboard permissions is not supported by the current source. No skip marker or
-CI-specific permission configuration was found, and Playwright was not run in
-this pass because neither the Playwright nor Pytest Python package is installed.
-Keep this item visible until a browser run confirms whether the synthetic event
-is stable in the supported CI image.
+clipboard permissions is not supported by the current source. In the
+2026-12-20 check, pytest collected the test. Its browser fixture imports
+Playwright only when invoked (`ic/tests/e2e/conftest.py:675-685`). A browser
+run in the supported CI image is still needed to check the synthetic event.
 
 The original proposed remedies remain useful only if a browser failure returns:
 grant `clipboard-read`/`clipboard-write`, use `navigator.clipboard` after
@@ -94,9 +82,8 @@ fails.
 **Status: FIXED / RETIRED (test surface removed).**
 
 The six named tests and their `installed_gmail` fixture are absent from the
-current tree. The generated `ic/tests/e2e/lunarwing_e2e.egg-info/SOURCES.txt`
-still lists them, but that metadata is stale. Release history records removal
-of the Gmail-based scenarios (`docs/releases/RELEASE-v1.1.2.md:106-116`).
+current tree. Release history records the removal of the Gmail-based
+scenarios (`docs/releases/RELEASE-v1.1.2.md:106-116`).
 For provenance, the retired test names were:
 
 - `test_oauth_url_parameters.py::test_oauth_url_has_client_id_not_clientid`
@@ -108,11 +95,11 @@ For provenance, the retired test names were:
 
 Current OAuth coverage uses mock/MCP and UI fixtures instead:
 
-- `ic/tests/e2e/conftest.py:150-192,471-526,627-630` wires a mock OAuth
+- `ic/tests/e2e/conftest.py:190-191,523-524,623-626` wires a mock OAuth
   exchange into the relevant server fixtures.
-- `ic/tests/e2e/scenarios/test_mcp_auth_flow.py` covers the current mocked auth
+- `ic/tests/e2e/scenarios/test_mcp_auth_flow.py:147-242` covers the mocked auth
   flow.
-- `ic/tests/e2e/scenarios/test_extensions.py:561-596,747-780,1180-1201`
+- `ic/tests/e2e/scenarios/test_extensions.py:561-596,747-780,857-864,1180-1201`
   covers UI OAuth cards/popups, and `:1303-1331` rejects unsafe URL schemes.
 
 The historical proxy/download failure and missing `wasm-tools` explanation is
@@ -164,36 +151,22 @@ follow-up path now supplies the expected fragment.
 
 ## Verification record
 
-Static source inspection was supplemented by a collection-only attempt for the
-current chat/MCP/extension/tool scenarios. The current Python environment has
-neither importable `pytest` nor `playwright`, so collection did not begin and no
-test body, browser, daemon, build, or Cargo command ran. The clipboard status
-remains unverified because this environment does not provide the E2E runtime.
-Re-verified on 2026-08-13 (revision `7e813db4`); the bootstrap tests'
-`#[ignore]` markers were re-confirmed against `ic/tests/e2e_advanced_traces.rs`
-(`:761`, `:805`), and line references were refreshed after post-2026-08-03
-churn in `agent_loop.rs` and `app.js`. Re-verified on 2026-08-20 (revision
-`2d10832a`): all cited paths and line references still match; no status
-changed. Playwright/Pytest remain unavailable in this environment, so the
-clipboard item stays UNVERIFIED. Re-verified on 2026-08-25 (revision
-`57e8a36f`): no status changed; `ic/tests/` and `app.js` are untouched since
-the previous pass, and the only drift was the work-item #73 self-repair
-insertions in `agent_loop.rs` moving the greeting-broadcast region to
-`:1093-1099` (the persist region now reads most accurately as `:562-586`).
+The August 2026 checks (`7e813db4`, `2d10832a`, `57e8a36f`) relied on
+source inspection. The environment then lacked pytest and Playwright, so
+collection could not begin.
 
-Re-verified on 2026-12-20 (revision `39fac98a1`): no status changed, but the
-verification basis improved since the previous pass. **Pytest is now importable
-in this environment** (9.1.1), so `python3 -m pytest scenarios/test_chat.py
---collect-only -q` under `ic/tests/e2e` now collects cleanly — **9 tests
-collected** — where the previous passes could not begin collection at all. The
-clipboard test `test_copy_from_chat_forces_plain_text`
-(`ic/tests/e2e/scenarios/test_chat.py:79-118`) is among the collected tests. It
-still cannot be executed, because `playwright` remains unavailable
-(`ModuleNotFoundError: No module named 'playwright'`), so the clipboard item
-stays UNVERIFIED. Both bootstrap greeting assertions are still `#[ignore]`'d in
-`ic/tests/e2e_advanced_traces.rs` (`:761` for `bootstrap_greeting_fires`, `:805`
-for `bootstrap_onboarding_clears_bootstrap`); the `#[ignore]` reason string is
-unchanged. `agent_loop.rs` line references drifted and were refreshed: the
-bootstrap persist region is now `:732-745` and the greeting broadcast region is
-now `:1245-1260`. No Cargo command, daemon, browser, or test body was run.
-Severity re-assessed as Low, so no tracking work item was opened.
+On 2026-12-20 the review follow-up used pytest 9.1.1 in two isolated Python
+environments with the same export of `ic/tests/e2e`. From that directory:
+
+| Environment | Collection command | Result |
+|---|---|---|
+| Without Playwright or pytest-playwright | `python3 -m pytest scenarios/test_chat.py --collect-only -q` | 9 tests collected, including `test_copy_from_chat_forces_plain_text` |
+| Without Playwright or pytest-playwright | `python3 -m pytest --collect-only -q` | 129 tests collected, 4 import errors (exit 2) |
+| All required `pyproject.toml` dependencies installed | `python3 -m pytest --collect-only -q` | 314 tests collected, no errors |
+
+Four modules import `playwright.async_api` during collection:
+`scenarios/test_job_activity_prompt.py:19`, `scenarios/test_prompt_editor.py:14`,
+`scenarios/test_reconnect_foreground_turn.py:14` and
+`scenarios/test_tool_execution.py:8`. These modules accounted for the
+additional 185 cases in the complete environment. No E2E test body, browser
+or daemon ran.

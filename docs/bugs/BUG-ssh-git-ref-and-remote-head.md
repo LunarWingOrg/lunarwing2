@@ -7,9 +7,8 @@
 >
 > **Severity: Low.** The clone exits 0 and Git's own stderr warning is returned
 > in the tool output, so the failure is visible to an attentive reader; there is
-> no data loss and no wrong-result for an explicit `ref`. A tracking work item
-> exists for it as an open follow-up (see the README), but it was not rated
-> medium/high enough to open a new one in the 2026-12-20 pass.
+> no data loss and an explicit valid `ref` works. The bare-HEAD diagnostic is
+> a [README follow-up](README.md#open-follow-ups) without a separate work item.
 
 This consolidates `BUG-ssh-git-bare-repo-head-mismatch.md` and
 `BUG-ssh-git-null-ref-serialization.md`.
@@ -42,13 +41,13 @@ kept for context, but no longer describe current behavior.
 ### Reproduction
 
 ```bash
-git init --bare test-repo.git
+git init --bare --initial-branch=master test-repo.git
 git clone test-repo.git seed
-cd seed
-echo test > README.md
-git add README.md && git commit -m initial
-git branch -M main
-git push origin main
+echo test > seed/README.md
+git -C seed add README.md
+git -C seed commit -m initial
+git -C seed branch -M main
+git -C seed push origin main
 git clone test-repo.git clone-test
 ```
 
@@ -83,30 +82,10 @@ return a specific warning, but making `ref` mandatory is not current behavior.
 
 ## Verification record
 
-Verification used current Rust source/tests, Git ancestry for `c8b277d`, and a
-local bare-Git reproduction (re-run on 2026-08-13 against revision `7e813db4`
-and re-run again on 2026-08-20 against revision `2d10832a`:
-exit 0, `warning: remote HEAD refers to nonexistent ref, unable to checkout`,
-empty checkout). No Cargo command or SSH service was run. The only source
-change since the previous pass is an added `allows_autonomous_execution() ->
-false` override (`ssh_git.rs:267-271`), which does not affect either finding.
-All cited line references were re-confirmed unchanged on 2026-08-20.
-Re-verified on 2026-08-25 (revision `57e8a36f`): `ssh_git.rs` is unchanged
-since the previous pass — `optional_git_ref` normalization (`:68-74`, used at
-`:140`), optional-`ref` schema (`:111-122`), `code == 0` success reporting
-(`:255` within `:246-258`), `--branch` argv construction (`:363-378`), the
-null-ref regression cases (`:646-667`), and the autonomous-execution override
-(`:267-271`) all still match. The bare-HEAD diagnostic gap remains open.
-
-Re-verified on 2026-12-20 (revision `39fac98a1`): both findings are unchanged in
-status — null-like `ref` normalization is still FIXED, the bare-remote HEAD
-diagnostic gap is still OPEN. Every cited line reference drifted, because
-`ssh_git.rs` gained the WI#818 destructive-refspec rejection, the WI#1052 KEX
-policy work, and the WI#1070 client-capability gating since the previous pass.
-The current references are: `optional_git_ref` at `:72-78` (used at `:145`),
-optional-`ref` schema at `:116-119`, option-injection/destructive-refspec
-validation at `:160` (validators at `:480-500`), `--branch` argv construction at
-`:435`, `code == 0` success reporting at `:257` (within `:247-259`), the
-null-ref regression cases at `:777-800`, and the autonomous-execution override
-at `:269-272`. No Cargo command or SSH service was run for this pass. Severity
-re-assessed as Low, so no new tracking work item was opened.
+The August 2026 checks (`7e813db4`, `2d10832a`, `57e8a36f`) established the
+two dispositions above. On 2026-12-20 (`39fac98a1`), source inspection
+confirmed the normalization and exit-code handling. In a disposable local
+repository the final clone exited 0 with `warning: remote HEAD refers to
+nonexistent ref, unable to checkout` and no `README.md`. Both `--branch main`
+and correcting the bare repository's `HEAD` restored the file. No SSH
+service was used.

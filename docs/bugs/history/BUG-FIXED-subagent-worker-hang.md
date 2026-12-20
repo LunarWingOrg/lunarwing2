@@ -19,22 +19,22 @@ status never leaves `InProgress`. A daemon restart cleared the stale slot. One
 stale job did not by itself prove that the whole daemon or every channel was
 blocked; that stronger symptom remains unverified.
 
-## Current resolution
+## Resolution at `39fac98a1` (2026-12-20)
 
 - `/worker/{job_id}/complete` now persists the result, broadcasts a `JobResult`,
   and transitions the in-memory context directly
-  (`ic/src/orchestrator/api.rs:229-322`).
+  (`ic/src/orchestrator/api.rs:245-366`).
 - Container-exit handling updates the context and emits a failure event when a
   worker exits without reporting completion
-  (`ic/src/orchestrator/job_manager.rs:468-565`).
+  (`ic/src/orchestrator/job_manager.rs:1228-1289`).
 - Monitors subscribe before dispatch and handle completion, closed channels, and
-  timeout (`ic/src/tools/builtin/job.rs:472-523`,
-  `ic/src/agent/job_monitor.rs:83-204,206-282`).
+  timeout (`ic/src/tools/builtin/job.rs:1097-1108,1143-1164`,
+  `ic/src/agent/job_monitor.rs:83-207,209-283`).
 - Regression tests cover these transitions
-  (`ic/src/agent/job_monitor.rs:469-711`).
+  (`ic/src/agent/job_monitor.rs:478-726`).
 
 `complete_job` remains responsible for stopping/removing the container
-(`job_manager.rs:629-684`); it is not the sole owner of context-state repair.
+(`job_manager.rs:1393-1503`); the API and monitors update the agent context.
 
 ## Verification record
 

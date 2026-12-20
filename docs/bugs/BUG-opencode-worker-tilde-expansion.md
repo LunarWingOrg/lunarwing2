@@ -3,5 +3,5 @@
 > **Status: PARTIALLY-FIXED.** See
 > [`BUG-worker-workspace-path-expansion.md`](BUG-worker-workspace-path-expansion.md).
 
-Structured OpenCode directories are fixed; prompt-generated paths and
-Pebble remain open in the canonical report.
+OpenCode and Pebble expand structured project directories. The remaining
+follow-up concerns paths embedded in free-text prompts.

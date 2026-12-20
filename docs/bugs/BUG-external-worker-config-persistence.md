@@ -1,16 +1,12 @@
 # Multi-tenant external-worker configuration
 
-> **Status: FIXED in source and unit tests (verified against current source on
-> 2026-12-20); live runtime re-check not yet run.** Tenant provisioning
-> generates Pebble, OpenCode, and Kimi endpoint blocks, in-memory settings
-> merges preserve their bearer tokens, and `Settings::save_toml` now re-injects
-> worker and endpoint `auth_token` values into every full TOML rewrite, with
-> round-trip tests to prove it. A live daemon restart plus worker auth check
-> has not been executed; once that passes, this report can move to `history/`.
+> **Status: PARTIAL (2026-12-20, `39fac98a1`).** Token persistence is fixed
+> in source and round-trip tests. Generated routes can still include
+> unselected Pebble and OpenCode workers at this revision
+> ([WI#1257](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1257)).
+> Authentication after a live daemon restart remains unverified.
 >
-> **Severity: Low.** The remaining item is a verification step (a live
-> daemon/worker auth re-check), not a known defect. No tracking work item was
-> opened.
+> **Severity: Low.** Check worker selection and live authentication separately.
 
 This tracks the current config round-trip finding. Historical Nanocode config
 coverage moved to `history/MISSING-CONFIG-FOR-NANOCODE.md` after retirement.
@@ -21,117 +17,91 @@ provisioning references below name the owning module.
 
 ## 1. Provisioning-time generation
 
-**Status: FIXED.**
+**Status: PARTIAL.** The missing-route problem is fixed. The selection
+mismatch documented in [WI#1257](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1257)
+is present in this snapshot even though the tracker item has since closed.
 
-Fresh tenants previously lacked `[[sandbox.external_workers]]` routes until an
-operator edited `config.toml`. Current generation is idempotent and writes each
-selected supported worker's per-tenant WSS URL, timeout, and gateway token:
+`add-tenant` records worker selection in the ports registry
+(`04-tenant-lifecycle.sh:600-603`, `03-ports-registry.sh:929`). Both
+`add-tenant` (`04-tenant-lifecycle.sh:643-652`) and `patch-env`
+(`06-env-generation.sh:3533-3542`) call `ensure_external_worker_config` for
+Pebble, OpenCode, Kimi, OpenCode 2 and LunarDepth.
 
-- `ensure_external_worker_config`
-  (`ic/scripts/mt-admin-lib/09-worker-config.sh`)
-- `add-tenant` calls it for Pebble, OpenCode, Kimi, OpenCode2, and LunarDepth
-  (`ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:643-651`)
-- retrofit calls are present in `patch-env`
-  (`ic/scripts/mt-admin-lib/06-env-generation.sh:1944-1946`)
-- TOML shape is covered by `ic/src/config/sandbox.rs:146-158,168-176`
+The writer checks `tenant_worker_enabled` only for Kimi, OpenCode 2 and
+LunarDepth (`09-worker-config.sh:1178-1205`). A reserved port can therefore
+produce a Pebble or OpenCode v1 route even when selection is off. The start
+path checks the registry (`00-common.sh:841-846`, `04-tenant-lifecycle.sh:1567-1592`).
+`ic/scripts/lunarwing-mt-admin.sh status <tenant>` reports selection
+mismatches (`04-tenant-lifecycle.sh:2666-2669`, `09-worker-config.sh:378-410`).
+A TOML block alone does not establish that a worker was started.
 
-The generated shape remains:
+Example generated OpenCode v1 block (`09-worker-config.sh:1283-1295`;
+default timeout in `ic/scripts/lunarwing-mt-admin.sh:123`):
 
 ```toml
 [[sandbox.external_workers]]
 name = "opencode"
 url = "ws://127.0.0.1:<opencode_wss>/ws/agent"
-auth_token = "<tenant GATEWAY_AUTH_TOKEN>"
+auth_token = "<scoped WORKER_AUTH_TOKEN>"
 timeout_ms = 3600000
+supports_credentials = false
 ```
 
-Multi-tenant ports come from the registry rather than the single-node 9090
-default. The token mirrors `GATEWAY_AUTH_TOKEN` because the worker starts with
-that value as `AGENT_AUTH_TOKEN`.
-
-Worker selection is separate from config generation: `--with-*` flags persist
-selection into the ports registry (`.tenants[<name>].workers.<worker>`; the
-JSON object is built at `ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:478-480`
-and written by `ports_allocate` at
-`ic/scripts/mt-admin-lib/03-ports-registry.sh:649-667`) and the start path
-gates workers on that selection (`tenant_worker_enabled`,
-`ic/scripts/mt-admin-lib/00-common.sh:294-299`, applied in the start loop at
-`ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:899-910`; `--with-*` parsing at
-`ic/scripts/lunarwing-mt-admin.sh:498-500`; build selection at
-`ic/scripts/mt-admin-lib/05-tenant-build.sh:421-427,484-500`). An endpoint
-block alone does not build or start a worker.
+`resolve_worker_auth_token` prefers the tenant's scoped `WORKER_AUTH_TOKEN`.
+If missing, it tries to generate and persist one. Only if provisioning fails
+does it warn and fall back to `GATEWAY_AUTH_TOKEN`. Unsafe reads or an empty
+fallback fail (`09-worker-config.sh:879-915`). The daemon route and worker
+`AGENT_AUTH_TOKEN` use the same resolver. Existing routes also go through
+credential migration (`:1231-1254`). The `supports_credentials` flag controls
+per-task credential grants independently of bridge authentication
+(`ic/src/tools/builtin/job.rs:475-482,1379`).
 
 ## 2. Auth-token loss on settings rewrites
 
 **Status: FIXED in source and unit tests (live runtime re-check not yet run).**
 
 `ExternalWorkerSettings.auth_token` is `Option<SecretString>` with
-`#[serde(default, skip_serializing)]` (`ic/src/settings.rs:881-882`). The
+`#[serde(default, skip_serializing)]` (`ic/src/settings.rs:905-906`). The
 settings writer previously serialized the whole struct and dropped the token.
 Since commit `6904394` (2026-07-31), `Settings::save_toml` calls
-`reinject_external_worker_tokens` before writing (`settings.rs:1342`), which
+`reinject_external_worker_tokens` before writing (`settings.rs:1418-1421`), which
 re-inserts worker-level and endpoint-level `auth_token` values from the
-in-memory settings into the serialized TOML tree (`settings.rs:1386-1458`).
-Full-TOML writers such as `/model` (`ic/src/agent/commands.rs:935-960`),
-profile persistence (`ic/src/tools/builtin/memory.rs:603-611`), CLI model
-changes (`ic/src/cli/models.rs:137-147`), and `config init`
-(`ic/src/cli/config.rs:219-230`) therefore no longer strip worker tokens, and
+in-memory settings into the serialized TOML tree (`settings.rs:1465-1538`).
+Full-TOML writers such as `/model` (`ic/src/agent/commands.rs:980,991`),
+profile persistence (`ic/src/tools/builtin/memory.rs:897`), CLI model
+changes (`ic/src/cli/models.rs:143`), and `config init`
+(`ic/src/cli/config.rs:283`) therefore no longer strip worker tokens, and
 `ExternalWorkerConfig::resolve_from_settings` receives the token after reload
-(`ic/src/config/sandbox.rs:185-212`).
+(`ic/src/config/sandbox.rs:845-877`).
 
 `Settings::merge_from` also restores skipped worker and endpoint tokens after
 its JSON merge, falling back to the base secrets when the overlay omits them
-(`ic/src/settings.rs:1466-1523`), so in-memory configuration merges are covered
+(`ic/src/settings.rs:1545-1602`), so in-memory configuration merges are covered
 as well.
 
 Round-trip tests now exist:
 `toml_save_preserves_external_worker_auth_tokens`,
 `toml_save_preserves_external_worker_endpoint_auth_tokens`, and
 `toml_save_keeps_absent_external_worker_tokens_absent`
-(`ic/src/settings.rs:1987-2093`), plus merge coverage at `:2095-2167`. That
-satisfies the persistence half of this report's original closing criterion.
-The other half — a live daemon restart followed by a real worker request that
-no longer returns 401 — has not been executed in this documentation pass, so
-the report stays in the active list until that runtime check is done.
+(`ic/src/settings.rs:2067-2173`), plus merge coverage at `:2175-2248`.
 
-The implemented fix is the post-save re-injection described above. Do not move
-this report to `history/` until the runtime auth check has been run.
+Before archiving, verify that the generated routes match the registry and
+that a selected worker accepts an authenticated request after a settings
+rewrite and daemon restart.
 
 ## Verification record
 
-The provisioning status was verified by current shell call sites and in-tree
-config tests. The persistence status is confirmed by the `save_toml`
-re-injection path and its round-trip unit tests; no Cargo command, daemon
-restart, or worker connection was run. Re-verified on 2026-08-13 (revision
-`7e813db4`) with updated source line references; `lunarwing-mt-admin.sh` grew
-substantially since the previous pass (LunarVision/LunarVoice supervision
-work), and the worker-selection refs now name the registry-backed
-`tenant_worker_enabled` gate explicitly. Re-verified on 2026-08-20 (revision
-`2d10832a`): mt-admin was split into `scripts/mt-admin-lib/NN-*.sh` modules in
-v2.0.8.0, so all provisioning references were re-mapped to the owning modules
-(`00-common.sh`, `03-ports-registry.sh`, `04-tenant-lifecycle.sh`,
-`05-tenant-build.sh`, `06-env-generation.sh`, `09-worker-config.sh`); the
-`settings.rs` references shifted by a few lines and were refreshed. No status
-changed. Re-verified on 2026-08-25 (revision `57e8a36f`): no status changed.
-The work-item #65 port-collision work grew `03-ports-registry.sh`
-(`ports_warn_block_in_use`, `ports_registry_duplicate_ports`) and shifted two
-cited regions — the `patch-env` retrofit calls now sit at
-`06-env-generation.sh:1944-1946` and the `add-tenant` `--with-*` parsing arms
-at `lunarwing-mt-admin.sh:498-500`; every other reference (including the
-`ports_allocate` jq write at `03-ports-registry.sh:649-667` and
-`ensure_external_worker_config` at `09-worker-config.sh:213-292`) still matches
-exactly. The `settings.rs` re-injection path and its round-trip tests are
-unchanged.
+The August 2026 passes checked the writer and settings paths. On 2026-12-20
+(`39fac98a1`), three harnesses under `ic/scripts/tests/` passed:
 
-Re-verified on 2026-12-20 (revision `39fac98a1`): status unchanged — still
-FIXED in source and unit tests, with the live daemon/worker auth re-check still
-outstanding. The worker fleet grew again since the previous pass: `add-tenant`
-now calls `ensure_external_worker_config` for **five** workers — Pebble, OpenCode,
-Kimi, OpenCode2, and LunarDepth
-(`ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh:643-651`), and `patch-env`
-carries the matching retrofit calls
-(`ic/scripts/mt-admin-lib/06-env-generation.sh:3533-3541`; the append-only note
-is at `:2697`). `Settings::save_toml` is at `ic/src/settings.rs:1418` and still
-performs the worker/endpoint `auth_token` re-injection. No Cargo command, daemon
-restart, or worker connection was run for this pass. Severity re-assessed as Low,
-so no tracking work item was opened.
+- `test-add-tenant-env-flags.sh:2061-2076` checked scoped-token resolution
+  and provisioning.
+- `test-worker-credential-capability.sh:13,27-40` checked the OpenCode grant
+  flag with selection forced on.
+- `test-mt-admin-worker-readiness.sh:273-274` checked mismatch reporting.
+
+In a separate temporary fixture with all five workers unselected and ports
+reserved, `ensure_external_worker_config` wrote only Pebble and OpenCode v1
+routes. `worker_config_consistency` flagged both. The OpenCode block matched
+the example above with fixture values substituted. No live daemon restart
+or worker connection was attempted.
