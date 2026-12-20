@@ -19,24 +19,26 @@ use lunarwing_common::{
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::agent::job_monitor::DeferredReply;
 use crate::bootstrap::lunarwing_base_dir;
-use crate::channels::IncomingMessage;
 use crate::channels::web::types::SseEvent;
+use crate::channels::{ChannelManager, IncomingMessage};
 use crate::context::{ContextManager, JobContext, JobState};
 use crate::db::Database;
+use crate::error::OrchestratorError;
 use crate::history::SandboxJobRecord;
 use crate::orchestrator::ExternalWorkerManager;
 use crate::orchestrator::auth::{CredentialGrant, SandboxJobGrants};
 use crate::orchestrator::external_worker::{
-    CronCommandOrigin, ExternalTaskStatus, build_task_context,
+    CronCommandOrigin, ExternalTaskResult, ExternalTaskStatus, build_task_context,
 };
 use crate::orchestrator::harness::{
     self, HarnessJobOptions, InjectionSpec, ResolvedSecretFile, SecretFileMount, WriteBackPolicy,
 };
 use crate::orchestrator::job_cancel::{CancelPolicy, JobCanceller};
 use crate::orchestrator::job_manager::{
-    ContainerJobManager, ContainerJobRequest, HarnessJobRequest, JobMode, MAX_WORKER_MCP_SERVERS,
-    snapshot_worker_mcp,
+    ContainerHandle, ContainerJobManager, ContainerJobRequest, ContainerState, HarnessJobRequest,
+    JobMode, MAX_WORKER_MCP_SERVERS, snapshot_worker_mcp,
 };
 use crate::secrets::SecretsStore;
 use crate::tools::tool::{ApprovalRequirement, Tool, ToolError, ToolOutput, require_str};
@@ -44,6 +46,8 @@ use crate::tools::tool::{ApprovalRequirement, Tool, ToolError, ToolOutput, requi
 const LONG_JOB_TOOL_TIMEOUT: Duration = Duration::from_secs(660);
 const EXTERNAL_WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(60);
 const MAX_LISTED_JOBS: usize = 100;
+/// Container runtime plus grace for the completion report.
+const SANDBOX_MONITOR_TIMEOUT: Duration = Duration::from_secs(630);
 
 /// Lazy scheduler reference, filled after Agent::new creates the Scheduler.
 ///
@@ -163,11 +167,160 @@ fn sandbox_completion_state(success: bool, message: Option<&str>) -> JobState {
     }
 }
 
-fn sandbox_completion_status(success: bool, message: Option<&str>) -> &'static str {
-    match sandbox_completion_state(success, message) {
-        JobState::Completed => "completed",
-        JobState::Stuck => "stuck",
-        _ => "failed",
+/// `/event` can precede `/complete`, and a broadcast can be lost altogether.
+/// Read the retained handle even on the last poll. Finalizing owns the staging
+/// directory until its separately bounded promotion finishes.
+async fn wait_for_container(
+    manager: &ContainerJobManager,
+    job_id: Uuid,
+    deadline: tokio::time::Instant,
+) -> Option<ContainerHandle> {
+    loop {
+        let handle = manager.get_handle(job_id).await?;
+        match handle.state {
+            ContainerState::Stopped | ContainerState::Failed => return Some(handle),
+            ContainerState::Creating | ContainerState::Running
+                if tokio::time::Instant::now() >= deadline =>
+            {
+                return Some(handle);
+            }
+            _ => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
+}
+
+/// Observation loss is not a job failure. `/complete` stores the Docker
+/// completion message in the sandbox record's message (failure_reason) column
+/// on success too. Only use a terminal record belonging to this job's owner.
+async fn stored_sandbox_result(
+    store: Option<&dyn Database>,
+    job_id: Uuid,
+    owner: &str,
+) -> Option<(JobState, String)> {
+    let record = store?.get_sandbox_job(job_id).await.ok()??;
+    if record.user_id != owner || record.id != job_id {
+        return None;
+    }
+    let state = match record.status.as_str() {
+        "completed" => JobState::Completed,
+        "cancelled" => JobState::Cancelled,
+        "failed" | "timed_out" => JobState::Failed,
+        "stuck" | "approval_required" => JobState::Stuck,
+        _ => return None,
+    };
+    Some((state, record.failure_reason.unwrap_or_default()))
+}
+
+async fn deliver_sandbox_result(
+    reply: DeferredReply,
+    job_id: Uuid,
+    manager: Arc<ContainerJobManager>,
+    contexts: Arc<ContextManager>,
+    store: Option<Arc<dyn Database>>,
+) {
+    let deadline = tokio::time::Instant::now() + SANDBOX_MONITOR_TIMEOUT;
+    let handle = wait_for_container(&manager, job_id, deadline).await;
+    if handle
+        .as_ref()
+        .is_some_and(|h| h.owner_id != reply.owner() || h.job_id != job_id)
+    {
+        tracing::warn!(%job_id, "Withholding mismatched sandbox result");
+        return;
+    }
+    let finished =
+        handle.filter(|h| matches!(h.state, ContainerState::Stopped | ContainerState::Failed));
+    // The stop path claims the handle before Docker I/O. It can still be
+    // synchronizing a cancellation, and /complete can still need the handle
+    // for teardown. Both paths update the context directly, without SSE.
+    let state = loop {
+        let Ok(context) = contexts.get_context(job_id).await else {
+            break JobState::InProgress;
+        };
+        if context.user_id != reply.owner() {
+            tracing::warn!(%job_id, "Withholding mismatched sandbox context");
+            return;
+        }
+        if finished.is_none()
+            || context.state != JobState::InProgress
+            || tokio::time::Instant::now() >= deadline
+        {
+            break context.state;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    if finished.is_some() {
+        manager.cleanup_job(job_id).await;
+    }
+    if state == JobState::Cancelled {
+        reply.send(job_id, JobState::Cancelled, "");
+        return;
+    }
+    if let Some(handle) = finished
+        && let Some(result) = handle.completion_result
+    {
+        let outcome = if handle.state == ContainerState::Failed {
+            JobState::Failed
+        } else {
+            sandbox_completion_state(result.success, result.message.as_deref())
+        };
+        reply.send(
+            job_id,
+            outcome,
+            result.message.as_deref().unwrap_or_default(),
+        );
+        return;
+    }
+    if let Some((outcome, output)) =
+        stored_sandbox_result(store.as_deref(), job_id, reply.owner()).await
+    {
+        reply.send(job_id, outcome, &output);
+    } else {
+        reply.send(
+            job_id,
+            state,
+            "No worker output was available at the last check.",
+        );
+    }
+}
+
+fn deliver_external_result(
+    reply: DeferredReply,
+    job_id: Uuid,
+    result: Result<Option<ExternalTaskResult>, OrchestratorError>,
+) {
+    match result {
+        Ok(Some(result)) => match result.status {
+            ExternalTaskStatus::Success => reply.send(job_id, JobState::Completed, &result.output),
+            ExternalTaskStatus::Cancelled => reply.send(job_id, JobState::Cancelled, ""),
+            ExternalTaskStatus::Failed => {
+                let output = result.output.trim();
+                let error = result.error.as_deref().unwrap_or_default().trim();
+                if error.is_empty() || error == output {
+                    reply.send(job_id, JobState::Failed, output);
+                } else {
+                    reply.send(job_id, JobState::Failed, &format!("{error}\n{output}"));
+                }
+            }
+            ExternalTaskStatus::TimedOut => reply.send(
+                job_id,
+                JobState::Failed,
+                &format!("Worker timed out.\n{}", result.output),
+            ),
+        },
+        Err(OrchestratorError::ExternalWorkerTimeout { .. }) => {
+            reply.send(job_id, JobState::Failed, "Worker timed out.");
+        }
+        // Transport errors may contain internal endpoint details.
+        Err(_) => reply.send(
+            job_id,
+            JobState::Failed,
+            "Could not complete the external worker task.",
+        ),
+        Ok(None) => reply.send(
+            job_id,
+            JobState::InProgress,
+            "The worker returned no result.",
+        ),
     }
 }
 
@@ -501,6 +654,7 @@ pub struct CreateJobTool {
     event_tx: Option<tokio::sync::broadcast::Sender<(Uuid, String, SseEvent)>>,
     /// Injection channel for pushing messages into the agent loop.
     inject_tx: Option<tokio::sync::mpsc::Sender<IncomingMessage>>,
+    result_tx: Option<tokio::sync::mpsc::Sender<IncomingMessage>>,
     /// Encrypted secrets store for validating credential grants.
     secrets_store: Option<Arc<dyn SecretsStore + Send + Sync>>,
     /// Workspace resolver for harness-mode memory injection (WI#326).
@@ -517,6 +671,7 @@ impl CreateJobTool {
             store: None,
             event_tx: None,
             inject_tx: None,
+            result_tx: None,
             secrets_store: None,
             workspace_resolver: None,
         }
@@ -546,15 +701,15 @@ impl CreateJobTool {
         self
     }
 
-    /// Inject monitor dependencies so fire-and-forget jobs spawn a background
-    /// monitor that forwards output to the main agent loop.
+    /// Wire progress notifications and the bounded queue for released waits.
     pub fn with_monitor_deps(
         mut self,
         event_tx: tokio::sync::broadcast::Sender<(Uuid, String, SseEvent)>,
-        inject_tx: tokio::sync::mpsc::Sender<IncomingMessage>,
+        channels: &ChannelManager,
     ) -> Self {
         self.event_tx = Some(event_tx);
-        self.inject_tx = Some(inject_tx);
+        self.inject_tx = Some(channels.inject_sender());
+        self.result_tx = Some(channels.job_result_sender());
         self
     }
 
@@ -591,6 +746,55 @@ impl CreateJobTool {
 
     fn external_worker_monitor_timeout(&self, worker_timeout_ms: u64) -> Duration {
         Duration::from_millis(worker_timeout_ms).saturating_add(EXTERNAL_WORKER_TIMEOUT_GRACE)
+    }
+
+    /// Keep explicit write-back waits inline: the caller needs the promotion
+    /// records and rejections attached only after Finalizing (WI#326).
+    fn reserve_reply(
+        &self,
+        ctx: &JobContext,
+        wait: bool,
+        write_back: Option<&WriteBackPolicy>,
+    ) -> Option<DeferredReply> {
+        if !wait || write_back.is_some() {
+            return None;
+        }
+        DeferredReply::reserve(ctx, self.result_tx.as_ref()?)
+    }
+
+    /// Fire-and-forget only. The caller subscribes before dispatch.
+    fn spawn_dispatch_watcher(
+        &self,
+        job_id: Uuid,
+        event_rx: tokio::sync::broadcast::Receiver<(Uuid, String, SseEvent)>,
+        route: Option<crate::agent::job_monitor::JobMonitorRoute>,
+        monitor_timeout: Duration,
+    ) {
+        let Some(inject_tx) = self.inject_tx.as_ref() else {
+            return;
+        };
+        match route {
+            Some(route) => {
+                crate::agent::job_monitor::spawn_job_monitor_with_context(
+                    job_id,
+                    event_rx,
+                    inject_tx.clone(),
+                    route,
+                    Some(self.context_manager.clone()),
+                    monitor_timeout,
+                );
+            }
+            // No route metadata: nothing can be injected, but the job must
+            // still leave InProgress so its max_jobs slot is freed.
+            None => {
+                crate::agent::job_monitor::spawn_completion_watcher(
+                    job_id,
+                    event_rx,
+                    self.context_manager.clone(),
+                    monitor_timeout,
+                );
+            }
+        }
     }
 
     /// Parse and validate the `credentials` parameter.
@@ -1094,6 +1298,12 @@ impl CreateJobTool {
             self.persist_job(record);
         }
 
+        let reply = self.reserve_reply(
+            ctx,
+            wait,
+            harness_request.as_ref().and_then(|h| h.write_back.as_ref()),
+        );
+
         // Subscribe to the broadcast channel BEFORE starting the container.
         // This eliminates the race where the container completes and broadcasts
         // its result before the monitor is listening.
@@ -1140,223 +1350,137 @@ impl CreateJobTool {
         let now = Utc::now();
         self.update_status(job_id, "running", None, None, Some(now), None);
 
-        if !wait {
-            let monitor_timeout = std::time::Duration::from_secs(630);
-
-            if let (Some(rx), Some(itx)) = (pre_subscribed_rx, &self.inject_tx) {
-                if let Some(route) = monitor_route_from_ctx(ctx) {
-                    crate::agent::job_monitor::spawn_job_monitor_with_context(
-                        job_id,
-                        rx,
-                        itx.clone(),
-                        route,
-                        Some(self.context_manager.clone()),
-                        monitor_timeout,
-                    );
-                } else {
-                    crate::agent::job_monitor::spawn_completion_watcher(
-                        job_id,
-                        rx,
-                        self.context_manager.clone(),
-                        monitor_timeout,
-                    );
-                }
+        let release_turn = reply.is_some();
+        if !wait || release_turn {
+            if let Some(reply) = reply {
+                tokio::spawn(deliver_sandbox_result(
+                    reply,
+                    job_id,
+                    Arc::clone(jm),
+                    Arc::clone(&self.context_manager),
+                    self.store.clone(),
+                ));
+            } else if let Some(rx) = pre_subscribed_rx {
+                self.spawn_dispatch_watcher(
+                    job_id,
+                    rx,
+                    monitor_route_from_ctx(ctx),
+                    SANDBOX_MONITOR_TIMEOUT,
+                );
             }
 
             let result = serde_json::json!({
                 "job_id": job_id.to_string(),
                 "status": "started",
                 "max_iterations": max_iterations,
-                "message": "Container started. Use job_events to check status or job_prompt to send follow-up instructions.",
+                "message": if release_turn {
+                    "Container started. A final reply is scheduled for this conversation. \
+                     Do not poll or re-run the job."
+                } else {
+                    "Container started. Use job_events to check status or job_prompt to send follow-up instructions."
+                },
                 "project_dir": project_dir_str,
                 "browse_url": format!("/projects/{}", browse_id),
             });
             return Ok(ToolOutput::success(result, start.elapsed()));
         }
 
-        // Wait for completion by polling the container state.
-        let timeout = Duration::from_secs(600);
-        let poll_interval = Duration::from_secs(2);
-        let deadline = tokio::time::Instant::now() + timeout;
+        let mut result = self.finish_sandbox_wait(jm, job_id, max_iterations).await?;
+        result["project_dir"] = serde_json::json!(project_dir_str);
+        result["browse_url"] = serde_json::json!(format!("/projects/{browse_id}"));
+        Ok(ToolOutput::success(result, start.elapsed()))
+    }
 
-        loop {
-            if tokio::time::Instant::now() > deadline {
-                if jm.get_handle(job_id).await.is_some_and(|handle| {
-                    handle.state == crate::orchestrator::job_manager::ContainerState::Finalizing
-                }) {
-                    tokio::time::sleep(poll_interval).await;
-                    continue;
-                }
-                let _ = jm.stop_job(job_id).await;
-                jm.cleanup_job(job_id).await;
-                self.update_status(
-                    job_id,
-                    "failed",
-                    Some(false),
-                    Some("Timed out (10 minutes)".to_string()),
-                    None,
-                    Some(Utc::now()),
-                );
-                self.update_context_state_async(
-                    job_id,
-                    JobState::Failed,
-                    Some("Timed out (10 minutes)".to_string()),
-                )
-                .await;
-                return Err(ToolError::ExecutionFailed(
-                    "container execution timed out (10 minutes)".to_string(),
-                ));
+    async fn finish_sandbox_wait(
+        &self,
+        jm: &ContainerJobManager,
+        job_id: Uuid,
+        max_iterations: u32,
+    ) -> Result<serde_json::Value, ToolError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let handle = loop {
+            let handle = wait_for_container(jm, job_id, deadline).await;
+            if !handle.as_ref().is_some_and(|h| {
+                matches!(h.state, ContainerState::Creating | ContainerState::Running)
+            }) {
+                break handle;
             }
+            // Promotion may have claimed the handle between the last poll
+            // and the stop attempt. The finalizer still owns its staging dir.
+            if matches!(
+                jm.stop_job(job_id).await,
+                Err(OrchestratorError::JobFinalizing { .. })
+            ) {
+                continue;
+            }
+            jm.cleanup_job(job_id).await;
+            let reason = Some("Timed out (10 minutes)".to_string());
+            self.update_status(
+                job_id,
+                "failed",
+                Some(false),
+                reason.clone(),
+                None,
+                Some(Utc::now()),
+            );
+            self.update_context_state_async(job_id, JobState::Failed, reason)
+                .await;
+            return Err(ToolError::ExecutionFailed(
+                "container execution timed out (10 minutes)".to_string(),
+            ));
+        };
 
-            match jm.get_handle(job_id).await {
-                Some(handle) => match handle.state {
-                    crate::orchestrator::job_manager::ContainerState::Running
-                    | crate::orchestrator::job_manager::ContainerState::Creating
-                    // CW-7: harness write-back promotion still running; the
-                    // staging dir must not be cleaned up yet.
-                    | crate::orchestrator::job_manager::ContainerState::Finalizing => {
-                        tokio::time::sleep(poll_interval).await;
-                    }
-                    crate::orchestrator::job_manager::ContainerState::Stopped => {
-                        let message = handle
-                            .completion_result
-                            .as_ref()
-                            .and_then(|r| r.message.clone())
-                            .unwrap_or_else(|| "Container job completed".to_string());
-                        let success = handle
-                            .completion_result
-                            .as_ref()
-                            .map(|r| r.success)
-                            .unwrap_or(true);
-                        jm.cleanup_job(job_id).await;
-
-                        let finished_at = Utc::now();
-                        let final_state = sandbox_completion_state(success, Some(&message));
-                        let final_status = sandbox_completion_status(success, Some(&message));
-                        if final_state == JobState::Completed {
-                            self.update_status(
-                                job_id,
-                                final_status,
-                                Some(true),
-                                None,
-                                None,
-                                Some(finished_at),
-                            );
-                            self.update_context_state_async(job_id, JobState::Completed, None)
-                                .await;
-                            let mut result = serde_json::json!({
-                                "job_id": job_id.to_string(),
-                                "status": "completed",
-                                "max_iterations": max_iterations,
-                                "output": message,
-                                "project_dir": project_dir_str,
-                                "browse_url": format!("/projects/{}", browse_id),
-                            });
-                            // WI#326: surface the write-back promotion outcome
-                            // (full write set + rejections) when present.
-                            if let Some(harness_state) = &handle.harness
-                                && let Some(promotion) = &harness_state.promotion
-                            {
-                                result["write_back"] = serde_json::json!({
-                                    "promoted": promotion.records,
-                                    "rejected": promotion.rejections,
-                                });
-                            }
-                            return Ok(ToolOutput::success(result, start.elapsed()));
-                        } else if final_state == JobState::Stuck {
-                            self.update_status(
-                                job_id,
-                                final_status,
-                                Some(false),
-                                Some(message.clone()),
-                                None,
-                                Some(finished_at),
-                            );
-                            self.update_context_state_async(
-                                job_id,
-                                JobState::Stuck,
-                                Some(message.clone()),
-                            )
-                            .await;
-                            let result = serde_json::json!({
-                                "job_id": job_id.to_string(),
-                                "status": "stuck",
-                                "max_iterations": max_iterations,
-                                "output": message,
-                                "project_dir": project_dir_str,
-                                "browse_url": format!("/projects/{}", browse_id),
-                            });
-                            return Ok(ToolOutput::success(result, start.elapsed()));
-                        } else {
-                            self.update_status(
-                                job_id,
-                                final_status,
-                                Some(false),
-                                Some(message.clone()),
-                                None,
-                                Some(finished_at),
-                            );
-                            self.update_context_state_async(
-                                job_id,
-                                JobState::Failed,
-                                Some(message.clone()),
-                            )
-                            .await;
-                            return Err(ToolError::ExecutionFailed(format!(
-                                "container job failed: {}",
-                                message
-                            )));
-                        }
-                    }
-                    crate::orchestrator::job_manager::ContainerState::Failed => {
-                        let message = handle
-                            .completion_result
-                            .as_ref()
-                            .and_then(|r| r.message.clone())
-                            .unwrap_or_else(|| "unknown failure".to_string());
-                        jm.cleanup_job(job_id).await;
-                        self.update_status(
-                            job_id,
-                            "failed",
-                            Some(false),
-                            Some(message.clone()),
-                            None,
-                            Some(Utc::now()),
-                        );
-                        self.update_context_state_async(
-                            job_id,
-                            JobState::Failed,
-                            Some(message.clone()),
-                        )
-                        .await;
-                        return Err(ToolError::ExecutionFailed(format!(
-                            "container job failed: {}",
-                            message
-                        )));
-                    }
-                },
-                None => {
-                    self.update_status(
-                        job_id,
-                        "completed",
-                        Some(true),
-                        None,
-                        None,
-                        Some(Utc::now()),
-                    );
-                    self.update_context_state_async(job_id, JobState::Completed, None)
-                        .await;
-                    let result = serde_json::json!({
-                        "job_id": job_id.to_string(),
-                        "status": "completed",
-                        "output": "Container job completed",
-                        "project_dir": project_dir_str,
-                        "browse_url": format!("/projects/{}", browse_id),
-                    });
-                    return Ok(ToolOutput::success(result, start.elapsed()));
-                }
+        let failed = handle
+            .as_ref()
+            .is_some_and(|h| h.state == ContainerState::Failed);
+        let completion = handle.as_ref().and_then(|h| h.completion_result.as_ref());
+        let success = !failed && completion.is_none_or(|r| r.success);
+        let message = completion
+            .and_then(|r| r.message.as_deref())
+            .unwrap_or(if failed {
+                "unknown failure"
+            } else {
+                "Container job completed"
+            });
+        if handle.is_some() {
+            jm.cleanup_job(job_id).await;
+        }
+        let state = if failed {
+            JobState::Failed
+        } else {
+            sandbox_completion_state(success, Some(message))
+        };
+        let status = state.to_string();
+        let reason = (!success).then(|| message.to_owned());
+        self.update_status(
+            job_id,
+            &status,
+            Some(success),
+            reason.clone(),
+            None,
+            Some(Utc::now()),
+        );
+        self.update_context_state_async(job_id, state, reason).await;
+        if state == JobState::Failed {
+            return Err(ToolError::ExecutionFailed(format!(
+                "container job failed: {message}"
+            )));
+        }
+        let mut result = serde_json::json!({
+            "job_id": job_id.to_string(),
+            "status": status,
+            "output": message,
+        });
+        if let Some(handle) = handle {
+            result["max_iterations"] = serde_json::json!(max_iterations);
+            if success && let Some(promotion) = handle.harness.and_then(|h| h.promotion) {
+                result["write_back"] = serde_json::json!({
+                    "promoted": promotion.records,
+                    "rejected": promotion.rejections,
+                });
             }
         }
+        Ok(result)
     }
 
     /// Execute via an external worker (opencode, kimi, pebble, etc.).
@@ -1466,11 +1590,7 @@ impl CreateJobTool {
             }
         }
 
-        let pre_subscribed_rx = if !options.wait {
-            self.event_tx.as_ref().map(|etx| etx.subscribe())
-        } else {
-            None
-        };
+        let reply = self.reserve_reply(ctx, options.wait, None);
 
         let conversation_history =
             external_prompt_context(ctx, options.context_scope, worker_config.prompt_context);
@@ -1498,7 +1618,7 @@ impl CreateJobTool {
             std::collections::HashMap::new(),
         );
 
-        if options.wait {
+        if options.wait && reply.is_none() {
             match ewm
                 .execute_task(
                     job_id,
@@ -1564,49 +1684,59 @@ impl CreateJobTool {
                 }
             }
         } else {
-            if let Err(e) = ewm
-                .execute_task(
-                    job_id,
-                    worker_name,
-                    task,
-                    Some(worker_timeout_ms),
-                    false,
-                    task_context,
-                )
-                .await
-            {
-                self.update_status(
-                    job_id,
-                    "failed",
-                    Some(false),
-                    Some(e.to_string()),
-                    None,
-                    Some(Utc::now()),
-                );
-                self.update_context_state(job_id, JobState::Failed, Some(e.to_string()));
-                return Err(ToolError::ExecutionFailed(format!(
-                    "failed to start external worker '{}': {}",
-                    worker_name, e
-                )));
-            }
-
-            let monitor_timeout = self.external_worker_monitor_timeout(worker_timeout_ms);
-            if let (Some(rx), Some(itx)) = (pre_subscribed_rx, &self.inject_tx) {
-                if let Some(route) = monitor_route_from_ctx(ctx) {
-                    crate::agent::job_monitor::spawn_job_monitor_with_context(
+            if let Some(reply) = reply {
+                // The job and its cancellation handle are already reserved.
+                // Await the manager's scrubbed result in the background, with
+                // the same deadline and endpoint failover as an inline wait.
+                let manager = Arc::clone(ewm);
+                let worker = worker_name.to_owned();
+                let task = task.to_owned();
+                tokio::spawn(async move {
+                    let result = manager
+                        .execute_task(
+                            job_id,
+                            &worker,
+                            &task,
+                            Some(worker_timeout_ms),
+                            true,
+                            task_context,
+                        )
+                        .await;
+                    deliver_external_result(reply, job_id, result);
+                });
+            } else {
+                let pre_subscribed_rx = self.event_tx.as_ref().map(|tx| tx.subscribe());
+                if let Err(e) = ewm
+                    .execute_task(
                         job_id,
-                        rx,
-                        itx.clone(),
-                        route,
-                        Some(self.context_manager.clone()),
-                        monitor_timeout,
+                        worker_name,
+                        task,
+                        Some(worker_timeout_ms),
+                        false,
+                        task_context,
+                    )
+                    .await
+                {
+                    self.update_status(
+                        job_id,
+                        "failed",
+                        Some(false),
+                        Some(e.to_string()),
+                        None,
+                        Some(Utc::now()),
                     );
-                } else {
-                    crate::agent::job_monitor::spawn_completion_watcher(
+                    self.update_context_state(job_id, JobState::Failed, Some(e.to_string()));
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "failed to start external worker '{}': {}",
+                        worker_name, e
+                    )));
+                }
+                if let Some(rx) = pre_subscribed_rx {
+                    self.spawn_dispatch_watcher(
                         job_id,
                         rx,
-                        self.context_manager.clone(),
-                        monitor_timeout,
+                        monitor_route_from_ctx(ctx),
+                        self.external_worker_monitor_timeout(worker_timeout_ms),
                     );
                 }
             }
@@ -1616,10 +1746,18 @@ impl CreateJobTool {
                 "status": "started",
                 "worker": worker_name,
                 "timeout_ms": worker_timeout_ms,
-                "message": format!(
-                    "Task dispatched to external worker '{}'. Use job_events to check progress.",
-                    worker_name
-                ),
+                "message": if options.wait {
+                    format!(
+                        "Task dispatched to external worker '{}'. A final reply is scheduled \
+                         for this conversation. Do not poll or re-run the job.",
+                        worker_name
+                    )
+                } else {
+                    format!(
+                        "Task dispatched to external worker '{}'. Use job_events to check progress.",
+                        worker_name
+                    )
+                },
             });
             Ok(ToolOutput::success(output, start.elapsed()))
         }
@@ -1819,8 +1957,9 @@ impl Tool for CreateJobTool {
              'opencode'). External workers are job execution backends, not extensions, MCP servers, \
              skills, routines, or SSH hosts; do not search for or install them. Put the complete task \
              in description. External jobs default to asynchronous dispatch so long tasks outlive \
-             the current conversation turn; set wait=true only when a synchronous result is \
-             required. Local and Docker workers default to 200 iterations; use max_iterations=300 \
+             the current conversation turn. With wait=true, a routed worker can return started \
+             and send a bounded final reply here. Without a reply route or capacity it waits inline. \
+             Local and Docker workers default to 200 iterations; use max_iterations=300 \
              or higher for large multi-fix write tasks. External worker deadlines come from worker \
              configuration and are returned as timeout_ms; the 30-second local-job default does \
              not apply."
@@ -1830,11 +1969,12 @@ impl Tool for CreateJobTool {
              whenever the user asks you to build, create, or work on something. The task \
              description should be detailed enough for the sub-agent to work independently. \
              Jobs default to 200 iterations; use max_iterations=300 or higher for large multi-fix work. \
-             Jobs default to wait=true so the conversation blocks until the container exits. \
-             Set wait=false if you want the conversation to stay responsive while they stream progress. \
+             Docker workers default to wait=true: with a reply route and capacity, the tool returns \
+             started and sends a bounded final reply here. Otherwise it waits inline. Set wait=false \
+             to stream worker progress into the conversation. \
              Use mode='harness' to add tmpfs secret files (worker_secrets), read-only workspace \
              injection (inject_files), and staged write-back into workspace memory (write_back); \
-             harness jobs default to wait=false."
+             harness jobs default to wait=false. Explicit write-back waits include promotion and rejection details."
         } else {
             "Create a new job or task for the agent to work on. Use this when the user wants \
              you to do something substantial that should be tracked as a separate job. Jobs default \
@@ -1855,9 +1995,11 @@ impl Tool for CreateJobTool {
                 },
                 "wait": {
                     "type": "boolean",
-                    "description": "If true, wait for the job to complete and return results. \
-                                    If false, start the job and return the job_id immediately. \
-                                    Defaults to false for external workers and true for the Docker sandbox."
+                    "description": "Defaults to true for Docker workers and false for harness and external workers. \
+                                    False starts the job and returns its ID immediately. True requests the final \
+                                    result: with a reply route and capacity, the tool returns started and schedules \
+                                    a bounded final reply here. Do not poll or re-run it. Otherwise it waits inline. \
+                                    Harness write-back waits always include final promotion and rejection details."
                 }
             });
 
@@ -2094,8 +2236,8 @@ impl Tool for CreateJobTool {
             }
             let harness = harness_options_from_params(&params)?;
             let max_iterations = worker_max_iterations(&params)?;
-            // Harness jobs dispatch async by default (external-worker model);
-            // wait=true blocks until completion like the plain sandbox.
+            // Harness jobs dispatch async by default. Explicit write-back waits
+            // keep the caller until promotion finishes.
             let wait = params
                 .get("wait")
                 .and_then(|v| v.as_bool())
@@ -3623,6 +3765,394 @@ mod tests {
         assert!(!external_job_wait(&serde_json::json!({})));
         assert!(!external_job_wait(&serde_json::json!({ "wait": false })));
         assert!(external_job_wait(&serde_json::json!({ "wait": true })));
+    }
+
+    // === WI#1259: a wait=true job only releases its turn when the result can
+    // be routed back afterwards ===
+
+    fn routed_job_context() -> JobContext {
+        let mut ctx = JobContext::with_user("user-1", "chat", "Interactive chat session");
+        ctx.metadata = serde_json::json!({
+            "notify_channel": "gateway",
+            "notify_user": "user-1",
+            "notify_thread_id": "thread-1",
+        });
+        ctx
+    }
+
+    fn release_tool(channels: &ChannelManager) -> CreateJobTool {
+        let (event_tx, _) = tokio::sync::broadcast::channel(1);
+        sandbox_tool().with_monitor_deps(event_tx, channels)
+    }
+
+    #[test]
+    fn wait_turn_is_released_only_with_a_deliverable_route() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let mut ctx = routed_job_context();
+        assert!(tool.reserve_reply(&ctx, true, None).is_some());
+        assert!(tool.reserve_reply(&ctx, false, None).is_none());
+        let unwired = CreateJobTool::new(Arc::new(ContextManager::new(5)));
+        assert!(unwired.reserve_reply(&ctx, true, None).is_none());
+        ctx.metadata["notify_user"] = serde_json::json!("other-user");
+        assert!(tool.reserve_reply(&ctx, true, None).is_none());
+        ctx.metadata = serde_json::json!({"notify_channel": "gateway"});
+        assert!(tool.reserve_reply(&ctx, true, None).is_none());
+        ctx.metadata = serde_json::json!({"notify_channel": "http"});
+        assert!(tool.reserve_reply(&ctx, true, None).is_none());
+        ctx.metadata = serde_json::json!({"notify_channel": "xmpp", "notify_user": "room"});
+        assert!(tool.reserve_reply(&ctx, true, None).is_none());
+        ctx.metadata = serde_json::Value::Null;
+        assert!(tool.reserve_reply(&ctx, true, None).is_none());
+    }
+
+    #[test]
+    fn monitor_route_requires_a_channel_and_keeps_the_thread() {
+        let route = monitor_route_from_ctx(&routed_job_context()).expect("route metadata present");
+        assert_eq!(route.channel, "gateway");
+        assert_eq!(route.user_id, "user-1");
+        assert_eq!(route.thread_id.as_deref(), Some("thread-1"));
+
+        // The no-route case: only a completion watcher can run.
+        let unrouted = JobContext::with_user("user-1", "chat", "Interactive chat session");
+        assert!(monitor_route_from_ctx(&unrouted).is_none());
+    }
+
+    fn completed_handle(job_id: Uuid) -> ContainerHandle {
+        ContainerHandle {
+            job_id,
+            container_id: String::new(),
+            state: ContainerState::Stopped,
+            mode: JobMode::Worker,
+            owner_id: "user-1".to_string(),
+            mcp_servers: Vec::new(),
+            created_at: Utc::now(),
+            project_dir: None,
+            task_description: "test".to_string(),
+            last_worker_status: None,
+            worker_iteration: 0,
+            completion_event: None,
+            completion_result: Some(crate::orchestrator::job_manager::CompletionResult {
+                success: true,
+                message: Some("final build artifact: violet-73".to_string()),
+            }),
+            harness: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_worker_errors_and_cancellations_are_user_facing() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let ctx = routed_job_context();
+        for (status, expected) in [
+            (
+                ExternalTaskStatus::Failed,
+                "failed\ncompilation failed\npartial results",
+            ),
+            (ExternalTaskStatus::Cancelled, "cancelled"),
+            (
+                ExternalTaskStatus::TimedOut,
+                "failed\nWorker timed out.\npartial results",
+            ),
+        ] {
+            let reply = tool.reserve_reply(&ctx, true, None).unwrap();
+            deliver_external_result(
+                reply,
+                Uuid::new_v4(),
+                Ok(Some(ExternalTaskResult {
+                    status,
+                    output: "partial results".into(),
+                    error: Some("compilation failed".into()),
+                    duration_ms: 100,
+                })),
+            );
+            let message = channels.recv_job_result().await.unwrap();
+            assert!(message.content.ends_with(expected));
+        }
+
+        let job_id = Uuid::new_v4();
+        let mut handle = completed_handle(job_id);
+        let result = handle.completion_result.as_mut().unwrap();
+        result.success = false;
+        result.message = Some("requires approval to publish".into());
+        let reply = tool.reserve_reply(&ctx, true, None).unwrap();
+        let jm = tool.job_manager.unwrap();
+        jm.containers.write().await.insert(job_id, handle);
+        deliver_sandbox_result(reply, job_id, jm, tool.context_manager, None).await;
+        let message = channels.recv_job_result().await.unwrap();
+        assert!(
+            message
+                .content
+                .ends_with("needs attention\nrequires approval to publish")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_sandbox_reads_retained_result_after_broadcast_loss_once() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let job_id = Uuid::new_v4();
+        let mut running = completed_handle(job_id);
+        running.state = ContainerState::Running;
+        running.completion_result = None;
+        jm.containers.write().await.insert(job_id, running);
+        let events = tool.event_tx.unwrap();
+        let mut lagged = events.subscribe();
+        let wait = deliver_sandbox_result(reply, job_id, jm.clone(), tool.context_manager, None);
+        tokio::pin!(wait);
+        // An early /event and duplicate echo cannot resolve the wait. Overflow
+        // the broadcast, then close it before the handle is updated.
+        for owner in ["other", "user-1", "user-1"] {
+            events
+                .send((
+                    job_id,
+                    owner.to_string(),
+                    SseEvent::JobResult {
+                        event_id: None,
+                        job_id: job_id.to_string(),
+                        status: "completed".to_string(),
+                        success: Some(true),
+                        session_id: None,
+                        fallback_deliverable: None,
+                    },
+                ))
+                .unwrap();
+        }
+        assert!(matches!(
+            lagged.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+        drop(events);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err()
+        );
+        jm.containers
+            .write()
+            .await
+            .insert(job_id, completed_handle(job_id));
+        wait.await;
+        let notice = channels.recv_job_result().await.unwrap();
+        assert!(
+            notice
+                .content
+                .ends_with("completed\nfinal build artifact: violet-73")
+        );
+        assert!(notice.is_internal);
+        assert!(jm.get_handle(job_id).await.is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), channels.recv_job_result())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_sandbox_waits_for_cancellation_to_finish_before_reporting_a_failure() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let job_id = Uuid::new_v4();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        let mut handle = completed_handle(job_id);
+        handle.completion_result.as_mut().unwrap().success = false;
+        jm.containers.write().await.insert(job_id, handle);
+        let wait = deliver_sandbox_result(reply, job_id, jm.clone(), contexts.clone(), None);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), &mut wait)
+                .await
+                .is_err()
+        );
+        assert!(jm.get_handle(job_id).await.is_some());
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+            .await
+            .unwrap()
+            .unwrap();
+        wait.await;
+        let notice = channels.recv_job_result().await.unwrap();
+        assert_eq!(
+            notice.content,
+            format!("[Job {}] cancelled", &job_id.to_string()[..8])
+        );
+        assert!(jm.get_handle(job_id).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_sandbox_deadline_does_not_fail_or_remove_a_running_job() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let job_id = Uuid::new_v4();
+        let mut running = completed_handle(job_id);
+        running.state = ContainerState::Running;
+        running.completion_result = None;
+        jm.containers.write().await.insert(job_id, running);
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        deliver_sandbox_result(reply, job_id, jm.clone(), contexts.clone(), None).await;
+        let notice = channels.recv_job_result().await.unwrap();
+        assert!(notice.content.contains("completion unconfirmed"));
+        assert_eq!(
+            contexts.get_context(job_id).await.unwrap().state,
+            JobState::InProgress
+        );
+        assert_eq!(
+            jm.get_handle(job_id).await.unwrap().state,
+            ContainerState::Running
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_sandbox_never_forwards_or_cleans_another_owners_handle() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let job_id = Uuid::new_v4();
+        let mut foreign = completed_handle(job_id);
+        foreign.owner_id = "other".into();
+        jm.containers.write().await.insert(job_id, foreign);
+        deliver_sandbox_result(reply, job_id, jm.clone(), tool.context_manager, None).await;
+        assert!(jm.get_handle(job_id).await.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), channels.recv_job_result())
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn deferred_sandbox_recovers_stored_success_when_handle_is_gone() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let (store, _dir) = crate::testing::test_db().await;
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&SandboxJobRecord {
+                id: job_id,
+                task: "test".into(),
+                status: "completed".into(),
+                user_id: "user-1".into(),
+                project_dir: String::new(),
+                success: Some(true),
+                failure_reason: Some("stored success: azalea-22".into()),
+                created_at: Utc::now(),
+                started_at: Some(Utc::now()),
+                completed_at: Some(Utc::now()),
+                credential_grants_json: "[]".into(),
+                job_mode: "worker".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            stored_sandbox_result(Some(store.as_ref()), job_id, "other")
+                .await
+                .is_none()
+        );
+        deliver_sandbox_result(
+            reply,
+            job_id,
+            tool.job_manager.unwrap(),
+            tool.context_manager,
+            Some(store),
+        )
+        .await;
+        let message = channels.recv_job_result().await.unwrap();
+        assert!(
+            message
+                .content
+                .ends_with("completed\nstored success: azalea-22")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn harness_wait_keeps_finalizing_handle_until_promotion_and_rejection_are_ready() {
+        use crate::orchestrator::job_manager::HarnessJobState;
+
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let jm = tool.job_manager.as_ref().unwrap();
+        let job_id = Uuid::new_v4();
+        let policy = WriteBackPolicy::default();
+        assert!(
+            tool.reserve_reply(&routed_job_context(), true, Some(&policy))
+                .is_none()
+        );
+        let mut handle = completed_handle(job_id);
+        handle.state = ContainerState::Finalizing;
+        handle.mode = JobMode::Harness;
+        handle.harness = Some(HarnessJobState {
+            staging_dir: None,
+            write_back: Some(policy),
+            promotion: None,
+        });
+        jm.containers.write().await.insert(job_id, handle);
+        let wait = tool.finish_sandbox_wait(jm, job_id, DEFAULT_WORKER_ITERATIONS);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(601), &mut wait)
+                .await
+                .is_err()
+        );
+        {
+            let mut jobs = jm.containers.write().await;
+            let job = jobs.get_mut(&job_id).unwrap();
+            job.harness.as_mut().unwrap().promotion = Some(harness::PromotionSummary {
+                records: vec![harness::PromotionRecord {
+                    relative_path: "projects/ok.md".into(),
+                    sha256: "test".into(),
+                    previous_sha256: None,
+                    backup_path: None,
+                    size_bytes: 10,
+                    job_id,
+                    owner_id: "user-1".into(),
+                    promoted_at: Utc::now(),
+                }],
+                rejections: vec![harness::PromotionRejection {
+                    relative_path: "IDENTITY.md".into(),
+                    reason: "protected path".into(),
+                }],
+                ..Default::default()
+            });
+            job.state = ContainerState::Stopped;
+        }
+        let result = wait.await.unwrap();
+        assert_eq!(
+            result["write_back"]["promoted"][0]["relative_path"],
+            "projects/ok.md"
+        );
+        assert_eq!(
+            result["write_back"]["rejected"][0]["reason"],
+            "protected path"
+        );
+        assert!(jm.get_handle(job_id).await.is_none());
     }
 
     #[test]

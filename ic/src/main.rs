@@ -823,7 +823,7 @@ async fn async_main() -> anyhow::Result<()> {
         external_worker_manager.clone(),
         components.db.clone(),
         job_event_tx.clone(),
-        Some(channels.inject_sender()),
+        Some(&channels),
         if config.sandbox.enabled {
             Some(Arc::clone(&prompt_queue))
         } else {

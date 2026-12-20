@@ -42,7 +42,7 @@ Some superseded files remain as compatibility pointers, including pointers in
 
 | Document | Status | Severity | Current finding | Verification |
 |---|---|---|---|---|
-| [BUG-agent-worker-lifecycle.md](BUG-agent-worker-lifecycle.md) | PARTIAL | **Medium — [WI#1259](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1259)** | `wait=true` occupies the originating turn and defers ordinary same-thread messages. Plain Docker defaults to waiting; harness and named external jobs default to asynchronous dispatch. The completion race is fixed. | `job.rs:2095-2102,2159,2215`, `dispatch.rs:425-483`, `job_monitor.rs` |
+| [BUG-agent-worker-lifecycle.md](BUG-agent-worker-lifecycle.md) | PARTIAL | **Medium — [WI#1259](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1259)** | Routed `wait=true` calls can release the turn with a reserved reply slot. Missing routes, exhausted capacity and harness write-back waits keep the turn active. The completion race is fixed. | `CreateJobTool::reserve_reply`, `DeferredReply`, scheduler and external worker tests |
 | [BUG-e2e-test-bugs.md](BUG-e2e-test-bugs.md) | PARTIAL | Low | Production greeting fixed; two bootstrap tests ignored. Tool cleanup fixed in source; Gmail fixture retired. Clipboard runtime unverified. | `e2e_advanced_traces.rs:761,805`; [collection results by environment](BUG-e2e-test-bugs.md#verification-record) |
 | [BUG-external-worker-config-persistence.md](BUG-external-worker-config-persistence.md) | PARTIAL | Low | Round trips preserve tokens. At this revision the writer can configure unselected Pebble and OpenCode v1 workers ([WI#1257](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1257)). Live authentication remains unverified. | `09-worker-config.sh:879-915,1178-1205`, `settings.rs:1421,1465,2067-2248` |
 | [BUG-kawarimi-import-flag-parity.md](BUG-kawarimi-import-flag-parity.md) | OPEN | Low | Import rejects an explicit `--with-wasm` although it adds the flag internally | `ic/scripts/import-tenant.sh:146-174,1290`; related flag harness |
@@ -103,7 +103,7 @@ unverified historical symptoms alongside their fixed primary changes.
 
 | Original file | Primary status | Canonical report |
 |---|---|---|
-| [BUG-agent-loop-blocks-on-worker-jobs.md](BUG-agent-loop-blocks-on-worker-jobs.md) | OPEN | [agent/worker lifecycle](BUG-agent-worker-lifecycle.md) |
+| [BUG-agent-loop-blocks-on-worker-jobs.md](BUG-agent-loop-blocks-on-worker-jobs.md) | PARTIAL | [agent/worker lifecycle](BUG-agent-worker-lifecycle.md) |
 | [BUG-daemon-stops-polling-xmpp-bridge.md](BUG-daemon-stops-polling-xmpp-bridge.md) | PARTIAL | [XMPP polling](BUG-xmpp-polling-and-backpressure.md) |
 | [BUG-e2e-bootstrap-greeting-tests.md](BUG-e2e-bootstrap-greeting-tests.md) | PARTIAL | [Production greeting fixed; both tests ignored](BUG-e2e-test-bugs.md#1-bootstrap-greeting-tests) |
 | [BUG-e2e-clipboard-copy-test.md](BUG-e2e-clipboard-copy-test.md) | UNVERIFIED | [E2E tests](BUG-e2e-test-bugs.md#2-clipboard-copy-test) |
@@ -158,7 +158,7 @@ pointer and no superseded original file.
 ## Reconciliation tally
 
 The **24 original write-ups** (14 root, 10 history) break down as
-**16 FIXED/retired/invalidated, 2 OPEN, 4 PARTIAL and 2 UNVERIFIED**.
+**16 FIXED/retired/invalidated, 1 OPEN, 5 PARTIAL and 2 UNVERIFIED**.
 This counts the bootstrap test report as PARTIAL and the systemd report as
 FIXED/RETIRED. The [11 follow-ups](#open-follow-ups) count individual checks
 within grouped reports. No High finding remains in this inventory.

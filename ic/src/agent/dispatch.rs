@@ -153,12 +153,16 @@ impl MessageScheduler {
         Self::with_limits(capacity, max_parallel)
     }
 
+    pub(super) fn has_capacity(&self) -> bool {
+        self.queue.len() < self.capacity
+    }
+
     pub(super) fn defer(
         &mut self,
         message: IncomingMessage,
         allow_parallel: bool,
     ) -> Option<IncomingMessage> {
-        if self.queue.len() >= self.capacity {
+        if !self.has_capacity() {
             return Some(message);
         }
         self.queue
@@ -254,7 +258,11 @@ impl MessageScheduler {
         let (cancelled, kept): (VecDeque<QueuedMessage>, VecDeque<QueuedMessage>) =
             std::mem::take(&mut self.queue)
                 .into_iter()
-                .partition(|queued| LaneKey::from_message(&queued.message) == *lane);
+                .partition(|queued| {
+                    // An interrupt cancels pending prompts. A worker reply is
+                    // already rendered and belongs to an earlier, released turn.
+                    !queued.message.is_internal && LaneKey::from_message(&queued.message) == *lane
+                });
         self.queue = kept;
         cancelled.into_iter().map(|queued| queued.message).collect()
     }
@@ -338,6 +346,21 @@ mod tests {
         scheduler.complete(&second.ticket);
 
         assert!(scheduler.is_drained());
+    }
+
+    #[test]
+    fn interrupt_removes_prompts_but_keeps_released_job_replies() {
+        let mut scheduler = MessageScheduler::new();
+        let prompt = thread_message("user", "one", "prompt");
+        let lane = LaneKey::from_message(&prompt);
+        let result = thread_message("user", "one", "worker result").into_internal();
+        assert!(scheduler.defer(prompt, true).is_none());
+        assert!(scheduler.defer(result, true).is_none());
+        assert_eq!(scheduler.cancel_lane(&lane).len(), 1);
+        assert_eq!(
+            scheduler.next_ready().unwrap().message.content,
+            "worker result"
+        );
     }
 
     #[test]

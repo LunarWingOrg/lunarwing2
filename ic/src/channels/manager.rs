@@ -126,6 +126,10 @@ pub struct ChannelManager {
     inject_tx: mpsc::Sender<IncomingMessage>,
     /// Taken once in `start_all()` and merged into the stream.
     inject_rx: tokio::sync::Mutex<Option<mpsc::Receiver<IncomingMessage>>>,
+    /// A released wait reserves a slot before dispatch. Keep completed replies
+    /// separate from ordinary ingress until the scheduler has room for them.
+    job_result_tx: mpsc::Sender<IncomingMessage>,
+    job_result_rx: tokio::sync::Mutex<mpsc::Receiver<IncomingMessage>>,
     coordination_status_policy: CoordinationStatusPolicy,
     /// Turn outcome refinements applied when a message reports `Finished`.
     outcome_hints: OutcomeHints,
@@ -141,12 +145,15 @@ impl ChannelManager {
         coordination_status_policy: CoordinationStatusPolicy,
     ) -> Self {
         let (inject_tx, inject_rx) = mpsc::channel(64);
+        let (job_result_tx, job_result_rx) = mpsc::channel(64);
         Self {
             channels: Arc::new(RwLock::new(HashMap::new())),
             start_failures: RwLock::new(HashSet::new()),
             config_errors: RwLock::new(HashMap::new()),
             inject_tx,
             inject_rx: tokio::sync::Mutex::new(Some(inject_rx)),
+            job_result_tx,
+            job_result_rx: tokio::sync::Mutex::new(job_result_rx),
             coordination_status_policy,
             outcome_hints: OutcomeHints::default(),
         }
@@ -158,6 +165,14 @@ impl ChannelManager {
     /// agent loop without being a full `Channel` implementation.
     pub fn inject_sender(&self) -> mpsc::Sender<IncomingMessage> {
         self.inject_tx.clone()
+    }
+
+    pub(crate) fn job_result_sender(&self) -> mpsc::Sender<IncomingMessage> {
+        self.job_result_tx.clone()
+    }
+
+    pub(crate) async fn recv_job_result(&self) -> Option<IncomingMessage> {
+        self.job_result_rx.lock().await.recv().await
     }
 
     /// Return channels whose latest runtime startup attempt failed.

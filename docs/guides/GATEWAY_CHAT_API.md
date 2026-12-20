@@ -431,6 +431,12 @@ WebSocket sends emit neither. The rules (the daemon-side contract is in
 6. Clients should still tolerate a finish before the reply and a duplicate
    finish for a sealed turn (legacy or racing producers).
 
+When a `wait=true` worker releases the chat turn, its later result arrives
+as an independent `response` on the original `thread_id`. It carries neither
+`message_id` nor `client_turn_id` and emits no additional lifecycle events.
+Keep the response for that thread across view switches: chat history contains
+the original turn and has no separate row for the live result.
+
 ## Approvals and gates
 
 - Prompts: `approval_needed` (always) and `gate_required` (Engine V2).

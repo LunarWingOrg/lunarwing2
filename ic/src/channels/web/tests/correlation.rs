@@ -238,6 +238,86 @@ async fn turn_finished_follows_correlated_response() {
 }
 
 #[tokio::test]
+async fn deferred_job_response_does_not_reopen_the_stamped_chat_turn() {
+    use crate::agent::chat_tool_execution_metadata;
+    use crate::agent::job_monitor::DeferredReply;
+    use crate::context::{JobContext, JobState};
+
+    // The browser thread-switch test replays this same wire payload.
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/deferred_job_response.json")).unwrap();
+    let gateway = gateway();
+    let sse = Arc::clone(&gateway.state().sse);
+    let manager = ChannelManager::new();
+    manager.add(Box::new(gateway)).await;
+
+    for client_turn_id in [Some(TURN), None] {
+        let stream = sse.subscribe(Some(USER.to_string())).unwrap();
+        let mut msg = chat_message(Uuid::new_v4(), client_turn_id).with_conversation_scope("scope");
+        msg.metadata["adapter"] = json!({"message_id": "keep"});
+        manager
+            .message_lifecycle(&msg, MessageLifecycle::Started)
+            .await;
+        let mut ctx = JobContext::with_user(USER, "chat", "test");
+        ctx.metadata = chat_tool_execution_metadata(&msg);
+        let reply = DeferredReply::reserve(&ctx, &manager.job_result_sender()).unwrap();
+        assert_eq!(ctx.metadata["notify_metadata"], msg.metadata);
+        manager
+            .respond(&msg, OutgoingResponse::text("Job started."))
+            .await
+            .unwrap();
+        let finished = MessageLifecycle::Finished(TurnOutcome::Replied);
+        manager.message_lifecycle(&msg, finished).await;
+
+        let job_id = Uuid::from_u128(0x17ab_cd34_0000_4000_8000_0000_0000_0001);
+        reply.send(job_id, JobState::Completed, "artifact: violet-73");
+        let result = manager.recv_job_result().await.unwrap();
+        assert!(result.is_internal);
+        assert_eq!(result.user_id, USER);
+        assert_eq!(result.conversation_scope(), Some("scope"));
+        assert_eq!(
+            result.metadata,
+            json!({
+                "user_id": USER, "thread_id": THREAD, "adapter": {"message_id": "keep"}
+            })
+        );
+        manager
+            .message_lifecycle(&result, MessageLifecycle::Started)
+            .await;
+        manager
+            .respond(&result, OutgoingResponse::text(&result.content))
+            .await
+            .unwrap();
+        manager.message_lifecycle(&result, finished).await;
+        sse.broadcast(SseEvent::Heartbeat);
+
+        let frames = read_frames(stream, 5).await;
+        assert_eq!(
+            frames
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "turn_started",
+                "response",
+                "turn_finished",
+                "response",
+                "heartbeat"
+            ]
+        );
+        for (_, data) in &frames[..3] {
+            let payload: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(payload["message_id"], msg.id.to_string());
+            assert_eq!(payload["client_turn_id"].as_str(), client_turn_id);
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&frames[3].1).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn lifecycle_not_emitted_without_message_id() {
     let gateway = gateway();
     let mut events = subscribe(&gateway.state().sse);

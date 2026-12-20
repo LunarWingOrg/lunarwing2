@@ -30,6 +30,9 @@
 //!
 //! No PostgreSQL / Docker / external services required; pure loopback WS.
 
+#[cfg(feature = "libsql")]
+mod support;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -1449,6 +1452,93 @@ async fn happy_path_success_with_progress() {
     assert!(res.error.is_none());
 }
 
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn deferred_wait_replies_on_the_originating_thread_after_an_intervening_turn() {
+    use lunarwing::channels::IncomingMessage;
+    use support::test_channel::CapturedDelivery;
+    use support::test_rig::TestRigBuilder;
+
+    let rig = TestRigBuilder::new()
+        .with_channel_name("gateway")
+        .build()
+        .await;
+    let (messages, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (url, _) = spawn_mock_worker_async(MockBehavior::ControlChannel { messages }).await;
+    let contexts = Arc::new(ContextManager::new(5));
+    let (events, _) = tokio::sync::broadcast::channel(1);
+    let workers = Arc::new(
+        ExternalWorkerManager::new(vec![config_for(&url)])
+            .with_event_deps(events.clone(), contexts.clone()),
+    );
+    let tool = CreateJobTool::new(contexts)
+        .with_external_workers(workers.clone(), None)
+        .with_monitor_deps(events, &rig.channels);
+    let thread = rig
+        .database()
+        .create_conversation("gateway", "test-user", None)
+        .await
+        .unwrap()
+        .to_string();
+    let mut ctx = JobContext::with_user("test-user", "chat", "test");
+    ctx.metadata = serde_json::json!({
+        "notify_channel": "gateway", "notify_user": "test-user", "notify_thread_id": thread,
+    });
+    let params = serde_json::json!({
+        "title": "Deferred result",
+        "description": "Wait for a prompt",
+        "mode": "mock",
+        "wait": true,
+    });
+    let started = timeout(TEST_BOUND, tool.execute(params, &ctx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.result["status"], "started");
+    let job_id = Uuid::parse_str(started.result["job_id"].as_str().unwrap()).unwrap();
+    let request = timeout(TEST_BOUND, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(request["payload"]["task_id"], job_id.to_string());
+
+    // The mock cannot finish before send_prompt. A normal same-thread turn
+    // must get its own answer while the worker is waiting.
+    rig.send_incoming(
+        IncomingMessage::new("gateway", "test-user", "Can we keep talking?").with_thread(&thread),
+    )
+    .await;
+    let responses = rig.wait_for_responses(1, TEST_BOUND).await;
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].content, "Hello from test rig!");
+    let model_calls = rig.llm_call_count();
+    assert!(model_calls > 0);
+    workers
+        .send_prompt(job_id, "test-user", "finish now", true)
+        .await
+        .unwrap();
+    let responses = rig.wait_for_responses(2, TEST_BOUND).await;
+    assert_eq!(responses.len(), 2);
+    assert_eq!(
+        responses[1].content,
+        format!(
+            "[Job {}] completed\ndone after follow-up prompt",
+            &job_id.to_string()[..8]
+        )
+    );
+    assert_eq!(rig.llm_call_count(), model_calls);
+    let replies = rig.captured_deliveries();
+    let message = replies
+        .iter()
+        .rev()
+        .find_map(|delivery| match delivery {
+            CapturedDelivery::Response { message, .. } => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(message.channel, "gateway");
+    assert_eq!(message.user_id, "test-user");
+    assert_eq!(message.thread_id.as_deref(), Some(thread.as_str()));
+    rig.shutdown_and_wait().await;
+}
+
 #[tokio::test]
 async fn task_request_serializes_typed_conversation_context() {
     let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1505,8 +1595,11 @@ async fn create_job_context_scope_is_opt_in_and_metadata_isolated() {
     })
     .await;
     let worker_manager = Arc::new(ExternalWorkerManager::new(vec![config_for(&url)]));
+    let channels = lunarwing::channels::ChannelManager::new();
+    let (events, _) = tokio::sync::broadcast::channel(1);
     let tool = CreateJobTool::new(Arc::new(ContextManager::new(5)))
-        .with_external_workers(worker_manager, None);
+        .with_external_workers(worker_manager, None)
+        .with_monitor_deps(events, &channels);
     let mut context = JobContext::with_user("user-1", "chat", "test");
     context.metadata = serde_json::json!({
         "conv_secret": "must-not-cross",
@@ -1523,7 +1616,8 @@ async fn create_job_context_scope_is_opt_in_and_metadata_isolated() {
         },
     ]);
 
-    timeout(
+    // Without a channel route the caller still gets the final output inline.
+    let completed = timeout(
         TEST_BOUND,
         tool.execute(
             serde_json::json!({
@@ -1539,6 +1633,8 @@ async fn create_job_context_scope_is_opt_in_and_metadata_isolated() {
     .await
     .expect("test timed out")
     .expect("create_job failed");
+    assert_eq!(completed.result["status"], "completed");
+    assert_eq!(completed.result["output"], "captured");
     let with_context = request_rx
         .recv()
         .await
