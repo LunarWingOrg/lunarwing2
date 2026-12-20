@@ -201,6 +201,81 @@ This profile is a moving target with a single implementer. Every design below is
 therefore pinned to revision 0.0.16 and must be re-read before any of it is
 implemented.
 
+### Scope of the peer's profile, and what the designs below do not cover
+
+The peer's profile is wire-incompatible with classical XEP-0384 v0.9 at **two**
+layers, not one: the handshake (mandatory PQXDH) *and* the payload layer (§5.4,
+§5.5). The four designs written below cover the handshake, the bundle, discovery
+and migration. They do **not** cover the payload layer, which no gate asked
+about when this plan was written and which is a second, independent
+incompatibility. A reader who takes "the design is written" to mean "the stack is
+specified" would be wrong by exactly this much:
+
+| Layer | Peer 0.0.16 | LunarWing shipped | Status here |
+|---|---|---|---|
+| Bundle | OMEMO2 elements plus six PQ children, own namespace (§4.3) | legacy v0.3 bundle | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) |
+| Handshake | PQXDH with ML-KEM-1024, hybrid identity, `<pq-auth>` (§4.4, §4.9) | Curve25519 X3DH, Curvesig on the signed prekey | [G6](#g6-post-quantum-authentication-is-a-separate-decision), [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) |
+| Payload | AES-256-GCM, KMAC256-derived key and IV, context-bound AAD, published key commitment (§5.4, §5.5) | AES-128-GCM, HKDF-derived key, header IV as nonce, **empty AAD** | **not designed** |
+
+The payload half of the peer's profile, stated so it is not discovered later:
+
+- **Key derivation (§5.4).** The message key `MK` is the **KMAC256 key**, not an
+  HKDF input. `derived = KMAC256(key = MK, data = Binding, L = 352 bits,
+  S = "monocles:omemo2:payload:v3")`; `derived[0..31]` is the AES-256 key and
+  `derived[32..43]` the 12-byte IV.
+- **Context binding (§5.4.2).** `Binding = "OMEMO2" || 0x00 || SENDER_BARE_JID
+  || 0x00 || RECIPIENT_BARE_JID || 0x00 || u32_be(SOURCE_DEVICE_ID)` is supplied
+  as **both** the KMAC message and the GCM **AAD**. The receiver MUST recompute it
+  from the verified from/to JIDs and the observed `sid`, and decryption MUST fail
+  on an invalid tag.
+- **Key commitment (§5.5).** AES-256-GCM is not a committing AEAD, so a
+  malicious but authenticated sender could wrap different message keys to
+  different recipient devices and craft one `<payload>` that each opens to
+  different content (sender equivocation, the "invisible salamander"). The
+  sender MUST publish one shared `Commit = KMAC256(key = MK, data = Binding,
+  L = 512 bits, S = "monocles:omemo2:key-commitment:v3")` for all recipients.
+
+Two consequences for LunarWing that follow from this and are recorded here
+rather than re-derived:
+
+1. **The AES-128-GCM empty-AAD finding is not merely a separate conventional
+   item.** It is also the reason the shipped payload could not be carried under
+   this profile even if the handshake were solved: the peer *requires* a
+   context-bound AAD and a published key commitment, and the shipped payload
+   supplies neither. This does not change the finding's tracking — it stays a
+   conventional security item, not PQ work — but it does mean a future PQ stack
+   replaces the payload path wholesale rather than reusing it.
+2. **§7.5 explicitly does not extend the "one implementation of each digest"
+   rule to §5.4/§5.5.** Those are per-message operations on the hot path, so the
+   peer's own reference clients compute them in the application rather than
+   crossing a bridge. The peer also notes a platform's default crypto provider
+   may not supply Keccak or KMAC at all (Android's JCA has neither below API 29).
+   So a LunarWing implementation would need KMAC256 locally, which means it needs
+   a Keccak-family implementation in this tree — see
+   [What a LunarWing stack would have to add](#what-a-lunarwing-stack-would-have-to-add).
+
+### What a LunarWing stack would have to add
+
+The plan says `ml-kem` 0.3.8 being vendored means "the building block exists".
+Checked against revision 0.0.16, that sentence is true for the KEM and false as a
+statement about the profile. A compatible stack needs, at minimum:
+
+| Primitive | Needed for | In this tree |
+|---|---|---|
+| ML-KEM-1024 (FIPS 203) | PQXDH KEM prekeys, tag `0x0A` | `ic/vendor/ml-kem/` 0.3.8 — **present**, unused here |
+| ML-DSA-87 (FIPS 204) | hybrid identity: `<pq-ik>`, `<pq-sig>`, `<pq-auth>` | **absent** — no `ml-dsa` in `ic/Cargo.lock` or `ic/vendor/` |
+| SHA3-512 | bundle transcript, KEM binding, handshake transcript, per-key digests | `sha3` 0.12.0 in `ic/Cargo.lock` (transitive via `ml-kem` and `xmpp-parsers`) — present, not a direct dependency |
+| KMAC256 (SP 800-185) | payload key derivation and key commitment | **absent** — no `kmac` in `ic/Cargo.lock` or `ic/vendor/`; `sha3` supplies SHA-3, not KMAC |
+| SPQR / ML-KEM Braid | ongoing post-compromise healing (§4.8) | **absent** — nothing in the vendored `libsignal-protocol` |
+
+So the honest statement is: the KEM is one of five primitives a compatible stack
+needs, and it is the only one present. The reason not to use it here remains
+interoperability, not availability — but availability is also not a solved
+problem for the other four, and a maintainer deciding on G1 or G6 should read the
+"building block exists" sentence as scoped to the KEM alone. Each addition would
+also require a vendor refresh (`ic/scripts/refresh-vendor.sh`) and an advisory
+check.
+
 ### G1: versioned namespace
 
 The gate asks for a namespace distinct from
