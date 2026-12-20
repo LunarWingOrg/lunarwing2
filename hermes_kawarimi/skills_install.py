@@ -44,14 +44,34 @@ KEYWORD_SUBSTRING_SCORE = 5
 TAG_SCORE = 3
 PATTERN_SCORE = 20
 
+# Mirrors ic/src/skills/mod.rs :: enforce_limits
+MAX_KEYWORDS_PER_SKILL = 20
+MAX_TAGS_PER_SKILL = 10
+MAX_PATTERNS_PER_SKILL = 5
+MIN_KEYWORD_TAG_LENGTH = 3  # UTF-8 bytes: Rust compares String::len()
+
 # Mirrors ic/src/skills/registry.rs — a SKILL.md above this is rejected outright.
 MAX_PROMPT_FILE_SIZE = 64 * 1024
 
 # Mirrors ic/src/skills/mod.rs
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
-# Words are compared after stripping non-alphanumerics (selector.rs word match).
-_NON_ALNUM = re.compile(r"[^0-9A-Za-z]")
+# Rust's ``trim_matches(|c| !c.is_alphanumeric())`` trims only the *ends* of a
+# word, so an interior hyphen ("k8s-deploy") survives and still matches its
+# keyword exactly. ``[\W_]`` is the Python spelling of "not alphanumeric"
+# (Rust's is_alphanumeric excludes the underscore too).
+_WORD_TRIM = re.compile(r"^[\W_]+|[\W_]+$", re.UNICODE)
+
+
+def _rust_words(message_lower: str) -> list[str]:
+    """Split like Rust's ``split_whitespace`` and trim like ``trim_matches``.
+
+    Python's ``str.split()`` splits on Unicode whitespace that Rust does not
+    (U+0085, U+2028, U+2029), so those are separated out explicitly; otherwise a
+    message containing one would be scored against the wrong word boundaries.
+    """
+    text = message_lower.replace("\u0085", " ").replace("\u2028", " ").replace("\u2029", " ")
+    return [_WORD_TRIM.sub("", word) for word in text.split()]
 
 
 class SkillInstallError(Exception):
@@ -141,6 +161,11 @@ def install_skills(
     installable, rejected = resolve_destinations(skills)
     report.rejected.extend(rejected)
 
+    # Ancestors are validated *before* anything is created: mkdir(parents=True)
+    # would happily follow a symlinked parent and create the tree somewhere
+    # else entirely.
+    _reject_symlinked_ancestors(skills_dir)
+    created_ancestors = [p for p in skills_dir.parents if not p.exists()]
     try:
         skills_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -155,6 +180,15 @@ def install_skills(
             f"the tenant daemon may not be able to read them"
         )
 
+    # skills_dir itself is normalized too. Under a restrictive umask it would
+    # otherwise stay 0700 root:root and the tenant daemon could not read the
+    # skills it was just given — and the same applies to any ancestor this call
+    # had to create, which the daemon also has to traverse.
+    for path in [*created_ancestors, skills_dir]:
+        dir_note = _normalize_modes(path, uid, gid, recursive=False)
+        if dir_note:
+            report.warnings.append(f"{path}: {dir_note}")
+
     for skill in installable:
         try:
             installed = _install_one(skill, skills_dir, uid, gid)
@@ -165,6 +199,21 @@ def install_skills(
         report.warnings.extend(f"{skill.name}: {w}" for w in installed.warnings)
 
     return report
+
+
+def _reject_symlinked_ancestors(path: Path) -> None:
+    """Refuse to create anything under a symlinked ancestor.
+
+    ``mkdir(parents=True)`` follows symlinks, so a tenant-owned tree that
+    already contains one would let this import write outside the skills
+    directory. ``path`` itself is checked by the caller after creation.
+    """
+    ancestors = list(reversed(path.parents))
+    for ancestor in ancestors:
+        if ancestor.is_symlink():
+            raise SkillInstallError(
+                f"{ancestor} is a symlink — refusing to create {path} through it"
+            )
 
 
 def _owner_ids(owner: str | None) -> tuple[int | None, int | None]:
@@ -187,17 +236,32 @@ def _install_one(
         raise OSError(f"{dest} is a symlink — refusing to replace it")
 
     staged = Path(tempfile.mkdtemp(prefix=f".{skill.name}.", dir=str(skills_dir)))
+    backup: Path | None = None
     try:
         _write_tree(staged, skill)
         # mkdtemp is 0700 and the files are root's: the daemon runs as the
         # tenant account and could not read either. Widen before publishing.
         ownership_note = _normalize_modes(staged, uid, gid)
-        if dest.exists():
-            shutil.rmtree(dest)
+        # Swap through a sibling backup rename rather than deleting first: a
+        # plain rmtree would leave dest missing if the replace then failed, and
+        # os.replace onto a regular file raises NotADirectoryError.
+        if dest.exists() or dest.is_symlink():
+            backup = skills_dir / f".{skill.name}.old.{os.getpid()}"
+            if backup.exists() or backup.is_symlink():
+                shutil.rmtree(backup, ignore_errors=True)
+            os.replace(dest, backup)
         os.replace(staged, dest)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
+        if backup is not None and not dest.exists():
+            # Nothing took dest's place, so put the previous install back.
+            try:
+                os.replace(backup, dest)
+            except OSError:
+                pass
         raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
 
     written = _tree_stats(dest)
     warnings: list[str] = []
@@ -219,8 +283,10 @@ def _install_one(
     )
 
 
-def _normalize_modes(root: Path, uid: int | None, gid: int | None) -> str | None:
-    """Make the staged tree readable by the tenant daemon, not just by root.
+def _normalize_modes(
+    root: Path, uid: int | None, gid: int | None, recursive: bool = True
+) -> str | None:
+    """Make the tree readable by the tenant daemon, not just by root.
 
     Returns a note when ownership could not be transferred. A non-root import
     (a dry run into a scratch dir, a rehearsal) cannot give files away, and the
@@ -228,8 +294,13 @@ def _normalize_modes(root: Path, uid: int | None, gid: int | None) -> str | None
     a failed install.
     """
     note: str | None = None
-    for path in [root, *root.rglob("*")]:
-        os.chmod(path, 0o755 if path.is_dir() else 0o644)
+    paths = [root, *root.rglob("*")] if recursive else [root]
+    for path in paths:
+        try:
+            os.chmod(path, 0o755 if path.is_dir() else 0o644)
+        except OSError as exc:
+            note = f"could not chmod {path}: {exc}"
+            continue
         if uid is None or gid is None:
             continue
         try:
@@ -331,7 +402,13 @@ def score_manifest(manifest: dict, message: str) -> int:
     """Port of ``score_skill`` (``ic/src/skills/selector.rs``).
 
     Mirrors the registry's own post-load clamping (``enforce_limits``) so the
-    installed file is scored with the same entries LunarWing would retain.
+    installed file is scored with the same entries LunarWing would retain, and
+    follows the Rust word match exactly: ``split_whitespace`` then
+    ``trim_matches(|c| !c.is_alphanumeric())``, compared against the *lowercased
+    keyword unchanged*. Stripping non-alphanumerics from the keyword too (the
+    old behaviour) made ``k8s-deploy`` score as a substring instead of an exact
+    word match, and an all-Unicode keyword collapse into an empty string that
+    matched everything.
     """
     if not message:
         return 0
@@ -340,23 +417,27 @@ def score_manifest(manifest: dict, message: str) -> int:
         activation = {}
 
     lower = message.lower()
-    excludes = _limited(activation.get("exclude_keywords"), 20)
+    excludes = _limited(activation.get("exclude_keywords"), MAX_KEYWORDS_PER_SKILL)
     if any(str(e).lower() in lower for e in excludes):
         return 0
 
-    words = {_NON_ALNUM.sub("", w) for w in lower.split()}
+    words = _rust_words(lower)
     keyword_score = 0
-    for keyword in _limited(activation.get("keywords"), 20):
+    for keyword in _limited(activation.get("keywords"), MAX_KEYWORDS_PER_SKILL):
         kw = str(keyword).lower()
         if kw in words:
             keyword_score += KEYWORD_EXACT_SCORE
         elif kw in lower:
             keyword_score += KEYWORD_SUBSTRING_SCORE
 
-    tag_score = sum(TAG_SCORE for t in _limited(activation.get("tags"), 10) if str(t).lower() in lower)
+    tag_score = sum(
+        TAG_SCORE
+        for t in _limited(activation.get("tags"), MAX_TAGS_PER_SKILL)
+        if str(t).lower() in lower
+    )
 
     pattern_score = 0
-    for pattern in _limited(activation.get("patterns"), 5):
+    for pattern in _limited(activation.get("patterns"), MAX_PATTERNS_PER_SKILL):
         try:
             if re.search(str(pattern), message):
                 pattern_score += PATTERN_SCORE
@@ -371,11 +452,17 @@ def score_manifest(manifest: dict, message: str) -> int:
 
 
 def _limited(value: object, cap: int) -> list:
-    """Apply the registry's ``enforce_limits``: drop <3-byte entries, then cap."""
+    """Apply the registry's ``enforce_limits`` truncation to one list field.
+
+    ``enforce_limits`` caps each field but does not drop short entries from
+    ``patterns`` (an ``ab`` regex is kept and scores 20 when it matches), so
+    this only truncates. ``skills_mapper`` already drops <3-byte keywords and
+    tags, mirroring ``MIN_KEYWORD_TAG_LENGTH``; scoring a manifest that still
+    holds one must not filter it here, or the port would disagree with Rust.
+    """
     if not isinstance(value, (list, tuple)):
         return []
-    kept = [v for v in value if len(str(v).encode("utf-8", "surrogatepass")) >= 3]
-    return kept[:cap]
+    return list(value)[:cap]
 
 
 def verify_selection(
@@ -400,8 +487,75 @@ def verify_selection(
     return checks
 
 
+def source_manifest(frontmatter: dict | None) -> dict:
+    """Render a Hermes frontmatter mapping as the LunarWing manifest it implies.
+
+    Scoring the *original* source needs LunarWing's field semantics, not
+    Hermes'. This applies the same translation ``skills_mapper`` does —
+    keywords from ``triggers``/``keywords``/..., synthesized when absent, and
+    ``enforce_limits`` — but keeps ``enforce_limits``' ordering exactly: the
+    registry filters short entries *before* truncating to the cap, so filtering
+    after truncation would score a different set of entries than LunarWing
+    would load.
+    """
+    fm = dict(frontmatter or {})
+    activation = fm.get("activation")
+    if not isinstance(activation, dict):
+        activation = {**fm, "keywords": _source_keywords(fm)}
+
+    out = {
+        "name": fm.get("name"),
+        "version": fm.get("version"),
+        "description": fm.get("description"),
+        "activation": {
+            "keywords": _source_entries(activation.get("keywords"), MAX_KEYWORDS_PER_SKILL),
+            "exclude_keywords": _source_entries(
+                activation.get("exclude_keywords"), MAX_KEYWORDS_PER_SKILL
+            ),
+            "tags": _source_entries(activation.get("tags"), MAX_TAGS_PER_SKILL),
+            "patterns": _limited(activation.get("patterns"), MAX_PATTERNS_PER_SKILL),
+            "max_context_tokens": activation.get("max_context_tokens"),
+        },
+    }
+    return out
+
+
+def _source_keywords(fm: dict) -> list[str]:
+    """The keywords Hermes declares, or what the mapper would synthesize."""
+    keywords: list[str] = []
+    for key in ("triggers", "trigger", "keywords", "activation_keywords", "commands"):
+        raw = fm.get(key)
+        if isinstance(raw, (list, tuple)):
+            keywords.extend(str(v) for v in raw)
+        elif isinstance(raw, str) and raw.strip():
+            keywords.append(raw.strip())
+    if keywords:
+        return keywords
+
+    synthesized: list[str] = []
+    for part in re.split(r"[-_\s]+", str(fm.get("name") or "")):
+        if len(part) >= 3:
+            synthesized.append(part.lower())
+    return synthesized
+
+
+def _source_entries(value: object, cap: int) -> list[str]:
+    """``enforce_limits`` for one source field: filter short, then truncate."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    kept = [
+        v for v in value if len(str(v).encode("utf-8", "surrogatepass")) >= MIN_KEYWORD_TAG_LENGTH
+    ]
+    return kept[:cap]
+
+
 def compare_fields(source_manifest: dict, installed_manifest: dict) -> list[str]:
-    """Report manifest fields that differ between source and installed copy."""
+    """Report manifest fields that differ between source and installed copy.
+
+    Both sides are compared *after* the registry's own ``enforce_limits``, so a
+    difference means the installed skill would score differently from the
+    source, not merely that one side carries an entry the loader would drop.
+    """
     differences: list[str] = []
     for key in ("name", "version", "description"):
         src = source_manifest.get(key)
@@ -415,9 +569,14 @@ def compare_fields(source_manifest: dict, installed_manifest: dict) -> list[str]
         src_activation = {}
     if not isinstance(dst_activation, dict):
         dst_activation = {}
-    for key in ("keywords", "exclude_keywords", "tags", "patterns"):
-        src = _limited(src_activation.get(key), 20)
-        dst = _limited(dst_activation.get(key), 20)
+    for key, cap in (
+        ("keywords", MAX_KEYWORDS_PER_SKILL),
+        ("exclude_keywords", MAX_KEYWORDS_PER_SKILL),
+        ("tags", MAX_TAGS_PER_SKILL),
+        ("patterns", MAX_PATTERNS_PER_SKILL),
+    ):
+        src = _limited(src_activation.get(key), cap)
+        dst = _limited(dst_activation.get(key), cap)
         if src != dst:
             differences.append(f"activation.{key}: source {src!r} != installed {dst!r}")
     src_budget = src_activation.get("max_context_tokens")

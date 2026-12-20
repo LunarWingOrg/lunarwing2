@@ -74,14 +74,24 @@ downgrade is still visible:
   Under `hybrid-required` the provider's `kx_groups` list drops every classical
   group, so a classical-only server produces a handshake failure rather than a
   silent classical session.
-- **OMEMO:** `OmemoManager::enforce_kex_policy` classifies every send against
-  `LUNARWING_OMEMO_KEX_POLICY` *before* any ciphertext is produced. This path
-  negotiates classical at every layer, so under `hybrid-required` the send
-  fails closed with `OmemoError::KexPolicyViolation`; under `hybrid-first` it
-  logs `OMEMO key establishment classified` at `info` with the verdict
-  `classical-fallback`. That is gate G4 of
+- **OMEMO:** [`OmemoManager::enforce_kex_policy`](../../ic/src/channels/xmpp/omemo/mod.rs#L167)
+  classifies each OMEMO encryption attempt against `LUNARWING_OMEMO_KEX_POLICY`
+  before producing ciphertext. The shipped path is classical, so
+  `hybrid-required` rejects encryption with `OmemoError::KexPolicyViolation`;
+  `hybrid-first` logs `OMEMO key establishment classified` at `info` with the
+  verdict `classical-fallback`. That is gate G4 of
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
-  It is a rule, not a capability: no policy value makes this path post-quantum.
+  XMPP's separate `allow_plaintext_fallback` setting can permit a plaintext DM
+  on lookup failure or when no recipients are available, before encryption
+  is attempted (`xmpp/mod.rs:875–894,2260–2277`). G4 does not guarantee
+  encrypted delivery across the channel.
+  For bridge-backed XMPP, set the policy in the `xmpp-bridge` process
+  environment. On managed tenants this is
+  `/home/<tenant>/lunarwing/env/xmpp-bridge.env` on both systemd and OpenRC.
+  `OmemoManager::new` resolves and reports it once per manager, including
+  when reconnection creates a new manager. Blank or absent input uses
+  `hybrid-first`. Invalid names and non-Unicode input warn once and use the
+  same default without logging the rejected value.
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
   handshake's group at `info` and appends it to the in-process observation sink,
@@ -180,11 +190,14 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
   set. (No advisory drives a rosenpass version floor here: see the audit table.)
 - **OMEMO** — versioned hybrid X3DH extension, namespace + bundle format, no
   local protocol fork. #1154 took the compatibility and test plan for it;
-  #1240 discharged gate G4 (the fail-closed downgrade rule) as code and
-  recorded the current gate status. Real second implementations now exist
-  (monocles chat's `urn:monocles:omemo-pq:1` profile; ResonChat), but the
+  #1240 discharged gate G4 (the fail-closed downgrade rule) as code, wrote the
+  designs for G1, G3, G5 and G6 against the monocles proto-XEP at revision
+  0.0.16, and recorded the current gate status. Real second implementations now
+  exist (monocles chat's `urn:monocles:omemo-pq:1` profile; ResonChat), but the
   session library this repository vendors has no KEM, so G2 and G7 stay blocked.
-  The gates and their status are in
+  The namespace choice (G1) and the hybrid-identity decision (G6) are maintainer
+  decisions, not defaults. The gates, their status and the peer's transcripts
+  are in
   [`docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 
 ## Telemetry
@@ -195,14 +208,15 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
-| OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/pq.rs`) | `policy`, `verdict`, `namespace`, `key_agreement`, `curve` |
+| OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:167`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
+| OMEMO (startup) | `pq::log_omemo_kex_startup`, from `OmemoManager::new` | `env`, `policy`, and a fixed `reason` (`invalid-input`) for invalid settings |
 
 The OMEMO row is *classification* telemetry, not negotiated telemetry:
 libsignal-protocol-c exposes a session version but no algorithm identifier, so
 `namespace`, `key_agreement` and `curve` come from the static profile in
 `omemo/pq.rs`, not from a live session. `verdict` is `post-quantum` /
 `classical-fallback` / `downgraded` against `LUNARWING_OMEMO_KEX_POLICY`, and a
-`downgraded` verdict fails the send closed instead of proceeding. Only algorithm
+`downgraded` verdict rejects that encryption attempt. Only algorithm
 names are logged — `NegotiatedAlgorithms` has no field that can hold key
 material.
 
@@ -217,7 +231,9 @@ The tests cover three narrower claims:
   leaves no new session. Existing sessions bypass bundle processing.
 - `omemo::pq::tests` checks the static profile's exact fields, Debug and JSON
   against an independent allowlist, including negative controls with base64
-  and hex values. It does not inspect emitted logs or observe live algorithms.
+  and hex values. Separate startup tests capture the invalid-policy warning
+  and check that it and Debug output omit rejected input. These tests do not
+  observe live session algorithms.
 
 The SSH and TLS checks below run in `rust-test-kex-policy`:
 

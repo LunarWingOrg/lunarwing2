@@ -35,8 +35,14 @@
 //! post-quantum session — it makes a failed PQ expectation fail closed instead
 //! of passing silently as a classical one.
 //!
+//! [`OmemoKexStartup`] and [`log_omemo_kex_startup`] carry the sibling modules'
+//! one-shot startup report, so a policy that was set but did not parse is
+//! visible rather than defaulting invisibly.
+//!
 //! Algorithm names only: nothing here holds key material, ciphertext or
 //! session secrets, and nothing here logs key material.
+
+use std::ffi::OsStr;
 
 /// The namespace this path speaks on the wire.
 ///
@@ -134,7 +140,12 @@ const _: () = assert!(!PROFILE.post_quantum); // safety: compile-time only, no r
 /// Same three-valued scale and same names as `LUNARWING_SSH_KEX_POLICY`,
 /// `LUNARWING_TLS_KEX_POLICY` and `LUNARWING_DB_TLS_KEX_POLICY`, so the
 /// inventory's policy vocabulary stays one vocabulary.
+///
+/// Like TLS, OMEMO reports invalid input at startup. The manager caches the
+/// effective policy and never retains or logs the rejected value.
 pub const OMEMO_KEX_POLICY_ENV: &str = "LUNARWING_OMEMO_KEX_POLICY";
+
+const INVALID_POLICY_REASON: &str = "invalid-input";
 
 /// How this path weighs post-quantum key establishment against classical.
 ///
@@ -158,17 +169,11 @@ pub enum OmemoKexPolicy {
 impl OmemoKexPolicy {
     /// Load the policy from [`OMEMO_KEX_POLICY_ENV`].
     ///
-    /// Unset, empty or unparseable all mean the default. Silent on purpose:
-    /// this resolves on the send path, and a warning here would repeat per
-    /// message for the life of the process. An operator who wants the typo
-    /// surfaced reads [`policy_from_env`]'s [`Result`] instead.
+    /// Unset, empty and invalid values use the default. `OmemoManager::new`
+    /// uses [`OmemoKexStartup::from_env`] directly to report the decision once
+    /// and store the policy for subsequent encryption attempts.
     pub fn from_env() -> Self {
-        match policy_from_env() {
-            Ok(Some(policy)) => policy,
-            // Unset, or a typo: the default applies either way. A typo is not
-            // silently promoted to a stricter policy.
-            Ok(None) | Err(_) => Self::default(),
-        }
+        OmemoKexStartup::from_env().policy()
     }
 
     /// Whether this policy offers post-quantum key establishment at all.
@@ -197,18 +202,13 @@ pub fn parse_policy(value: &str) -> Result<OmemoKexPolicy, ()> {
 
 /// Parse [`OMEMO_KEX_POLICY_ENV`], distinguishing "unset" from "typo".
 ///
-/// `Ok(None)` means unset or empty — not an error, the default applies.
+/// `Ok(None)` means unset or empty. Errors contain a fixed reason only.
 pub fn policy_from_env() -> Result<Option<OmemoKexPolicy>, String> {
-    let raw = match std::env::var(OMEMO_KEX_POLICY_ENV) {
-        Ok(raw) => raw,
-        Err(_) => return Ok(None),
-    };
-    if raw.trim().is_empty() {
-        return Ok(None);
+    match OmemoKexStartup::from_env() {
+        OmemoKexStartup::Unset => Ok(None),
+        OmemoKexStartup::Configured(policy) => Ok(Some(policy)),
+        OmemoKexStartup::Invalid => Err(INVALID_POLICY_REASON.to_owned()),
     }
-    parse_policy(&raw)
-        .map(Some)
-        .map_err(|()| raw.trim().to_string())
 }
 
 impl std::fmt::Display for OmemoKexPolicy {
@@ -218,6 +218,68 @@ impl std::fmt::Display for OmemoKexPolicy {
             Self::HybridRequired => "hybrid-required",
             Self::ClassicalOnly => "classical-only",
         })
+    }
+}
+
+/// What startup resolved for the OMEMO key-establishment policy.
+///
+/// Keep only the classification so even `Debug` cannot expose rejected input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmemoKexStartup {
+    Unset,
+    Configured(OmemoKexPolicy),
+    Invalid,
+}
+
+impl OmemoKexStartup {
+    /// Resolve the report from [`OMEMO_KEX_POLICY_ENV`].
+    pub fn from_env() -> Self {
+        Self::resolve(std::env::var_os(OMEMO_KEX_POLICY_ENV).as_deref())
+    }
+
+    /// Only absent or blank values count as unset. A non-Unicode value is set
+    /// and must trigger the same warning as an unrecognised policy name.
+    fn resolve(raw: Option<&OsStr>) -> Self {
+        let Some(raw) = raw else {
+            return Self::Unset;
+        };
+        let Some(value) = raw.to_str() else {
+            return Self::Invalid;
+        };
+        if value.trim().is_empty() {
+            return Self::Unset;
+        }
+        parse_policy(value).map_or(Self::Invalid, Self::Configured)
+    }
+
+    pub fn policy(self) -> OmemoKexPolicy {
+        match self {
+            Self::Configured(policy) => policy,
+            Self::Unset | Self::Invalid => OmemoKexPolicy::default(),
+        }
+    }
+}
+
+/// Report a resolved [`OmemoKexStartup`] once, at manager construction.
+pub fn log_omemo_kex_startup(startup: OmemoKexStartup) {
+    let policy = startup.policy();
+    match startup {
+        OmemoKexStartup::Invalid => tracing::warn!(
+            reason = INVALID_POLICY_REASON,
+            env = OMEMO_KEX_POLICY_ENV,
+            %policy,
+            "invalid OMEMO KEX policy; using default"
+        ),
+        OmemoKexStartup::Configured(_) => tracing::info!(
+            env = OMEMO_KEX_POLICY_ENV,
+            %policy,
+            "OMEMO KEX policy in force"
+        ),
+        OmemoKexStartup::Unset => tracing::info!(
+            env = OMEMO_KEX_POLICY_ENV,
+            %policy,
+            "OMEMO KEX policy not configured; default in force"
+        ),
     }
 }
 
@@ -488,13 +550,79 @@ mod tests {
     }
 
     #[test]
-    fn unset_policy_is_not_an_error() {
-        // `policy_from_env` must not report "unset" as a typo. If another test
-        // has the variable set, this only asserts that a set value parses.
+    fn startup_agrees_with_the_environment_accessors() {
+        let startup = OmemoKexStartup::from_env();
+        assert_eq!(OmemoKexPolicy::from_env(), startup.policy());
         match policy_from_env() {
-            Ok(None) => assert_eq!(OmemoKexPolicy::from_env(), OmemoKexPolicy::HybridFirst),
-            Ok(Some(policy)) => assert_eq!(OmemoKexPolicy::from_env(), policy),
-            Err(other) => panic!("a set policy must parse, got {other}"),
+            Ok(None) => assert_eq!(startup, OmemoKexStartup::Unset),
+            Ok(Some(policy)) => assert_eq!(startup, OmemoKexStartup::Configured(policy)),
+            Err(reason) => {
+                assert_eq!(startup, OmemoKexStartup::Invalid);
+                assert_eq!(reason, "invalid-input");
+            }
         }
+    }
+
+    #[test]
+    fn startup_resolves_unset_and_empty_to_the_default_without_reporting() {
+        for raw in [None, Some(""), Some("   ")] {
+            let startup = OmemoKexStartup::resolve(raw.map(OsStr::new));
+            assert_eq!(startup, OmemoKexStartup::Unset);
+            assert_eq!(startup.policy(), OmemoKexPolicy::HybridFirst);
+        }
+    }
+
+    #[test]
+    fn startup_reports_a_configured_policy_as_in_force() {
+        for (name, policy) in [
+            ("hybrid-first", OmemoKexPolicy::HybridFirst),
+            ("hybrid-preferred", OmemoKexPolicy::HybridFirst),
+            ("  Hybrid-Required ", OmemoKexPolicy::HybridRequired),
+            ("classical-only", OmemoKexPolicy::ClassicalOnly),
+        ] {
+            let startup = OmemoKexStartup::resolve(Some(OsStr::new(name)));
+            assert_eq!(startup, OmemoKexStartup::Configured(policy));
+            assert_eq!(startup.policy(), policy);
+        }
+    }
+
+    #[test]
+    fn startup_reports_a_typo_without_promoting_it_to_a_stricter_policy() {
+        let startup = OmemoKexStartup::resolve(Some(OsStr::new("hybrid-requried")));
+        assert_eq!(startup, OmemoKexStartup::Invalid);
+        assert_eq!(startup.policy(), OmemoKexPolicy::HybridFirst);
+    }
+
+    fn assert_invalid_startup_is_redacted(raw: &OsStr) {
+        let startup = OmemoKexStartup::resolve(Some(raw));
+        assert!(!format!("{startup:?}").contains("synthetic-policy-marker"));
+        assert_eq!(startup, OmemoKexStartup::Invalid);
+        assert_eq!(startup.policy(), OmemoKexPolicy::HybridFirst);
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_omemo_kex_startup(startup));
+        let warning = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(warning.matches("WARN").count(), 1);
+        assert!(warning.contains("LUNARWING_OMEMO_KEX_POLICY"));
+        assert!(warning.contains("invalid-input"));
+        assert!(warning.contains("policy=hybrid-first"));
+        assert!(!warning.contains("synthetic-policy-marker"));
+    }
+
+    #[test]
+    fn startup_warning_and_debug_omit_rejected_input() {
+        assert_invalid_startup_is_redacted(OsStr::new("synthetic-policy-marker"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_warns_for_non_unicode_input_without_echoing_it() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_invalid_startup_is_redacted(OsStr::from_bytes(b"synthetic-policy-marker\xff"));
     }
 }

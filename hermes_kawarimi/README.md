@@ -84,23 +84,39 @@ survives in the row's `metadata.attributes`.
 **Enfold history is not current memory.** Rows with `invalid_at` or
 `superseded_by` set are skipped: they are the audit trail of facts that were
 retracted, and importing them would resurrect beliefs the agent already
-corrected.
+corrected. Each predicate is built only when its column exists, so a store that
+carries just one of the two is still filtered by it, and a store that carries
+neither is read whole rather than failing the query.
 
 **API-backed stores are reported, not skipped.** Mem0's `platform` and
 self-hosted (`MEM0_HOST`) modes keep facts behind an API with no local copy, and
 a non-Qdrant vector store is equally unreadable. Those produce a warning saying
 the memory was *not* carried, so the report never implies a complete import.
 
+**Provider paths are confined to the home.** `--apply` runs as root and a
+Hermes home is untrusted input, so `mem0.json`'s
+`oss.vector_store.config.path` and `config.yaml`'s `plugins.<any>.db_path` are
+resolved and then checked against `home.resolve()`: an absolute path, a `../`
+escape, or a symlink pointing outside the home is **refused** and reported as a
+warning instead of read. `~/` resolves inside the Hermes home — never to
+`Path.home()`, which is root's own home under `sudo`. SQLite URIs percent-encode
+the path, so a directory containing `?` or `#` cannot redirect the open to a
+different file.
+
 **Reading a Qdrant point without executing it.** A point is a Python pickle, and
 `pickle.load` runs whatever the stream says. A Hermes home is migration input,
 not trusted code, so `memory_providers.read_pickle_safely` walks the opcode
 stream against an allowlist and rebuilds only dicts, lists, tuples, sets and
-scalars — `REDUCE`, bare `GLOBAL`, `INST` and friends are absent from the set,
-so a hostile store fails closed. `STACK_GLOBAL`/`NEWOBJ` are allowed because a
-`PointStruct` is a class instance, but the class is recorded as data and never
-called. An unreadable point is counted in a warning; the rest of the collection
-still imports. Both readers open their database `mode=ro` and never write to the
-source.
+scalars — `REDUCE`, `INST`, `OBJ` and friends are absent from the set, so a
+hostile store fails closed. `STACK_GLOBAL`/`GLOBAL`/`NEWOBJ` are allowed because
+a `PointStruct` is a class instance, but the class is recorded as data and never
+called: only `uuid.UUID` (a Qdrant id column) is reconstructed, via
+`object.__new__`, and everything else becomes a plain dict. `BUILD` applies both
+state shapes (the `__dict__` mapping and the `(dict_state, slot_state)` pair a
+`__slots__` class pickles), `POP`/`POP_MARK` really pop, and a stack underflow or
+a wrong-typed container target raises `UnsafePickleError`. An unreadable point
+is counted in a warning; the rest of the collection still imports. Both readers
+open their database `mode=ro` and never write to the source.
 
 ## Skills (Phase 2 — implemented)
 
@@ -195,22 +211,39 @@ it becomes a decision.
 
 **Each skill is staged, then published.** The tree is built in a sibling temp
 directory and moved into place, so a failure never leaves a half-written skill
-that discovery would load. An existing `skills/<name>/` is replaced wholesale,
-so a repeat import converges on the mapped content instead of merging with what
-a previous import left behind.
+that discovery would load. An existing `skills/<name>/` is replaced by an atomic
+swap through a sibling backup rename — never by deleting first, which would
+leave the destination missing if the move then failed (and fails outright when
+the destination is a regular file). A failed swap restores the previous install.
+
+**A symlinked ancestor is refused before anything is created.** `mkdir(parents=True)`
+follows symlinks, so a tenant-owned tree that already contains one would let the
+import write outside the skills directory. Every ancestor of `skills_dir` is
+checked first, and `skills_dir` itself is rejected when it is a symlink.
 
 **The tenant daemon has to be able to read the result.** The import runs as
-root and the daemon does not, so the staged tree is widened to `0755`/`0644` and
-handed to the tenant account; an import that cannot give files away (a rehearsal
-into a scratch dir) says so rather than leaving an unreadable install.
+root and the daemon does not, so `skills_dir` *and* the staged tree are widened
+to `0755`/`0644` and handed to the tenant account. Normalizing only the staged
+tree left `skills_dir` at whatever the umask produced — `0700 root:root` under
+`umask 0077`, unreadable by the daemon that has to load the skills. An import
+that cannot give files away (a rehearsal into a scratch dir) says so rather than
+leaving an unreadable install.
 
-**Fidelity is measured, not assumed.** After installing, each `SKILL.md` is
-re-read from disk and scored against the mapped source with a Python port of
-`score_skill` (`ic/src/skills/selector.rs`, including the registry's 3-byte
-floor and per-field caps): one message that must select the skill and one that
-must not. A veto or budget lost on the way through surfaces as a warning in the
-import result. This is a comparison of the emitted file and the source manifest —
-it is not evidence that a running tenant selected the skill.
+**Fidelity is measured against the original source, not the mapped text.** After
+installing, each `SKILL.md` is re-read from disk and compared with the **original
+Hermes frontmatter** (`MappedSkill.source_frontmatter`, rendered with LunarWing's
+field semantics by `skills_install.source_manifest`) — comparing the file against
+the text this importer just wrote would only prove the write round-tripped, and a
+lossy translation would pass every check. Both sides are scored with a Python
+port of `score_skill` (`ic/src/skills/selector.rs`) using one message that must
+select the skill and one that must not, and `compare_fields` reports any field
+that drifted. The port follows Rust exactly: words are split and *end*-trimmed
+(`trim_matches(|c| !c.is_alphanumeric())`, so `k8s-deploy` is still an exact
+match), keywords are compared unchanged (an all-Unicode keyword must not collapse
+to an empty string), and `patterns` are capped but never length-filtered. A lost
+veto, a changed version or a changed budget surfaces as a warning in the import
+result. This is still a file comparison — it is not evidence that a running
+tenant selected the skill.
 
 **Failures here are warnings, never a hard error.** By the time skills are
 installed the rows are already committed; the report has to say what did not land
@@ -267,20 +300,30 @@ hermes_kawarimi/
 ## Testing
 
 ```bash
-# Unit tests (no root, no DB) — all eleven modules
+# Unit tests (no root, no DB) — all twelve modules
 python3 -m unittest hermes_kawarimi.model_tests \
   hermes_kawarimi.extract_tests hermes_kawarimi.mapper_tests \
   hermes_kawarimi.skills_extract_tests hermes_kawarimi.skills_mapper_tests \
   hermes_kawarimi.skills_install_tests hermes_kawarimi.memory_providers_tests \
   hermes_kawarimi.config_tests hermes_kawarimi.loader_tests \
-  hermes_kawarimi.loader_populate_tests hermes_kawarimi.cli_tests
+  hermes_kawarimi.loader_populate_tests hermes_kawarimi.loader_skills_tests \
+  hermes_kawarimi.cli_tests
 ```
 
+All twelve suites are registered in `.gitlab/scripts/python_tests.py`, so the CI
+`python-unit` job runs them — a suite missing from `ROOT_SUITES` runs nowhere
+even when it passes locally.
+
 `loader_tests` / `loader_populate_tests` cover preflight, plan->argv wiring,
-and the populate SQL with fakes; `skills_install_tests` covers the write path
-against a real temp directory (collision rejection, idempotency, modes, path
-escapes) plus the selection-fidelity comparison; only true live writes (real DB
-+ mt-admin) are deferred to host rehearsal.
+and the populate SQL with fakes; `loader_skills_tests` covers the skill-install
+path (skills-dir resolution, probe selection, source-vs-installed verification
+for a lost veto / a changed version / missing source frontmatter);
+`skills_install_tests` covers the write path against a real temp directory
+(collision rejection, idempotency, modes, path escapes) plus the
+selection-fidelity comparison; `memory_providers_tests` covers path
+confinement, the Enfold column predicates and real pickle fixtures (including a
+differential check against `pickle.loads` across protocols 2–5). Only true live
+writes (real DB + mt-admin) are deferred to host rehearsal.
 
 The live `--apply` path is validated on a LunarWing host with root + container
 runtime (mirrors the KAWARIMI rehearsal): after import, rows exist under
@@ -322,6 +365,23 @@ with a source-vs-installed selection check).
 interactive wizard; Mem0 platform / self-hosted API stores (no local copy to
 read). See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
 
+## Security model
+
+The source Hermes home is **untrusted input**, and `--apply` runs as **root**.
+Everything the importer reads from it is treated accordingly:
+
+| Input | Defence |
+|---|---|
+| `mem0.json` vector-store path, `config.yaml` `plugins.*.db_path` | resolved and confined to `home.resolve()`; absolute / `../` / symlink escapes are refused, `~/` means the Hermes home, not root's |
+| SQLite files | opened `mode=ro` through a percent-encoded URI, so `?`/`#` in a path cannot redirect the open |
+| Qdrant point pickles | opcode allowlist; no `REDUCE`/`INST`/`OBJ`, classes recorded as data, only `uuid.UUID` reconstructed |
+| Skill destination tree | ancestor symlinks refused before `mkdir`, `skills_dir` itself refused when a symlink, sidecar paths resolved and rejected when they escape the skill directory |
+| Skill install | staged then published by atomic rename; a failure restores the previous install rather than leaving a half-written skill discovery would load |
+| File modes / ownership | `skills_dir` and the staged tree are `0755`/`0644` and chowned to the tenant account, so the daemon can read what root wrote |
+
+A refused path or an unreadable point is always a **warning in the report**, never
+a silent skip and never an executed payload.
+
 ## Known limits
 
 - **Mem0 API modes are not importable.** `platform` and self-hosted
@@ -331,8 +391,8 @@ read). See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
   with LunarWing's embedding model, so imported facts are searchable only after
   the runtime re-embeds them.
 - **The selection check is a file comparison.** `skills_install.verify_selection`
-  compares the emitted manifest with the installed one. It does not prove a
-  live tenant selected a skill; that still needs a tenant rehearsal.
+  compares the original Hermes manifest with the installed one. It does not prove
+  a live tenant selected a skill; that still needs a tenant rehearsal.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
   linear in the collection (about 8s for 7,000 points on the reference host).
 

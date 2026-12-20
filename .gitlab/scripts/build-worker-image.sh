@@ -447,18 +447,26 @@ metadata_digest() {
 # 6-attempt/~15-minute window (opencode and pebble each burned all six, and
 # their scans then stopped at the "worker-image.env is missing" guard). Eight
 # attempts from a 45 s base give 45+90+180+360+720+1440+2880 = 5715 s
-# (~95.25 minutes) of sleeping. Adding the full snapshot (120+300 s) and
-# download (60+60 s) ladders and eleven maximum jitters gives
-# 5715 + 420 + 120 + 11*29 = 6574 s per build phase. This is conservative:
-# all three ladders share the eight-attempt limit. The Dockerfile helper adds
+# (~95.25 minutes) of sleeping. Adding the full snapshot (120+300 s),
+# download (60+60 s) and startup (45+90 s) ladders gives a conservative
+# 5715 + 420 + 120 + 135 + 7*29 = 6593 s per build phase. All four ladders
+# share eight attempts, hence at most seven jitters. The Dockerfile helper adds
 # at most 20 + 40 + 2*9 = 78 s per wrapped download; Kimi and LunarDepth each
-# wrap four, so even 8*4*78 = 2496 s more gives 9070 s of sleeps per phase.
+# wrap four, so even 8*4*78 = 2496 s more gives 9089 s of sleeps per phase.
 # That is below the roughly 10000 s cap observed on runner cccccc (YAML: 8 h),
 # not a wall-clock bound for the job: candidate and clean rebuild each get a
 # ladder, and executing the builds also takes time. Dockerfile apt calls
 # still have their own 240/1200 s limits (WI#1176 raised the install bound
 # from 600 s after a contended dpkg unpack outran it on runner 13).
 # The final attempt on any ladder is never followed by another delay.
+#
+# WI#1235: pipeline 10257 job 270185 pushed the candidate and saved its
+# digest and rootfs. Eight seconds later the NEW daemonless wrapper for the
+# clean rebuild failed in waitForBuildkitd, before starting its solve. The
+# empty daemon log does not establish why. Retry that startup twice with
+# jitter, within the global cap. A candidate registry lookup cannot prove
+# reproducibility: the independent --no-cache build must succeed and match.
+_bwr_startup_max_attempts=3
 _bwr_max_attempts=8
 _bwr_base_delay=45
 _bwr_snapshot_max_attempts=3
@@ -531,6 +539,17 @@ transient_download_failure() {
     ' "$push_attempt_log" "$push_attempt_log"
 }
 
+# Match the complete two-line rootless wrapper failure, never a diagnostic
+# embedded in RUN output or followed by a nonempty daemon log.
+transient_rebuild_startup_failure() {
+    [ "$_bwr_clean" = true ] &&
+        awk '
+            NR == 1 && /^could not connect to unix:\/\/\/run\/user\/[0-9]+\/buildkit\/buildkitd\.sock after 10 trials$/ { socket_error = 1 }
+            NR == 2 && $0 == "========== log ==========" { log_header = 1 }
+            END { exit !(NR == 2 && socket_error && log_header) }
+        ' "$push_attempt_log"
+}
+
 build_image_with_retry() {
     _bwr_ref=$1
     _bwr_meta=$2
@@ -538,8 +557,11 @@ build_image_with_retry() {
     _bwr_attempt=1
     _bwr_snapshot_attempt=1
     _bwr_download_attempt=1
+    _bwr_startup_attempt=1
     while [ "$_bwr_attempt" -le "$_bwr_max_attempts" ]; do
         : > "$push_attempt_rc"
+        # A retry must produce its own digest, never reuse an earlier attempt's.
+        : > "$_bwr_meta"
         # tee keeps the build streaming into the job trace; the brace group
         # records build_image's real exit status because the pipeline's own
         # exit status is tee's (no pipefail in POSIX sh).
@@ -550,7 +572,29 @@ build_image_with_retry() {
             return 0
         fi
         IFS= read -r _bwr_status < "$push_attempt_rc"
-        if [ "$_bwr_attempt" -lt "$_bwr_max_attempts" ] && transient_push_failure; then
+        # Ambiguous completion: neither trust the digest nor retry a possibly
+        # published reference, even if the log also contains a transient error.
+        if [ -s "$_bwr_meta" ]; then
+            echo "image build failed (exit $_bwr_status) with metadata; not retrying" >&2
+            rm -f "$push_attempt_log" "$push_attempt_rc"
+            return "$_bwr_status"
+        fi
+        # An explicit token refusal overrides even a transient marker elsewhere
+        # in this attempt's log. A rate-limited token request remains retryable.
+        if grep -qE 'failed to fetch oauth token:.*: (401|403|404)([[:space:]:]|$)' "$push_attempt_log"; then
+            echo "registry token request refused (exit $_bwr_status); not retrying" >&2
+            rm -f "$push_attempt_log" "$push_attempt_rc"
+            return "$_bwr_status"
+        fi
+        if [ "$_bwr_attempt" -lt "$_bwr_max_attempts" ] &&
+            [ "$_bwr_startup_attempt" -lt "$_bwr_startup_max_attempts" ] &&
+            transient_rebuild_startup_failure; then
+            _bwr_delay=$(( (_bwr_base_delay << (_bwr_startup_attempt - 1)) + CI_JOB_ID % 30 ))
+            echo "clean rebuild daemon startup failed (attempt $_bwr_startup_attempt/$_bwr_startup_max_attempts); retrying in ${_bwr_delay}s" >&2
+            sleep "$_bwr_delay"
+            _bwr_startup_attempt=$((_bwr_startup_attempt + 1))
+            _bwr_attempt=$((_bwr_attempt + 1))
+        elif [ "$_bwr_attempt" -lt "$_bwr_max_attempts" ] && transient_push_failure; then
             _bwr_base=$((_bwr_base_delay * (1 << (_bwr_attempt - 1))))
             _bwr_jitter=$(( CI_JOB_ID % 30 ))
             _bwr_delay=$((_bwr_base + _bwr_jitter))

@@ -42,7 +42,7 @@ mocked host ownership/init/runtime calls. See `test-mt-admin-worker-startup.sh`,
 orchestration behavior on both init shapes, **not** live worker liveness.
 Operators still need a current rebuilt image, distribution/recreate on each
 affected tenant, and authenticated handshake/readiness/canary evidence. See
-the current [worker runbook](WORKER-CONTAINERS.md#shared-startup-isolation-wi469--goal-113).
+the current [worker runbook](WORKER-CONTAINERS.md#shared-startup-isolation-wi469--goal-113-wi552).
 Daemon boot-time probing remains separate WI#464 work.
 
 ## The symptom (WI#456)

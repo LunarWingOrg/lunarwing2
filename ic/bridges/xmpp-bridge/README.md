@@ -132,6 +132,29 @@ curl -sS -X POST "$BASE/v1/outbound-rate-limit" \
 Set `reset_counter` to `true` if you want to clear the current rolling-hour
 usage at the same time.
 
+## OMEMO key-establishment policy
+
+Set `LUNARWING_OMEMO_KEX_POLICY` in the **bridge process environment**.
+The bridge reads it when creating an OMEMO manager, including on reconnect.
+It is independent of the daemon's `lunarwing.env` and `POST /v1/configure`.
+For managed tenants, both systemd and OpenRC use
+`/home/<tenant>/lunarwing/env/xmpp-bridge.env`. Apply edits at the next
+`lunarwing-mt-admin.sh restart-tenant <tenant>`.
+
+The shipped stack is classical. `hybrid-first` (default, alias
+`hybrid-preferred`) accepts that result and logs the fallback.
+`classical-only` also accepts it. `hybrid-required` rejects each OMEMO
+encryption attempt. The channel's plaintext DM fallback is separate and
+can apply before encryption is attempted.
+
+When mt-admin regenerates `xmpp-bridge.env`, it preserves recognized names
+using the bridge's rules: trim surrounding Unicode whitespace and lowercase
+ASCII letters, independent of the host locale. Blank or unset values stay
+unconfigured. Invalid input triggers a warning without its value and is
+omitted on regeneration. If normalization itself fails, mt-admin leaves the
+file untouched. The bridge itself also warns on invalid input and uses
+`hybrid-first`.
+
 ## Delayed deliveries and MUC history
 
 The channel's `max_delayed_message_age_secs` setting (from `lunarwing.env` as

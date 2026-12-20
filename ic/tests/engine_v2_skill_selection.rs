@@ -20,6 +20,27 @@ use support::engine_v2_env::{ENGINE_V2_ENV_LOCK, EngineV2EnvGuard};
 use support::test_rig::{TestRig, TestRigBuilder};
 use support::trace_llm::{LlmTrace, TraceResponse, TraceStep};
 
+/// Stall bound for a single awaited terminal response.
+///
+/// `TestRig::wait_for_responses` returns whatever has been captured when its
+/// bound elapses and does not say whether the barrier was reached, so a slow
+/// runner surfaced as a misleading `left: 0` panic (WI#1239, job 268914).
+/// [`await_terminal_response`] asserts the barrier instead.
+const RESPONSE_STALL_BOUND: Duration = Duration::from_secs(30);
+
+/// Wait for exactly one terminal response, failing if it never arrives.
+async fn await_terminal_response(rig: &TestRig) -> Vec<lunarwing::channels::OutgoingResponse> {
+    let delivered = rig
+        .wait_for_delivery(RESPONSE_STALL_BOUND, |responses, _| !responses.is_empty())
+        .await;
+    assert!(
+        delivered,
+        "expected one terminal response within {RESPONSE_STALL_BOUND:?}, captured {}",
+        rig.captured_responses().len()
+    );
+    rig.captured_responses()
+}
+
 const SKILL_NAME: &str = "engine-v2-selection-proof";
 const USER_ID: &str = "default";
 const ACTIVATION_TOKEN: &str = "lunarwing-engine-v2-skill-proof";
@@ -141,7 +162,7 @@ async fn matching_skill_is_migrated_selected_and_injected() {
     rig.send_incoming(gateway_message(thread_id, ACTIVATION_TOKEN))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = await_terminal_response(&rig).await;
     assert_eq!(responses.len(), 1, "one terminal response expected");
     assert_eq!(responses[0].content, "skill-match-ok");
 
@@ -209,7 +230,7 @@ async fn non_matching_skill_is_not_selected_or_injected() {
     rig.send_incoming(gateway_message(thread_id, user_input))
         .await;
 
-    let responses = rig.wait_for_responses(1, Duration::from_secs(15)).await;
+    let responses = await_terminal_response(&rig).await;
     assert_eq!(responses.len(), 1, "one terminal response expected");
     assert_eq!(responses[0].content, "skill-miss-ok");
     assert!(
