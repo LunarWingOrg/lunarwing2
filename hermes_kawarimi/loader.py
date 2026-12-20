@@ -498,9 +498,23 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
             # Manual UPDATE-then-INSERT keeps re-imports idempotent. If
             # LunarWing ever imports docs under a non-null agent_id, those
             # would need their own path (not the kawarimi use case).
+            #
+            # WI#1251: this UPDATE replaces body text behind LunarWing's
+            # back. memory_chunks is the search projection of
+            # memory_documents and indexed_at (V27) is its outbox marker
+            # (NULL = content changed, chunks not rebuilt). An UPDATE that
+            # touches only content/metadata/updated_at leaves the OLD chunks
+            # searchable and the row ineligible for the repair sweep, so
+            # search kept serving pre-import text for an already indexed
+            # document. Clear the marker and retire the chunks in the SAME
+            # transaction: the sweep then re-chunks from the imported body
+            # on the next boot/heartbeat. An empty replacement is covered
+            # too — the daemon-side sweep retires chunks for empty bodies
+            # rather than skipping them.
             cur.execute(
                 "UPDATE memory_documents SET content = %s, metadata = %s, "
-                "updated_at = NOW() WHERE user_id = %s AND agent_id IS NULL AND path = %s",
+                "updated_at = NOW(), indexed_at = NULL "
+                "WHERE user_id = %s AND agent_id IS NULL AND path = %s",
                 (doc.content, Json(doc.metadata), owner_id, doc.path),
             )
             if cur.rowcount == 0:
@@ -508,6 +522,15 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
                     "INSERT INTO memory_documents (user_id, agent_id, path, content, metadata) "
                     "VALUES (%s, NULL, %s, %s, %s)",
                     (owner_id, doc.path, doc.content, Json(doc.metadata)),
+                )
+            else:
+                # Idempotent: a document with no chunks (never indexed, or
+                # already retired) deletes nothing.
+                cur.execute(
+                    "DELETE FROM memory_chunks WHERE document_id IN ("
+                    "SELECT id FROM memory_documents "
+                    "WHERE user_id = %s AND agent_id IS NULL AND path = %s)",
+                    (owner_id, doc.path),
                 )
 
         for conv in mapped.conversations:
