@@ -3330,8 +3330,9 @@ struct PollExecution {
     auth_failed: bool,
 }
 
-async fn run_poll_tick(context: &PollingContext) -> bool {
-    tracing::debug!(channel = %context.channel_name, "Polling tick - calling on_poll");
+/// Fetch one page from the guest (`on_poll`). Kept separate from delivery so
+/// the polling loop can retry a retained batch without re-invoking the guest.
+async fn fetch_poll_page(context: &PollingContext) -> Result<PollExecution, WasmChannelError> {
     let host_credentials = resolve_channel_host_credentials(
         &context.channel_name,
         &context.poll_capabilities,
@@ -3339,7 +3340,7 @@ async fn run_poll_tick(context: &PollingContext) -> bool {
         &context.owner_scope_id,
     )
     .await;
-    let result = WasmChannel::execute_poll(
+    WasmChannel::execute_poll(
         &context.channel_name,
         &context.runtime,
         &context.prepared,
@@ -3351,86 +3352,58 @@ async fn run_poll_tick(context: &PollingContext) -> bool {
         context.callback_timeout,
         &context.workspace_store,
     )
-    .await;
-
-    match result {
-        Ok(execution) => {
-            if execution.auth_failed {
-                return true;
-            }
-            dispatch_poll_execution(context, execution).await;
-            false
-        }
-        Err(error) => {
-            WasmChannel::record_poll_failure_shared(
-                &context.consecutive_poll_failures,
-                &context.callback_health,
-                poll_failure_health_state(&error),
-            );
-            tracing::warn!(
-                channel = %context.channel_name,
-                error = %error,
-                "Polling callback failed"
-            );
-            false
-        }
-    }
+    .await
 }
 
-/// Health state for a failed poll callback.
+/// One poll tick. A batch retained from a prior backpressure expiry is
+/// delivered again BEFORE the guest is invoked (WI#1260). Re-running the guest
+/// on a timed-out page would re-fetch from a cursor the bridge may already have
+/// evicted (losing served XMPP messages) and would re-claim a one-shot source
+/// whose task was already started. Retaining the served page and its cursor
+/// write avoids both; the writes commit only once delivery succeeds.
 ///
-/// Queue backpressure is a dispatch condition, not a callback failure: the
-/// guest ran fine and the page is still retryable (WI#1260).
-fn poll_failure_health_state(error: &WasmChannelError) -> WasmChannelHealthState {
-    match error {
-        WasmChannelError::DispatchQueueBackpressure { .. } => {
-            WasmChannelHealthState::PollQueueBackpressure
-        }
-        _ => WasmChannelHealthState::PollFailed,
-    }
-}
-
-/// Health state for a poll dispatch that could not deliver its page.
-fn poll_dispatch_health_state(error: &WasmChannelError) -> WasmChannelHealthState {
-    match error {
-        WasmChannelError::DispatchQueueBackpressure { .. } => {
-            WasmChannelHealthState::PollQueueBackpressure
-        }
-        _ => WasmChannelHealthState::PollDispatchFailed,
-    }
-}
-
-async fn dispatch_poll_execution(context: &PollingContext, execution: PollExecution) {
-    let PollExecution {
-        emitted_messages,
-        pending_writes,
-        degraded,
-        emits_dropped,
-        auth_failed: _,
-    } = execution;
-    let dispatch_result = if emitted_messages.is_empty() {
-        Ok(())
-    } else {
-        WasmChannel::dispatch_emitted_messages(
-            EmitDispatchContext {
-                channel_name: &context.channel_name,
-                owner_scope_id: &context.owner_scope_id,
-                owner_actor_id: context.owner_actor_id.as_deref(),
-                message_tx: &context.message_tx,
-                rate_limiter: &context.rate_limiter,
-                last_broadcast_metadata: &context.last_broadcast_metadata,
-                settings_store: context.settings_store.as_ref(),
-                queue_reserve_timeout: context.dispatch_queue_reserve_timeout,
-            },
-            emitted_messages,
-        )
-        .await
+/// `fetch` is injected so tests can drive the retention without a WASM module.
+async fn run_poll_tick<F, Fut>(
+    context: &PollingContext,
+    pending: &mut Option<PollExecution>,
+    fetch: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<PollExecution, WasmChannelError>>,
+{
+    tracing::debug!(channel = %context.channel_name, "Polling tick");
+    let execution = match pending.take() {
+        Some(batch) => batch,
+        None => match fetch().await {
+            Ok(execution) => {
+                if execution.auth_failed {
+                    return true;
+                }
+                execution
+            }
+            Err(error) => {
+                WasmChannel::record_poll_failure_shared(
+                    &context.consecutive_poll_failures,
+                    &context.callback_health,
+                    poll_failure_health_state(&error),
+                );
+                tracing::warn!(
+                    channel = %context.channel_name,
+                    error = %error,
+                    "Polling callback failed"
+                );
+                return false;
+            }
+        },
     };
 
-    match dispatch_result {
+    match deliver_poll_batch(context, &execution).await {
         Ok(()) => {
-            context.workspace_store.commit_writes(&pending_writes);
-            if degraded || emits_dropped > 0 {
+            context
+                .workspace_store
+                .commit_writes(&execution.pending_writes);
+            if execution.degraded || execution.emits_dropped > 0 {
                 WasmChannel::record_poll_failure_shared(
                     &context.consecutive_poll_failures,
                     &context.callback_health,
@@ -3462,16 +3435,77 @@ async fn dispatch_poll_execution(context: &PollingContext, execution: PollExecut
                 error = %error,
                 "Failed to dispatch emitted messages from poll; workspace writes not committed"
             );
+            if matches!(error, WasmChannelError::DispatchQueueBackpressure { .. }) {
+                // Keep the served page and its cursor write for the next tick;
+                // do not re-invoke the guest while it is pending (WI#1260).
+                *pending = Some(execution);
+            }
         }
     }
+    false
+}
+
+/// Health state for a failed poll callback.
+///
+/// Queue backpressure is a dispatch condition, not a callback failure: the
+/// guest ran fine and the page is still retryable (WI#1260).
+fn poll_failure_health_state(error: &WasmChannelError) -> WasmChannelHealthState {
+    match error {
+        WasmChannelError::DispatchQueueBackpressure { .. } => {
+            WasmChannelHealthState::PollQueueBackpressure
+        }
+        _ => WasmChannelHealthState::PollFailed,
+    }
+}
+
+/// Health state for a poll dispatch that could not deliver its page.
+fn poll_dispatch_health_state(error: &WasmChannelError) -> WasmChannelHealthState {
+    match error {
+        WasmChannelError::DispatchQueueBackpressure { .. } => {
+            WasmChannelHealthState::PollQueueBackpressure
+        }
+        _ => WasmChannelHealthState::PollDispatchFailed,
+    }
+}
+
+/// Deliver a poll batch's messages without committing its writes. The emitted
+/// messages are cloned so the caller can retain the batch and retry it after a
+/// backpressure expiry; preparation side effects (owner broadcast metadata) are
+/// idempotent, and the emit rate budget is only charged after a successful
+/// reservation, so a retry neither double-persists nor double-charges.
+async fn deliver_poll_batch(
+    context: &PollingContext,
+    execution: &PollExecution,
+) -> Result<(), WasmChannelError> {
+    if execution.emitted_messages.is_empty() {
+        return Ok(());
+    }
+    WasmChannel::dispatch_emitted_messages(
+        EmitDispatchContext {
+            channel_name: &context.channel_name,
+            owner_scope_id: &context.owner_scope_id,
+            owner_actor_id: context.owner_actor_id.as_deref(),
+            message_tx: &context.message_tx,
+            rate_limiter: &context.rate_limiter,
+            last_broadcast_metadata: &context.last_broadcast_metadata,
+            settings_store: context.settings_store.as_ref(),
+            queue_reserve_timeout: context.dispatch_queue_reserve_timeout,
+        },
+        execution.emitted_messages.clone(),
+    )
+    .await
 }
 
 async fn run_polling_loop(context: PollingContext, interval: Duration) -> bool {
     let mut timer = tokio::time::interval(interval);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // One served page may be retained across ticks while the agent queue is
+    // full. Each dispatch attempt is bounded by the reserve timeout, and the
+    // supervisor aborts this task on shutdown, cancelling any in-flight wait.
+    let mut pending: Option<PollExecution> = None;
     loop {
         timer.tick().await;
-        if run_poll_tick(&context).await {
+        if run_poll_tick(&context, &mut pending, || fetch_poll_page(&context)).await {
             return true;
         }
     }
@@ -4509,8 +4543,8 @@ mod tests {
     use crate::channels::wasm::wrapper::{
         ChannelStoreData, EmitDispatchContext, HttpResponse, POLL_FAILURE_HEALTH_THRESHOLD,
         PollExecution, PollingContext, WasmChannel, WasmChannelHealthState,
-        dispatch_poll_execution, is_weechat_wait_endpoint, resolve_owner_broadcast_target,
-        status_to_wit, uses_owner_broadcast_target,
+        is_weechat_wait_endpoint, resolve_owner_broadcast_target, run_poll_tick, status_to_wit,
+        uses_owner_broadcast_target,
     };
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
@@ -5929,6 +5963,75 @@ mod tests {
         crate::channels::IncomingMessage::new("test-channel", "filler", "filler")
     }
 
+    /// A poll context wired to `channel`'s shared handles, with a short bounded
+    /// reserve wait so backpressure tests stay fast under a paused clock.
+    fn backpressure_context(channel: &WasmChannel, reserve_timeout: Duration) -> PollingContext {
+        PollingContext {
+            channel_name: channel.name.clone(),
+            runtime: Arc::clone(&channel.runtime),
+            prepared: Arc::clone(&channel.prepared),
+            poll_capabilities: channel.capabilities.clone(),
+            capabilities: channel.capabilities.clone(),
+            message_tx: Arc::clone(&channel.message_tx),
+            rate_limiter: Arc::clone(&channel.rate_limiter),
+            credentials: Arc::clone(&channel.credentials),
+            pairing_store: Arc::clone(&channel.pairing_store),
+            allowed_bridge_origins: channel.allowed_bridge_origins.clone(),
+            callback_timeout: Duration::from_secs(5),
+            workspace_store: Arc::clone(&channel.workspace_store),
+            last_broadcast_metadata: Arc::clone(&channel.last_broadcast_metadata),
+            settings_store: None,
+            secrets_store: None,
+            owner_scope_id: channel.owner_scope_id.clone(),
+            owner_actor_id: None,
+            last_poll_epoch_ms: Arc::clone(&channel.last_poll_epoch_ms),
+            callback_health: Arc::clone(&channel.callback_health),
+            consecutive_poll_failures: Arc::clone(&channel.consecutive_poll_failures),
+            auth_failure_logged: Arc::clone(&channel.auth_failure_logged),
+            credential_updates: channel.credential_updates.clone(),
+            poll_auth_retry_interval: channel.poll_auth_retry_interval,
+            dispatch_queue_reserve_timeout: reserve_timeout,
+        }
+    }
+
+    /// A served poll page: the given messages plus the guest cursor write that
+    /// must commit only once the page is delivered.
+    fn poll_page(messages: &[(&str, &str)], cursor: &str) -> PollExecution {
+        PollExecution {
+            emitted_messages: messages
+                .iter()
+                .map(|(user, content)| EmittedMessage::new(*user, *content))
+                .collect(),
+            pending_writes: vec![PendingWorkspaceWrite {
+                path: "xmpp/cursor".to_string(),
+                content: cursor.to_string(),
+            }],
+            degraded: false,
+            emits_dropped: 0,
+            auth_failed: false,
+        }
+    }
+
+    async fn fill_queue(
+        tx: &tokio::sync::mpsc::Sender<crate::channels::IncomingMessage>,
+        n: usize,
+    ) {
+        for _ in 0..n {
+            tx.send(backpressure_filler())
+                .await
+                .expect("receiver should stay open");
+        }
+    }
+
+    fn drain_fillers(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::channels::IncomingMessage>,
+        n: usize,
+    ) {
+        for _ in 0..n {
+            assert_eq!(rx.try_recv().expect("filler").content, "filler");
+        }
+    }
+
     /// A batch that cannot be reserved within the bounded wait is rejected as
     /// backpressure instead of awaiting a stalled consumer forever (WI#1260).
     #[tokio::test(start_paused = true)]
@@ -6086,71 +6189,40 @@ mod tests {
         );
     }
 
-    /// Backpressure keeps the poll tick bounded, leaves the guest cursor
-    /// uncommitted, and does not advance the poll epoch (WI#1260).
+    /// Backpressure keeps the poll tick bounded, retains the served page, and
+    /// retries it before re-invoking the guest; the cursor commits only once
+    /// the page is delivered (WI#1260, BHC-1/BHC-2).
     #[tokio::test(start_paused = true)]
     async fn test_poll_dispatch_backpressure_is_bounded_and_retryable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let channel = create_test_channel();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let tx_fill = tx.clone();
         *channel.message_tx.write().await = Some(tx);
-        for _ in 0..4 {
-            tx_fill
-                .send(backpressure_filler())
-                .await
-                .expect("receiver should stay open");
-        }
+        fill_queue(&tx_fill, 4).await;
+        let context = backpressure_context(&channel, Duration::from_millis(200));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let mut pending: Option<PollExecution> = None;
+        let page = || poll_page(&[("user1", "first"), ("user2", "second")], "42");
 
-        let context = PollingContext {
-            channel_name: channel.name.clone(),
-            runtime: Arc::clone(&channel.runtime),
-            prepared: Arc::clone(&channel.prepared),
-            poll_capabilities: channel.capabilities.clone(),
-            capabilities: channel.capabilities.clone(),
-            message_tx: Arc::clone(&channel.message_tx),
-            rate_limiter: Arc::clone(&channel.rate_limiter),
-            credentials: Arc::clone(&channel.credentials),
-            pairing_store: Arc::clone(&channel.pairing_store),
-            allowed_bridge_origins: channel.allowed_bridge_origins.clone(),
-            callback_timeout: Duration::from_secs(5),
-            workspace_store: Arc::clone(&channel.workspace_store),
-            last_broadcast_metadata: Arc::clone(&channel.last_broadcast_metadata),
-            settings_store: None,
-            secrets_store: None,
-            owner_scope_id: channel.owner_scope_id.clone(),
-            owner_actor_id: None,
-            last_poll_epoch_ms: Arc::clone(&channel.last_poll_epoch_ms),
-            callback_health: Arc::clone(&channel.callback_health),
-            consecutive_poll_failures: Arc::clone(&channel.consecutive_poll_failures),
-            auth_failure_logged: Arc::clone(&channel.auth_failure_logged),
-            credential_updates: channel.credential_updates.clone(),
-            poll_auth_retry_interval: channel.poll_auth_retry_interval,
-            dispatch_queue_reserve_timeout: Duration::from_millis(200),
-        };
-        let execution = || PollExecution {
-            emitted_messages: vec![
-                EmittedMessage::new("user1", "first"),
-                EmittedMessage::new("user2", "second"),
-            ],
-            pending_writes: vec![PendingWorkspaceWrite {
-                path: "xmpp/cursor".to_string(),
-                content: "42".to_string(),
-            }],
-            degraded: false,
-            emits_dropped: 0,
-            auth_failed: false,
-        };
-
-        // A blocked reservation must resolve within the bounded wait instead
-        // of holding the poll task until the watchdog trips.
-        let blocked = dispatch_poll_execution(&context, execution());
-        tokio::time::timeout(Duration::from_secs(5), blocked)
-            .await
-            .expect("poll dispatch must not block past its bounded wait");
-
-        for _ in 0..4 {
-            assert_eq!(rx.try_recv().expect("filler").content, "filler");
-        }
+        // Tick 1: fetch the page; the full queue forces a bounded backpressure
+        // expiry and the served page is retained rather than dropped.
+        let f = fetches.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, || {
+                f.fetch_add(1, Ordering::Relaxed);
+                async { Ok(page()) }
+            }),
+        )
+        .await
+        .expect("poll dispatch must not block past its bounded wait");
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+        assert!(
+            pending.is_some(),
+            "served page must be retained, not dropped"
+        );
+        drain_fillers(&mut rx, 4);
         assert!(rx.try_recv().is_err(), "no partial page may be queued");
         assert_eq!(
             channel
@@ -6161,37 +6233,29 @@ mod tests {
             "",
             "guest cursor must not advance on backpressure"
         );
-        assert_eq!(
-            channel
-                .last_poll_epoch_ms
-                .load(std::sync::atomic::Ordering::Acquire),
-            0,
-            "a rejected page must not refresh the poll epoch"
-        );
-        assert_eq!(
-            channel
-                .consecutive_poll_failures
-                .load(std::sync::atomic::Ordering::Acquire),
-            1
-        );
+        assert_eq!(channel.last_poll_epoch_ms.load(Ordering::Acquire), 0);
+        assert_eq!(channel.consecutive_poll_failures.load(Ordering::Acquire), 1);
 
-        // A second blocked tick rejects the same way: the queue is refilled
-        // first, so no waiter can be released by an earlier drain.
-        for _ in 0..4 {
-            tx_fill
-                .send(backpressure_filler())
-                .await
-                .expect("receiver should stay open");
-        }
+        // Tick 2: refill and retry the RETAINED page. The guest must not run
+        // again while a page is pending.
+        fill_queue(&tx_fill, 4).await;
+        let f = fetches.clone();
         tokio::time::timeout(
             Duration::from_secs(5),
-            dispatch_poll_execution(&context, execution()),
+            run_poll_tick(&context, &mut pending, || {
+                f.fetch_add(1, Ordering::Relaxed);
+                async { Ok(page()) }
+            }),
         )
         .await
         .expect("poll dispatch must not block past its bounded wait");
-        for _ in 0..4 {
-            assert_eq!(rx.try_recv().expect("filler").content, "filler");
-        }
+        assert_eq!(
+            fetches.load(Ordering::Relaxed),
+            1,
+            "guest must not re-run while pending"
+        );
+        assert!(pending.is_some());
+        drain_fillers(&mut rx, 4);
         assert!(rx.try_recv().is_err(), "no partial page may be queued");
         assert_eq!(
             channel
@@ -6202,22 +6266,25 @@ mod tests {
             "",
             "guest cursor must still not advance on backpressure"
         );
-        assert_eq!(
-            channel
-                .consecutive_poll_failures
-                .load(std::sync::atomic::Ordering::Acquire),
-            2
-        );
+        assert_eq!(channel.consecutive_poll_failures.load(Ordering::Acquire), 2);
 
-        // With the queue drained and no waiter in flight, the next tick
-        // delivers the whole page and commits the cursor.
+        // Tick 3: with capacity free, the retained page is delivered whole and
+        // the cursor commits exactly once.
+        let f = fetches.clone();
         tokio::time::timeout(
             Duration::from_secs(5),
-            dispatch_poll_execution(&context, execution()),
+            run_poll_tick(&context, &mut pending, || {
+                f.fetch_add(1, Ordering::Relaxed);
+                async { Ok(page()) }
+            }),
         )
         .await
         .expect("poll dispatch must not block past its bounded wait");
-
+        assert_eq!(
+            fetches.load(Ordering::Relaxed),
+            1,
+            "delivery must not re-fetch the page"
+        );
         assert_eq!(rx.try_recv().expect("first message").content, "first");
         assert_eq!(rx.try_recv().expect("second message").content, "second");
         assert!(
@@ -6228,18 +6295,191 @@ mod tests {
             channel.workspace_store.read("xmpp/cursor").as_deref(),
             Some("42")
         );
+        assert!(channel.last_poll_epoch_ms.load(Ordering::Acquire) > 0);
+        assert_eq!(channel.consecutive_poll_failures.load(Ordering::Acquire), 0);
+        assert!(pending.is_none(), "delivered page must be cleared");
+
+        // Tick 4: only after delivery does the guest run again for the next page.
+        let f = fetches.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, || {
+                f.fetch_add(1, Ordering::Relaxed);
+                async { Ok(PollExecution::default()) }
+            }),
+        )
+        .await
+        .expect("next poll must run");
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
+    }
+
+    /// A served page survives a changing bridge ring: while delivery is blocked
+    /// the ring may evict the page and advance, but the retained batch is what
+    /// gets delivered, so no served message is lost (WI#1260, BHC-1).
+    #[tokio::test(start_paused = true)]
+    async fn test_poll_backpressure_retains_served_page_when_bridge_ring_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let channel = create_test_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tx_fill = tx.clone();
+        *channel.message_tx.write().await = Some(tx);
+        fill_queue(&tx_fill, 4).await;
+        let context = backpressure_context(&channel, Duration::from_millis(200));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let mut pending: Option<PollExecution> = None;
+        // First fetch serves messages 1-2 (cursor 64). Any later fetch models a
+        // ring that has evicted that page and advanced to messages 65-66.
+        let fetch = |f: Arc<AtomicUsize>| {
+            move || {
+                let n = f.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    Ok(if n == 0 {
+                        poll_page(&[("u", "m1"), ("u", "m2")], "64")
+                    } else {
+                        poll_page(&[("u", "m65"), ("u", "m66")], "128")
+                    })
+                }
+            }
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, fetch(fetches.clone())),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+        assert!(pending.is_some());
+
+        // The ring advances while the page is pending; draining frees capacity.
+        drain_fillers(&mut rx, 4);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, fetch(fetches.clone())),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(
+            fetches.load(Ordering::Relaxed),
+            1,
+            "must deliver the retained page, not re-fetch"
+        );
+        assert_eq!(rx.try_recv().expect("m1").content, "m1");
+        assert_eq!(rx.try_recv().expect("m2").content, "m2");
+        assert!(rx.try_recv().is_err(), "no gap and no later-page leak");
+        assert_eq!(
+            channel.workspace_store.read("xmpp/cursor").as_deref(),
+            Some("64")
+        );
+        assert!(pending.is_none());
+
+        // Only now does the guest fetch the advanced ring.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, fetch(fetches.clone())),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.try_recv().expect("m65").content, "m65");
+        assert_eq!(rx.try_recv().expect("m66").content, "m66");
+        assert_eq!(
+            channel.workspace_store.read("xmpp/cursor").as_deref(),
+            Some("128")
+        );
+    }
+
+    /// A one-shot source (e.g. multica claim + /start) is not re-claimed while
+    /// its emitted task is pending delivery (WI#1260, BHC-2).
+    #[tokio::test(start_paused = true)]
+    async fn test_poll_backpressure_does_not_reclaim_one_shot_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let channel = create_test_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tx_fill = tx.clone();
+        *channel.message_tx.write().await = Some(tx);
+        fill_queue(&tx_fill, 4).await;
+        let context = backpressure_context(&channel, Duration::from_millis(200));
+        let claims = Arc::new(AtomicUsize::new(0));
+        let mut pending: Option<PollExecution> = None;
+        // Each guest invocation claims exactly one task and emits it.
+        let claim = |c: Arc<AtomicUsize>| {
+            move || {
+                let c = c.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(PollExecution {
+                        emitted_messages: vec![EmittedMessage::new("task", format!("task-{n}"))],
+                        pending_writes: vec![PendingWorkspaceWrite {
+                            path: "multica/claim".to_string(),
+                            content: format!("{n}"),
+                        }],
+                        ..Default::default()
+                    })
+                }
+            }
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, claim(claims.clone())),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(claims.load(Ordering::Relaxed), 1);
+        assert!(pending.is_some());
+
+        // Still blocked: retrying must not claim a second task. Drain the
+        // initial fillers, then refill so the queue is full again with no
+        // waiter released by an earlier drain.
+        drain_fillers(&mut rx, 4);
+        fill_queue(&tx_fill, 4).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, claim(claims.clone())),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(
+            claims.load(Ordering::Relaxed),
+            1,
+            "no second claim while a task is pending"
+        );
+        assert!(pending.is_some());
+
+        // Capacity frees: the claimed task is delivered once, then the next
+        // tick may claim again.
+        drain_fillers(&mut rx, 4);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, claim(claims.clone())),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(claims.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.try_recv().expect("task-1").content, "task-1");
         assert!(
-            channel
-                .last_poll_epoch_ms
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
+            rx.try_recv().is_err(),
+            "claimed task delivered exactly once"
         );
         assert_eq!(
-            channel
-                .consecutive_poll_failures
-                .load(std::sync::atomic::Ordering::Acquire),
-            0
+            channel.workspace_store.read("multica/claim").as_deref(),
+            Some("1")
         );
+        assert!(pending.is_none());
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_poll_tick(&context, &mut pending, claim(claims.clone())),
+        )
+        .await
+        .expect("bounded");
+        assert_eq!(
+            claims.load(Ordering::Relaxed),
+            2,
+            "next claim only after delivery"
+        );
+        assert_eq!(rx.try_recv().expect("task-2").content, "task-2");
     }
 
     /// Sustained backpressure reports its own health reason (WI#1260).

@@ -4,7 +4,8 @@
 >
 > **Severity: Medium — [WI#1260](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1260).**
 > The supervisor restarts an exited poll loop. Each attempt to reserve queue
-> capacity now times out after five seconds and reports backpressure.
+> capacity now times out after five seconds. The poll loop retains the served
+> page and retries it before asking the channel for more messages.
 > Delivery can still stall if the consumer never drains the queue.
 > The original live outage remains unverified.
 
@@ -94,8 +95,9 @@ The [bridge discard controls](../reference/custom_bridges/XMPP.md#post-v1message
 are separate: status distinguishes pending entries from the retained replay
 ring; drain requires an explicit discard mode; default-on expiry runs only after
 a long poll gap. Expiry and age-based drains discard only pending, never-served
-messages. A served, unacknowledged page can be retried **only while retained**.
-An explicit full drain (`--all`) discards it, and new arrivals can evict the
+messages. The bridge can re-serve an unacknowledged page **only while it
+remains in the ring**. An explicit full drain (`--all`) discards the bridge's
+copy, and new arrivals can evict the
 oldest entries when the ring fills (`ic/bridges/xmpp-bridge/src/main.rs:644-677,789-796`).
 These controls cannot recover acknowledged messages in the daemon queue. WI#970
 independently drops old XEP-0203 delayed deliveries before agent processing and
@@ -137,8 +139,20 @@ throughout that wait.
 no emit budget and leaves the guest cursor and poll timestamp unchanged.
 Shutdown can cancel the wait. This deadline covers queue capacity only.
 
-The bridge marks a page served before host dispatch. A retry from the
-uncommitted cursor depends on the page still being in the bridge's ring.
+The bridge marks a page served before host dispatch. Fetching again from
+the uncommitted cursor could skip entries evicted from the ring. On a
+reservation timeout, `run_polling_loop` keeps one `PollExecution` in memory.
+On the next tick, `run_poll_tick` retries the same batch before invoking
+the guest again. It commits pending workspace writes, including the cursor,
+only after the entire batch enters the queue (`wrapper.rs:3376-3443,3499-3512`).
+The retained copy survives bridge eviction but is lost when the loop exits.
+The restart question in WI#854 remains open.
+
+This also protects a one-shot source: Multica claims a task and calls
+`/start` before emitting it (`ic/channels-src/multica/src/lib.rs`). Retrying
+the pending batch prevents a second claim while the first is waiting.
+Message preparation runs before each reservation, so a batch with different
+owner routing targets can repeat metadata writes (`wrapper.rs:3002-3010,3111-3121`).
 
 The poll loop counts each expiry toward the three consecutive failures
 needed to report `PollQueueBackpressure` (“agent queue backpressure”).
@@ -176,4 +190,6 @@ queue wait. The 2026-11-22 WI#850 check confirmed the paging fix. On
 and watchdog scripts confirmed the unbounded wait, the prior-tick condition
 and shutdown cancellation. WI#1260 adds regression tests for reservation
 expiry, recovery when capacity returns, cursor and timestamp preservation,
-health reporting and cancellation. No live bridge or upgrade test ran.
+health reporting and cancellation. The retry tests also change the bridge
+ring and simulate a one-shot claim (`wrapper.rs:6196,6320,6395`). No live
+bridge or upgrade test ran.
