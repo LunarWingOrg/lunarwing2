@@ -460,6 +460,10 @@ class SingleAppendTest(unittest.TestCase):
         with self.assertRaises(UnsafePickleError):
             read_pickle_safely(b"\x80\x04a.")
 
+    def test_crafted_single_append_stream_builds_the_list(self) -> None:
+        # EMPTY_LIST, BININT1(7), APPEND is a well-formed one-element list.
+        self.assertEqual(read_pickle_safely(b"\x80\x04]K\x07a."), [7])
+
     def test_single_element_lists_match_across_protocols(self) -> None:
         for protocol in (2, 3, 4, 5):
             for value in ([1], ["one"], {"tags": ["one"]}, {"a": [[1]]}):
@@ -514,6 +518,41 @@ class Mem0SingletonPointTest(unittest.TestCase):
         self.assertEqual(store.facts[1].tags, ["solo"])
         self.assertEqual(store.facts[0].tags, ["alpha", "beta"])
         self.assertEqual(store.warnings, [])
+
+    def test_hostile_points_are_counted_not_fatal(self) -> None:
+        (self.home / "mem0.json").write_text(
+            json.dumps(
+                {
+                    "mode": "oss",
+                    "oss": {
+                        "vector_store": {
+                            "provider": "qdrant",
+                            "config": {"path": "mem0_qdrant"},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_qdrant(
+            self.home / "mem0_qdrant",
+            "mem0",
+            [
+                ("row-1", _point("point-1", "one tag", tags=["solo"])),
+                # EMPTY_DICT then APPEND: a single-APPEND stream over a non-list.
+                ("row-2", b"\x80\x04}K\x01a."),
+                # APPEND with nothing on the stack.
+                ("row-3", b"\x80\x04a."),
+                ("row-4", _point("point-4", "still read", tags=["alpha", "beta"])),
+            ],
+        )
+
+        store = read_mem0(self.home)
+        # A hostile point is counted and skipped; it never aborts the read, and
+        # no unclassified exception reaches the caller.
+        self.assertEqual([f.content for f in store.facts], ["one tag", "still read"])
+        self.assertEqual(len(store.warnings), 1)
+        self.assertIn("2 point(s) could not be decoded safely", store.warnings[0])
 
 
 class _Slotted:
