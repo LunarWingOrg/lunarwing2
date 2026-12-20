@@ -2062,11 +2062,20 @@ write_tenant_bridge_env() {
   fi
 
   rm -f -- "$lunarwing_snapshot"
-  local bridge_snapshot stale_queue_secs stale_queue_pinned
+  local bridge_snapshot stale_queue_secs stale_queue_pinned omemo_policy
   _snapshot_tenant_env "$name" "$path" bridge_snapshot
   stale_queue_secs="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS)"
   stale_queue_pinned="$(_read_env_value "$bridge_snapshot" XMPP_BRIDGE_STALE_QUEUE_SECS_PINNED)"
+  omemo_policy="$(_read_env_value "$bridge_snapshot" LUNARWING_OMEMO_KEX_POLICY)"
   rm -f -- "$bridge_snapshot"
+  # WI#1240: the bridge constructs the OMEMO manager. Preserve only policy
+  # names accepted by omemo/pq.rs; never copy or log an unrecognised value.
+  local omemo_policy_line=""
+  if [[ "${omemo_policy,,}" =~ ^[[:space:]]*(hybrid-first|hybrid-preferred|hybrid-required|classical-only)[[:space:]]*$ ]]; then
+    printf -v omemo_policy_line '\nLUNARWING_OMEMO_KEX_POLICY=%s' "${BASH_REMATCH[1]}"
+  elif [[ "$omemo_policy" =~ [^[:space:]] ]]; then
+    warn_err "invalid LUNARWING_OMEMO_KEX_POLICY for '$name'; using the bridge default (hybrid-first)"
+  fi
   if [[ -n "$stale_queue_secs" && ! "$stale_queue_secs" =~ ^[0-9]+$ ]]; then
     warn_err "invalid XMPP_BRIDGE_STALE_QUEUE_SECS for '$name'; using the default expiry"
     stale_queue_secs=3600
@@ -2104,7 +2113,7 @@ XMPP_ALLOW_FROM_JSON=$xmpp_allow_from_json_effective
 XMPP_ALLOW_ROOMS_JSON=[]
 XMPP_ENCRYPTED_ROOMS_JSON=[]
 XMPP_DEVICE_ID=0
-XMPP_OMEMO_STORE_DIR=$state_dir/xmpp
+XMPP_OMEMO_STORE_DIR=$state_dir/xmpp${omemo_policy_line}
 XMPP_ALLOW_PLAINTEXT_FALLBACK=true
 XMPP_RESOURCE=$name
 XMPP_BRIDGE_WAIT_SECONDS=15

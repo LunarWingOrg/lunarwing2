@@ -112,8 +112,8 @@ impl OmemoManager {
         // construction site and it runs per manager rather than per message, so
         // a typo in `LUNARWING_OMEMO_KEX_POLICY` cannot repeat per send.
         let startup = pq::OmemoKexStartup::from_env();
-        pq::log_omemo_kex_startup(&startup);
-        Self::with_kex_policy(config, startup.policy).await
+        pq::log_omemo_kex_startup(startup);
+        Self::with_kex_policy(config, startup.policy()).await
     }
 
     /// Build a manager with an explicit key-establishment policy.
