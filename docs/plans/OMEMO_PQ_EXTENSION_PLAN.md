@@ -639,6 +639,32 @@ bundle lacking KEM material; (4) refusal of a pre-key message lacking
 `<pq-auth>`; (5) refusal of a bundle whose `<pq-ik>` does not match a pinned
 key; (6) the cross-stack routing rule of G3 property 2.
 
+**The three vectors have been reproduced from this plan's prose.** A standalone
+script that reads only the transcript definitions written above — not the peer's
+specification, not the peer's fork — recomputes all three digests and they match
+the peer's published known-answer values byte for byte:
+
+| Vector | Expected (peer) | Recomputed from the prose above |
+|---|---|---|
+| Bundle identity transcript (§4.9.1) | `51006cbe…fd621a` | match |
+| KEM binding (§4.9.1) | `7f93e762…c8c98f2` | match |
+| Handshake transcript (§4.9.7) | `281cdeaf…9859248` | match |
+
+That is a real, if small, result: it means the transcripts as *written here* are
+unambiguous and correct, including the parts most likely to be mis-transcribed —
+the big-endian `u32_be` length prefixes, the `u32_be(64)` length on each digest,
+the two-stage KEM-BINDING construction with its inner `KEM-MANIFEST`, and the
+`(JID bytes, rid, DIGEST)` sort order with lowercasing and resource stripping.
+
+It is **not** a discharge of G7, and must not be read as one. It proves this
+document's transcription, not interoperability: no LunarWing code produced these
+bytes, no session was established, and no peer was contacted. G7's gate asks for
+a named second implementation and an agreed transcript; the transcription check
+only shows that the second half — "the exact transcript both sides must agree
+on" — is now stated precisely enough to be implemented without re-deriving it
+from the peer's specification. The gate stays **Open, blocked**.
+
+
 ### What #1240 did land
 
 - G4 classifies each OMEMO encryption attempt against the configured policy.
