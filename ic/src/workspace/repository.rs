@@ -734,32 +734,47 @@ impl Repository {
             .collect())
     }
 
-    /// List documents whose chunk projection is stale: content changed
-    /// (non-empty) but chunks were never rebuilt (`indexed_at IS NULL`).
+    /// List documents whose chunk projection is stale: content changed but
+    /// chunks were never rebuilt (`indexed_at IS NULL`).
+    ///
+    /// A non-empty body is always repairable. An EMPTY body is repairable only
+    /// while it still owns chunks (WI#1251): replacing a document with empty
+    /// content must retire its old searchable text, and `replace_chunks` does
+    /// exactly that by deleting the projection and re-stamping the marker. An
+    /// empty document that never held chunks (freshly created, never written)
+    /// is skipped so the sweep does not churn on untouched rows.
     ///
     /// Engine runtime state is excluded — those documents are intentionally
     /// zero-chunk (`is_search_indexable_path`) and must never enter search.
-    pub async fn list_stale_index_documents(
+    pub async fn stale_index_page(
         &self,
         user_id: &str,
         agent_id: Option<Uuid>,
         limit: usize,
+        scan: crate::db::StaleIndexScan,
     ) -> Result<Vec<Uuid>, WorkspaceError> {
+        let (newest, after) = scan.parameters();
         let conn = self.conn().await?;
 
         let rows = conn
             .query(
                 r#"
-                SELECT id
-                FROM memory_documents
-                WHERE user_id = $1 AND agent_id IS NOT DISTINCT FROM $2
-                  AND indexed_at IS NULL
-                  AND content <> ''
-                  AND NOT (path = 'engine/.runtime' OR path LIKE 'engine/.runtime/%')
-                ORDER BY updated_at DESC
+                SELECT d.id
+                FROM memory_documents d
+                WHERE d.user_id = $1 AND d.agent_id IS NOT DISTINCT FROM $2
+                  AND d.indexed_at IS NULL
+                  AND NOT (d.path = 'engine/.runtime' OR d.path LIKE 'engine/.runtime/%')
+                  AND (
+                        d.content <> ''
+                        OR EXISTS (
+                            SELECT 1 FROM memory_chunks c WHERE c.document_id = d.id
+                        )
+                  )
+                  AND ($4::uuid IS NULL OR d.id > $4)
+                ORDER BY CASE WHEN $5 THEN d.updated_at END DESC, d.id
                 LIMIT $3
                 "#,
-                &[&user_id, &agent_id, &(limit as i64)],
+                &[&user_id, &agent_id, &(limit as i64), &after, &newest],
             )
             .await
             .map_err(|e| WorkspaceError::SearchFailed {

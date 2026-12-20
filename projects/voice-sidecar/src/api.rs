@@ -168,6 +168,8 @@ enum ApiError {
     InvalidBase64,
     #[error("{0}")]
     InvalidRequest(String),
+    #[error("unknown TTS voice")]
+    UnknownVoice,
     #[error("voice component unavailable")]
     Unavailable,
     #[error("voice component failed; sidecar restart required")]
@@ -186,6 +188,7 @@ impl IntoResponse for ApiError {
             Self::InvalidBase64 | Self::InvalidRequest(_) => {
                 (StatusCode::BAD_REQUEST, "bad_request")
             }
+            Self::UnknownVoice => (StatusCode::BAD_REQUEST, "unknown_voice"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Self::ComponentFailed => (StatusCode::SERVICE_UNAVAILABLE, "component_failed"),
             Self::Processing => (StatusCode::UNPROCESSABLE_ENTITY, "processing_failed"),
@@ -445,7 +448,10 @@ fn map_engine_error(error: EngineError) -> ApiError {
     match error {
         EngineError::State => ApiError::ComponentFailed,
         EngineError::ModelUnavailable(_) | EngineError::Busy => ApiError::Unavailable,
-        EngineError::ModelMismatch | EngineError::LanguageMismatch | EngineError::UnknownVoice => {
+        // An unknown voice keeps its own machine-readable code so callers can
+        // distinguish it from malformed input, as the README documents.
+        EngineError::UnknownVoice => ApiError::UnknownVoice,
+        EngineError::ModelMismatch | EngineError::LanguageMismatch => {
             ApiError::InvalidRequest(error.to_string())
         }
         _ => ApiError::Processing,
@@ -820,6 +826,158 @@ mod tests {
         assert_eq!(state.metrics.total_requests.load(Ordering::Relaxed), 2);
         assert_eq!(state.metrics.rate_limited.load(Ordering::Relaxed), 1);
         assert_eq!(state.metrics.errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// Mirrors `SherpaVoiceEngine::synthesize` selection: a name must be in the
+    /// active map, otherwise it must parse as a raw speaker id.
+    struct SelectingEngine {
+        voices: HashMap<String, i32>,
+    }
+
+    #[async_trait]
+    impl VoiceEngine for SelectingEngine {
+        async fn transcribe(
+            &self,
+            _audio: AudioData,
+            _language: &str,
+            _model: &str,
+        ) -> Result<Transcription, EngineError> {
+            Err(EngineError::ModelUnavailable("STT"))
+        }
+
+        async fn synthesize(
+            &self,
+            _text: &str,
+            voice: &str,
+            _speed: f32,
+        ) -> Result<SynthesizedAudio, EngineError> {
+            let speaker_id = self
+                .voices
+                .get(voice)
+                .copied()
+                .or_else(|| voice.parse::<i32>().ok())
+                .ok_or(EngineError::UnknownVoice)?;
+            Ok(SynthesizedAudio {
+                samples: vec![0.0; 160 + speaker_id.unsigned_abs() as usize],
+                sample_rate: 16_000,
+            })
+        }
+
+        async fn detect(&self, _audio: AudioData) -> Result<Vec<SpeechSegment>, EngineError> {
+            Err(EngineError::ModelUnavailable("VAD"))
+        }
+
+        fn readiness(&self) -> EngineReadiness {
+            EngineReadiness {
+                ready: true,
+                stt_engine: Some("mock".into()),
+                tts_engine: Some("mock".into()),
+                vad_engine: Some("mock".into()),
+                models_loaded: vec!["tts".into()],
+            }
+        }
+    }
+
+    fn selecting_state(voices: HashMap<String, i32>) -> AppState {
+        AppState::new(
+            Arc::new(test_config()),
+            Arc::new(SelectingEngine { voices }),
+        )
+    }
+
+    fn default_map_state() -> AppState {
+        selecting_state(HashMap::from([
+            ("af_alloy".into(), 0),
+            ("af_bella".into(), 2),
+            ("af_heart".into(), 3),
+        ]))
+    }
+
+    fn override_map_state() -> AppState {
+        selecting_state(HashMap::from([
+            ("af_heart".into(), 3),
+            ("af_bella".into(), 2),
+        ]))
+    }
+
+    async fn synthesize_body(state: AppState, body: serde_json::Value) -> serde_json::Value {
+        let response = api_router(state)
+            .oneshot(authorized_json_request(
+                "/v1/voice/synthesize",
+                body.to_string(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("synthesis request failed: {error}"));
+        response_json(response).await
+    }
+
+    #[tokio::test]
+    async fn unknown_voice_name_returns_unknown_voice_code() {
+        let body = synthesize_body(
+            default_map_state(),
+            serde_json::json!({"text": "hello", "voice": "no_such_voice_xyz"}),
+        )
+        .await;
+        assert_eq!(body["error"], "unknown_voice");
+        assert_eq!(body["detail"], "unknown TTS voice");
+    }
+
+    #[tokio::test]
+    async fn override_omitted_builtin_voice_returns_unknown_voice_code() {
+        let body = synthesize_body(
+            override_map_state(),
+            serde_json::json!({"text": "hello", "voice": "af_alloy"}),
+        )
+        .await;
+        assert_eq!(body["error"], "unknown_voice");
+        assert_eq!(body["detail"], "unknown TTS voice");
+    }
+
+    #[tokio::test]
+    async fn unknown_voice_response_keeps_http_400() {
+        let response = api_router(default_map_state())
+            .oneshot(authorized_json_request(
+                "/v1/voice/synthesize",
+                serde_json::json!({"text": "hello", "voice": "no_such_voice_xyz"}).to_string(),
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("synthesis request failed: {error}"));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn valid_numeric_and_named_voices_still_resolve() {
+        for voice in ["af_heart", "af_alloy", "3", "0"] {
+            let body = synthesize_body(
+                default_map_state(),
+                serde_json::json!({"text": "hello", "voice": voice}),
+            )
+            .await;
+            assert_eq!(body["voice"], voice, "voice {voice}");
+            assert_eq!(body["format"], "wav");
+        }
+    }
+
+    #[tokio::test]
+    async fn omitted_and_empty_voice_use_the_default() {
+        for body in [
+            serde_json::json!({"text": "hello"}),
+            serde_json::json!({"text": "hello", "voice": ""}),
+        ] {
+            let response = synthesize_body(default_map_state(), body).await;
+            assert_eq!(response["voice"], "af_heart");
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_validation_errors_stay_bad_request() {
+        let body = synthesize_body(
+            default_map_state(),
+            serde_json::json!({"text": "hello", "voice": "af_heart", "speed": 9.0}),
+        )
+        .await;
+        assert_eq!(body["error"], "bad_request");
+        assert_ne!(body["error"], "unknown_voice");
     }
 
     #[tokio::test]

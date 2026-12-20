@@ -353,6 +353,7 @@ class FullValidationTests(unittest.TestCase):
             "postgres_cron_retention",
             "postgres_history_pagination",
             "job_estimate_postgres",
+            "kawarimi_import_index_consistency_postgres",
             "db_tls_kex_policy",
         ):
             with self.subTest(target=target):

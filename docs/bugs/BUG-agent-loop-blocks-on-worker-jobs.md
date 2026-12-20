@@ -1,6 +1,8 @@
 # Consolidated: synchronous worker jobs
 
-> **Status: STILL-OPEN.** The current report and evidence are in
+> **Status: PARTIALLY-FIXED (2026-12-20; severity Medium, WI#1259).**
+> A routed wait can release the turn with a reserved reply slot. Inline
+> fallbacks still defer same-thread messages. See
 > [`BUG-agent-worker-lifecycle.md`](BUG-agent-worker-lifecycle.md#1-synchronous-worker-jobs-built-in-and-external).
 
 This compatibility pointer preserves historical links. The full original

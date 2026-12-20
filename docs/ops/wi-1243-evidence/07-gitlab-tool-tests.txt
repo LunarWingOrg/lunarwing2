@@ -1,0 +1,12 @@
+WI#1243 evidence — gitlab-tool WASM unit tests (WI#1241 + WI#1242 fixes)
+Run: 2026-12-20T12:43:51Z
+Command: cd ic/tools-src/gitlab && taskset -c 0-11 cargo test -j12
+Tool version: version = "0.1.28"
+
+--- v2.2.6.0-specific tests confirmed present and passing ---
+test api::tests::update_issue_payload_sets_clears_or_omits_assignees ... ok
+test api::tests::update_issue_assignees_reach_the_request ... ok
+test api::tests::search_hit_keeps_blob_id_and_group_id ... ok
+test api::tests::search_page_keeps_a_blob_hit_with_a_string_id ... ok
+test tests::update_issue_accepts_assignee_ids ... ok
+test result: ok. 88 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s

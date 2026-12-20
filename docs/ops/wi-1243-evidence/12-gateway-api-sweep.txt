@@ -1,0 +1,34 @@
+WI#1243 evidence — gateway API surface sweep on live ajtest (PARTIAL)
+Run: 2026-12-20T13:06:44Z
+
+HTTP status was not captured for any of these six GETs. The first three
+bodies stop mid-JSON at 900 characters. The excerpts below retain selected
+observations only; full response parsing and endpoint success are unverified.
+
+--- GET /api/gateway/status — truncated excerpt ---
+version=2.2.6, llm_backend=openai_compatible
+enabled_channels=[unix_socket_repl, weechat, xmpp, http, gateway]
+All five listed channels show healthy=true. channel_config_errors.multica
+reports missing multica_url; the diagnostic itself is cut off.
+
+--- GET /api/extensions — truncated excerpt ---
+cavepony-tool: version=0.4.20, active=true, needs_setup=false
+gitlab-tool: version=0.1.28, active=true, needs_setup=true, authenticated=false
+No authenticated GitLab operation was demonstrated.
+
+--- GET /api/memory/tree — truncated excerpt ---
+Visible entries include files AGENTS.md, IDENTITY.md and SOUL.md and the
+daily directory. Runtime paths and identifiers omitted.
+
+--- GET /api/estimates/llm — complete body ---
+{"mode":"observe","min_samples":5,"counters":{"calls_started":1,"provider_attempts":0,"completions":0,"failures":0,"cancellations":0,"retried_calls":0,"retry_attempts":0,"provider_switches":0,"first_chunk_samples":0,"first_chunk_sum_ms":0},"models":[]}
+Parsed: counters.calls_started=1, counters.completions=0 (see check 11).
+
+--- GET /api/chat/pending-gates — complete body ---
+{"gates":[]}
+Parsed: gates was an empty array at capture time.
+
+--- GET /api/chat/capabilities — selected fields from complete body ---
+{"api_version":1,"server_version":"2.2.6","engine":"v2","features":["status","attachments","transcribe","stream"],"voice":{"provider":"lunarvoice","stt":true,"tts":true}}
+Parsed: engine=v2 and server_version=2.2.6. Voice flags indicate advertised
+support only; check 05 found the sidecar disabled and absent.

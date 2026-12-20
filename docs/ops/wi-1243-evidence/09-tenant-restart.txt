@@ -1,0 +1,15 @@
+WI#1243 evidence — tenant restart resilience
+Run: 2026-12-20T12:55:32Z
+Command: sudo ic/scripts/lunarwing-mt-admin.sh restart-tenant ajtest
+Result: EXIT=0, gateway /api/health -> {"status":"healthy","channel":"gateway"}
+
+--- restart log excerpt (SSH readiness details omitted) ---
+lunardepth worker not selected for ajtest (skipping; enable with 'add-tenant ajtest --with-lunardepth')
+
+--- post-restart service states ---
+lunarwing-ajtest.service active running
+lunarwing-pg-ajtest.service active running
+lunarwing-vision-ajtest.service active running
+lunarwing-weechat-adapter-ajtest.service active running
+lunarwing-weechat-ajtest.service active running
+xmpp-bridge-ajtest.service active running

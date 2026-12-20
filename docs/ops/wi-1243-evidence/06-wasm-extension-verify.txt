@@ -1,0 +1,21 @@
+WI#1243 evidence — installed WASM extension verification (WI#1085 gate)
+Run: 2026-12-20T12:43:16Z
+Command: sudo ic/scripts/lunarwing-mt-admin.sh verify-extensions ajtest
+
+OK: cavepony-tool (0.4.20)
+OK: gitlab-tool (0.1.28)
+OK: gotify-tool (0.1.12)
+OK: llm-context-tool (0.1.18)
+OK: multica-bridge-tool (0.1.20)
+OK: ssh-tool (0.1.16)
+OK: vision-analyze-tool (0.2.13)
+OK: voice-transcribe-tool (0.1.17)
+OK: web-search-tool (0.2.19)
+OK: multica (0.1.31)
+OK: weechat (0.2.25)
+OK: xmpp (0.1.33)
+extension artifacts: all 12 verified against release 2.2.6
+
+NOTE: gitlab-tool 0.1.28 carries the v2.2.6.0 WI#1241 (update_issue assignee_ids)
+and WI#1242 (search_blobs blob-SHA hit id) fixes; cavepony-tool 0.4.20 matches
+the CI version-check alignment commit 11452a568.

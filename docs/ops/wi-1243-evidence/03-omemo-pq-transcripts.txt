@@ -1,0 +1,13 @@
+WI#1243 evidence — OMEMO-PQ transcript known-answer vectors (WI#1240 follow-on)
+Run: 2026-12-20T12:08:01Z
+Command: python3 ic/scripts/verify-omemo-pq-transcripts.py
+
+match     bundle identity transcript (4.9.1)
+match     kem binding (4.9.1)
+match     handshake transcript (4.9.7)
+
+All 3 vectors match the embedded expected digests.
+This checks fixtures only; it does not discharge gate G7.
+EXIT=0
+
+NOTE: fixture-only check. Does NOT discharge OMEMO gate G7.

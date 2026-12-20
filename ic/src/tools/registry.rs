@@ -683,7 +683,7 @@ impl ToolRegistry {
                 crate::channels::web::types::SseEvent,
             )>,
         >,
-        inject_tx: Option<tokio::sync::mpsc::Sender<crate::channels::IncomingMessage>>,
+        channels: Option<&crate::channels::ChannelManager>,
         prompt_queue: Option<PromptQueue>,
         secrets_store: Option<Arc<dyn SecretsStore + Send + Sync>>,
         workspace_resolver: Option<Arc<dyn crate::tools::builtin::memory::WorkspaceResolver>>,
@@ -704,8 +704,8 @@ impl ToolRegistry {
         if let Some(ewm) = external_worker_manager {
             create_tool = create_tool.with_external_workers(ewm, store.clone());
         }
-        if let (Some(etx), Some(itx)) = (job_event_tx, inject_tx) {
-            create_tool = create_tool.with_monitor_deps(etx, itx);
+        if let (Some(etx), Some(channels)) = (job_event_tx, channels) {
+            create_tool = create_tool.with_monitor_deps(etx, channels);
         }
         if let Some(secrets) = secrets_store {
             create_tool = create_tool.with_secrets(secrets);

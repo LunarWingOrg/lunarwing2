@@ -1340,6 +1340,7 @@ def validate_test_shapes(merged: dict, errors: list[str]) -> None:
             "--test postgres_cron_retention",
             "--test postgres_history_pagination",
             "--test job_estimate_postgres",
+            "--test kawarimi_import_index_consistency_postgres",
             # WI#1083: the PostgreSQL TLS KEX wire proof self-skipped through
             # the whole job. The bootstrap installs the PG 18 server (and the
             # unprivileged account `initdb` requires); the harness now fails

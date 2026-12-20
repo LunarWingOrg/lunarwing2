@@ -38,6 +38,8 @@ use lunarwing::llm::recording::{HttpExchange, HttpInterceptor, ReplayingHttpInte
 pub struct TestRig {
     /// The test channel for sending messages and reading captures.
     channel: Arc<TestChannel>,
+    /// The running agent's delivery queues for tests that dispatch worker jobs.
+    pub channels: Arc<lunarwing::channels::ChannelManager>,
     /// Instrumented LLM for collecting token/call metrics.
     instrumented_llm: Arc<InstrumentedLlm>,
     /// When the rig was created (for wall-time measurement).
@@ -1001,7 +1003,7 @@ impl TestRigBuilder {
         let agent = Agent::new(
             components.config.agent.clone(),
             deps,
-            channels,
+            Arc::clone(&channels),
             None, // heartbeat_config
             None, // hygiene_config
             routine_config,
@@ -1026,6 +1028,7 @@ impl TestRigBuilder {
 
         TestRig {
             channel: test_channel,
+            channels,
             instrumented_llm: instrumented,
             start_time: Instant::now(),
             max_tool_iterations,

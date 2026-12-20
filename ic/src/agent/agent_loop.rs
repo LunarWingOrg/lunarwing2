@@ -252,6 +252,7 @@ pub(crate) fn chat_tool_execution_metadata(message: &IncomingMessage) -> serde_j
             .routing_target()
             .unwrap_or_else(|| message.user_id.clone()),
         "notify_thread_id": message.thread_id,
+        "notify_conversation_scope": message.conversation_scope(),
         "notify_metadata": message.metadata,
     })
 }
@@ -1326,6 +1327,12 @@ impl Agent {
                         tracing::info!("Shutdown command received, exiting...");
                         break 'message_loop;
                     }
+                }
+                // Leave completed jobs in their reserved slots while full. The
+                // scheduler has a single writer, so admission cannot race this
+                // check. Append after earlier turns, before taking new ingress.
+                Some(reply) = self.channels.recv_job_result(), if scheduler.has_capacity() => {
+                    self.defer_message(&mut scheduler, reply).await;
                 }
                 incoming = message_stream.next(), if channels_open => {
                     match incoming {
@@ -2699,6 +2706,112 @@ mod tests {
             None,
         );
         (agent, replies, db_dir)
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn full_backlog_keeps_deferred_job_reply_behind_earlier_turns() {
+        use std::time::Duration;
+
+        use crate::agent::dispatch::{DEFERRED_MESSAGE_LIMIT, DEFERRED_QUEUE_FULL_RESPONSE};
+        use crate::agent::job_monitor::DeferredReply;
+        use crate::context::{JobContext, JobState};
+        use crate::hooks::{Hook, HookContext, HookError, HookEvent, HookOutcome, HookPoint};
+
+        // Hold the exclusive lane at outbound delivery. The two busy replies
+        // prove ingress is still running on either side of the job completion.
+        struct HoldFirst {
+            seen: tokio::sync::mpsc::Sender<String>,
+            release: Notify,
+        }
+        #[async_trait::async_trait]
+        impl Hook for HoldFirst {
+            fn name(&self) -> &str {
+                "hold-first"
+            }
+            fn hook_points(&self) -> &[HookPoint] {
+                &[HookPoint::BeforeOutbound]
+            }
+            fn timeout(&self) -> Duration {
+                Duration::from_secs(60)
+            }
+            async fn execute(
+                &self,
+                event: &HookEvent,
+                _: &HookContext,
+            ) -> Result<HookOutcome, HookError> {
+                if let HookEvent::Outbound { content, .. } = event {
+                    self.seen.send(content.clone()).await.unwrap();
+                    if content == "active" {
+                        self.release.notified().await;
+                    }
+                }
+                Ok(HookOutcome::ok())
+            }
+        }
+
+        let (agent, replies, _dir) = stub_channel_agent().await;
+        let (seen, mut outbound) = tokio::sync::mpsc::channel(8);
+        let hook = Arc::new(HoldFirst {
+            seen,
+            release: Notify::new(),
+        });
+        agent.hooks().register(hook.clone()).await;
+        let ingress = agent.channels.inject_sender();
+        let message = |text: &str| IncomingMessage::new("stub", "alice", text).with_thread("one");
+        let mut ctx = JobContext::with_user("alice", "chat", "test");
+        ctx.metadata = chat_tool_execution_metadata(&message("dispatch"));
+        let reply = DeferredReply::reserve(&ctx, &agent.channels.job_result_sender()).unwrap();
+        let run = tokio::spawn(Arc::new(agent).run());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            ingress
+                .send(message("active").into_internal())
+                .await
+                .unwrap();
+            assert_eq!(outbound.recv().await.unwrap(), "active");
+            for i in 0..DEFERRED_MESSAGE_LIMIT {
+                ingress
+                    .send(message(&format!("earlier {i}")).into_internal())
+                    .await
+                    .unwrap();
+            }
+            ingress.send(message("overflow")).await.unwrap();
+            assert_eq!(outbound.recv().await.unwrap(), DEFERRED_QUEUE_FULL_RESPONSE);
+            reply.send(
+                uuid::Uuid::new_v4(),
+                JobState::Completed,
+                "artifact: iris-417",
+            );
+            ingress.send(message("still full")).await.unwrap();
+            assert_eq!(outbound.recv().await.unwrap(), DEFERRED_QUEUE_FULL_RESPONSE);
+            hook.release.notify_one();
+            for i in 0..DEFERRED_MESSAGE_LIMIT {
+                assert_eq!(outbound.recv().await.unwrap(), format!("earlier {i}"));
+            }
+            assert!(
+                outbound
+                    .recv()
+                    .await
+                    .unwrap()
+                    .ends_with("completed\nartifact: iris-417")
+            );
+            ingress
+                .send(message("barrier").into_internal())
+                .await
+                .unwrap();
+            assert_eq!(outbound.recv().await.unwrap(), "barrier");
+        })
+        .await
+        .expect("backlog should drain");
+        run.abort();
+        let replies = replies.lock().unwrap();
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|(_, r)| r.content.contains("iris-417"))
+                .count(),
+            1
+        );
     }
 
     /// Delivers `result` for `message`: whether the loop continues, and the outcome.

@@ -915,6 +915,23 @@ pub struct ReflexPatternRecord {
     pub embedding_model: Option<String>,
 }
 
+/// Heartbeats prioritize recent writes. Boot walks a stable key so a failed
+/// document cannot occupy the front of every subsequent batch.
+#[derive(Clone, Copy, Debug)]
+pub enum StaleIndexScan {
+    Newest,
+    Boot { after: Option<Uuid> },
+}
+
+impl StaleIndexScan {
+    pub(crate) fn parameters(self) -> (bool, Option<Uuid>) {
+        match self {
+            Self::Newest => (true, None),
+            Self::Boot { after } => (false, after),
+        }
+    }
+}
+
 #[async_trait]
 pub trait WorkspaceStore: Send + Sync {
     async fn get_document_by_path(
@@ -1029,11 +1046,26 @@ pub trait WorkspaceStore: Send + Sync {
     /// List document ids whose chunk projection is stale (content changed,
     /// chunks not rebuilt — `indexed_at IS NULL`). Used by the repair sweep
     /// that heals crash-stranded documents (WI#132 hardening item 2).
+    ///
+    /// A non-empty body always qualifies. An empty body qualifies only while
+    /// it still owns chunks, so a replacement with empty content retires its
+    /// old searchable text instead of keeping it (WI#1251).
     async fn list_stale_index_documents(
         &self,
         user_id: &str,
         agent_id: Option<Uuid>,
         limit: usize,
+    ) -> Result<Vec<Uuid>, WorkspaceError> {
+        self.stale_index_page(user_id, agent_id, limit, StaleIndexScan::Newest)
+            .await
+    }
+
+    async fn stale_index_page(
+        &self,
+        user_id: &str,
+        agent_id: Option<Uuid>,
+        limit: usize,
+        scan: StaleIndexScan,
     ) -> Result<Vec<Uuid>, WorkspaceError>;
 
     /// Delete every chunk whose document path matches `path_pattern`

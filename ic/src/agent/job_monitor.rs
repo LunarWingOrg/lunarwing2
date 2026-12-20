@@ -1,9 +1,8 @@
 //! Background job monitor that forwards worker output to the main agent loop.
 //!
-//! When the main agent kicks off a sandbox job, this monitor subscribes to the
-//! broadcast event channel and injects relevant
-//! assistant messages back into the channel manager's stream. This lets the
-//! main agent see what the sub-agent is producing and surface it to the user.
+//! Fire-and-forget jobs stream progress via broadcast. Released waits reserve
+//! a reply slot and use the worker's final result directly. Both produce
+//! internal replies that bypass user-input processing and go to outbound hooks.
 //!
 //! ```text
 //!   Container ──NDJSON──► Orchestrator ──broadcast──► JobMonitor
@@ -14,7 +13,7 @@
 //!                                                   Agent Loop
 //! ```
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
@@ -23,7 +22,8 @@ use uuid::Uuid;
 
 use crate::channels::IncomingMessage;
 use crate::channels::web::types::SseEvent;
-use crate::context::{ContextManager, JobState};
+use crate::context::{ContextManager, JobContext, JobState};
+use crate::safety::LeakDetector;
 
 /// Default timeout for job monitors when no explicit value is provided.
 /// 11 minutes = 10-minute max container runtime + 1-minute grace period.
@@ -201,6 +201,107 @@ pub fn spawn_job_monitor_with_context(
             }
         }
     })
+}
+
+/// A single-use reply to a released `wait=true` turn. Holding a permit also
+/// bounds the number of jobs whose results can be pending outside the scheduler.
+pub(crate) struct DeferredReply {
+    slot: mpsc::OwnedPermit<IncomingMessage>,
+    message: IncomingMessage,
+}
+
+impl DeferredReply {
+    pub(crate) fn reserve(ctx: &JobContext, tx: &mpsc::Sender<IncomingMessage>) -> Option<Self> {
+        let channel = ctx.metadata.get("notify_channel")?.as_str()?.trim();
+        let thread = ctx
+            .metadata
+            .get("notify_thread_id")
+            .and_then(|v| v.as_str());
+        // HTTP has only a one-shot waiter keyed by the original request ID.
+        // The gateway needs both the authenticated owner and an explicit thread.
+        if channel.is_empty() || channel == "http" || ctx.user_id.trim().is_empty() {
+            return None;
+        }
+        let target = ctx.metadata.get("notify_user").and_then(|v| v.as_str());
+        if channel == "gateway" {
+            if thread.is_none_or(|id| id.trim().is_empty())
+                || target.is_some_and(|user| user != ctx.user_id)
+            {
+                return None;
+            }
+        } else if ctx.metadata.get("notify_metadata").is_none() {
+            // A routine can name a proactive notification target without
+            // providing the original channel's reply metadata.
+            return None;
+        }
+
+        // notify_user can be a room or chat ID. Keep the job owner as the
+        // security scope and pass the original adapter metadata to respond().
+        let mut message = IncomingMessage::new(channel, &ctx.user_id, "")
+            .with_sender_id(ctx.requester_id.as_deref().unwrap_or(&ctx.user_id))
+            .with_metadata(ctx.metadata["notify_metadata"].clone())
+            .into_internal();
+        // The gateway treats a stamped message as a foreground turn. The job
+        // result is an independent notice, even when its chat turn had IDs.
+        if channel == "gateway"
+            && let Some(metadata) = message.metadata.as_object_mut()
+        {
+            metadata.remove("message_id");
+            metadata.remove("client_turn_id");
+        }
+        if target.is_some_and(|id| message.routing_target().as_deref() != Some(id)) {
+            return None;
+        }
+        if let Some(thread) = thread {
+            message = message.with_thread(thread);
+        }
+        if let Some(scope) = ctx.metadata["notify_conversation_scope"].as_str() {
+            message = message.with_conversation_scope(scope);
+        }
+        let slot = tx.clone().try_reserve_owned().ok()?;
+        Some(Self { slot, message })
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.message.user_id
+    }
+
+    pub(crate) fn send(mut self, job_id: Uuid, state: JobState, output: &str) {
+        let status = match state {
+            JobState::Completed | JobState::Submitted | JobState::Accepted => "completed",
+            JobState::Stuck => "needs attention",
+            JobState::Cancelled => "cancelled",
+            JobState::Failed => "failed",
+            JobState::Pending | JobState::InProgress => "completion unconfirmed",
+        };
+        self.message.content = format!("[Job {}] {status}", &job_id.to_string()[..8]);
+        let budget = MAX_REPLY_BYTES - self.message.content.len() - 1;
+        let detail = scrub_worker_reply(output, budget);
+        if !detail.is_empty() {
+            self.message.content.push('\n');
+            self.message.content.push_str(&detail);
+        }
+        self.slot.send(self.message);
+    }
+}
+
+const MAX_REPLY_BYTES: usize = 4096;
+
+fn scrub_worker_reply(output: &str, budget: usize) -> String {
+    // The worker managers scrub granted values. Scan again before cutting so
+    // a credential spanning the display limit cannot leak a partial value.
+    static DETECTOR: LazyLock<LeakDetector> = LazyLock::new(LeakDetector::new);
+    let mut text = output.trim().to_owned();
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    let Ok(mut clean) = DETECTOR.scan_and_clean(&text) else {
+        return "[Worker output withheld because it may contain a secret.]".to_string();
+    };
+    if clean.len() > budget {
+        const NOTE: &str = "\n[Worker output truncated]";
+        clean.truncate(clean.floor_char_boundary(budget - NOTE.len()));
+        clean.push_str(NOTE);
+    }
+    clean
 }
 
 /// Lightweight watcher that only transitions ContextManager state on job
@@ -698,6 +799,53 @@ mod tests {
 
         let ctx = cm.get_context(job_id).await.unwrap();
         assert_eq!(ctx.state, JobState::Failed);
+    }
+
+    #[test]
+    fn deferred_reply_scrubs_before_cutting_at_a_utf8_boundary() {
+        let long = "🍉".repeat(MAX_REPLY_BYTES);
+        let preview = scrub_worker_reply(&long, MAX_REPLY_BYTES);
+        assert!(preview.starts_with('🍉'));
+        assert!(preview.len() <= MAX_REPLY_BYTES);
+        assert!(preview.ends_with("[Worker output truncated]"));
+        let key = format!("ghp_{}", "x".repeat(36));
+        let crossing = format!("{} {key}", "a".repeat(MAX_REPLY_BYTES - 38));
+        assert!(!scrub_worker_reply(&crossing, MAX_REPLY_BYTES).contains("ghp_xxxx"));
+        assert!(!scrub_worker_reply(&key, MAX_REPLY_BYTES).contains(&key));
+        assert_eq!(
+            scrub_worker_reply("done\u{1b}\r\nok", MAX_REPLY_BYTES),
+            "done\nok"
+        );
+    }
+
+    #[test]
+    fn deferred_reply_preserves_owner_actor_and_adapter_route_under_pressure() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut ctx = JobContext::with_user("owner", "chat", "test").with_requester_id("actor");
+        ctx.metadata = serde_json::json!({
+            "notify_channel": "xmpp", "notify_user": "room", "notify_thread_id": "thread",
+            "notify_conversation_scope": "room/thread",
+            "notify_metadata": {"xmpp_target":"room", "message_id":"stanza", "client_turn_id":"local"},
+        });
+        let reply = DeferredReply::reserve(&ctx, &tx).unwrap();
+        assert!(DeferredReply::reserve(&ctx, &tx).is_none());
+        reply.send(Uuid::new_v4(), JobState::Failed, "compile error");
+        assert!(DeferredReply::reserve(&ctx, &tx).is_none());
+        let message = rx.try_recv().unwrap();
+        assert!(message.is_internal);
+        assert_eq!(message.user_id, "owner");
+        assert_eq!(message.sender_id, "actor");
+        assert_eq!(message.metadata, ctx.metadata["notify_metadata"]);
+        assert_eq!(message.routing_target().as_deref(), Some("room"));
+        assert_eq!(message.thread_id.as_deref(), Some("thread"));
+        assert_eq!(message.conversation_scope(), Some("room/thread"));
+        assert!(message.content.ends_with("failed\ncompile error"));
+        assert!(DeferredReply::reserve(&ctx, &tx).is_some());
+        ctx.metadata["notify_user"] = serde_json::json!("elsewhere");
+        assert!(DeferredReply::reserve(&ctx, &tx).is_none());
+        ctx.metadata["notify_user"] = serde_json::json!("room");
+        drop(rx);
+        assert!(DeferredReply::reserve(&ctx, &tx).is_none());
     }
 
     #[tokio::test]

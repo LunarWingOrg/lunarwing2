@@ -1,0 +1,69 @@
+{
+ "phrase": "LunarWing voice check.",
+ "base_url": "http://127.0.0.1:40030",
+ "started_at": "2026-12-20T18:18:40Z",
+ "names": [],
+ "misc": [
+  {
+   "case": "omitted",
+   "requested": "<omitted>",
+   "status": 200,
+   "echoed_voice": "af_heart",
+   "format": "wav",
+   "sample_rate_field": 24000,
+   "duration_ms": 1306,
+   "wav": {
+    "bytes": 62778,
+    "riff": true,
+    "wave": true,
+    "pcm_ok": true,
+    "sample_rate": 24000,
+    "channels": 1,
+    "bits": 16,
+    "declared_data_bytes": 62734,
+    "actual_data_bytes": 62734,
+    "nonzero_samples": 29688,
+    "peak": 11489,
+    "silent": false
+   },
+   "playable": true,
+   "echo_ok": true,
+   "verdict": "PASS"
+  },
+  {
+   "case": "empty",
+   "requested": "<omitted>",
+   "status": 200,
+   "echoed_voice": "af_heart",
+   "format": "wav",
+   "sample_rate_field": 24000,
+   "duration_ms": 1309,
+   "wav": {
+    "bytes": 62898,
+    "riff": true,
+    "wave": true,
+    "pcm_ok": true,
+    "sample_rate": 24000,
+    "channels": 1,
+    "bits": 16,
+    "declared_data_bytes": 62854,
+    "actual_data_bytes": 62854,
+    "nonzero_samples": 29766,
+    "peak": 12204,
+    "silent": false
+   },
+   "playable": true,
+   "echo_ok": true,
+   "verdict": "PASS"
+  },
+  {
+   "case": "unknown",
+   "requested": "no_such_voice_xyz",
+   "status": 400,
+   "error": "unknown_voice",
+   "detail": "unknown TTS voice",
+   "playable": false,
+   "verdict": "PASS"
+  }
+ ]
+}

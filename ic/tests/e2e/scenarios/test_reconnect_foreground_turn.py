@@ -6,6 +6,7 @@ handlers with a stub transport, so a trailing notice must neither discard the
 live work of a pending question nor revive progress of a turn that has ended.
 """
 
+import json
 import mimetypes
 from pathlib import Path
 from urllib.parse import urlparse
@@ -276,6 +277,7 @@ async (spec) => {
     window.__pages = [visit.body];
     switchThread(visit.threadId);
     await settle(25);
+    fire(visit.afterLoad);
     visited.push(read());
   }
   window.fetch = realFetch;
@@ -897,6 +899,37 @@ async def test_mission_notice_never_uses_the_visible_thread_as_destination(gatew
         assert snapshot["assistants"] == ["notice 1"]
     assert result["visited"][-1]["liveNoticeCounts"] == {}
     assert result["visited"][-1]["unread"] == {}
+
+
+async def test_deferred_job_reply_survives_switching_back_to_its_thread(gateway_page):
+    """The Rust gateway test verifies this payload against the actual SSE frame."""
+    fixture = STATIC.parent / "tests/fixtures/deferred_job_response.json"
+    reply = json.loads(fixture.read_text(encoding="utf-8"))
+    origin = reply["thread_id"]
+    # The original turn is in history. The deferred result exists only on the live stream.
+    history = _page([_question("Completed", response="Job started.")])
+    other = _page([_question("Completed", response="Other conversation.")])
+    result = await gateway_page.evaluate(
+        _DRIVER,
+        {
+            "pages": [{"body": other}],
+            "visit": [
+                {"threadId": origin, "body": history},
+                {
+                    "threadId": "T1",
+                    "body": other,
+                    "afterLoad": [{"type": reply["type"], "data": reply}],
+                },
+                {"threadId": origin, "body": history},
+            ],
+        },
+    )
+    before, away, returned = result["visited"]
+    assert before["assistants"] == ["Job started."]
+    assert away["assistants"] == ["Other conversation."]
+    assert away["unread"] == {origin: 1}
+    assert returned["assistants"] == ["Job started.", reply["content"]]
+    assert returned["unread"] == {}
 
 
 async def test_uncorrelated_notice_does_not_end_the_foreground_turn(gateway_page):
