@@ -3703,6 +3703,105 @@ mod tests {
         assert!(external_job_wait(&serde_json::json!({ "wait": true })));
     }
 
+    // === WI#1259: a wait=true job only releases its turn when the result can
+    // be routed back afterwards ===
+
+    fn routed_job_context() -> JobContext {
+        let mut ctx = JobContext::with_user("user-1", "chat", "Interactive chat session");
+        ctx.metadata = serde_json::json!({
+            "notify_channel": "gateway",
+            "notify_user": "user-1",
+            "notify_thread_id": "thread-1",
+        });
+        ctx
+    }
+
+    fn release_tool() -> CreateJobTool {
+        let (event_tx, _event_rx) = tokio::sync::broadcast::channel(16);
+        let (inject_tx, _inject_rx) = tokio::sync::mpsc::channel(16);
+        CreateJobTool::new(Arc::new(ContextManager::new(5)))
+            .with_monitor_deps(event_tx, inject_tx)
+    }
+
+    #[test]
+    fn wait_turn_is_released_only_with_a_deliverable_route() {
+        let tool = release_tool();
+        assert!(tool.can_release_wait_turn(&routed_job_context()));
+
+        // No route metadata: the deferred watcher would have nowhere to
+        // deliver, so the job must keep blocking rather than lose its result.
+        let unrouted = JobContext::with_user("user-1", "chat", "Interactive chat session");
+        assert!(!tool.can_release_wait_turn(&unrouted));
+
+        // No event subscriber and no injection channel into the agent loop:
+        // the terminal result could never be observed or delivered.
+        let unwired = CreateJobTool::new(Arc::new(ContextManager::new(5)));
+        assert!(!unwired.can_release_wait_turn(&routed_job_context()));
+    }
+
+    #[test]
+    fn monitor_route_requires_a_channel_and_keeps_the_thread() {
+        let route = monitor_route_from_ctx(&routed_job_context()).expect("route metadata present");
+        assert_eq!(route.channel, "gateway");
+        assert_eq!(route.user_id, "user-1");
+        assert_eq!(route.thread_id.as_deref(), Some("thread-1"));
+
+        // The no-route case: only a completion watcher can run.
+        let unrouted = JobContext::with_user("user-1", "chat", "Interactive chat session");
+        assert!(monitor_route_from_ctx(&unrouted).is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_watcher_arms_before_dispatch_and_reports_one_result() {
+        let (event_tx, _keep_alive) = tokio::sync::broadcast::channel(16);
+        let (inject_tx, mut inject_rx) = tokio::sync::mpsc::channel(16);
+        let tool = CreateJobTool::new(Arc::new(ContextManager::new(5)))
+            .with_monitor_deps(event_tx.clone(), inject_tx);
+        let ctx = routed_job_context();
+        let job_id = Uuid::new_v4();
+
+        // Arming subscribes before the job dispatches, so a job that finishes
+        // immediately still reports back.
+        let pre_subscribed = event_tx.subscribe();
+        tool.spawn_dispatch_watcher(
+            job_id,
+            pre_subscribed,
+            monitor_route_from_ctx(&ctx),
+            true,
+            Duration::from_secs(10),
+        );
+
+        event_tx
+            .send((
+                job_id,
+                "user-1".to_string(),
+                SseEvent::JobResult {
+                    event_id: None,
+                    job_id: job_id.to_string(),
+                    status: "completed".to_string(),
+                    success: Some(true),
+                    session_id: None,
+                    fallback_deliverable: None,
+                },
+            ))
+            .expect("event broadcast");
+
+        let notice = tokio::time::timeout(Duration::from_secs(1), inject_rx.recv())
+            .await
+            .expect("deferred notice should arrive")
+            .expect("inject channel open");
+        assert_eq!(notice.channel, "gateway");
+        assert_eq!(notice.thread_id.as_deref(), Some("thread-1"));
+        assert!(notice.is_internal);
+        assert!(notice.content.contains("completed"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), inject_rx.recv())
+                .await
+                .is_err(),
+            "exactly one terminal result per released turn"
+        );
+    }
+
     #[test]
     fn worker_iteration_budget_defaults_and_validates_bounds() {
         assert_eq!(
