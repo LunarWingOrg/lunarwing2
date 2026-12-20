@@ -432,6 +432,129 @@ class EnfoldColumnTest(unittest.TestCase):
         self.assertEqual(store.warnings, [])
 
 
+class SingleAppendTest(unittest.TestCase):
+    """One-element lists use APPEND, never the APPENDS bulk path.
+
+    Real CPython emits EMPTY_LIST, <value>, APPEND for a one-element list, so
+    this is the common shape in a pickled Qdrant point — not an edge case.
+    """
+
+    def test_single_element_list_round_trips(self) -> None:
+        self.assertEqual(read_pickle_safely(pickle.dumps([1])), [1])
+        self.assertEqual(read_pickle_safely(pickle.dumps(["one"])), ["one"])
+
+    def test_single_tag_point_round_trips(self) -> None:
+        value = {"tags": ["one"], "data": "fact"}
+        self.assertEqual(read_pickle_safely(pickle.dumps(value)), value)
+
+    def test_nested_single_element_lists_round_trip(self) -> None:
+        value = {"a": [[1]], "b": {"c": ["x"]}}
+        self.assertEqual(read_pickle_safely(pickle.dumps(value)), value)
+
+    def test_single_append_onto_a_non_list_is_still_refused(self) -> None:
+        # EMPTY_DICT then APPEND: the receiver check must survive the reorder.
+        with self.assertRaises(UnsafePickleError):
+            read_pickle_safely(b"\x80\x04}K\x01a.")
+
+    def test_single_append_with_an_empty_stack_is_refused(self) -> None:
+        with self.assertRaises(UnsafePickleError):
+            read_pickle_safely(b"\x80\x04a.")
+
+    def test_crafted_single_append_stream_builds_the_list(self) -> None:
+        # EMPTY_LIST, BININT1(7), APPEND is a well-formed one-element list.
+        self.assertEqual(read_pickle_safely(b"\x80\x04]K\x07a."), [7])
+
+    def test_single_element_lists_match_across_protocols(self) -> None:
+        for protocol in (2, 3, 4, 5):
+            for value in ([1], ["one"], {"tags": ["one"]}, {"a": [[1]]}):
+                self.assertEqual(
+                    read_pickle_safely(pickle.dumps(value, protocol=protocol)),
+                    value,
+                    f"protocol {protocol} value {value!r}",
+                )
+
+
+class Mem0SingletonPointTest(unittest.TestCase):
+    """A collection mixing one- and two-element tag lists loses nothing."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_three_point_collection_keeps_every_point(self) -> None:
+        (self.home / "mem0.json").write_text(
+            json.dumps(
+                {
+                    "mode": "oss",
+                    "oss": {
+                        "vector_store": {
+                            "provider": "qdrant",
+                            "config": {"path": "mem0_qdrant"},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_qdrant(
+            self.home / "mem0_qdrant",
+            "mem0",
+            [
+                ("row-1", _point("point-1", "two tags", tags=["alpha", "beta"])),
+                ("row-2", _point("point-2", "one tag", tags=["solo"])),
+                ("row-3", _point("point-3", "two tags again", tags=["gamma", "delta"])),
+            ],
+        )
+
+        store = read_mem0(self.home)
+        self.assertEqual(store.count, 3)
+        self.assertEqual(
+            [f.content for f in store.facts],
+            ["two tags", "one tag", "two tags again"],
+        )
+        self.assertEqual(store.facts[1].tags, ["solo"])
+        self.assertEqual(store.facts[0].tags, ["alpha", "beta"])
+        self.assertEqual(store.warnings, [])
+
+    def test_hostile_points_are_counted_not_fatal(self) -> None:
+        (self.home / "mem0.json").write_text(
+            json.dumps(
+                {
+                    "mode": "oss",
+                    "oss": {
+                        "vector_store": {
+                            "provider": "qdrant",
+                            "config": {"path": "mem0_qdrant"},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_qdrant(
+            self.home / "mem0_qdrant",
+            "mem0",
+            [
+                ("row-1", _point("point-1", "one tag", tags=["solo"])),
+                # EMPTY_DICT then APPEND: a single-APPEND stream over a non-list.
+                ("row-2", b"\x80\x04}K\x01a."),
+                # APPEND with nothing on the stack.
+                ("row-3", b"\x80\x04a."),
+                ("row-4", _point("point-4", "still read", tags=["alpha", "beta"])),
+            ],
+        )
+
+        store = read_mem0(self.home)
+        # A hostile point is counted and skipped; it never aborts the read, and
+        # no unclassified exception reaches the caller.
+        self.assertEqual([f.content for f in store.facts], ["one tag", "still read"])
+        self.assertEqual(len(store.warnings), 1)
+        self.assertIn("2 point(s) could not be decoded safely", store.warnings[0])
+
+
 class _Slotted:
     """Module-level so pickle can reference it by qualified name."""
 
