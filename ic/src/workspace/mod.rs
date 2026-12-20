@@ -4982,6 +4982,87 @@ mod runtime_index_tests {
         assert_eq!(repaired, 0);
     }
 
+    /// WI#1251: a document replaced with EMPTY content must retire its old
+    /// searchable chunks. Before the fix the sweep filtered on
+    /// `content <> ''`, so an emptied document kept serving pre-replacement
+    /// text forever.
+    #[tokio::test]
+    async fn empty_replacement_retires_old_chunks() {
+        let (db, _temp_dir) = create_test_database().await;
+        let workspace = Workspace::new_with_db("empty-replace-user", db.clone());
+
+        workspace
+            .write("notes/emptied.md", "staleemptysentinel body text")
+            .await
+            .expect("write doc");
+        let before = workspace
+            .search("staleemptysentinel", 10)
+            .await
+            .expect("search before replace");
+        assert_eq!(before.len(), 1, "seeded text must be searchable first");
+
+        // An importer-style content-only replacement to empty: marker NULL,
+        // chunks untouched — exactly the stranded state.
+        let doc = db
+            .get_or_create_document_by_path("empty-replace-user", None, "notes/emptied.md")
+            .await
+            .expect("get doc");
+        db.update_document(doc.id, "")
+            .await
+            .expect("replace with empty content");
+
+        let stale = db
+            .list_stale_index_documents("empty-replace-user", None, 10)
+            .await
+            .expect("list stale");
+        assert_eq!(
+            stale,
+            vec![doc.id],
+            "an emptied document that still owns chunks must be repairable"
+        );
+
+        let repaired = workspace.repair_stale_index(10).await.expect("repair");
+        assert_eq!(repaired, 1);
+
+        let after = workspace
+            .search("staleemptysentinel", 10)
+            .await
+            .expect("search after repair");
+        assert!(
+            after.is_empty(),
+            "old text must not survive an empty replacement: {after:?}"
+        );
+        assert!(
+            db.list_stale_index_documents("empty-replace-user", None, 10)
+                .await
+                .expect("list stale after repair")
+                .is_empty(),
+            "repair must clear the outbox marker"
+        );
+    }
+
+    /// WI#1251: an empty document that never owned chunks stays out of the
+    /// sweep, so the widened predicate does not churn on untouched rows.
+    #[tokio::test]
+    async fn never_indexed_empty_document_stays_out_of_sweep() {
+        let (db, _temp_dir) = create_test_database().await;
+
+        let doc = db
+            .get_or_create_document_by_path("pristine-user", None, "notes/pristine.md")
+            .await
+            .expect("create empty doc");
+
+        let stale = db
+            .list_stale_index_documents("pristine-user", None, 10)
+            .await
+            .expect("list stale");
+        assert!(
+            stale.is_empty(),
+            "an untouched empty document must not be flagged stale: {stale:?}"
+        );
+        assert_eq!(doc.path, "notes/pristine.md");
+    }
+
     #[tokio::test]
     async fn delete_removes_document_and_chunks_together() {
         let (db, _temp_dir) = create_test_database().await;
