@@ -27,39 +27,32 @@ No PQ wire code was written. The one code change in this pass closes a review
 finding against the G4 slice: a set-but-unparseable `LUNARWING_OMEMO_KEX_POLICY`
 is now reported once at construction instead of defaulting silently.
 
-**Status as of 2026-12-20, third #1240 pass:** **no gate moved.** This pass is a
-verification and correction pass, not an implementation pass, and it is worth
-being blunt about why: the work item asks for G1–G7 to be discharged and the
-versioned extension implemented, and **that is not possible in this tree.** G2
-and G7 are blocked by the vendored session library, which has no KEM, no
-post-quantum ratchet and no way to carry PQ material into a session. G1 and G6
-need maintainer decisions that no agent should take. G3 and G5 are design-written
-but untestable while G2 and G7 are blocked. So the honest outcome of this pass is
-a sharper record, not new wire code.
+**Status as of 2026-12-20, third #1240 pass:** G4 remains the only completed
+gate. G2 and G7 still require a compatible session stack and a real client
+exchange. G1 and G6 need maintainer decisions; the G3 and G5 designs need
+review and testing. This pass added a standalone verifier and made no runtime
+changes.
 
-What this pass did do, all against the peer's specification re-read at revision
-0.0.16 (commit `f2bfba88d`, fetched and checked in this pass — it is still the
-current revision):
-
-- **Re-verified every claim in the plan against the peer's specification and its
-  fork.** The §1.2 legacy-v0.3 incompatibility, §4.9.4 mandatory hybrid identity,
+- **Checked design inputs** against [revision 0.0.16][monocles-spec]
+  (`f2bfba88d`) and the peer's fork. The §1.2 legacy-v0.3 incompatibility,
+  §4.9.4 mandatory hybrid identity,
   §7.1 API mapping, §7.5 `pq_kem_binding` sharing advice, §7.6 retained-key
   purge and the §11 diagnostic disco features all hold as written.
-- **Reproduced all three G7 known-answer vectors byte-exactly** from this plan's
-  own prose, independently of the peer's specification and fork, via a committed
-  script ([`ic/scripts/verify-omemo-pq-transcripts.py`](../../ic/scripts/verify-omemo-pq-transcripts.py)).
+- **Reproduced the three published G7 examples** with the
+  [standalone verifier](../../ic/scripts/verify-omemo-pq-transcripts.py).
   Mutation testing then established which conventions those vectors actually
   pin: they do **not** pin the `(JID, rid, DIGEST)` sort order, resource
   stripping or KEM-MANIFEST document order, so they are not sufficient as an
   interop oracle on their own. See
-  [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on). This validates the
-  transcription; it does not discharge the gate.
+  [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on).
 - **Recorded the peer's payload layer (§5.4, §5.5), which the written designs did
   not cover** and which is a second, independent wire incompatibility. See
   [Scope of the peer's profile](#scope-of-the-peers-profile-and-what-the-designs-below-do-not-cover).
-- **Corrected the scope of "the building block exists".** `ml-kem` 0.3.8 is one
-  of five primitives a compatible stack needs and the only one present; ML-DSA-87
-  and KMAC256 are absent from the tree entirely. See
+- **Checked the dependency inventory.** The tree contains ML-KEM-1024,
+  ML-DSA-87, SHA3-512 and KMAC256 source. The default build omits the
+  `aws-lc-rs` feature for ML-DSA context strings and the `tiny-keccak` KMAC
+  feature. The shipped OMEMO stack integrates none of these for the peer
+  profile. See
   [What a LunarWing stack would have to add](#what-a-lunarwing-stack-would-have-to-add).
 - **Recorded two requirements the designs omitted**: the peer's §7.7 MUST to
   serialise session access per account, and the 0.0.16 heal and members-only
@@ -97,11 +90,11 @@ namespace (`xmpp_parsers::legacy_omemo`, XEP-0384 experimental 0.3.0), not
 |---|---|---|
 | Session agreement | X3DH over Curve25519 | `ratchet.c:1010–1055` calls `curve_calculate_agreement` for the initial agreements |
 | Double Ratchet | Sending advances the symmetric chain. Receiving reuses a known chain; a new peer ratchet key triggers a Curve25519 DH step. | `session_cipher.c:145,226–231,573–605`; `ratchet.c:318` |
-| Key derivation | HKDF-SHA256 for root and message keys; HMAC-SHA256 for symmetric chain advancement | `ratchet.c:118–136,163–195,228–239,300–332`; `hkdf.c` |
+| Signal session key derivation | HKDF-SHA256 for root and message keys; HMAC-SHA256 for symmetric chain advancement | `ratchet.c:118–136,163–195,228–239,300–332`; `hkdf.c` |
 | Signal v3 encryption | AES-256-CBC with PKCS#7 padding, 32-byte cipher key | `session_cipher.c:804` selects `SG_CIPHER_AES_CBC_PKCS5`; `store.rs:159` installs `DefaultCrypto`, which uses `Pkcs7` in `ic/vendor/libsignal-protocol/src/crypto/native.rs:102–109` |
 | Signal v3 authentication | HMAC-SHA256 over the sender and receiver identity keys followed by the serialized Signal message; 32-byte MAC key, first **8 bytes** of the MAC transmitted | `signal_protocol_types.h:84–85`; `protocol.c:10,455–507` |
 | Signed prekey | 64-byte Curvesig signature over the serialized signed prekey public key, not the entire bundle | `key_helper.c:225–237` signs and `session_builder.c:231–247` verifies via `curve.c:550,573` (`curve25519_verify` / `curve25519_sign` in `curve25519/ed25519/additions/curve_sigs.c`) |
-| Payload | AES-128-GCM with the header IV as nonce and empty AAD; each recipient's Signal message carries the payload key and tag | `omemo/mod.rs::encrypt` / `::decrypt` |
+| Payload | AES-128-GCM with a fresh random 16-byte key, an independently random 12-byte IV as nonce and empty AAD. Each recipient's Signal session transports the key and 16-byte tag; the header carries the IV. | `omemo/mod.rs:269–283,347,397` (send), `467–482` (recover key and tag, decrypt) |
 
 The path is classical at every layer. Adding a KEM to key establishment would
 still leave signed-prekey authentication classical. A PQ signature requires
@@ -165,12 +158,12 @@ Two possible peers have been identified:
 | # | Gate | Status | Discharged by / blocked by |
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
-| G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | A peer exists, and its bundle format is now written down in [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) — but LunarWing can neither produce nor parse it with what it vendors. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
+| G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
 | G3 | Capability discovery with the downgrade rule written down | **Design written** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4); discovery itself is not implemented because there is no stack to discover. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
-| G7 | Test plan with a real second implementation | **Open, blocked** | Named peer: monocles chat. The transcript bytes both sides must agree on are now written down in [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on), with the peer's own known-answer vectors — but LunarWing cannot produce one. See below. |
+| G7 | Test plan with a real second implementation | **Open, blocked** | [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) records the monocles chat examples. A live exchange between LunarWing and that client is still required. |
 
 A gate marked **design written** has the artefact its row in
 [Gates before implementation](#gates-before-implementation) asks for. It is not
@@ -178,24 +171,19 @@ discharged: G1 and G6 also need a maintainer decision, and none of G1, G3, G5 or
 G6 can be *tested* while G2 and G7 are blocked. No gate moved to Discharged in
 this pass, and no PQ wire code exists.
 
-**Re-verified 2026-12-20.** The table above was re-checked against the peer's
-specification re-read at revision 0.0.16 and against its fork's source; every
-status in it stands, and no gate moved. Two cells gained evidence and one
-gained a correction rather than a status change:
+**Evidence reviewed on 2026-12-20** against revision 0.0.16 and the fork's
+source:
 
-- **G2** — the bundle format is written down, and this pass added the payload
-  layer the format depends on, which the written designs had not covered. The
-  gate stays **Open, blocked**: LunarWing can neither produce nor parse either
-  layer with what it vendors, and two of the primitives a parser would need
-  (ML-DSA-87, KMAC256) are absent from the tree. See
+- **G2** — the shipped session library lacks PQXDH and the peer's hybrid
+  identity support. The separate payload layer also needs KMAC256. Vendored
+  primitive implementations alone do not supply either integration. See
   [Scope of the peer's profile](#scope-of-the-peers-profile-and-what-the-designs-below-do-not-cover).
 - **G5** — the design now also records the peer's §7.7 MUST to serialise session
   access per account, and the 0.0.16 heal and members-only receiver rules. The
   gate stays **Design written**: these are requirements a future stack inherits,
   not defects in the shipped path.
-- **G7** — the three known-answer vectors now reproduce byte-exactly from this
-  plan's prose. That confirms the transcripts are written unambiguously; it is
-  not interoperability evidence, and the gate stays **Open, blocked**.
+- **G7** — the verifier matches the three known-answer fixtures. A real
+  client exchange remains outstanding.
 
 ### Why the extension is still not implemented
 
@@ -219,26 +207,21 @@ The reference clients use the monocles fork based on libsignal >= 0.94.1
 - `pqauth::pq_kex_auth_transcript` and `pq_kex_auth_verify` for the handshake;
 - an ML-DSA-87 verification in `process_prekey_bundle` that aborts session
   establishment when it fails;
-- a `DeviceId` widened past Signal's 1..=127 for XMPP OMEMO device ids.
+- a `DeviceId` constructor that accepts values beyond Signal's `1..=127`.
 
-The `DeviceId` widening is stated loosely above and the fork's own source is more
-precise, so the precise form is recorded here rather than left as a paraphrase:
-`rust/core/src/address.rs` keeps `MAX_VALID_DEVICE_ID = u32::MAX` and accepts
-the whole non-zero `u32` range, because XEP-0384 device ids are 32-bit unsigned
-integers and Java's signed `int` caps them at 2^31-1. Its doc comment separately
-describes the type as "extended from Signal's 1–127 range to 1–2^24", which
-disagrees with its own constant; the constant is the operative one. The fork
-states there is no wire-format impact, because the only paths that serialise a
-`DeviceId` as a byte (sealed sender, `ws/messages`) operate on Signal
-service-ID addresses, and XMPP JID names fail
-`ServiceId::parse_from_service_id_string` before that point.
+Three distinct rules matter for device IDs:
 
-This is a fork implementation detail, not a profile requirement: §11 point 3
-specifies capabilities rather than library versions, and the spec itself does not
-name a device-id range. It matters only as a data point for anyone porting the
-fork's assumptions — a LunarWing implementation must accept 32-bit OMEMO device
-ids regardless of which stack it uses, and must not inherit a 127 cap from an
-upstream Signal assumption.
+- **Generation.** [XEP-0384 0.9.1 §5.1](https://xmpp.org/extensions/attic/xep-0384-0.9.1.html#usecases-setup)
+  specifies a random, account-unique ID in `1..=2^31−1`. A cap of 127 would
+  exclude valid IDs.
+- **Representation.** [§11](https://xmpp.org/extensions/attic/xep-0384-0.9.1.html#schema)
+  declares `device/@id`, `header/@sid` and `key/@rid` as `xs:unsignedInt`.
+  This wider XML type does not change the generation rule.
+- **Peer input.** The [fork's constructor at `a06359b29`](https://codeberg.org/monocles/pq-omemo-2/src/commit/a06359b299fa9b94281fa1beebd3465664cc93d1/rust/core/src/address.rs#L692-L714)
+  accepts `1..=u32::MAX`. Neither the XML type nor that implementation
+  establishes a requirement to accept peer IDs above `2^31−1`. The pinned
+  profile specifies no such requirement. Wider acceptance remains a
+  compatibility decision for a future stack.
 
 The profile specifies capabilities independently of library versions (§11,
 point 3). These include FIPS 203 ML-KEM-1024 with key tag `0x0A` (incompatible
@@ -297,7 +280,7 @@ specified" would be wrong by exactly this much:
 |---|---|---|---|
 | Bundle | OMEMO2 elements plus six PQ children, own namespace (§4.3) | legacy v0.3 bundle | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) |
 | Handshake | PQXDH with ML-KEM-1024, hybrid identity, `<pq-auth>` (§4.4, §4.9) | Curve25519 X3DH, Curvesig on the signed prekey | [G6](#g6-post-quantum-authentication-is-a-separate-decision), [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) |
-| Payload | AES-256-GCM, KMAC256-derived key and IV, context-bound AAD, published key commitment (§5.4, §5.5) | AES-128-GCM, HKDF-derived key, header IV as nonce, **empty AAD** | **not designed** |
+| Payload | AES-256-GCM, KMAC256-derived key and IV, context-bound AAD, published key commitment (§5.4, §5.5) | AES-128-GCM, fresh random 16-byte key and independent random 12-byte header IV as nonce, **empty AAD**; each recipient's Signal session carries the key and tag | **not designed** |
 
 The payload half of the peer's profile, stated so it is not discovered later:
 
@@ -332,31 +315,30 @@ rather than re-derived:
    peer's own reference clients compute them in the application rather than
    crossing a bridge. The peer also notes a platform's default crypto provider
    may not supply Keccak or KMAC at all (Android's JCA has neither below API 29).
-   So a LunarWing implementation would need KMAC256 locally, which means it needs
-   a Keccak-family implementation in this tree — see
+   A LunarWing implementation would need to enable and integrate KMAC256 — see
    [What a LunarWing stack would have to add](#what-a-lunarwing-stack-would-have-to-add).
 
 ### What a LunarWing stack would have to add
 
-The plan says `ml-kem` 0.3.8 being vendored means "the building block exists".
-Checked against revision 0.0.16, that sentence is true for the KEM and false as a
-statement about the profile. A compatible stack needs, at minimum:
+Versions below come from `ic/Cargo.lock`; source paths are relative to
+`ic/vendor/`. Feature selection is for `lunarwing` with default features on
+Linux, including build dependencies. Recheck from `ic/` with
+`taskset -c 0-11 cargo tree --locked --offline -p lunarwing -e normal,build -f '{p} {f}'`.
 
-| Primitive | Needed for | In this tree |
-|---|---|---|
-| ML-KEM-1024 (FIPS 203) | PQXDH KEM prekeys, tag `0x0A` | `ic/vendor/ml-kem/` 0.3.8 — **present**, unused here |
-| ML-DSA-87 (FIPS 204) | hybrid identity: `<pq-ik>`, `<pq-sig>`, `<pq-auth>` | **absent** — no `ml-dsa` in `ic/Cargo.lock` or `ic/vendor/` |
-| SHA3-512 | bundle transcript, KEM binding, handshake transcript, per-key digests | `sha3` 0.12.0 in `ic/Cargo.lock` (transitive via `ml-kem` and `xmpp-parsers`) — present, not a direct dependency |
-| KMAC256 (SP 800-185) | payload key derivation and key commitment | **absent** — no `kmac` in `ic/Cargo.lock` or `ic/vendor/`; `sha3` supplies SHA-3, not KMAC |
-| SPQR / ML-KEM Braid | ongoing post-compromise healing (§4.8) | **absent** — nothing in the vendored `libsignal-protocol` |
+| Profile requirement | Needed for | Vendored source | Default build and OMEMO integration |
+|---|---|---|---|
+| ML-KEM-1024 (FIPS 203) | PQXDH KEM prekeys, tag `0x0A` | `ml-kem` 0.3.8, `ml-kem/src/lib.rs:82` | Transitive via `russh` 0.65.4. The OMEMO session builder has no KEM support. |
+| ML-DSA-87 (FIPS 204) | Hybrid identity: `<pq-ik>`, `<pq-sig>`, `<pq-auth>` | `aws-lc-rs` 1.20.0, `aws-lc-rs/src/signature.rs:1202–1214` defines verification and signing | The context-aware APIs require `unstable` (`signature.rs:135–140`), which is off. OMEMO has no hybrid identity integration. |
+| SHA3-512 | Transcript and per-key digests, KEM binding | `sha3` 0.12.0, `sha3/src/lib.rs:153` | Transitive via `ml-kem`, `russh` and `xmpp-parsers`. The shipped OMEMO path does not compute these transcripts. |
+| KMAC256 (SP 800-185) | Payload key derivation and commitment | `tiny-keccak` 2.0.2, `tiny-keccak/src/kmac.rs:38–47` defines `Kmac::v256` | `const-random-macro` requests `shake`. The `kmac` export (`tiny-keccak/src/lib.rs:182–186`) is off. OMEMO uses a random payload key. |
+| SPQR / ML-KEM Braid | Ongoing post-compromise healing (§4.8) | Missing from the vendored `libsignal-protocol` stack | The shipped session stack has no post-quantum ratchet. |
 
-So the honest statement is: the KEM is one of five primitives a compatible stack
-needs, and it is the only one present. The reason not to use it here remains
-interoperability, not availability — but availability is also not a solved
-problem for the other four, and a maintainer deciding on G1 or G6 should read the
-"building block exists" sentence as scoped to the KEM alone. Each addition would
-also require a vendor refresh (`ic/scripts/refresh-vendor.sh`) and an advisory
-check.
+The [session stack choice](#session-stack-requirements) remains open. For any
+candidate, verify the peer's FIPS 204 context strings, key and signature
+encodings, transcript bytes and payload rules against revision 0.0.16.
+Source availability and enabled features alone cannot establish compatibility.
+Dependency additions or updates require `ic/scripts/refresh-vendor.sh` and
+an advisory check.
 
 ### G1: versioned namespace
 
@@ -399,8 +381,7 @@ pick by default:
 
 Recommendation: option 3 until a session library that can complete a PQXDH
 handshake is in the tree, then revisit option 1 against whatever revision the
-peer ships at that time. Nothing in this plan is implemented, so no choice here
-constrains code yet.
+peer ships at that time. No extension namespace has been selected.
 
 ### G2: bundle format (what a peer would have to parse)
 
@@ -700,26 +681,23 @@ bundle lacking KEM material; (4) refusal of a pre-key message lacking
 `<pq-auth>`; (5) refusal of a bundle whose `<pq-ik>` does not match a pinned
 key; (6) the cross-stack routing rule of G3 property 2.
 
-**The three vectors have been reproduced from this plan's prose.**
+**Published examples checked on 2026-12-20.**
 [`ic/scripts/verify-omemo-pq-transcripts.py`](../../ic/scripts/verify-omemo-pq-transcripts.py)
-encodes only the transcript definitions written above — not the peer's
-specification, not the peer's fork, not any LunarWing source — and recomputes
-all three digests, which match the peer's published known-answer values byte
-for byte:
+encodes the transcript definitions above and compares its results with
+embedded expected digests. The three examples agree with the peer's
+[revision 0.0.16][monocles-spec]:
 
-| Vector | Expected (peer) | Recomputed from the prose above |
+| Vector | Expected (peer) | Verifier result |
 |---|---|---|
 | Bundle identity transcript (§4.9.1) | `51006cbe…fd621a` | match |
 | KEM binding (§4.9.1) | `7f93e762…c8c98f2` | match |
 | Handshake transcript (§4.9.7) | `281cdeaf…9859248` | match |
 
-It is **not** a discharge of G7, and must not be read as one. It proves this
-document's transcription, not interoperability: no LunarWing code produced these
-bytes, no session was established, and no peer was contacted. G7's gate asks for
-a named second implementation and an agreed transcript; the transcription check
-only shows that the second half — "the exact transcript both sides must agree
-on" — is now stated precisely enough to be implemented without re-deriving it
-from the peer's specification. The gate stays **Open, blocked**.
+Run `python3 -I ic/scripts/verify-omemo-pq-transcripts.py` from the repository
+root. The script reads neither Markdown file. When the plan or peer specification
+changes, compare the inputs, encodings and expected digests again. The verifier
+does not exercise LunarWing's session code or contact a peer. G7 stays
+**Open, blocked**.
 
 **What the vectors do and do not pin.** A reproduction is only as strong as the
 conventions the published vector actually exercises, so the script was mutated
@@ -757,16 +735,8 @@ text alone:
   already ascending, so sorting them changes nothing; "bundle document order"
   is unpinned.
 
-The practical consequence: the three vectors confirm the plan's transcripts are
-internally consistent and match the peer's published values, but they are **not
-sufficient as an interop oracle**. The sort order, resource stripping and
-document order must be taken from the specification text, and a real
-implementation needs a fixture that exercises them — ideally one from a live
-peer session, which is exactly what G7's still-open half asks for. A LunarWing
-implementation that passed only these three vectors would have weaker evidence
-than this section's headline suggests.
-
-
+Take sort order, resource stripping and document order from the specification
+and include fixtures that exercise each rule in the real-client tests.
 
 ### What #1240 did land
 
@@ -781,14 +751,11 @@ than this section's headline suggests.
 - The written designs above for G1, G3, G5 and G6, against the peer's
   specification at revision 0.0.16.
 
-The 2026-12-20 pass added no code. It re-read the peer's specification at
-revision 0.0.16 (commit `f2bfba88d`, still current) and its fork's source,
-re-verified every claim in this plan against them, reproduced the three G7
-known-answer vectors from this document's own prose, and corrected or extended
-the written record in four places: the peer's payload layer (§5.4, §5.5), the
-primitives a compatible stack would actually need, the §7.7 session-serialisation
-MUST with the 0.0.16 receiver rules, and the `DeviceId` widening claim. **No gate
-moved and no PQ wire code exists.**
+The 2026-12-20 pass made **no runtime changes**. It added the standalone G7
+fixture verifier and documented the peer's payload layer (§§5.4–5.5), session
+serialisation (§7.7) and receiver rules, checked the dependency inventory and
+distinguished device-ID generation from the fork's accepted range. G4 remains
+the sole completed gate.
 
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs

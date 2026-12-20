@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """Recompute the OMEMO-PQXDH known-answer transcript vectors.
 
-This script encodes only the transcript definitions written in
-``docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`` (gate G7). It does not read the
-peer's proto-XEP, the peer's fork, or any LunarWing source: the point is to
-check that the transcripts as *written in the plan* are unambiguous enough to
-be implemented without re-deriving them from the peer's specification.
+The inputs and expected digests are embedded here. This script does not
+parse ``docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`` or the peer's proto-XEP.
+Compare the fixtures with both documents when either changes.
 
-It proves the plan's transcription. It is **not** interoperability evidence
-and does not discharge gate G7: no LunarWing code produced these bytes, no
-session was established and no peer was contacted.
+Matching the examples does not discharge gate G7: this check exercises
+no LunarWing session code and contacts no peer.
 
 Vectors are the peer's published known-answer values at proto-XEP revision
 0.0.16 (monocles chat, commit f2bfba88dbf229b6d65f490d9aba8c7a41efe590).
@@ -174,8 +171,8 @@ def main():
     if failures:
         print(f"\n{failures} of {len(vectors)} vectors did not reproduce.")
         return 1
-    print(f"\nAll {len(vectors)} vectors reproduce from the plan's prose.")
-    print("This validates the transcription only; it does not discharge gate G7.")
+    print(f"\nAll {len(vectors)} vectors match the embedded expected digests.")
+    print("This checks fixtures only; it does not discharge gate G7.")
     return 0
 
 
