@@ -286,3 +286,59 @@ and both sides' unknown-volume refusal.
 ### Kawarimi volumes verdict
 
 **PASS** on every check reachable on a single host.
+
+## Summary
+
+| # | Feature | Work item | Verdict |
+|---|---|---|---|
+| 1 | `gitlab_tool` `update_issue` `assignee_ids` | #1241 | **PASS** — set and clear both accepted, independently read back |
+| 2 | `gitlab_tool` `search_blobs` blob-SHA hits | #1242 | **PASS** — the exact failing case now parses; one separate output-size finding |
+| 3 | LunarVoice shipped 54-voice map | #256 / #1245 / #1252 | **5/6 PASS** — 54/54 synthesize, `af_heart`=speaker 3 confirmed, override replaces; unknown-voice **error code** does not match the README |
+| 4 | kawarimi exportable mounted volumes | #312 | **PASS** on every single-host-reachable check |
+
+### Defects found (new, not fixed here)
+
+1. **Voice sidecar unknown-voice error code.** `projects/voice-sidecar/README.md:42`
+   documents 400 `unknown_voice`; the sidecar returns 400 `bad_request` with
+   detail `"unknown TTS voice"`. `ApiError` (`projects/voice-sidecar/src/api.rs:181-189`)
+   has no `unknown_voice` variant, so `EngineError::UnknownVoice`
+   (`projects/voice-sidecar/src/engine.rs:69`) reaches the client as
+   `InvalidRequest` → `bad_request`. Status code is right; the machine-readable
+   code is not. Safe behaviour (it rejects rather than substituting a voice), but
+   callers keying on `error == "unknown_voice"` will not match. Recommend a
+   follow-up work item.
+2. **`search_blobs` output-size ceiling on unpaginated result pages.**
+   `x3dh` / `pq.rs` / `README` / `wrapper.rs` return HTTP 200 with correctly
+   parsed hits, but the tool wrapper then rejects the body as exceeding the
+   102,400-byte output limit. This is *not* the #1242 deserialization defect —
+   the hits parse first, and `per_page=1` returns them cleanly. Consider a
+   follow-up item if unpaginated blob search should truncate rather than error.
+
+### Not covered by this run
+
+- **Cross-host kawarimi import/restore.** Single-host run; `wi1248-test` exists
+  in the local port registry, so `import-tenant.sh --dry-run` correctly refuses.
+  Export-side selection, bundle contract, byte-exact carry, plain-export
+  exclusion and both sides' unknown-volume refusal *are* covered.
+- **The #1249/#252 kawarimi end-to-end Hermes migration rehearsal** is a separate
+  work item with its own tenant (`kawarimi-rehearsal`) and its own MR (!3430).
+- Worker lanes (pebble / opencode / opencode2 / kimi / lunardepth) were not
+  selected for this tenant; the #1231 / #1244 worker-pin decisions are recorded
+  as holds and were not exercised.
+- OMEMO post-quantum extension (#1240) is still open with its own gates.
+
+### Cleanup and tenant state
+
+- **Tenant `wi1248-test` is KEPT ALIVE** as the work item requires — all OpenRC
+  services started, LunarVision healthy (20035/20036), LunarVoice active
+  (40030/40031), gateway healthy on 10030/10031, at commit `39fac98a`.
+- Scratch issue **#1256** was used for the assignee test and has been **closed**.
+  It carries **zero notes**, which is itself evidence that #1241's fix removed the
+  `/assign` quick-action workaround and its permanent visible artefact.
+- Export bundles and the tampered test copy were deleted
+  (`/var/lib/lunarwing-migrate-wi1248`, `/tmp/wi1248-*`). The probe skill
+  `wi1248-volume-probe` is retained in the tenant's skills volume as evidence.
+- The temporary `GITLAB_TOKEN` entry added to the tenant's `lunarwing.env` for
+  the tool-auth flow is still present; remove it if the tenant is ever promoted
+  beyond a test tenant.
+- No production tenant (`scootaloo`, `antelope`, `kawarimi-rehearsal`) was touched.
