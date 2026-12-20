@@ -7159,19 +7159,18 @@ item's required outcome.
 
 **Operator directive, 2026-12-19: investigate upgrading kimi-code and opencode
 to the latest upstream releases.** This follows #1231 / !3400, which recorded
-holds for the v2.2.6.0 cycle without fetching or building anything. **This
-item did fetch the candidate sources** (outside every 24-hour window), ran the
-lane's static exposure gates against them, and reaches a decision per lane.
-**No pin moved and no worker image was built**, so no protected
-candidate/scan/exposure-verify job exists for this item and none is claimed
-green.
+holds for the v2.2.6.0 cycle. After the respective 24-hour windows closed,
+we checked the published Kimi bundles and compared OpenCode v2.5.1 with
+v2.6.4. During v2.6.5's window, we fetched its source
+only to check whether the three flag removals persisted. **All three pins
+stay in place.** No candidate was installed, built, run or adopted.
 
 ### Lane summary
 
 | Lane | Current pin | Latest upstream | Published | 24-hour window | Decision |
 |---|---|---|---|---|---|
 | kimi-code | **2.9.0** @ `914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58` | **2.10.1** (npm `latest`) | 2026-12-15 14:42:27Z | closed 2026-12-16 14:42:27Z | **hold** — shared Node 24 floor is a maintainer decision |
-| opencode2 | **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2` | **v2.6.5** @ `224ee6e2b793f63aec5e52a31f3a96ae7349a738` | 2026-12-19 21:22:27Z | **closes 2026-12-20 21:22:27Z** | **hold** — three pinned-off flags became unconditional |
+| opencode2 | **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2` | **v2.6.5** @ `224ee6e2b793f63aec5e52a31f3a96ae7349a738` | 2026-12-19 21:22:27Z | **closes 2026-12-20 21:22:27Z** | **hold** — upstream removed three flags the worker uses to disable features |
 | opencode2 (prior candidate) | — | **v2.6.4** @ `a448ad5c1c124f63b3395a2099a9f19269282247` | 2026-12-18 11:30:33Z | closed 2026-12-19 11:30:33Z | **not taken** — same three regressions, now superseded |
 | opencode v1 | **v1.19.6** @ `f4e363c8295fa90a03dddc451882fffe8fbce357` | **v1.19.6** (unchanged) | 2026-11-17 07:21:32Z | closed 2026-11-18 07:21:32Z | **hold** — nothing newer; lane left in place |
 
@@ -7209,8 +7208,7 @@ Moving it therefore needs the maintainer's call plus a coordinated
 Kimi + LunarDepth change with its own candidate/rebuild/scan evidence. This
 item records the decision and does not take it.
 
-**Everything else a 2.10.1 bump would need is now verified**, so the Node
-floor is the only open prerequisite:
+**What the 2.10.1 source and package checks established:**
 
 - **Source commit (bump checklist item 7, kimi version-to-commit tie).** The
   npm SLSA provenance statement for 2.10.1
@@ -7229,52 +7227,55 @@ floor is the only open prerequisite:
   `da09d35f0136d592501b1a20e028aca59961bd3daed4ea48c18412eda5686f76`, which has
   **no reviewed entry** — the table stops at `2.9.0` (`eaafdaec…`) and the
   patch throws on an unreviewed hash, so the image build would fail closed.
-  The four anchors still occur exactly once each: `tuiTarget` (line 217116),
-  `registerFeedbackRoutes(apiV1, core, {` (516545), the KAP `feedback: true`
-  capability (505534) and `openFeedbackGateway(core, resolveProxy)` (500562).
-  **One drift to carry into the reviewed table:** at 2.10.1 the gateway body's
-  `configuredOAuthRef: provider?.oauth` has **no trailing comma**, so the
-  `kapGateway290` anchor matches 0 times and a new per-version
-  `kapGateway2101` anchor is required. That is a two-line table addition, not
-  a redesign; it was **not applied** because the pin did not move.
-- **Not done:** no `releases.2.10.1` entry was written to
-  `kimi-cli/source-ref.json`, no lockfile moved, and no in-image
-  `verify-source-ref.mjs` or `npm test` gate was run. `2.9.1` (Node-22
-  compatible) remains declined for the WI#1159 reason: it is superseded and
-  has not been `latest` since.
+  Each complete anchor matches **exactly once in both 2.9.0 and 2.10.1**.
+  In 2.10.1 the starting lines (1-based, counting LF) are `tuiTarget` 217117,
+  `kapRegistration290` 516546, the exact KAP `feedback: true,` line 505535
+  and `kapGateway290` 500563. The comma after `provider?.oauth` in the
+  TypeScript array separates elements; it is outside the string. Neither
+  bundle needs a different gateway anchor.
 
-### opencode2 — **hold**: three pinned-off flags became unconditional at v2.6.x
+**Before a bump:** agree the shared Node base with LunarDepth, review the
+TUI and KAP feedback call sites, and add the reviewed version and bundle
+hash to `reviewedBundles`. Update `KIMI_CODE_VERSION`, `KIMI_SOURCE_REF`,
+`kimi-cli/source-ref.json` (`releases.2.10.1`), `kimi-cli/package.json` and
+its lockfile together. Run the in-image `verify-source-ref.mjs`, `npm test`
+and real-CLI contract checks, including the KAP probe. All remain outstanding.
+`2.9.1` remains declined for the WI#1159 reason: it was superseded.
+
+### opencode2 — **hold**: v2.6.x removed three worker controls
 
 The pin stays at **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2`.
-The v2.6.4 window closed at 2026-12-19 11:30:33Z, so the herd doctrine no
-longer blocks it — **the source does.** Both v2.6.4 and v2.6.5 were fetched
-and reviewed (v2.6.4 outside its window, v2.6.5 read only for the flag
-regressions below, which persist unchanged at v2.6.5).
+The v2.6.4 source review began after its window closed at 2026-12-19
+11:30:33Z. The following checks have different inputs:
 
-**Controls that still hold at v2.6.4** (run from a clean checkout of
-`a448ad5c…`, with the same scripts the image build and the CI guard run):
+- **Upstream source:** the unmodified `scripts/compile_out_remote_tunnel.py`
+  passed on v2.5.1. On v2.6.4 (`a448ad5c…`), `check_flag_pin_anchor` read
+  `packages/schema/src/config/flag.ts` and stopped on a digest mismatch
+  before either compile-out ran. The diagnostic listed ten additions and
+  three removals below.
+- **Retained worker policy:** `scripts/exposure_policy_assert.py` passed
+  on the repository's v2.5.1 configuration. Its `check_flag_registry`
+  compares the local `PINNED_OFF_FLAGS` and `REVIEWED_FLAGS` constants.
+  It reads no candidate registry.
 
-- `scripts/compile_out_remote_tunnel.py` — with **only** the flag anchor
-  bypassed, it passes end to end: MCP events disabled in
-  `packages/core/src/mcp/connection.ts`, `packages/cli/src/services/remote-tunnel.ts`
-  stubbed with the same `ensure`/`hostname`/`run` importer surface as v2.5.1,
-  and `@opentunnel/client` declared but unimported. The OpenTunnel compile-out
-  (WI#357 control 8) is unaffected.
-- `scripts/compile_out_mcp_events` — `events: true` still occurs exactly once,
-  in the reviewed `McpClient.connect` block.
+**Separate v2.6.4 source observations:**
+
+- A separate diagnostic run omitted the flag check. It disabled MCP events in
+  `packages/core/src/mcp/connection.ts` and stubbed
+  `packages/cli/src/services/remote-tunnel.ts`. The reviewed `McpClient.connect`
+  block still had one `events: true` line, importers still used `ensure`,
+  `hostname` and `run`, and `@opentunnel/client` remained declared but
+  unimported. The unmodified candidate check still failed.
 - The Console watch gate — `OpencodeWatches` still appears in exactly 3
   scanned files and `Flag.Overrides` in exactly 1, both matching
   `WATCH_FILE_COUNTS`; the two gate lines in
   `packages/core/src/plugin/provider/opencode.ts` are unchanged, so
   `-console_watches` still gates the Console event watches.
-- `scripts/exposure_policy_assert.py` (repo-level, current pin) — all checks
-  pass, and `compile_out_remote_tunnel.py` passes against a clean v2.5.1 tree,
-  so the failures below are drift in the **candidate**, not in the guard.
-- CLI command surface — `packages/cli/src/commands/handlers/` is
-  file-for-file identical between v2.5.1 and v2.6.4, so the wrapper's
-  service/pair/`--service`/`--hostname`/`auth login` refusals cover the same
-  subcommands.
-- The managed `automations: false` pin still has a gate to bite on
+- CLI handler inventory — `packages/cli/src/commands/handlers/` has the
+  same 54 filenames in v2.5.1 and v2.6.4. Five files changed: `auth/login.ts`,
+  `auth/logout.ts`, `default.ts`, `plugin/add.ts` and `stats.ts`. The file
+  count alone cannot establish wrapper coverage.
+- The automation engine still reads the managed `automations: false` setting
   (`packages/core/src/automation.ts` `enabled: Config.latest(entries,
   "automations") ?? true`, and the v2.6.4 config normalizer still declares
   top-level `automations`). `share` and `update` are still normalized fields,
@@ -7288,19 +7289,17 @@ three: new `bifrost`, `codemode_shell_timeout`, `codemode_wait`,
 `session_asset`, `sidebar_multi_select`, `subagent_join`; gone `identities`,
 `litellm`, `mcp_skills`. The wrapper's
 `OPENCODE_FLAGS="-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-env_secrets,-identities,-litellm,-mcp_apps,-codemode_repl"`
-therefore carries **three negatives upstream now silently ignores**, and the
-gate that exists to catch exactly this (`check_flag_pin_anchor`, plus
-`exposure_policy_assert.check_flag_registry`) correctly refuses the tree.
+therefore includes three settings that can no longer disable those features.
+The hold is based on losing those controls. The table describes the v2.6.4
+source; the limited v2.6.5 read confirmed the same three removals.
 
-The three are not renamed — they were **promoted to unconditional**:
-
-| Flag | v2.5.1 gate | v2.6.4 / v2.6.5 | Consequence for the lane |
+| Flag | v2.5.1 gate | v2.6.4 source | Consequence for the lane |
 |---|---|---|---|
-| `mcp_skills` | `packages/core/src/mcp/index.ts:443` `Flag.enabled("mcp_skills")` | flag absent; `packages/core/src/mcp/index.ts:1055` passes `skills: true` unconditionally | **Remote instruction channel.** An MCP server's skills reach the session with no flag to pin off, so a configured MCP server (the lane ships `context7` and `exa` in `config/opencode2.json`) can supply skills and instructions the lane never reviewed. |
-| `identities` | `packages/core/src/identity.ts:208,304` `flags.enabled("identities")` | `packages/core/src/identity.ts` has **zero** `flags.enabled` calls | **Outbound credential channel.** `Identity.headers` fills `{identity:<id>}` in header values and `Identity.bearer` sends the identity's token as `Authorization: Bearer …` (`packages/core/src/identity.ts:69-91`); callers include `packages/core/src/mcp/index.ts:454,594,692` and the provider plugins (`bifrost.ts:185`, `discovery.ts:211`, `gateway.ts:62`). A provider or remote MCP server naming an identity can now obtain a bearer token the lane did not configure. |
-| `litellm` | `packages/core/src/plugin/provider/litellm.ts:164` `if (!(yield* Flag.enabled("litellm"))) return` | flag absent; the plugin body has no gate | **Alternative provider path.** A LiteLLM sign-in (proxy or key, with a `/.well-known/litellm-cli-auth` browser flow) is offered unconditionally, around the lane's own TensorZero endpoint. |
+| `mcp_skills` | `packages/core/src/mcp/index.ts:443` `Flag.enabled("mcp_skills")` | `packages/core/src/mcp/index.ts:1055` passes `skills: true` unconditionally. | The worker can no longer use the flag to exclude skills from configured MCP servers (`context7` and `exa` in `config/opencode2.json`). |
+| `identities` | `packages/core/src/identity.ts:208,304` `flags.enabled("identities")` | `Identity.get` reads configured identities; `Identity.token` returns `NotFoundError` for an undefined identity (`packages/core/src/identity.ts:222–224,319–339`). | The worker loses its flag for disabling use of configured identities in request headers. No remote access to an unconfigured identity's token was demonstrated. |
+| `litellm` | `packages/core/src/plugin/provider/litellm.ts:164` `if (!(yield* Flag.enabled("litellm"))) return` | The plugin no longer checks the flag. | The worker loses its flag for disabling LiteLLM sign-in, including the `/.well-known/litellm-cli-auth` browser flow. |
 
-A fourth, smaller one: `mcp_apps` was restored upstream and stays gated by
+Upstream restored `mcp_apps` and kept its gate:
 `Flag.enabled("mcp_apps")` in `packages/core/src/mcp/index.ts:449` and
 `packages/core/src/tool/mcp.ts:74`, so `-mcp_apps` still works — it remains in
 the registry and the pin. And ten **new** flags keep their release-channel
@@ -7314,14 +7313,13 @@ sign-in surfaces `portkey` and `bifrost`.
 next attempt does not rediscover them; these are source-read dispositions, not
 image evidence):
 
-- *Web UI / native desktop rewrite (v2.6.0)* — desktop and browser surfaces;
-  no new listener or service command in the CLI handler set. Disposition: no
-  new lane control needed beyond the existing wrapper; the image never runs
-  the desktop app.
+- *Web UI / native desktop rewrite (v2.6.0)* — the worker image does not run
+  the desktop app. The five CLI handler diffs above introduce no new listener
+  or service command. Recheck the wrapper against the candidate before adoption.
 - *Experimental GUI plugins with scoped command permissions (v2.6.0)* —
   `opencode plugin add` is a real CLI path that writes to the global config;
-  `packages/cli/src/commands/handlers/plugin/add.ts` changed (+45/−12) but the
-  command set did not. Disposition: the wrapper does **not** refuse
+  `packages/cli/src/commands/handlers/plugin/add.ts` (+45/−12) can now update
+  an existing registry package entry. Disposition: the wrapper does **not** refuse
   `plugin add`, and the lane's config-layer shell denies cover only
   `service`/`pair`/`serve`. This is a pre-existing gap the v2.6.0 GUI plugin
   work widens, not one this bump creates.
@@ -7341,12 +7339,12 @@ image evidence):
 
 **What a v2.6.x bump would require** (none of it is done here):
 
-1. Replace the three dead negatives with real controls, not with updated
-   anchors: `mcp_skills` needs an MCP-skills compile-out or a managed-policy
+1. Replace the three lost controls before updating the registry and digest
+   checks: `mcp_skills` needs an MCP-skills compile-out or a managed-policy
    denial in the image; `identities` needs an identity-service compile-out or
    a config-layer denial; `litellm` needs the plugin compiled out or a
-   provider deny. Updating `REVIEWED_FLAGS` to match the new registry without
-   replacing the controls would make the gates pass and the exposures real.
+   provider deny. Updating `REVIEWED_FLAGS` alone would leave the wrapper
+   referencing three unknown keys and the source digest check failing.
 2. Re-review the ten new flags and pin off any that is an instruction,
    credential, provider, relay or persistence surface — `session_asset`,
    `portkey`, `bifrost` and `subagent_join` at minimum.
@@ -7366,26 +7364,20 @@ and did not move. Per the standing position (maintainer, 2026-11-01) the lane
 was neither retired nor reviewed toward retirement, and nothing in
 `opencode4lunarwing/` changed.
 
-### Standing positions honoured
+### Scope of this assessment
 
 - **opencode v1 stays** — re-checked only.
-- **Herd doctrine** — no candidate inside its 24-hour window was fetched,
-  built or run. v2.6.4 was read after 11:30:33Z; v2.6.5 (window closes
-  2026-12-20 21:22:27Z) was read for the flag regressions only.
-- **Workers must never self-expose (WI#357)** — the OpenTunnel compile-out and
-  the Console watch pin still hold at v2.6.4; the regressions above are
-  instruction/credential/provider surfaces, not exposure paths.
-- **Kimi's in-image `npm test` gate is load-sensitive** — no kimi gate was run
-  for this item, so no flake is reported and none was worked around.
+- **Herd doctrine** — the v2.6.5 source fetch and limited flag comparison
+  took place **inside** its window (ends 2026-12-20 21:22:27Z). No v2.6.5
+  build, execution or adoption took place.
+- **Workers must never self-expose (WI#357)** — the v2.5.1 controls remain
+  in place. A future candidate must pass the full compile-out and image checks.
+- **Kimi's in-image `npm test` gate** — no candidate image was built, so the
+  gate was not run.
 
 ### Consequence for the acceptance criteria
 
-No lane's pin changed, so **no protected candidate/scan/exposure-verify job was
-run for this item and none is claimed green**; the criterion asking for a
-bumped lane's job IDs is satisfied vacuously. The decisions are **hold / hold /
-hold**, each with its own blocking reason: kimi on a shared Node 24 floor that
-is a maintainer decision, opencode2 on three controls that upstream removed the
-flags for, and opencode v1 on nothing newer existing. **"Get them upgraded if
-there are no risks involved" is answered: risks are involved in both lanes** —
-the opencode2 ones are a loss of existing controls, and the kimi one is an
-unsupported-runtime precondition shared with LunarDepth.
+Keep the existing pins. Kimi requires a shared Node decision and patch
+review, OpenCode v2 needs replacement controls, and v1 had no newer release.
+No protected candidate, scan or exposure-verification job ran for this
+assessment. Any later bump still needs those results on master.
