@@ -1,6 +1,12 @@
 # XMPP/WASM polling can stop delivering messages
 
-> **Status: PARTIALLY-FIXED (verified against current source on 2026-08-25).**
+> **Status: PARTIALLY-FIXED (verified against current source on 2026-12-20).**
+>
+> **Severity: Medium — tracked as WI#1260.** Delivery can stall silently while the
+> daemon process stays alive and the bridge reports healthy, and recovery
+> depends on the stall detector / optional watchdog rather than on the queue
+> path itself. A tracking work item was opened and assigned during the
+> 2026-12-20 reconciliation pass.
 > Poll-loop crashes and stalls now have supervision and health reporting. A
 > bounded queue can still leave a poll task awaiting delivery if downstream
 > consumption stalls or sustained ingress exceeds its drain rate; that
@@ -200,3 +206,19 @@ unchanged and remains a separate, unreproduced risk.
 
 The WI#854 bridge controls do not change daemon-side queue durability.
 No live upgrade hop is claimed here.
+
+Re-verified on 2026-12-20 (revision `39fac98a1`): status unchanged — PARTIAL.
+The residual backpressure path is still present in source and remains
+unreproduced: `ic/src/channels/wasm/wrapper.rs:2984-2990` still calls
+`tx.reserve_many(message_count).await` with no timeout, so a full downstream
+queue still parks the poll task until capacity frees up (or the queue closes, the
+only other exit). The in-process supervisor does not restart a merely-blocked
+poll task, so detection still depends on the poll epoch tripping the stall
+detector and on the optional watchdog deep check. The WI#850 (paged
+`GET /v1/messages`, host dispatches the accepted page) and WI#854 (explicit
+pending-only discard, retries preserved during age-based discard) closures still
+hold; the bridge handlers referenced by the previous pass are unchanged in role
+and now sit at `ic/bridges/xmpp-bridge/src/main.rs:544` (`messages_handler`,
+routed at `:228`) and `:765` (`enqueue_message`, called at `:307` and `:349`).
+This finding is now tracked as **WI#1260** (Medium). No live bridge capture or
+Cargo command was run for this pass.
