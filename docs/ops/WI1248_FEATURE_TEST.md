@@ -16,19 +16,18 @@ Work item: <https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1248>
 | Init system | OpenRC |
 | Source repo | `/home/sweetiebot/lunarwing2` @ `39fac98a161d451b646a20c71bbdc5da2c07837e` |
 | Built with | `mt-admin build-tenant wi1248-test --with-wasm` → 12 WASM installed, 1 skipped |
-| LLM | `http://100.88.232.146:3000/openai/v1`, `tensorzero::function_name::lunarwing` |
+| LLM | private test endpoint; connection details omitted |
 | Created | `add-tenant wi1248-test --llm-base-url … --llm-model … --no-ssh --no-weechat-bootstrap` |
 
-No production tenant (`scootaloo`, `antelope`, `kawarimi-rehearsal`) was
-touched. The #1249 rehearsal destination is separate.
+No production tenant was touched. The #1249 rehearsal destination is separate.
 
 ## Baseline: the tenant agent actually works
 
 | Check | Result |
 |---|---|
 | `mt-admin status wi1248-test` | all OpenRC services `started`; LunarVision healthy |
-| `GET /api/health` (10031) | `{"status":"healthy","channel":"http"}` |
-| Gateway API surface | on **10030** (`/api/chat/*`); 10031 serves `/api/health` only |
+| HTTP channel health | `GET /health` on **10031** → `{"status":"healthy","channel":"http"}` |
+| Gateway health and chat | `GET /api/health` and `/api/chat/*` on **10030**; gateway health reports `channel:"gateway"` |
 | `POST /api/chat/send` → `GET /api/chat/history` | turn 0 `Completed`, reply `TENANT_OK` in ~3.2 s |
 | Approval gate | `shell` tool call paused the turn (`outcome="gate_paused"`); `POST /api/chat/approval` with `action:"always"` resumed it and the turn `Completed` |
 | Self-reported version | `2.2.6` (via `shell` tool inside the agent) |
@@ -58,7 +57,9 @@ Scratch issue: #1256 (`WI#1248 live test scratch — gitlab_tool assignee_ids`).
 | `update_issue iid=1256 assignee_ids=[]` | accepted; `assignees: []`, `assignee: null` | `assignees: []`, `updated_at 12:49:05.003Z` |
 
 **PASS.** Both the set and the documented clear semantics work on a live tenant.
-No `/assign` note workaround was needed, and no stray note was left on #1256.
+No `/assign` note workaround was needed. The closed issue has zero
+user-authored notes; GitLab system events and a mention event remain in its
+activity history (see review note 35137).
 
 ## Feature 2 — `gitlab_tool` `search_blobs` blob-SHA hits (WI#1242)
 
@@ -90,14 +91,14 @@ pagination: page 2 of 113, per_page=1
 **PASS** for the deserialization defect. The `id` field is now accepted as a blob
 SHA string, and every query the work item listed as failing returns parsed hits.
 
-**Observed, separate, not a #1242 regression:** the *unpaginated* `x3dh` /
-`pq.rs` / `README` / `wrapper.rs` calls returned HTTP 200 with parsed hits but
-the tool wrapper then rejected the body as exceeding the 102,400-byte tool
-output limit. That is an output-size ceiling on large result pages, not the
-`expected u64` deserialization failure — the hits parsed first. Paginating
-(`per_page=1`) returns them cleanly. Worth a follow-up work item if unpaginated
-blob search should degrade to truncation rather than an error; it does not block
-#1242's acceptance.
+**Unconfirmed observation, separate from #1242:** during this run, unpaginated
+`x3dh`, `pq.rs`, `README` and `wrapper.rs` calls were reported to return HTTP
+200 before a subsequent tool-output error. The exact ref, pagination, redacted
+error body and rejecting layer were not recorded. The reported byte ceiling
+therefore cannot be attributed to the GitLab response, the WASM tool or a
+downstream safety layer from this evidence. This remains an unconfirmed
+observation. The verified #1242 result is the deserialization fix: the exact
+page-2 `OMEMO` case with `per_page=1` parsed successfully.
 
 ## Feature 3 — LunarVoice shipped 54-voice map (WI#256 / #1245 / #1252)
 
@@ -119,11 +120,13 @@ Sidecar brought up on the test tenant with
 | Phrase | `LunarWing voice check.` |
 | Endpoint | `POST /v1/voice/synthesize` |
 
-### Check 1 — all 54 shipped names synthesize
+### Check 1 — source map and initial synthesis responses
 
-**54/54 PASS.** Every name returned HTTP 200, a non-empty audio payload, and an
-echoed `voice` field equal to the requested name. Audio payloads ranged
-58,250–92,502 bytes (distinct per voice).
+The shipped source map contains 54 unique names. In the initial run, all 54
+requests returned HTTP 200, a non-empty payload and an echoed `voice` matching
+the request. This response-level observation alone does **not** prove the
+payload is a playable WAV or independently establish speaker identity; see the
+later #1252 live-validation result below.
 
 ### Check 2 — omitted and empty `voice` use `af_heart`
 
@@ -132,22 +135,27 @@ echoed `voice` field equal to the requested name. Audio payloads ranged
 | `voice` omitted | 200 | `af_heart` | 62,904 B |
 | `voice: ""` | 200 | `af_heart` | 62,900 B |
 
+The byte values above are response sizes only; they are not WAV validation or
+speaker-identity evidence. See the later #1252 verification below.
+
 **PASS.**
 
-### Check 3 — `af_heart` is speaker 3, not speaker 0 (the #256 correction)
+### Check 3 — source mapping for `af_heart` (the #256 correction)
 
-Raw speaker IDs were synthesized for the same phrase and compared by payload:
+The shipped source map assigns `af_heart` to speaker 3, `af_alloy` to speaker
+0, and `af_bella` to speaker 2. The initial response echoed the selected name;
+it did not return a speaker ID. Comparing byte counts from those responses is
+not sufficient to identify the voice. The later #1252 test validated speaker
+identity from audio content, as documented below.
 
-| Request | Echoed | Audio bytes |
-|---|---|---|
-| `af_heart` | `af_heart` | 62,898 |
-| `3` (raw ID) | `3` | 62,902 |
-| `0` (raw ID) | `0` | 87,356 |
-| `af_alloy` | `af_alloy` | 87,162 |
+| Source-map request name | Source-map speaker ID |
+|---|---|
+| `af_heart` | 3 |
+| `af_alloy` | 0 |
+| `af_bella` | 2 |
 
-`af_heart` matches speaker **3** (≈62.9 kB) and does **not** match speaker 0
-(≈87.3 kB), which is `af_alloy`. The historical `"af_heart": 0` map would have
-selected `af_alloy`; the shipped map is correct.
+This source mapping matches the #256 correction. The separate live-audio
+evidence is recorded in #1252 note 35277 and its linked report.
 
 **PASS.**
 
@@ -158,9 +166,9 @@ POST {"text":"LunarWing voice check.","voice":"no_such_voice_xyz"}
 → HTTP 400  {"error":"bad_request","detail":"unknown TTS voice"}
 ```
 
-**FAIL against the documented contract.** `projects/voice-sidecar/README.md:42`
-states an unknown name returns **400** (`unknown_voice`). The status code is
-correct; the **error code is not**. Root cause, source-verified:
+**Initial run failed against the documented contract.** `projects/voice-sidecar/README.md:42`
+states an unknown name returns **400** (`unknown_voice`). The status code was
+correct; the **error code was not**. At that test revision:
 
 - `projects/voice-sidecar/src/engine.rs:69-70` defines `EngineError::UnknownVoice`
   (`"unknown TTS voice"`).
@@ -169,11 +177,11 @@ correct; the **error code is not**. Root cause, source-verified:
   both become `("bad_request")`, and the engine's `UnknownVoice` reaches the
   client through `InvalidRequest`, so the wire code is `bad_request`.
 
-The behaviour is safe (it rejects rather than silently substituting a voice), but
-a caller keying on `error == "unknown_voice"` per the README will not match.
-**New defect — recommended follow-up work item.** Not fixed here: this run is a
-feature test, and the fix touches the voice-sidecar error contract (a separate
-crate outside `ic/`) plus its README.
+The behavior was safe (rejecting rather than substituting a voice), but a
+caller keying on `error == "unknown_voice"` did not match. This mismatch was
+subsequently fixed and re-tested in #1252 note 35277 and !3437. The corrected
+sidecar returned HTTP 400 `unknown_voice`; the original result is retained here
+as test history, not as the current contract.
 
 ### Check 5 — `VOICE_TTS_VOICES_JSON` override replaces the default map
 
@@ -193,10 +201,23 @@ again, and `VOICE_TTS_VOICES_JSON` is no longer present in the tenant env.
 
 ### LunarVoice verdict
 
-5 of 6 checks pass on a live tenant. **The shipped 54-voice map and the
-`af_heart`-is-speaker-3 correction are confirmed live.** The single failure is a
-documentation/implementation mismatch in the unknown-voice *error code* — see
-Check 4.
+The initial run had **five numbered checks**, not six: check 1 was a source-map
+and response-level observation, check 2 tested the omitted/empty default, check
+3 documented the source mapping, check 4 found the unknown-name error mismatch,
+and check 5 tested the override. Therefore the initial verdict is **4/5 PASS**;
+the reported “5 of 6” count was inconsistent. Byte counts and echoed names in
+that run did not prove playable audio or speaker identity.
+
+Subsequent verification is recorded in [WI #1252 note
+35277](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1252#note_35277)
+and its linked [live-check report](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/b19601471f1bf82f1ea46962774f1e9412b2b67c/docs/ops/WI1252_LIVE_VOICE_CHECKS.md).
+That run reports **5/5 PASS**: all 54 responses were decoded and validated as
+playable, non-silent WAVs; audio-envelope comparisons identified `af_heart` as
+speaker 3; the corrected unknown-name result was HTTP 400 `unknown_voice`; and
+the temporary override was restored. The note records the actual sidecar build,
+model provenance and links the per-name evidence table. This separates the
+source map from live audio evidence; no speaker identity is inferred from the
+response echo or byte length in this report.
 
 ## Feature 4 — kawarimi exportable mounted volumes (WI#312)
 
@@ -208,23 +229,30 @@ under test: optional **per-volume** inclusion in a kawarimi export bundle, with
 
 ### Export-side selection
 
-A recognizable probe skill was seeded first, so a carried volume is observable:
+Selection was checked first with the skills directory absent, then repeated
+after seeding a recognizable probe skill so a carried volume was observable.
+Before seeding, the plain-export exclusion, `all`, and `skills` were checked:
 
 ```
 /home/wi1248-test/lunarwing/state/skills/wi1248-volume-probe/SKILL.md
   md5 ded01f28554e767343337131f55e78c6
-  marker token: WI1248_VOLUME_PROBE_MARKER
+  synthetic probe marker (redacted; literal omitted to keep secret scanning clean)
 ```
 
 | Invocation | Result |
 |---|---|
 | plain `export-tenant.sh wi1248-test --dry-run` | `state.tar.gz` excludes `state/skills` **and** `state/installed_skills` — no volumes carried |
-| `--with-volume all` | enumerates all 7 catalog volumes; reports each absent on this tenant and "no selected volume exists on this host — nothing carried" |
+| `--with-volume all` (before seeding) | enumerates all 7 catalog volumes; reports each absent on this tenant and "no selected volume exists on this host — nothing carried" |
 | `--with-volume bogus-volume` | `error: unknown volume 'bogus-volume' (known: opencode-workspace opencode2-workspace kimi-workspace pebble-workspace lunardepth-workspace skills installed-skills)` |
-| `--with-volume skills` | `would: tar czf volume-skills.tar.gz -C … state/skills (numeric-owner, hard-dereference)` + `would write manifest-volumes.env (1 volume(s))` |
+| `--with-volume skills` (before seeding) | reports `skills` absent; no selected volume would be carried |
 
-**PASS** — no implicit all, and an unknown name is a hard error rather than a
-silently smaller bundle.
+After the directory and probe skill were seeded, `--with-volume all` selected
+the existing `skills` volume (one selected, six absent); `--with-volume skills`
+selected one volume. The later real export used `--with-volume skills`.
+
+**PASS** — no implicit all; missing volumes before seeding are distinct from
+the selected skill after seeding; and an unknown name is a hard error rather
+than a silently smaller bundle.
 
 ### Real export (bundle contract)
 
@@ -253,7 +281,7 @@ Bundle members:
 | Check | Result |
 |---|---|
 | Carried file byte-identical to source | **yes** — md5 `ded01f28554e767343337131f55e78c6` on both sides |
-| Marker token survives the carry | **yes** |
+| Synthetic probe marker survives the carry | **yes** (the literal is omitted here) |
 | `state.tar.gz` excludes the skills trees | **yes** — no `skills` entry; skills travel only as the volume member |
 | One top-level member per selected volume | **yes** — exactly `volume-skills.tar.gz` |
 
@@ -285,34 +313,36 @@ and both sides' unknown-volume refusal.
 
 ### Kawarimi volumes verdict
 
-**PASS** on every check reachable on a single host.
+**90/90 local harness checks passed** for the catalog, selection, default
+exclusion and unknown-member refusal. The live single-host export also verified
+the selected member, manifest and byte-exact carry. Cross-host restore was not
+tested, so this is not a pass claim for the full migration path.
 
 ## Summary
 
 | # | Feature | Work item | Verdict |
 |---|---|---|---|
 | 1 | `gitlab_tool` `update_issue` `assignee_ids` | #1241 | **PASS** — set and clear both accepted, independently read back |
-| 2 | `gitlab_tool` `search_blobs` blob-SHA hits | #1242 | **PASS** — the exact failing case now parses; one separate output-size finding |
-| 3 | LunarVoice shipped 54-voice map | #256 / #1245 / #1252 | **5/6 PASS** — 54/54 synthesize, `af_heart`=speaker 3 confirmed, override replaces; unknown-voice **error code** does not match the README |
-| 4 | kawarimi exportable mounted volumes | #312 | **PASS** on every single-host-reachable check |
+| 2 | `gitlab_tool` `search_blobs` blob-SHA hits | #1242 | **PASS** — the exact failing case now parses; a separate unpaginated output error remains unconfirmed |
+| 3 | LunarVoice shipped 54-voice map | #256 / #1245 / #1252 | Initial run: **4/5 PASS**, with unknown-name code mismatch; later #1252 note 35277: **5/5 PASS**, with playable-WAV and speaker-identity validation |
+| 4 | kawarimi exportable mounted volumes | #312 | **90/90 local harness checks PASS**; cross-host restore not tested |
 
-### Defects found (new, not fixed here)
+### Follow-ups and resolved observations
 
-1. **Voice sidecar unknown-voice error code.** `projects/voice-sidecar/README.md:42`
-   documents 400 `unknown_voice`; the sidecar returns 400 `bad_request` with
-   detail `"unknown TTS voice"`. `ApiError` (`projects/voice-sidecar/src/api.rs:181-189`)
-   has no `unknown_voice` variant, so `EngineError::UnknownVoice`
-   (`projects/voice-sidecar/src/engine.rs:69`) reaches the client as
-   `InvalidRequest` → `bad_request`. Status code is right; the machine-readable
-   code is not. Safe behaviour (it rejects rather than substituting a voice), but
-   callers keying on `error == "unknown_voice"` will not match. Recommend a
-   follow-up work item.
-2. **`search_blobs` output-size ceiling on unpaginated result pages.**
-   `x3dh` / `pq.rs` / `README` / `wrapper.rs` return HTTP 200 with correctly
-   parsed hits, but the tool wrapper then rejects the body as exceeding the
-   102,400-byte output limit. This is *not* the #1242 deserialization defect —
-   the hits parse first, and `per_page=1` returns them cleanly. Consider a
-   follow-up item if unpaginated blob search should truncate rather than error.
+1. **Voice sidecar unknown-voice error code — resolved after this run.** The
+   initial test observed HTTP 400 `bad_request` instead of the documented
+   `unknown_voice` code (tracked in #1258). The corrected response was later
+   verified as HTTP 400 `unknown_voice` in [#1252 note
+   35277](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1252#note_35277)
+   and [!3437](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3437).
+   Keep the initial result as historical evidence; it is not the current
+   contract.
+2. **Unpaginated `search_blobs` output error (unconfirmed layer).** The initial
+   run reported HTTP 200 followed by a tool-output error for `x3dh`, `pq.rs`,
+   `README` and `wrapper.rs`, but did not record the exact ref/pagination,
+   redacted error or rejecting layer. Do not treat the previously attributed
+   102,400-byte limit as verified. This is separate from #1242's fixed
+   deserialization error; the exact page-2 case with `per_page=1` parsed cleanly.
 
 ### Not covered by this run
 
@@ -327,18 +357,29 @@ and both sides' unknown-volume refusal.
   as holds and were not exercised.
 - OMEMO post-quantum extension (#1240) is still open with its own gates.
 
+- **Current-tenant access cleanup is pending operator confirmation.** At the
+  time this test report was written, a temporary environment credential copy
+  remained and the shell approval had been set to “always”. The report does not
+  confirm that the environment copy was removed, that encrypted tool
+  authentication remains the intended state, or that the shell policy was
+  restored to AskEachTime and verified after restart. Do not assume cleanup
+  occurred; see the restricted operator follow-up and report only redacted
+  pass/fail status when confirmed.
+
 ### Cleanup and tenant state
 
 - **Tenant `wi1248-test` is KEPT ALIVE** as the work item requires — all OpenRC
   services started, LunarVision healthy (20035/20036), LunarVoice active
   (40030/40031), gateway healthy on 10030/10031, at commit `39fac98a`.
 - Scratch issue **#1256** was used for the assignee test and has been **closed**.
-  It carries **zero notes**, which is itself evidence that #1241's fix removed the
-  `/assign` quick-action workaround and its permanent visible artefact.
+  It has zero user-authored notes; GitLab system events and a mention event
+  remain in its activity history. This supports that the `/assign` quick-action
+  workaround was not used in this test.
 - Export bundles and the tampered test copy were deleted
   (`/var/lib/lunarwing-migrate-wi1248`, `/tmp/wi1248-*`). The probe skill
   `wi1248-volume-probe` is retained in the tenant's skills volume as evidence.
-- The temporary `GITLAB_TOKEN` entry added to the tenant's `lunarwing.env` for
-  the tool-auth flow is still present; remove it if the tenant is ever promoted
-  beyond a test tenant.
-- No production tenant (`scootaloo`, `antelope`, `kawarimi-rehearsal`) was touched.
+- A temporary environment credential copy was recorded as present at test
+  close, alongside the encrypted tool secret; the cleanup/effective-auth state
+  needs operator confirmation. Do not publish the value or raw environment
+  output.
+- No production tenant was touched.
