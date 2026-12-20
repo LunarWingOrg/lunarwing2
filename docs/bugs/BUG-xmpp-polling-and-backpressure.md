@@ -1,12 +1,13 @@
 # XMPP/WASM polling can stop delivering messages
 
-> **Status: PARTIALLY-FIXED (2026-12-20, `39fac98a1`).**
+> **Status: PARTIALLY-FIXED (2026-12-20).**
 >
 > **Severity: Medium — [WI#1260](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1260).**
-> The supervisor restarts an exited poll loop. A live loop can still wait
-> indefinitely for downstream queue capacity while the bridge reports healthy.
-> The stale-tick check can detect that wait only after a previous healthy tick.
-> This risk was identified in source; no live outage was reproduced.
+> The supervisor restarts an exited poll loop. Each attempt to reserve queue
+> capacity now times out after five seconds. The poll loop retains the served
+> page and retries it before asking the channel for more messages.
+> Delivery can still stall if the consumer never drains the queue.
+> The original live outage remains unverified.
 
 This is the consolidated, current form of `BUG-daemon-stops-polling-xmpp-bridge.md`.
 
@@ -70,7 +71,7 @@ The livelock and the replay behind it are now closed:
 - Both the polling loop and `finish_poll_callback` dispatch the accepted
   page and commit pending workspace writes, including the guest cursor,
   before marking a tick as failed for overflow. This lets the poller advance
-  (`ic/src/channels/wasm/wrapper.rs:2153-2214,3329-3377`).
+  (`finish_poll_callback` and `run_poll_tick` in `ic/src/channels/wasm/wrapper.rs`).
 - The replay itself: the guest keeps its cursor only in the channel's
   in-memory workspace store, so a daemon-side reset polled again from zero
   while the bridge still held its ring of delivered messages. The bridge now
@@ -94,8 +95,9 @@ The [bridge discard controls](../reference/custom_bridges/XMPP.md#post-v1message
 are separate: status distinguishes pending entries from the retained replay
 ring; drain requires an explicit discard mode; default-on expiry runs only after
 a long poll gap. Expiry and age-based drains discard only pending, never-served
-messages. A served, unacknowledged page can be retried **only while retained**.
-An explicit full drain (`--all`) discards it, and new arrivals can evict the
+messages. The bridge can re-serve an unacknowledged page **only while it
+remains in the ring**. An explicit full drain (`--all`) discards the bridge's
+copy, and new arrivals can evict the
 oldest entries when the ring fills (`ic/bridges/xmpp-bridge/src/main.rs:644-677,789-796`).
 These controls cannot recover acknowledged messages in the daemon queue. WI#970
 independently drops old XEP-0203 delayed deliveries before agent processing and
@@ -111,46 +113,60 @@ which clears its in-memory ring without a drain.
 - `WasmChannel::start_polling` spawns `supervise_polling`. An unexpected exit
   or panic triggers a restart with exponential backoff. An authentication
   failure waits for a credential change or a retry timer
-  (`ic/src/channels/wasm/wrapper.rs:2822-2849,3405-3468`).
-- `run_poll_tick` passes the callback timeout to `execute_poll`. The call
-  returns before `dispatch_poll_execution` starts, so that timeout does
-  not bound delivery (`wrapper.rs:2890-2939,3282-3311`).
+  (`ic/src/channels/wasm/wrapper.rs`, `supervise_polling`).
+- The callback timeout applies to `execute_poll`. The subsequent queue
+  reservation has its own deadline in `dispatch_emitted_messages`.
 - `health_check()` checks for a finished supervisor and, once a healthy
-  tick has been recorded, a stale poll timestamp (`wrapper.rs:3680-3711`).
-  Tests cover an exited poll task, stale timestamp and shutdown
-  (`wrapper.rs:7860,7881,7909`).
+  tick has been recorded, a stale poll timestamp. Tests in `wrapper.rs`
+  cover an exited poll task, stale timestamp and shutdown.
 - Channel health is aggregated by `ChannelManager`
-  (`ic/src/channels/manager.rs:448-472`) and exposed by the gateway
+  (`health_check_all` in `ic/src/channels/manager.rs`) and exposed by the gateway
   (`ic/src/channels/web/server.rs:3444-3466`).
 - The watchdog has optional deep channel-health checks on systemd and OpenRC
   (`ic/scripts/lunarwing-watchdog.sh:83-102` and
   `ic/scripts/lunarwing-watchdog-openrc.sh:75-94`).
 
-## Residual backpressure path
+## WI#1260: the queue reservation is bounded
 
-The production queue holds 256 messages (`ic/src/channels/wasm/wrapper.rs:3490`;
-the test stream uses the same capacity at `:1372`). `dispatch_emitted_messages`
-reserves space for the entire batch before sending (`:2941-3016`).
-`tx.reserve_many(message_count).await` has no deadline (`:2984-2990`). If
-the consumer stops draining, even a partly full queue may lack space for the
-batch. The reservation waits for capacity or fails if the receiver closes.
-The supervisor sees a running task throughout the wait. Shutdown can still
-abort and await that task (`:3469-3473,3725-3736`).
+At `39fac98a1`, `dispatch_emitted_messages` could wait indefinitely for
+`tx.reserve_many(message_count)` even when the 256-message queue was only
+partly full. The entire batch has to fit. The supervisor saw a live task
+throughout that wait.
 
-Successful dispatch commits pending writes, including the guest cursor.
-Only a clean tick (no degradation or dropped emits) updates
-`last_poll_epoch_ms`; a clean empty poll also qualifies (`wrapper.rs:3337-3377`).
-While reservation is pending, neither write happens. When the previous tick
-timestamp and threshold are both nonzero, health reports a stall once the
-elapsed time exceeds `max(3 × poll interval, 30 seconds)` (`:3549-3553,3689-3711`).
-If the first poll blocks, the timestamp is still zero (`:1312`), so this
-check provides no warning to the optional watchdog.
+`DISPATCH_QUEUE_RESERVE_TIMEOUT` now limits each reservation to five seconds
+(`ic/src/channels/wasm/wrapper.rs`). On expiry, dispatch returns
+`WasmChannelError::DispatchQueueBackpressure`. It enqueues nothing, consumes
+no emit budget and leaves the guest cursor and poll timestamp unchanged.
+Shutdown can cancel the wait. This deadline covers queue capacity only.
+
+The bridge marks a page served before host dispatch. Fetching again from
+the uncommitted cursor could skip entries evicted from the ring. On a
+reservation timeout, `run_polling_loop` keeps one `PollExecution` in memory.
+On the next tick, `run_poll_tick` retries the same batch before invoking
+the guest again. It commits pending workspace writes, including the cursor,
+only after the entire batch enters the queue (`wrapper.rs:3376-3443,3499-3512`).
+The retained copy survives bridge eviction but is lost when the loop exits.
+The restart question in WI#854 remains open.
+
+This also protects a one-shot source: Multica claims a task and calls
+`/start` before emitting it (`ic/channels-src/multica/src/lib.rs`). Retrying
+the pending batch prevents a second claim while the first is waiting.
+Message preparation runs before each reservation, so a batch with different
+owner routing targets can repeat metadata writes (`wrapper.rs:3002-3010,3111-3121`).
+
+The poll loop counts each expiry toward the three consecutive failures
+needed to report `PollQueueBackpressure` (“agent queue backpressure”).
+This signal works even before the first healthy tick. The separate stall
+check requires a previous healthy tick and a nonzero threshold. It fires
+after `max(3 × poll interval, 30 seconds)` without a fresh `last_poll_epoch_ms`.
+Only a clean tick (including an empty one) refreshes that timestamp.
+Neither check guarantees recovery if the consumer never drains the queue.
 
 The agent continues reading the merged stream during synchronous worker
 turns. It defers ordinary messages and rejects overflow explicitly
-(`ic/src/agent/agent_loop.rs:1275-1340,1518-1527`, `ic/src/agent/dispatch.rs:6-8,156-198`).
-`wait=true` alone therefore does not explain a stopped consumer. WI#1260
-tracks the unbounded wait for queue capacity.
+(`Agent::run` and `defer_message` in `ic/src/agent/agent_loop.rs`,
+`MessageScheduler` in `ic/src/agent/dispatch.rs`). `wait=true` alone
+therefore does not explain a stopped consumer.
 
 The original operator workaround was `lunarwing-mt-admin.sh restart-tenant
 <name>`. That may restore a blocked delivery path but also restarts bridge state,
@@ -171,5 +187,9 @@ resolved.
 The August 2026 checks (`7e813db4`, `2d10832a`, `57e8a36f`) identified the
 queue wait. The 2026-11-22 WI#850 check confirmed the paging fix. On
 2026-12-20 (`39fac98a1`), source inspection of the bridge, poll loop, tests
-and watchdog scripts confirmed the remaining wait, the prior-tick condition
-and shutdown cancellation. No live bridge, upgrade or delivery test ran.
+and watchdog scripts confirmed the unbounded wait, the prior-tick condition
+and shutdown cancellation. WI#1260 adds regression tests for reservation
+expiry, recovery when capacity returns, cursor and timestamp preservation,
+health reporting and cancellation. The retry tests also change the bridge
+ring and simulate a one-shot claim (`wrapper.rs:6196,6320,6395`). No live
+bridge or upgrade test ran.
