@@ -58,7 +58,8 @@ install -m 0644 "$pgdg_key_tmp" "$PGDG_KEY_PATH"
 echo "deb [signed-by=$PGDG_KEY_PATH]" \
     "https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" \
     > /etc/apt/sources.list.d/pgdg.list
-bash "$(dirname "${BASH_SOURCE[0]}")/ci-apt-with-retry.sh" "postgresql-${PG_MAJOR}"
+# The same integration job runs the real Kawarimi Python loader (WI#1251).
+bash "$(dirname "${BASH_SOURCE[0]}")/ci-apt-with-retry.sh" "postgresql-${PG_MAJOR}" python3-psycopg2
 rm -rf /var/lib/apt/lists/*
 
 for tool in initdb postgres pg_ctl; do

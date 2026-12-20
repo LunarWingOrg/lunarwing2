@@ -60,28 +60,111 @@ def _mapped() -> MappedAgent:
 
 
 class _FakeCursor:
-    def __init__(self) -> None:
+    def __init__(
+        self, update_hits: int = 0, documents: list[dict[str, object]] | None = None
+    ) -> None:
         self.executed: list[tuple[str, tuple]] = []
+        self.rowcount = 0
+        # How many memory_documents UPDATEs match an existing row. The old
+        # fixture forced every UPDATE to miss, so the UPDATE-hit path (the
+        # WI#1251 re-import case) was never exercised.
+        self.update_hits = update_hits
+        # Optional index-state fixture for the larger re-import tests.
+        self.documents = documents
+
+    def _update_document(self, params: tuple) -> None:
+        if self.documents is None:
+            self.rowcount = 1 if self.update_hits > 0 else 0
+            if self.update_hits > 0:
+                self.update_hits -= 1
+            return
+
+        content, metadata, owner_id, path, candidate_content, candidate_metadata = params
+        row = next(
+            (
+                doc
+                for doc in self.documents
+                if doc["owner_id"] == owner_id and doc["path"] == path
+            ),
+            None,
+        )
+        self.rowcount = 0
+        if row is None:
+            return
+        needs_invalidation = (
+            row["indexed_at"] is None
+            or (row["content"] != "" and not row["chunks"])
+            or row["content"] != candidate_content
+            or row["metadata"] != candidate_metadata
+        )
+        if needs_invalidation:
+            row["content"] = content
+            row["metadata"] = metadata
+            row["indexed_at"] = None
+            self.rowcount = 1
+
+    def _insert_document(self, params: tuple) -> None:
+        if self.documents is None:
+            self.rowcount = 1
+            return
+        owner_id, path, content, metadata = params
+        if any(
+            doc["owner_id"] == owner_id and doc["path"] == path
+            for doc in self.documents
+        ):
+            self.rowcount = 0  # ON CONFLICT DO NOTHING for an unchanged row
+            return
+        self.documents.append(
+            {
+                "owner_id": owner_id,
+                "path": path,
+                "content": content,
+                "metadata": metadata,
+                "indexed_at": None,
+                "chunks": [],
+            }
+        )
+        self.rowcount = 1
+
+    def _delete_chunks(self, params: tuple) -> None:
+        if self.documents is None:
+            self.rowcount = 1
+            return
+        owner_id, path = params
+        for row in self.documents:
+            if row["owner_id"] == owner_id and row["path"] == path:
+                row["chunks"] = []
+                self.rowcount = 1
+                return
         self.rowcount = 0
 
     def execute(self, sql: str, params: tuple) -> None:
         self.executed.append((sql, params))
-        # Simulate the UPDATE-then-INSERT idempotency shape in _populate:
-        # any UPDATE statement reports 0 rows so the INSERT path runs.
-        if "UPDATE" in sql.upper():
+        normalized = sql.upper()
+        if "UPDATE MEMORY_DOCUMENTS" in normalized:
+            self._update_document(params)
+        elif "INSERT INTO MEMORY_DOCUMENTS" in normalized:
+            self._insert_document(params)
+        elif "DELETE FROM MEMORY_CHUNKS" in normalized:
+            self._delete_chunks(params)
+        elif "UPDATE" in normalized:
             self.rowcount = 0
+        else:
+            self.rowcount = 1
 
     def fetchone(self) -> tuple[object,] | None:
         return None
 
 
 class _FakeConn:
-    def __init__(self) -> None:
+    def __init__(
+        self, update_hits: int = 0, documents: list[dict[str, object]] | None = None
+    ) -> None:
         self.autocommit = False
         self.committed = False
         self.rolled_back = False
         self.closed = False
-        self._cursor = _FakeCursor()
+        self._cursor = _FakeCursor(update_hits=update_hits, documents=documents)
 
     def cursor(self) -> _FakeCursor:
         return self._cursor
@@ -137,8 +220,7 @@ class PopulateTest(unittest.TestCase):
         self.assertTrue(fake.closed)
 
     def test_update_hit_skips_insert(self) -> None:
-        fake = _FakeConn()
-        fake._cursor.rowcount = 1  # UPDATE matched → INSERT must NOT fire
+        fake = _FakeConn(update_hits=1)  # UPDATE matched → INSERT must NOT fire
 
         with mock.patch("psycopg2.connect", return_value=fake):
             _populate("dsn", "owner-1", _mapped())
@@ -146,9 +228,189 @@ class PopulateTest(unittest.TestCase):
         inserts = [
             s
             for s, _ in fake._cursor.executed
-            if "INSERT INTO memory_documents" in s.upper()
+            if "INSERT INTO MEMORY_DOCUMENTS" in s.upper()
         ]
         self.assertEqual(inserts, [])
+
+    def test_update_miss_has_positive_insert_control(self) -> None:
+        # BGU-4: the no-INSERT assertion must also have a case where INSERT fires.
+        fake = _FakeConn(update_hits=0)
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        inserts = [
+            s
+            for s, _ in fake._cursor.executed
+            if "INSERT INTO MEMORY_DOCUMENTS" in s.upper()
+        ]
+        self.assertEqual(len(inserts), 1)
+
+    # ── WI#1251: an UPDATE-hit must not leave the old search projection ──
+
+    def _memory_doc_statements(
+        self, fake: _FakeConn
+    ) -> list[tuple[str, tuple]]:
+        return [
+            (sql, params)
+            for sql, params in fake._cursor.executed
+            if "memory_documents" in sql.lower()
+            or "memory_chunks" in sql.lower()
+        ]
+
+    def test_update_hit_invalidates_index_marker(self) -> None:
+        fake = _FakeConn(update_hits=1)
+
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        updates = [
+            sql
+            for sql, _ in self._memory_doc_statements(fake)
+            if sql.lstrip().upper().startswith("UPDATE MEMORY_DOCUMENTS")
+        ]
+        self.assertEqual(len(updates), 1)
+        normalized = " ".join(updates[0].upper().split())
+        self.assertIn("INDEXED_AT = NULL", normalized)
+
+    def test_update_hit_retires_chunks_for_same_document(self) -> None:
+        fake = _FakeConn(update_hits=1)
+
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        deletes = [
+            (sql, params)
+            for sql, params in self._memory_doc_statements(fake)
+            if sql.lstrip().upper().startswith("DELETE FROM MEMORY_CHUNKS")
+        ]
+        self.assertEqual(len(deletes), 1, "UPDATE-hit must retire the old chunks")
+        sql, params = deletes[0]
+        self.assertIn("document_id", sql.lower())
+        # Scoped to the imported document only: never a blanket chunk purge.
+        self.assertEqual(params, ("owner-1", "SOUL.md"))
+
+    def test_update_miss_does_not_touch_chunks(self) -> None:
+        fake = _FakeConn(update_hits=0)
+
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        deletes = [
+            sql
+            for sql, _ in self._memory_doc_statements(fake)
+            if sql.lstrip().upper().startswith("DELETE FROM MEMORY_CHUNKS")
+        ]
+        self.assertEqual(deletes, [], "a freshly inserted document owns no chunks")
+
+    def test_update_hit_rollback_discards_marker_and_chunks(self) -> None:
+        fake = _FakeConn(update_hits=1)
+        calls = {"n": 0}
+        original = fake._cursor.execute
+
+        def fail_on_chunk_delete(sql: str, params: tuple) -> None:
+            calls["n"] += 1
+            original(sql, params)
+            if sql.lstrip().upper().startswith("DELETE FROM MEMORY_CHUNKS"):
+                raise RuntimeError("chunk delete failed")
+
+        fake._cursor.execute = fail_on_chunk_delete  # type: ignore[assignment]
+        with mock.patch("psycopg2.connect", return_value=fake):
+            with self.assertRaises(RuntimeError):
+                _populate("dsn", "owner-1", _mapped())
+
+        # Content, marker and chunk retirement share one transaction, so a
+        # failure rolls all three back together (no half-applied import).
+        self.assertTrue(fake.rolled_back)
+        self.assertFalse(fake.committed)
+        self.assertTrue(fake.closed)
+        self.assertGreater(calls["n"], 0)
+
+    @staticmethod
+    def _many_docs() -> MappedAgent:
+        return MappedAgent(
+            memory_docs=[
+                MappedMemoryDoc(path=f"memories/{i}.md", content=f"body {i}")
+                for i in range(151)
+            ]
+        )
+
+    @staticmethod
+    def _many_rows(source: MappedAgent) -> list[dict[str, object]]:
+        return [
+            {
+                "owner_id": "owner-1",
+                "path": doc.path,
+                "content": doc.content,
+                "metadata": {"kawarimi_index_version": 1},
+                "indexed_at": "2024-01-01",
+                "chunks": [f"chunk {doc.path}"],
+            }
+            for doc in source.memory_docs
+        ]
+
+    def test_151_identical_versioned_imports_keep_current_chunks(self) -> None:
+        source = self._many_docs()
+        rows = self._many_rows(source)
+        fake = _FakeConn(documents=rows)
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", source)
+
+        # Every one of these rows retains its valid projection. None enters a
+        # repair queue, so the 100-row boot cap and heartbeat setting are moot.
+        self.assertEqual(len(rows), 151)
+        self.assertTrue(all(row["indexed_at"] is not None for row in rows))
+        self.assertTrue(all(row["chunks"] for row in rows))
+        updates = [
+            sql
+            for sql, _ in fake._cursor.executed
+            if sql.upper().startswith("UPDATE MEMORY_DOCUMENTS")
+        ]
+        self.assertEqual(len(updates), 151)
+        self.assertTrue(all("metadata IS DISTINCT FROM" in sql for sql in updates))
+        self.assertFalse(any(sql.startswith("DELETE FROM memory_chunks") for sql, _ in fake._cursor.executed))
+
+    def test_unversioned_and_stale_identical_rows_still_invalidate(self) -> None:
+        source = self._many_docs()
+        rows = self._many_rows(source)
+        # A pre-version import can have matching body + stamped old chunks.
+        rows[0]["metadata"] = {}
+        # A pre-version already-stale row must retire its old chunks, not be
+        # mistaken for a current one merely because its body matches.
+        rows[1]["metadata"] = {}
+        rows[1]["indexed_at"] = None
+        rows[2]["indexed_at"] = None  # versioned + already stale + equal body
+        rows[3]["chunks"] = []  # stamped, but projection is missing
+        fake = _FakeConn(documents=rows)
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", source)
+
+        self.assertIsNone(rows[0]["indexed_at"])
+        self.assertEqual(rows[0]["chunks"], [])
+        self.assertEqual(rows[0]["metadata"]["kawarimi_index_version"], 1)
+        self.assertIsNone(rows[1]["indexed_at"])
+        self.assertEqual(rows[1]["chunks"], [])
+        self.assertEqual(rows[1]["metadata"]["kawarimi_index_version"], 1)
+        self.assertIsNone(rows[2]["indexed_at"])
+        self.assertEqual(rows[2]["chunks"], [])
+        self.assertIsNone(rows[3]["indexed_at"])
+        self.assertTrue(all(row["indexed_at"] is not None for row in rows[4:]))
+        self.assertTrue(all(row["chunks"] for row in rows[4:]))
+
+    def test_151_changed_imports_all_enter_repair_queue(self) -> None:
+        source = self._many_docs()
+        rows = self._many_rows(source)
+        for row in rows:
+            row["content"] = f"old {row['content']}"
+        fake = _FakeConn(documents=rows)
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", source)
+
+        self.assertEqual(len(rows), 151)
+        self.assertTrue(all(row["indexed_at"] is None for row in rows))
+        self.assertTrue(all(row["chunks"] == [] for row in rows))
+        # This is the input to the boot follow-up: it must drain every pending
+        # row in bounded 100-row batches, without enabling the heartbeat.
+        self.assertEqual(sum(row["indexed_at"] is None for row in rows), 151)
 
 
 class InsertSecretsTest(unittest.TestCase):

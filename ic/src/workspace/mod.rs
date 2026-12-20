@@ -772,22 +772,17 @@ impl WorkspaceStorage {
         }
     }
 
-    async fn list_stale_index_documents(
+    async fn stale_index_page(
         &self,
         user_id: &str,
         agent_id: Option<Uuid>,
         limit: usize,
+        scan: crate::db::StaleIndexScan,
     ) -> Result<Vec<Uuid>, WorkspaceError> {
         match self {
             #[cfg(feature = "postgres")]
-            Self::Repo(repo) => {
-                repo.list_stale_index_documents(user_id, agent_id, limit)
-                    .await
-            }
-            Self::Db(db) => {
-                db.list_stale_index_documents(user_id, agent_id, limit)
-                    .await
-            }
+            Self::Repo(repo) => repo.stale_index_page(user_id, agent_id, limit, scan).await,
+            Self::Db(db) => db.stale_index_page(user_id, agent_id, limit, scan).await,
         }
     }
 
@@ -3136,9 +3131,56 @@ impl Workspace {
     pub async fn repair_stale_index(&self, limit: usize) -> Result<usize, WorkspaceError> {
         let stale_ids = self
             .storage
-            .list_stale_index_documents(&self.user_id, self.agent_id, limit)
+            .stale_index_page(
+                &self.user_id,
+                self.agent_id,
+                limit,
+                crate::db::StaleIndexScan::Newest,
+            )
             .await?;
+        Ok(self.repair_index_batch(stale_ids).await)
+    }
 
+    /// Walk the startup backlog once, even on tenants without a heartbeat.
+    /// Advance past failures as well as successes; a failed row stays marked
+    /// for a later sweep instead of starving the rest or looping at startup.
+    pub async fn repair_stale_index_at_boot(
+        &self,
+        batch_size: usize,
+    ) -> Result<usize, WorkspaceError> {
+        let mut after = None;
+        let mut total = 0;
+        loop {
+            let scan = crate::db::StaleIndexScan::Boot { after };
+            let ids = self
+                .storage
+                .stale_index_page(&self.user_id, self.agent_id, batch_size, scan)
+                .await?;
+            let Some(&last) = ids.last() else { break };
+            if after.is_some_and(|previous| last <= previous) {
+                return Err(WorkspaceError::SearchFailed {
+                    reason: "stale index cursor did not advance".into(),
+                });
+            }
+            after = Some(last);
+            let attempted = ids.len();
+            let repaired = self.repair_index_batch(ids).await;
+            total += repaired;
+            tracing::info!(
+                attempted,
+                repaired,
+                total,
+                "Completed startup index repair batch"
+            );
+            if attempted < batch_size {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(total)
+    }
+
+    async fn repair_index_batch(&self, stale_ids: Vec<Uuid>) -> usize {
         let mut repaired = 0usize;
         for id in stale_ids {
             match self.reindex_document(id).await {
@@ -3161,7 +3203,7 @@ impl Workspace {
                 "repair_stale_index: healed stale memory index projections"
             );
         }
-        Ok(repaired)
+        repaired
     }
 
     /// Purge legacy search chunks for mission-family documents.
@@ -4869,6 +4911,65 @@ mod runtime_index_tests {
     // ==================== WI#132 item 2: index outbox + repair ====================
 
     #[tokio::test]
+    async fn boot_index_repair_advances_past_a_failed_page_without_heartbeat() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            LibSqlBackend::new_local(&temp_dir.path().join("boot-repair.db"))
+                .await
+                .expect("LibSqlBackend"),
+        );
+        backend.run_migrations().await.expect("migrations");
+        let db: Arc<dyn Database> = backend.clone();
+        let owner = "boot-repair";
+        let workspace = Workspace::new_with_db(owner, db.clone());
+        for n in 0..151 {
+            let doc = db
+                .get_or_create_document_by_path(owner, None, &format!("memories/{n}.md"))
+                .await
+                .expect("create doc");
+            db.update_document(doc.id, "bootrepairproof")
+                .await
+                .expect("strand doc");
+        }
+        let conn = backend.connect().await.expect("connection");
+        // A malformed text key sorts before the valid UUIDs. Skipping it
+        // must not turn the first full page into a false end-of-scan.
+        conn.execute(
+            "INSERT INTO memory_documents (id, user_id, path, content)
+             VALUES ('!', 'boot-repair', 'malformed.md', 'invalid key')",
+            (),
+        )
+        .await
+        .expect("inject malformed id");
+        // Reject the entire first page. A loop that stops on zero successful
+        // repairs will never reach the 51 healthy rows behind it.
+        conn.execute(
+            "CREATE TRIGGER reject_first_page BEFORE INSERT ON memory_chunks
+             WHEN NEW.document_id IN (SELECT id FROM memory_documents WHERE id <> '!' ORDER BY id LIMIT 100)
+             BEGIN SELECT RAISE(FAIL, 'injected indexing failure'); END",
+            (),
+        )
+        .await
+        .expect("inject failed page");
+        assert_eq!(workspace.repair_stale_index_at_boot(100).await.unwrap(), 51);
+        assert_eq!(
+            db.list_stale_index_documents(owner, None, 151)
+                .await
+                .unwrap()
+                .len(),
+            100
+        );
+        conn.execute("DROP TRIGGER reject_first_page", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace.repair_stale_index_at_boot(100).await.unwrap(),
+            100
+        );
+        assert_eq!(workspace.repair_stale_index_at_boot(100).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn append_marks_index_projection_stale_then_fresh() {
         let (db, _temp_dir) = create_test_database().await;
         let workspace = Workspace::new_with_db("outbox-user", db.clone());
@@ -4980,6 +5081,87 @@ mod runtime_index_tests {
 
         let repaired = workspace.repair_stale_index(10).await.expect("repair");
         assert_eq!(repaired, 0);
+    }
+
+    /// WI#1251: a document replaced with EMPTY content must retire its old
+    /// searchable chunks. Before the fix the sweep filtered on
+    /// `content <> ''`, so an emptied document kept serving pre-replacement
+    /// text forever.
+    #[tokio::test]
+    async fn empty_replacement_retires_old_chunks() {
+        let (db, _temp_dir) = create_test_database().await;
+        let workspace = Workspace::new_with_db("empty-replace-user", db.clone());
+
+        workspace
+            .write("notes/emptied.md", "staleemptysentinel body text")
+            .await
+            .expect("write doc");
+        let before = workspace
+            .search("staleemptysentinel", 10)
+            .await
+            .expect("search before replace");
+        assert_eq!(before.len(), 1, "seeded text must be searchable first");
+
+        // An importer-style content-only replacement to empty: marker NULL,
+        // chunks untouched — exactly the stranded state.
+        let doc = db
+            .get_or_create_document_by_path("empty-replace-user", None, "notes/emptied.md")
+            .await
+            .expect("get doc");
+        db.update_document(doc.id, "")
+            .await
+            .expect("replace with empty content");
+
+        let stale = db
+            .list_stale_index_documents("empty-replace-user", None, 10)
+            .await
+            .expect("list stale");
+        assert_eq!(
+            stale,
+            vec![doc.id],
+            "an emptied document that still owns chunks must be repairable"
+        );
+
+        let repaired = workspace.repair_stale_index(10).await.expect("repair");
+        assert_eq!(repaired, 1);
+
+        let after = workspace
+            .search("staleemptysentinel", 10)
+            .await
+            .expect("search after repair");
+        assert!(
+            after.is_empty(),
+            "old text must not survive an empty replacement: {after:?}"
+        );
+        assert!(
+            db.list_stale_index_documents("empty-replace-user", None, 10)
+                .await
+                .expect("list stale after repair")
+                .is_empty(),
+            "repair must clear the outbox marker"
+        );
+    }
+
+    /// WI#1251: an empty document that never owned chunks stays out of the
+    /// sweep, so the widened predicate does not churn on untouched rows.
+    #[tokio::test]
+    async fn never_indexed_empty_document_stays_out_of_sweep() {
+        let (db, _temp_dir) = create_test_database().await;
+
+        let doc = db
+            .get_or_create_document_by_path("pristine-user", None, "notes/pristine.md")
+            .await
+            .expect("create empty doc");
+
+        let stale = db
+            .list_stale_index_documents("pristine-user", None, 10)
+            .await
+            .expect("list stale");
+        assert!(
+            stale.is_empty(),
+            "an untouched empty document must not be flagged stale: {stale:?}"
+        );
+        assert_eq!(doc.path, "notes/pristine.md");
     }
 
     #[tokio::test]

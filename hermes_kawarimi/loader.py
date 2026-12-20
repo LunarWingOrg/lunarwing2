@@ -493,21 +493,52 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
         cur = conn.cursor()
 
         for doc in mapped.memory_docs:
-            # UNIQUE(user_id, agent_id, path) treats NULL as distinct in
-            # Postgres, so ON CONFLICT won't fire for our agent_id=NULL rows.
-            # Manual UPDATE-then-INSERT keeps re-imports idempotent. If
-            # LunarWing ever imports docs under a non-null agent_id, those
-            # would need their own path (not the kawarimi use case).
+            # V21's UNIQUE NULLS NOT DISTINCT constraint covers agent_id=NULL,
+            # so the conflict-tolerant INSERT below safely distinguishes an
+            # unchanged row (UPDATE matched nothing) from a new row.
+            metadata = {**doc.metadata, "kawarimi_index_version": 1}
+            # WI#1251: memory_chunks is the search projection of
+            # memory_documents and indexed_at (V27) is its outbox marker.
+            # Changed rows clear the marker and retire chunks together. A
+            # fully identical, versioned, indexed row keeps its current
+            # projection instead of re-entering the bounded repair queue.
+            # Unversioned rows deliberately invalidate once even when their
+            # content matches: that includes rows stamped by the pre-fix
+            # importer. indexed_at IS NULL keeps already-stale rows eligible
+            # for chunk retirement too. Boot drains the stale queue in bounded
+            # batches; no tenant heartbeat is required.
             cur.execute(
                 "UPDATE memory_documents SET content = %s, metadata = %s, "
-                "updated_at = NOW() WHERE user_id = %s AND agent_id IS NULL AND path = %s",
-                (doc.content, Json(doc.metadata), owner_id, doc.path),
+                "updated_at = NOW(), indexed_at = NULL "
+                "WHERE user_id = %s AND agent_id IS NULL AND path = %s "
+                "AND (indexed_at IS NULL "
+                "OR (content <> '' AND NOT EXISTS (SELECT 1 FROM memory_chunks "
+                "WHERE document_id = memory_documents.id)) "
+                "OR content IS DISTINCT FROM %s OR metadata IS DISTINCT FROM %s)",
+                (
+                    doc.content,
+                    Json(metadata),
+                    owner_id,
+                    doc.path,
+                    doc.content,
+                    Json(metadata),
+                ),
             )
             if cur.rowcount == 0:
                 cur.execute(
                     "INSERT INTO memory_documents (user_id, agent_id, path, content, metadata) "
-                    "VALUES (%s, NULL, %s, %s, %s)",
-                    (owner_id, doc.path, doc.content, Json(doc.metadata)),
+                    "VALUES (%s, NULL, %s, %s, %s) "
+                    "ON CONFLICT (user_id, agent_id, path) DO NOTHING",
+                    (owner_id, doc.path, doc.content, Json(metadata)),
+                )
+            else:
+                # Idempotent: a document with no chunks (never indexed, or
+                # already retired) deletes nothing.
+                cur.execute(
+                    "DELETE FROM memory_chunks WHERE document_id IN ("
+                    "SELECT id FROM memory_documents "
+                    "WHERE user_id = %s AND agent_id IS NULL AND path = %s)",
+                    (owner_id, doc.path),
                 )
 
         for conv in mapped.conversations:
