@@ -258,8 +258,10 @@ plus job-id-based jitter (`CI_JOB_ID % 30`) to desynchronize concurrent
 worker pushes — that fires only on transient signatures
 (`failed to fetch oauth token` / `429 Too Many Requests`, or an
 `unexpected status from PUT request` / `PATCH request` to the configured
-registry with status 499, 502, 503 or 504). Registry 401, 403 and 404
-refusals and genuine build failures still exit on the first attempt. On the
+registry with status 499, 502, 503 or 504). An explicit 401, 403 or 404 from
+the OAuth token endpoint stops the current phase immediately, even if the log
+also contains a transient marker. A failed invocation that wrote metadata
+also stops immediately. On the
 candidate leg the build is deterministic and the retry reuses the layer cache, so only the
 push is re-executed — but the clean-rebuild leg is deliberately the
 uncached `--no-cache` build, so a sustained 429 on its push re-runs the
@@ -274,6 +276,12 @@ re-run); the retry contract is pinned by hermetic stubbed tests in
 there. If a candidate still fails after all eight attempts, wait a few
 minutes and re-run the job manually — the scan follows once a candidate
 publishes `worker-image.env`.
+
+The clean rebuild can also retry daemon startup twice (45 and 90 seconds
+plus jitter) within the same eight-attempt limit. This requires the exact
+rootless socket timeout with an empty daemon log before the solve starts.
+The candidate is retained, but publication still requires a successful
+independent `--no-cache` rebuild with a matching digest (WI#1235).
 
 The opencode2 tar/config verifier reads a pull token, manifest and image
 config from the same auth realm. Its shared JSON fetch path retries HTTP 429,

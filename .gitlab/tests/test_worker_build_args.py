@@ -64,6 +64,9 @@ state = pathlib.Path(os.environ["BUILDCTL_STATE"])
 count = int(state.read_text().strip()) + 1 if state.exists() else 1
 state.write_text(str(count))
 mode = os.environ.get("BUILDCTL_MODE", "ok")
+if count == int(os.environ.get("TOKEN_REFUSAL_CALL", "0")):
+    print("ERROR: failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://git.lunarwing.invalid/jwt/auth: " + os.environ["TOKEN_REFUSAL"], file=sys.stderr)
+    sys.exit(1)
 if mode.startswith("startup_"):
     metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
     if metadata.exists() and metadata.stat().st_size:
@@ -217,6 +220,16 @@ for index, argument in enumerate(args):
             with self.subTest(mode=mode):
                 result = self.run_startup(mode, 1 if mode == "candidate" else 2, [])
                 self.assertIn("not retrying", result.stderr)
+
+    def test_token_refusal_stops_candidate_rebuild_and_startup_retry(self):
+        for status in ("401 Unauthorized", "403 Forbidden", "404 Not Found"):
+            for call in (1, 2, 3):
+                with self.subTest(status=status, call=call):
+                    self.env.update(TOKEN_REFUSAL_CALL=str(call), TOKEN_REFUSAL=status)
+                    # On call 3 only, call 2 must first fail during daemon startup.
+                    result = self.run_startup("refusal", call, [47] if call == 3 else [])
+                    self.assertIn(status, result.stdout)
+                    self.assertIn("not retrying", result.stderr)
 
     def test_failed_push_with_metadata_is_terminal_even_on_429(self):
         self.env["BUILDCTL_MODE"] = "fail_push_with_metadata"

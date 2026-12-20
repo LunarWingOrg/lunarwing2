@@ -447,12 +447,12 @@ metadata_digest() {
 # 6-attempt/~15-minute window (opencode and pebble each burned all six, and
 # their scans then stopped at the "worker-image.env is missing" guard). Eight
 # attempts from a 45 s base give 45+90+180+360+720+1440+2880 = 5715 s
-# (~95.25 minutes) of sleeping. Adding the full snapshot (120+300 s) and
-# download (60+60 s) ladders and eleven maximum jitters gives
-# 5715 + 420 + 120 + 11*29 = 6574 s per build phase. This is conservative:
-# all three ladders share the eight-attempt limit. The Dockerfile helper adds
+# (~95.25 minutes) of sleeping. Adding the full snapshot (120+300 s),
+# download (60+60 s) and startup (45+90 s) ladders gives a conservative
+# 5715 + 420 + 120 + 135 + 7*29 = 6593 s per build phase. All four ladders
+# share eight attempts, hence at most seven jitters. The Dockerfile helper adds
 # at most 20 + 40 + 2*9 = 78 s per wrapped download; Kimi and LunarDepth each
-# wrap four, so even 8*4*78 = 2496 s more gives 9070 s of sleeps per phase.
+# wrap four, so even 8*4*78 = 2496 s more gives 9089 s of sleeps per phase.
 # That is below the roughly 10000 s cap observed on runner cccccc (YAML: 8 h),
 # not a wall-clock bound for the job: candidate and clean rebuild each get a
 # ladder, and executing the builds also takes time. Dockerfile apt calls
@@ -576,6 +576,13 @@ build_image_with_retry() {
         # published reference, even if the log also contains a transient error.
         if [ -s "$_bwr_meta" ]; then
             echo "image build failed (exit $_bwr_status) with metadata; not retrying" >&2
+            rm -f "$push_attempt_log" "$push_attempt_rc"
+            return "$_bwr_status"
+        fi
+        # An explicit token refusal overrides even a transient marker elsewhere
+        # in this attempt's log. A rate-limited token request remains retryable.
+        if grep -qE 'failed to fetch oauth token:.*: (401|403|404)([[:space:]:]|$)' "$push_attempt_log"; then
+            echo "registry token request refused (exit $_bwr_status); not retrying" >&2
             rm -f "$push_attempt_log" "$push_attempt_rc"
             return "$_bwr_status"
         fi
