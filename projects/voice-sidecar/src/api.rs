@@ -168,6 +168,8 @@ enum ApiError {
     InvalidBase64,
     #[error("{0}")]
     InvalidRequest(String),
+    #[error("unknown TTS voice")]
+    UnknownVoice,
     #[error("voice component unavailable")]
     Unavailable,
     #[error("voice component failed; sidecar restart required")]
@@ -186,6 +188,7 @@ impl IntoResponse for ApiError {
             Self::InvalidBase64 | Self::InvalidRequest(_) => {
                 (StatusCode::BAD_REQUEST, "bad_request")
             }
+            Self::UnknownVoice => (StatusCode::BAD_REQUEST, "unknown_voice"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Self::ComponentFailed => (StatusCode::SERVICE_UNAVAILABLE, "component_failed"),
             Self::Processing => (StatusCode::UNPROCESSABLE_ENTITY, "processing_failed"),
@@ -445,7 +448,10 @@ fn map_engine_error(error: EngineError) -> ApiError {
     match error {
         EngineError::State => ApiError::ComponentFailed,
         EngineError::ModelUnavailable(_) | EngineError::Busy => ApiError::Unavailable,
-        EngineError::ModelMismatch | EngineError::LanguageMismatch | EngineError::UnknownVoice => {
+        // An unknown voice keeps its own machine-readable code so callers can
+        // distinguish it from malformed input, as the README documents.
+        EngineError::UnknownVoice => ApiError::UnknownVoice,
+        EngineError::ModelMismatch | EngineError::LanguageMismatch => {
             ApiError::InvalidRequest(error.to_string())
         }
         _ => ApiError::Processing,
