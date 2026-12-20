@@ -98,8 +98,7 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/a7dae1e7efcd33dc72daceea461ba2cd4cb8e7d3/docs/ops/v2.2.5.0_CARGO_DENY_AUDIT.md)
   ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263));
   the v2.2.6.0 sweep follow-up audit is tracked by
-  [WI #1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227)
-  and its report MR [!3411](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3411).
+  [WI #1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227).
   The maintainer-chosen codename and its release-notes
   text for v2.2.5.0 are recorded in
   [`v2.2.5.0_CODENAME.md`](v2.2.5.0_CODENAME.md) (WI#1160); the v2.2.6.0
