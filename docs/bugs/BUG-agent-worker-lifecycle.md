@@ -4,13 +4,12 @@
 > 2026-12-20).** The fire-and-forget completion race is fixed, one earlier
 > notification-task report is invalidated, priority interrupts are handled
 > during active turns, and distinct scoped Engine V2 gateway threads no longer
-> head-of-line block each other. A synchronous `wait=true` worker call still
-> occupies its originating turn. Plain Docker jobs default to `wait=true`;
+> head-of-line block each other. A routed `wait=true` worker call can release
+> its originating turn. Plain Docker jobs default to `wait=true`;
 > harness jobs and named external workers default to `wait=false`.
 >
 > **Severity: Medium — [WI#1259](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1259).**
-> A second ordinary message on the same thread is deferred while the
-> synchronous turn remains active.
+> Calls without a result route still wait inline.
 
 This document consolidates `BUG-agent-loop-blocks-on-worker-jobs.md`,
 `BUG-subagent-worker-hang.md`, and `BUG-unbounded-mpsc-recv-in-spawned-tasks.md`.
@@ -19,14 +18,14 @@ with their distinct reproducers and current evidence.
 
 ## 1. Synchronous worker jobs (built-in and external)
 
-**Status: STILL-OPEN (architectural limitation).**
+**Status: FIXED where a result route exists (WI#1259).**
 
 ### Symptoms and reproduction
 
 1. Call the `create_job` tool with the built-in Docker sandbox (`mode: worker`)
    or an external worker (`opencode`, `kimi`, or `pebble`) and `wait=true`.
 2. Use a task that takes several minutes, such as a repository analysis.
-3. The originating turn waits for the result, subject to timeout or interruption.
+3. Without a route the originating turn waits for the result, subject to timeout or interruption.
    Exact `/interrupt` and `/stop` submissions are handled while it is active.
    A later message on that same thread remains deferred; a distinct scoped
    Engine V2 gateway thread for the same authenticated user may run in parallel.
@@ -43,7 +42,17 @@ channels (`ic/src/agent/dispatch.rs:6-34,156-198`). Queue overflow receives
 an explicit busy response (`agent_loop.rs:1518-1527`). This addresses the
 cross-thread blocking observed in v2.0.9.0 stress finding F3.
 
-### Current implementation evidence
+### WI#1259 fix — releasing the turn with a routed deferred result
+
+`CreateJobTool::can_release_wait_turn` checks the event subscriber, injection
+channel and notification route before returning `started` for a `wait=true`
+call. The tool subscribes before dispatch. `spawn_deferred_result_watcher`
+in `ic/src/agent/job_monitor.rs` waits for completion, channel closure or
+timeout and injects a notice asking the model to retrieve the result.
+With no route the tool still waits inline. The worker continues if the
+originating chat turn is interrupted.
+
+### Evidence before WI#1259
 
 `create_job` at `39fac98a1` has three relevant paths. References in this table
 are to `ic/src/tools/builtin/job.rs`. The monitor column applies only to
@@ -84,12 +93,11 @@ other bounded lanes. After 256 waiting messages, further messages receive a busy
 response. This is now a thread-local interaction limitation, not a daemon-wide
 throughput stall or evidence that the worker protocol itself is broken.
 
-### Existing workaround and possible fix
+### Earlier workaround
 
 Use `wait=false`, then inspect `job_events` or job status from a later turn. The
 priority-interrupt path can cancel a matching active thread, and an independent
-Engine V2 gateway thread can proceed concurrently. Same-thread progress still
-requires releasing the originating turn. WI#1259 tracks that limitation.
+Engine V2 gateway thread can proceed concurrently.
 
 ## 2. Fire-and-forget worker completion race
 
