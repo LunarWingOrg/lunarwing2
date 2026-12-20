@@ -6201,9 +6201,7 @@ mod tests {
         let foreign: Element = "<encrypted xmlns='urn:monocles:omemo-pq:1'/>"
             .parse()
             .expect("valid xml");
-        let unrelated: Element = "<x xmlns='urn:example:other'/>"
-            .parse()
-            .expect("valid xml");
+        let unrelated: Element = "<x xmlns='urn:example:other'/>".parse().expect("valid xml");
 
         assert!(find_omemo_payload(std::slice::from_ref(&legacy)).is_some());
         assert!(find_foreign_omemo_payload(std::slice::from_ref(&legacy)).is_none());
