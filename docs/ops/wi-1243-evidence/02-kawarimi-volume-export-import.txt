@@ -1,0 +1,47 @@
+WI#1243 evidence — kawarimi volume export/import (ic/scripts/tests/test-kawarimi-volume-export-import.sh)
+Run: 2026-12-20T12:06:17Z
+Command: bash ic/scripts/tests/test-kawarimi-volume-export-import.sh
+
+Key assertions (tail):
+=== setup ===
+=== default export carries NO volumes ===
+  PASS: default export has zero volume members
+  PASS: default export writes no volume manifest
+  PASS: default export records an empty volumes= key
+  PASS: plain: no user skills in state
+  PASS: plain: no installed skills in state
+  PASS: plain: unrelated state restored
+  PASS: plain: bundle copies of state/skills/demo-skill/SKILL.md
+  PASS: plain: omitted state/skills/demo-skill/SKILL.md
+  PASS: plain: bundle copies of state/skills/demo-skill/reference.md
+  PASS: plain: omitted state/skills/demo-skill/reference.md
+  PASS: plain: bundle copies of state/installed_skills/installed.txt
+  PASS: plain: omitted state/installed_skills/installed.txt
+  PASS: opencode-workspace: no user skills in state
+  PASS: opencode-workspace: no installed skills in state
+  PASS: opencode-workspace: unrelated state restored
+  PASS: opencode-workspace: bundle copies of state/skills/demo-skill/SKILL.md
+  PASS: opencode-workspace: omitted state/skills/demo-skill/SKILL.md
+  PASS: opencode-workspace: bundle copies of state/skills/demo-skill/reference.md
+  PASS: opencode-workspace: omitted state/skills/demo-skill/reference.md
+  PASS: opencode-workspace: bundle copies of state/installed_skills/installed.txt
+  PASS: opencode-workspace: omitted state/installed_skills/installed.txt
+  PASS: skills: no user skills in state
+  PASS: skills: no installed skills in state
+  PASS: skills: unrelated state restored
+  PASS: skills: bundle copies of state/skills/demo-skill/SKILL.md
+  PASS: skills: restored state/skills/demo-skill/SKILL.md
+  PASS: skills: bundle copies of state/skills/demo-skill/reference.md
+  PASS: skills: restored state/skills/demo-skill/reference.md
+  PASS: skills: bundle copies of state/installed_skills/installed.txt
+  PASS: skills: omitted state/installed_skills/installed.txt
+  PASS: installed-skills: no user skills in state
+  PASS: installed-skills: no installed skills in state
+  PASS: installed-skills: unrelated state restored
+  PASS: installed-skills: bundle copies of state/skills/demo-skill/SKILL.md
+  PASS: installed-skills: omitted state/skills/demo-skill/SKILL.md
+  PASS: installed-skills: bundle copies of state/skills/demo-skill/reference.md
+  PASS: installed-skills: omitted state/skills/demo-skill/reference.md
+  PASS: installed-skills: bundle copies of state/installed_skills/installed.txt
+
+RESULT: ALL TESTS PASSED
