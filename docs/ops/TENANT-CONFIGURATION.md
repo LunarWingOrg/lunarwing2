@@ -328,6 +328,12 @@ XMPP_ALLOW_PLAINTEXT_FALLBACK=true      # Set to false to require encryption
 
 The XMPP bridge has its own env file (`xmpp-bridge.env`) that mirrors the JID, password, and bridge token. Both files must agree on `XMPP_BRIDGE_TOKEN`.
 
+Set `LUNARWING_OMEMO_KEX_POLICY` in `env/xmpp-bridge.env`. The bridge reads
+this setting directly, and mt-admin preserves recognized policies on re-render.
+The default is `hybrid-first`. The current stack is classical, so
+`hybrid-required` rejects OMEMO encryption attempts. Plaintext DM fallback
+is a separate setting. See [bridge policy and restart instructions](../../ic/bridges/xmpp-bridge/README.md#omemo-key-establishment-policy).
+
 ## Multi-Agent Coordination
 
 Tenant provisioning writes coordination defaults to `env/lunarwing.env`:

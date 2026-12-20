@@ -602,6 +602,9 @@ key first, then falls back to the standard env var.
   session directly
 - XMPP now uses this model: `xmpp.wasm` is installed like other channels, and
   it talks to a user-run local `xmpp-bridge` process over loopback HTTP
+- Set `LUNARWING_OMEMO_KEX_POLICY` in the bridge process environment. For
+  managed tenants mt-admin preserves an explicit policy in `xmpp-bridge.env`
+  across re-renders. See [OMEMO key-establishment policy](../../bridges/xmpp-bridge/README.md#omemo-key-establishment-policy).
 - Channel setup fields are used for non-secret bridge/runtime config such as
   `bridge_url`, `xmpp_jid`, policy flags, and persistence directories
 - A no-database install cannot persist the native-XMPP migration's `XMPP_JID`

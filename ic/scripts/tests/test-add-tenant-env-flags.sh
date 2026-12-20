@@ -1592,6 +1592,60 @@ bridgeval() {  # <key>
 out="$(run_bridge_writer "")"
 assert_eq "bridge json defaults to local user" "$(bridgeval XMPP_ALLOW_FROM_JSON)" '["user@xmpp.localhost"]'
 assert_eq "bridge stale queue expiry defaults on" "$(bridgeval XMPP_BRIDGE_STALE_QUEUE_SECS)" 3600
+# WI#1240: only the bridge environment controls OMEMO. Re-rendering it must
+# keep an explicit policy without turning an unset default into an override.
+assert_eq "bridge leaves OMEMO policy unset by default" \
+  "$(grep -c '^LUNARWING_OMEMO_KEX_POLICY=' "$MT_FIXTURE/env/xmpp-bridge.env")" 0
+printf 'LUNARWING_OMEMO_KEX_POLICY=classical-only\n' >>"$MT_FIXTURE/env/lunarwing.env"
+printf 'LUNARWING_OMEMO_KEX_POLICY=" Hybrid-Required "\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+for pass in 1 2; do
+  write_tenant_bridge_env fixture-tenant
+  assert_eq "bridge preserves its OMEMO policy on re-render $pass" \
+    "$(bridgeval LUNARWING_OMEMO_KEX_POLICY)" hybrid-required
+  assert_eq "bridge has one OMEMO policy on re-render $pass" \
+    "$(grep -c '^LUNARWING_OMEMO_KEX_POLICY=' "$MT_FIXTURE/env/xmpp-bridge.env")" 1
+done
+# A failed normalizer must not erase a required policy.
+if (
+  jq() { return 1; }
+  write_tenant_bridge_env fixture-tenant
+) >/dev/null 2>&1; then
+  echo "  FAIL: bridge re-render succeeded when policy normalization failed"
+  failures=$((failures + 1))
+fi
+assert_eq "bridge retains required policy on normalization failure" \
+  "$(bridgeval LUNARWING_OMEMO_KEX_POLICY)" hybrid-required
+
+# Rust trims Unicode White_Space and folds ASCII case regardless of the
+# operator's locale. Use UTF-8 bytes so the fixture is identical in C.
+for policy_locale in C C.UTF-8; do
+  run_bridge_writer "" >/dev/null
+  printf 'LUNARWING_OMEMO_KEX_POLICY="\xc2\xa0HYBRID-REQUIRED\xc2\xa0"\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+  for pass in 1 2; do
+    LC_ALL="$policy_locale" write_tenant_bridge_env fixture-tenant
+    assert_eq "$policy_locale: nonbreaking spaces preserve hybrid-required on render $pass" \
+      "$(bridgeval LUNARWING_OMEMO_KEX_POLICY)" hybrid-required
+  done
+  printf 'LUNARWING_OMEMO_KEX_POLICY=\xff\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+  out="$(LC_ALL="$policy_locale" write_tenant_bridge_env fixture-tenant 2>&1)"
+  assert_eq "$policy_locale: non-Unicode OMEMO policy gives only the fixed warning" \
+    "$out" "error: invalid LUNARWING_OMEMO_KEX_POLICY for 'fixture-tenant'; using the bridge default (hybrid-first)"
+  assert_eq "$policy_locale: non-Unicode OMEMO policy is omitted" \
+    "$(grep -c '^LUNARWING_OMEMO_KEX_POLICY=' "$MT_FIXTURE/env/xmpp-bridge.env")" 0
+done
+for policy in hybrid-first hybrid-preferred classical-only; do
+  printf 'LUNARWING_OMEMO_KEX_POLICY=%s\n' "$policy" >>"$MT_FIXTURE/env/xmpp-bridge.env"
+  write_tenant_bridge_env fixture-tenant
+  assert_eq "bridge preserves explicit $policy" "$(bridgeval LUNARWING_OMEMO_KEX_POLICY)" "$policy"
+done
+printf 'LUNARWING_OMEMO_KEX_POLICY=synthetic-policy-marker\n' >>"$MT_FIXTURE/env/xmpp-bridge.env"
+out="$(write_tenant_bridge_env fixture-tenant 2>&1)"
+assert_eq "bridge discards invalid policy without copying the daemon policy" \
+  "$(grep -c '^LUNARWING_OMEMO_KEX_POLICY=' "$MT_FIXTURE/env/xmpp-bridge.env")" 0
+if [[ "$out" != *LUNARWING_OMEMO_KEX_POLICY* || "$out" == *synthetic-policy-marker* ]]; then
+  echo "  FAIL: invalid bridge OMEMO policy must warn without echoing its value"
+  failures=$((failures + 1))
+fi
 # WI#970 (MR !2926 review ARQ-6): the delay limit and history bound are the
 # daemon's channel settings, read from lunarwing.env and sent over
 # /v1/configure. The bridge never reads them from its own env, so the bridge

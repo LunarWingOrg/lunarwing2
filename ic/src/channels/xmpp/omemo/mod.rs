@@ -108,8 +108,12 @@ pub struct OmemoManager {
 
 impl OmemoManager {
     pub async fn new(config: &XmppConfig) -> Result<Self, OmemoError> {
-        let policy = pq::OmemoKexPolicy::from_env();
-        Self::with_kex_policy(config, policy).await
+        // Report the resolved policy once, here: this is the single production
+        // construction site and it runs per manager rather than per message, so
+        // a typo in `LUNARWING_OMEMO_KEX_POLICY` cannot repeat per send.
+        let startup = pq::OmemoKexStartup::from_env();
+        pq::log_omemo_kex_startup(startup);
+        Self::with_kex_policy(config, startup.policy()).await
     }
 
     /// Build a manager with an explicit key-establishment policy.
