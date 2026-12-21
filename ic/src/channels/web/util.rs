@@ -1,5 +1,6 @@
 //! Shared utility functions for the web gateway.
 
+use crate::agent::session::append_preamble;
 use crate::channels::StatusUpdate;
 use crate::channels::web::types::{ReasoningSummary, ToolCallInfo, ToolDecisionDto, TurnInfo};
 use crate::history::roles::{
@@ -96,6 +97,18 @@ struct HistoryRecovery {
     recovery: crate::channels::web::types::TurnRecoveryInfo,
 }
 
+/// The first batch introduces the turn. With no named calls, all recoverable
+/// prose is the introduction; otherwise leftover prose follows the last call.
+fn turn_preambles(
+    calls: &mut [ToolCallInfo],
+    trailing: Option<String>,
+) -> (Option<String>, Option<String>) {
+    match calls.first_mut() {
+        Some(first) => (first.preamble.take(), trailing),
+        None => (trailing, None),
+    }
+}
+
 /// Both history routes must present restored turns the same way as durable rows.
 impl From<&crate::agent::session::Turn> for TurnInfo {
     fn from(turn: &crate::agent::session::Turn) -> Self {
@@ -115,11 +128,14 @@ impl From<&crate::agent::session::Turn> for TurnInfo {
                 error: tc.error.clone(),
             })
             .collect();
+        let (preamble, after_tools) =
+            turn_preambles(&mut tool_calls, turn.trailing_preamble.clone());
         Self {
             turn_number: turn.turn_number,
             user_input: turn.user_input.clone(),
             response: turn.response.clone(),
-            preamble: tool_calls.first_mut().and_then(|call| call.preamble.take()),
+            preamble,
+            after_tools,
             notice_id: None,
             state: format!("{:?}", turn.state),
             started_at: turn.started_at.to_rfc3339(),
@@ -213,6 +229,7 @@ fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessag
         user_input: msg.content.clone(),
         response: None,
         preamble: None,
+        after_tools: None,
         notice_id: None,
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
@@ -244,6 +261,7 @@ fn standalone_tool_turn(
         user_input: String::new(),
         response: None,
         preamble: row.assistant_text,
+        after_tools: None,
         notice_id: None,
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
@@ -261,6 +279,7 @@ fn standalone_turn(turn_number: usize, msg: &crate::history::ConversationMessage
         user_input: String::new(),
         response: Some(msg.content.clone()),
         preamble: None,
+        after_tools: None,
         notice_id: is_notice_role(&msg.role).then_some(msg.id),
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
@@ -327,17 +346,18 @@ fn fill_turn_from_rows<'a, I>(
 ) where
     I: Iterator<Item = &'a crate::history::ConversationMessage>,
 {
+    let mut pending = None;
     while let Some(tc_msg) = take_owned_row(iter, notices, TOOL_CALLS_ROLE) {
         let mut row = history_tool_calls(tc_msg);
         if let Some(text) = row.assistant_text {
-            if turn.tool_calls.is_empty() && turn.preamble.is_none() {
-                turn.preamble = Some(text);
-            } else if let Some(first) = row.calls.first_mut() {
-                first.preamble = Some(text);
-            }
+            append_preamble(&mut pending, text);
+        }
+        if let Some(first) = row.calls.first_mut() {
+            first.preamble = pending.take();
         }
         turn.tool_calls.extend(row.calls);
     }
+    (turn.preamble, turn.after_tools) = turn_preambles(&mut turn.tool_calls, pending);
     if let Some(assistant_msg) = take_owned_row(iter, notices, ASSISTANT_ROLE) {
         set_response(turn, assistant_msg);
     }

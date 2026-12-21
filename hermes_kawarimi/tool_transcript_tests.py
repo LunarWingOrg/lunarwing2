@@ -350,20 +350,28 @@ class ResultMatchingTest(unittest.TestCase):
 
 
 class UnsupportedShapeTest(unittest.TestCase):
-    def test_invalid_json_keeps_prose_and_reports(self) -> None:
-        rows, _, warnings = _fold(
-            [
-                HermesMessage(
-                    id=1,
-                    role="assistant",
-                    content="prose",
-                    timestamp=1.0,
-                    tool_calls="not json",
-                )
-            ]
-        )
-        self.assertEqual([(r.role, r.content) for r in rows], [("assistant", "prose")])
-        self.assertEqual(len(warnings), 1)
+    def test_unsupported_calls_keep_prose_before_the_final_answer(self) -> None:
+        for raw in [
+            "private-argument",
+            '{"arguments":"private-argument"}',
+            '[{"function":{"arguments":"private-argument"}}]',
+        ]:
+            with self.subTest(raw=raw):
+                rows, retired, warnings = _fold([
+                    HermesMessage(1, "user", "question", 1),
+                    HermesMessage(2, "assistant", "going to check", 2, raw),
+                    HermesMessage(3, "tool", "private-output", 3),
+                    HermesMessage(4, "assistant", "final", 4),
+                ])
+                self.assertEqual([r.role for r in rows], ["user", "tool_calls", "tool", "assistant"])
+                self.assertEqual(json.loads(rows[1].content), {
+                    "calls": [], "assistant_text": "going to check",
+                })
+                self.assertEqual(rows[2].content, "private-output")
+                self.assertEqual(rows[3].content, "final")
+                self.assertEqual(retired, [])
+                self.assertEqual(len(warnings), 2)
+                self.assertNotIn("private-", " ".join(warnings))
 
     def test_non_array_payload_is_reported(self) -> None:
         _, _, warnings = _fold(
@@ -387,7 +395,7 @@ class UnsupportedShapeTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in payload], ["ok"])
         self.assertIn("1 call entries", warnings[0])
 
-    def test_empty_call_list_keeps_prose(self) -> None:
+    def test_empty_call_list_without_tool_rows_is_an_ordinary_answer(self) -> None:
         rows, _, _ = _fold(
             [HermesMessage(id=1, role="assistant", content="prose", timestamp=1.0, tool_calls="[]")]
         )

@@ -46,6 +46,102 @@ async fn seed(db: &PgBackend, rows: &[ConversationMessage]) -> Uuid {
     conv
 }
 
+fn import_kawarimi(session: Uuid, mode: &str) -> Uuid {
+    let imported = Command::new("python3")
+        .env("DATABASE_URL", database_url())
+        .args([
+            "-B",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/kawarimi_tool_history_fixture.py"
+            ),
+        ])
+        .arg(session.to_string())
+        .arg(mode)
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(imported.status.success(), "Kawarimi {mode} fixture failed");
+    Uuid::parse_str(std::str::from_utf8(&imported.stdout).unwrap().trim()).unwrap()
+}
+
+#[tokio::test]
+async fn kawarimi_repairs_tied_calls_without_moving_native_messages() {
+    let db = test_backend().await;
+    let session = Uuid::new_v4();
+    let id = import_kawarimi(session, "malformed");
+    let initial = db.list_conversation_messages(id).await.unwrap();
+    assert_eq!(initial.len(), 7);
+    assert_eq!(initial[1].role, "tool");
+    assert_eq!(initial[1].content, "remembered");
+    assert_eq!(initial[2].content, "answer");
+
+    // A later native message shares the timestamp. The importer must neither
+    // rewrite its identity nor push the repaired exchange past it.
+    let native = Uuid::new_v4();
+    let conn = db.pool().get().await.unwrap();
+    let order: i64 = conn
+        .query_one(
+            "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at)
+         VALUES ($1, $2, 'assistant', 'native', $3) RETURNING write_order",
+            &[&native, &id, &initial[0].created_at],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let fresh = import_kawarimi(Uuid::new_v4(), "corrected");
+    let first = history::history_client(db.clone()).await;
+    let reference = history::get(first(fresh)).await;
+    let turns = reference["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["tool_calls"][0]["result_preview"], "remembered");
+    assert_eq!(turns[0]["response"], "answer");
+    assert_eq!(turns[1]["preamble"], "going to check");
+    assert_eq!(turns[1]["response"], "final");
+    assert_eq!(turns[1]["tool_calls"], serde_json::json!([]));
+    assert!(!reference.to_string().contains("private-"));
+
+    for _ in 0..2 {
+        assert_eq!(import_kawarimi(session, "corrected"), id);
+        let rows = db.list_conversation_messages(id).await.unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0].id, initial[0].id);
+        assert_eq!(rows[1].role, "tool_calls");
+        assert_eq!(rows[2].id, initial[2].id);
+        assert_eq!(rows[3].id, native);
+        assert!(
+            rows[..4]
+                .iter()
+                .all(|r| r.created_at == initial[0].created_at)
+        );
+        assert_eq!(rows[6].content, "unassociated-private-result");
+        let current: i64 = conn
+            .query_one(
+                "SELECT write_order FROM conversation_messages WHERE id = $1",
+                &[&native],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(current, order);
+        let reopened = history::history_client(test_backend().await).await;
+        let body = history::get(reopened(id)).await;
+        assert_eq!(body["turns"][0], turns[0]);
+        assert_eq!(body["turns"][1]["response"], "native");
+        assert_eq!(body["turns"][2]["preamble"], "going to check");
+        assert_eq!(body["turns"][2]["response"], "final");
+        assert!(!body.to_string().contains("private-"));
+        let older = history::get(reopened(id).query(&[
+            ("before", rows[3].created_at.to_rfc3339()),
+            ("before_id", native.to_string()),
+            ("limit", "1".to_string()),
+        ]))
+        .await;
+        assert_eq!(older["turns"].as_array().unwrap(), &turns[..1]);
+    }
+}
+
 #[tokio::test]
 async fn kawarimi_reopens_imported_tools_after_gateway_restart() {
     let fixture: Value =
@@ -53,22 +149,7 @@ async fn kawarimi_reopens_imported_tools_after_gateway_restart() {
     let db = test_backend().await;
     let first = history::history_client(db.clone()).await;
     for mode in ["fresh", "reimport"] {
-        let imported = Command::new("python3")
-            .env("DATABASE_URL", database_url())
-            .args([
-                "-B",
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/kawarimi_tool_history_fixture.py"
-                ),
-            ])
-            .arg(Uuid::new_v4().to_string())
-            .arg(mode)
-            .stderr(Stdio::inherit())
-            .output()
-            .unwrap();
-        assert!(imported.status.success(), "Kawarimi {mode} fixture failed");
-        let id = Uuid::parse_str(std::str::from_utf8(&imported.stdout).unwrap().trim()).unwrap();
+        let id = import_kawarimi(Uuid::new_v4(), mode);
         let rows = db.list_conversation_messages(id).await.unwrap();
         assert_eq!(
             rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),

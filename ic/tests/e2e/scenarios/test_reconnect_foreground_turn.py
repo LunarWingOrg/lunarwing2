@@ -287,6 +287,25 @@ async (spec) => {
 
 
 @pytest.mark.parametrize("older_page", [False, True])
+async def test_unsupported_call_prose_keeps_the_final_answer(gateway_page, older_page):
+    turns = [
+        _question("Completed", preamble="going to check", response="final"),
+        _question("Completed", user_input="second", tool_calls=[{"name": "read"}],
+                  after_tools="after reading", response="done"),
+    ]
+    spec = {"pages": [{"body": _page(turns)}]}
+    if older_page:
+        spec["preload"] = _page([_notice(1)], has_more=True)
+        spec["cursor"] = {"before": "2026-12-18T10:00:05Z", "id": "cursor-id"}
+    result = await gateway_page.evaluate(_DRIVER, spec)
+    assert result["end"]["users"] == ["the question", "second"]
+    items = gateway_page.locator("#chat-messages :is(.message.assistant .message-content, .tool-call-name)")
+    assert [s.strip() for s in await items.all_text_contents()] == [
+        "going to check", "final", "✓ read", "after reading", "done",
+    ] + (["notice 1"] if older_page else [])
+
+
+@pytest.mark.parametrize("older_page", [False, True])
 async def test_imported_tool_history_preserves_order_and_missing_output(gateway_page, older_page):
     fixture = Path(__file__).resolve().parents[2] / "fixtures/kawarimi_tool_history.json"
     turn = _question(**json.loads(fixture.read_text())["turn"])

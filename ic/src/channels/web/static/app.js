@@ -3012,6 +3012,7 @@ function appendTurnTools(fragment, turn) {
     batch.push(call);
   }
   if (batch.length) fragment.appendChild(createToolCallsSummaryElement(batch));
+  if (turn.after_tools) appendPreamble(turn.after_tools);
 }
 
 function createToolCallsSummaryElement(toolCalls) {

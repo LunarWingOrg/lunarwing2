@@ -2239,6 +2239,9 @@ fn rebuild_chat_messages_from_db(
                     continue;
                 };
                 if calls.is_empty() {
+                    if let Some(text) = assistant_text.filter(|text| !text.is_empty()) {
+                        result.push(ChatMessage::assistant_preamble(text));
+                    }
                     continue;
                 }
 
@@ -2692,6 +2695,87 @@ mod tests {
             }
             assert!(!value.to_string().contains("unassigned"));
         }
+    }
+
+    #[test]
+    fn unsupported_call_prose_does_not_consume_the_final_answer() {
+        use crate::channels::web::types::TurnInfo;
+        use crate::channels::web::util::build_turns_from_db_messages;
+
+        let rows = [
+            make_db_msg("user", "question"),
+            make_db_msg(
+                "tool_calls",
+                r#"{"calls":[],"assistant_text":"going to check"}"#,
+            ),
+            make_db_msg("tool", "private result"),
+            make_db_msg("assistant", "final"),
+        ];
+        let durable = build_turns_from_db_messages(&rows);
+        assert_eq!(durable.len(), 1);
+        let check = |turn: &TurnInfo| {
+            assert_eq!(turn.preamble.as_deref(), Some("going to check"));
+            assert_eq!(turn.response.as_deref(), Some("final"));
+            assert_eq!(turn.state, "Completed");
+            assert!(turn.tool_calls.is_empty());
+            assert!(turn.after_tools.is_none());
+        };
+        check(&durable[0]);
+        let mut thread = Thread::new(Uuid::new_v4());
+        let mut messages = rebuild_chat_messages_from_db(&rows);
+        for _ in 0..2 {
+            thread.restore_from_messages(messages);
+            assert_eq!(thread.turns.len(), 1);
+            check(&TurnInfo::from(&thread.turns[0]));
+            let replay = thread.messages();
+            assert_eq!(
+                replay
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>(),
+                ["question", "going to check", "final"]
+            );
+            assert!(replay[1].is_preamble);
+            assert!(!replay[2].is_preamble);
+            assert!(replay.iter().all(|m| m.tool_calls.is_none()));
+            messages = serde_json::from_value(serde_json::to_value(replay).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn unsupported_prose_stays_on_its_side_of_named_calls() {
+        use crate::channels::web::types::TurnInfo;
+        use crate::channels::web::util::build_turns_from_db_messages;
+
+        let rows = [
+            make_db_msg("user", "question"),
+            make_db_msg("tool_calls", r#"{"calls":[],"assistant_text":"before"}"#),
+            make_db_msg("tool", "ignored"),
+            make_db_msg(
+                "tool_calls",
+                r#"{"calls":[{"name":"read","call_id":"one","result":"output"}],"assistant_text":"reading"}"#,
+            ),
+            make_db_msg("tool_calls", r#"{"calls":[],"assistant_text":"after"}"#),
+            make_db_msg("assistant", "final"),
+        ];
+        let durable = build_turns_from_db_messages(&rows);
+        let mut thread = Thread::new(Uuid::new_v4());
+        thread.restore_from_messages(rebuild_chat_messages_from_db(&rows));
+        let restored = TurnInfo::from(&thread.turns[0]);
+        for turn in [&durable[0], &restored] {
+            assert_eq!(turn.preamble.as_deref(), Some("before\n\nreading"));
+            assert_eq!(turn.tool_calls.len(), 1);
+            assert_eq!(turn.after_tools.as_deref(), Some("after"));
+            assert_eq!(turn.response.as_deref(), Some("final"));
+        }
+        let replay = thread.messages();
+        assert_eq!(
+            replay
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["question", "before\n\nreading", "output", "after", "final"]
+        );
     }
 
     #[test]

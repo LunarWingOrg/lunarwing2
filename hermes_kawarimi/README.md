@@ -74,7 +74,8 @@ LunarWing's own shape instead:
 
 | Source rows | Written rows |
 |---|---|
-| assistant row with `tool_calls` (with or without prose) | one `tool_calls` row, keyed by the calling row's source id |
+| assistant row with named calls (with or without prose) | one `tool_calls` row, keyed by the calling row's source id |
+| unsupported call with prose | `tool_calls` row with `{"calls": [], "assistant_text": "..."}` |
 | matched, nonempty `tool` result | folded into the call as `result` / `result_preview` |
 | unmatched or ambiguous nonempty result | retained under its source id as an inert `tool` row, excluded from chat and model context |
 | missing or empty result | `result_missing: true` on the affected call; no result row written |
@@ -98,6 +99,9 @@ LunarWing's own shape instead:
   batch's text on the turn and later preambles on the first call of each
   batch. Chat and restored model context show each text before its own calls,
   followed by one final answer. Native rows keep the bare array.
+  If a declaration is unreadable, its prose stays before the next batch or
+  final answer. It declares no tools and cannot complete the turn. A valid
+  empty call list on an ordinary answer with no tool rows stays an answer.
 * **Unavailable output** is labelled “result unavailable” in chat. Restored
   context pairs the call with “Tool result unavailable in imported history.”
   Native calls without the marker keep their existing behavior.
@@ -113,14 +117,22 @@ Existing rows change only on re-import. Keep a backup and the original Hermes
 source. Reusing a tenant name requires `--force` and can overwrite later changes
 to documents, conversations, messages, settings and same-named secrets.
 
-The loader uses stable source-derived ids. In one transaction it updates a
-supported calling row in place and removes the separate result rows whose
+The loader uses stable source-derived ids. In one transaction it updates
+supported calling rows and removes the separate result rows whose
 output was folded. For malformed or entirely nameless calls it keeps any
 assistant prose. **If there is no usable call and no prose, re-import deletes
 the previous raw assistant row** to keep call arguments out of chat. Nonempty
 unassociated results remain stored under their own ids. A blank result leaves
 any previous separate result row untouched. After correcting the source, a
 subsequent import can associate the output and retire that separate row.
+
+When timestamps tie, Hermes orders messages by source id. PostgreSQL uses
+`write_order` (migration V29). A repaired call may be inserted after an
+answer that already exists. The loader checks ties involving imported calls
+or results. If their order differs, it reinserts displaced rows using existing
+`write_order` values, including those freed by consumed results. UUIDs and
+timestamps stay unchanged. Native messages keep their positions. The whole
+repair rolls back if any write fails.
 
 ## Memory providers (Mem0, Enfold)
 

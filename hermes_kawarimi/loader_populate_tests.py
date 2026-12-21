@@ -155,6 +155,9 @@ class _FakeCursor:
     def fetchone(self) -> tuple[object,] | None:
         return None
 
+    def fetchall(self) -> list[tuple[str, datetime, int]]:
+        return []
+
 
 class _FakeConn:
     def __init__(
@@ -537,6 +540,63 @@ class RetireFoldedRowsTest(unittest.TestCase):
             if sql.lstrip().upper().startswith("DELETE FROM CONVERSATION_MESSAGES")
         ]
         self.assertEqual(deletes, [])
+
+    def test_repair_reuses_only_displaced_imported_slots_at_the_same_time(self) -> None:
+        from hermes_kawarimi.mapper import message_row_id
+
+        conv = self._conv_with_retired()
+        conv.messages.extend([
+            MappedMessage("call", conv.id, "tool_calls", "[]", conv.started_at),
+            MappedMessage("answer", conv.id, "assistant", "final", conv.started_at),
+        ])
+        conv.retired_message_ids = [3]
+        result = message_row_id("sess-1", 3)
+        cases = [
+            # A previously omitted call was just inserted after the answer.
+            (["m1", result, "answer", "call"], {"call": 2}),
+            # An earlier repair already consumed the result but inverted the rows.
+            (["m1", "answer", "call"], {"call": 2, "answer": 3}),
+            # A repeated import leaves existing tie-breakers alone.
+            (["m1", "call", "answer"], {}),
+        ]
+        for stored, moves in cases:
+            with self.subTest(stored=stored):
+                fake = _FakeConn()
+                existing = [(key, conv.started_at, n) for n, key in enumerate(stored, 1)]
+                with mock.patch("psycopg2.connect", return_value=fake), mock.patch.object(
+                    fake._cursor, "fetchall", return_value=existing
+                ):
+                    _populate("dsn", "owner-1", MappedAgent(conversations=[conv]))
+                statements = fake._cursor.executed
+                [(sql, params)] = [(s, p) for s, p in statements if s.startswith("SELECT id::text")]
+                self.assertIn("WHERE conversation_id = %s AND id = ANY", sql)
+                self.assertEqual(params, (conv.id, ["m1", "call", "answer", result]))
+                self.assertEqual({
+                    p[0]: p[-1] for s, p in statements if "OVERRIDING SYSTEM VALUE" in s
+                }, moves)
+                self.assertEqual([
+                    p for s, p in statements if s.startswith("DELETE FROM conversation_messages")
+                ], [(conv.id, [result, *moves])])
+
+    def test_incomplete_tied_rows_roll_back_before_retiring_results(self) -> None:
+        conv = self._conv_with_retired()
+        conv.messages.append(MappedMessage("call", conv.id, "tool_calls", "[]", conv.started_at))
+        fake = _FakeConn()  # The ordering query returns no rows for the two upserts.
+        with mock.patch("psycopg2.connect", return_value=fake):
+            with self.assertRaisesRegex(RuntimeError, "incomplete imported message ordering"):
+                _populate("dsn", "owner-1", MappedAgent(conversations=[conv]))
+        self.assertTrue(fake.rolled_back)
+        self.assertFalse(fake.committed)
+        self.assertFalse(any(sql.startswith("DELETE") for sql, _ in fake._cursor.executed))
+
+    def test_plain_tied_messages_keep_their_existing_order(self) -> None:
+        conv = self._conv_with_retired()
+        conv.retired_message_ids = []
+        conv.messages.append(MappedMessage("answer", conv.id, "assistant", "final", conv.started_at))
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", MappedAgent(conversations=[conv]))
+        self.assertFalse(any("write_order" in sql for sql, _ in fake._cursor.executed))
 
 
 class InsertSecretsTest(unittest.TestCase):

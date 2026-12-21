@@ -232,6 +232,9 @@ def _transcript_row(
     location = f"session {session_id} message {msg.id}"
     try:
         calls = parse_calls(msg.tool_calls or "")
+        # Hermes can encode an ordinary answer with an empty call list.
+        if not calls and not results and msg.content:
+            return EmittedRow(msg.id, ASSISTANT_ROLE, msg.content, msg.timestamp), set()
     except UnsupportedToolCalls as exc:
         warnings.append(f"{location}: {exc}; the call was not imported")
         calls = []
@@ -259,10 +262,10 @@ def _transcript_row(
             entry["result"] = truncate_middle(call.result.content)
             consumed.add(call.result.id)
         entries.append(entry)
-    if not entries:
-        if msg.content:
-            return EmittedRow(msg.id, ASSISTANT_ROLE, msg.content, msg.timestamp), consumed
+    if not entries and not msg.content:
         return None, consumed
+    # An unsupported declaration can still introduce the exchange. Keep its
+    # prose in a zero-call envelope so only the actual answer closes the turn.
     payload = {"calls": entries, "assistant_text": msg.content} if msg.content else entries
     return EmittedRow(
         msg.id, TOOL_CALLS_ROLE, json.dumps(payload, ensure_ascii=False), msg.timestamp

@@ -528,6 +528,9 @@ impl Thread {
                     call_idx += 1;
                 }
             }
+            if let Some(text) = &turn.trailing_preamble {
+                messages.push(ChatMessage::assistant_preamble(text));
+            }
             if let Some(ref response) = turn.response {
                 messages.push(ChatMessage::assistant(response));
             }
@@ -570,16 +573,22 @@ impl Thread {
                 // A single turn may contain multiple rounds of tool calls, so we
                 // track the cumulative base index into turn.tool_calls.
                 while let Some(batch) = iter.next_if(|next| {
-                    next.role == crate::llm::Role::Assistant && next.tool_calls.is_some()
+                    next.role == crate::llm::Role::Assistant
+                        && (next.is_preamble || next.tool_calls.is_some())
                 }) {
+                    append_preamble(&mut turn.trailing_preamble, batch.content);
+                    let Some(declarations) = batch.tool_calls else {
+                        continue;
+                    };
                     let base = turn.tool_calls.len();
-                    for tc in batch.tool_calls.unwrap_or_default() {
+                    for tc in declarations {
                         turn.record_tool_call(tc.name, tc.arguments);
                     }
-                    if let Some(first) = turn.tool_calls.get_mut(base)
-                        && (base != 0 || !batch.content.is_empty())
-                    {
-                        first.preamble = Some(batch.content);
+                    if let Some(first) = turn.tool_calls.get_mut(base) {
+                        first.preamble = turn
+                            .trailing_preamble
+                            .take()
+                            .or_else(|| (base != 0).then(String::new));
                     }
                     let mut calls = turn.tool_calls[base..].iter_mut();
                     while let Some(result) = iter.next_if(|msg| msg.role == crate::llm::Role::Tool)
@@ -615,6 +624,19 @@ impl Thread {
     }
 }
 
+/// Keep adjacent fragments together until a named call or the final answer.
+pub(crate) fn append_preamble(pending: &mut Option<String>, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(previous) = pending {
+        previous.push_str("\n\n");
+        previous.push_str(&text);
+    } else {
+        *pending = Some(text);
+    }
+}
+
 /// State of a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnState {
@@ -639,6 +661,9 @@ pub struct Turn {
     pub response: Option<String>,
     /// Tool calls made during this turn.
     pub tool_calls: Vec<TurnToolCall>,
+    /// Prose from unsupported declarations after the last named call (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_preamble: Option<String>,
     /// Turn state.
     pub state: TurnState,
     /// When the turn started.
@@ -662,6 +687,7 @@ impl Turn {
             user_input: user_input.into(),
             response: None,
             tool_calls: Vec::new(),
+            trailing_preamble: None,
             state: TurnState::Processing,
             started_at: Utc::now(),
             completed_at: None,

@@ -664,6 +664,7 @@ fn thread_msg_to_chat(msg: &ThreadMessage) -> ChatMessage {
         content_parts,
         tool_call_id: msg.action_call_id.clone(),
         result_missing: false,
+        is_preamble: false,
         name: msg.action_name.clone(),
         tool_calls: None,
     };

@@ -40,11 +40,13 @@ from __future__ import annotations
 
 import os
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from hermes_kawarimi.config import ImportPlan
-from hermes_kawarimi.model import MappedAgent
+from hermes_kawarimi.model import MappedAgent, MappedConversation, MappedMessage
 from hermes_kawarimi.skills_install import (
     SkillInstallError,
     compare_fields,
@@ -56,6 +58,7 @@ from hermes_kawarimi.skills_install import (
     unreachable_reason,
     verify_selection,
 )
+from hermes_kawarimi.tool_transcript import TOOL_CALLS_ROLE, TOOL_ROLE
 from lunarwing_mt_onboard import secrets_ops
 from lunarwing_mt_onboard.provisioner import (
     PhaseResult,
@@ -539,12 +542,11 @@ def _wait_for_schema(db_url: str) -> None:
     )
 
 
-def _retired_row_ids(conv) -> list[str]:
+def _retired_row_ids(conv: MappedConversation) -> list[str]:
     """Ids of consumed results and obsolete raw call rows (WI#1263).
 
-    Ids are derived with the mapper's own helper, so this deletes the row an
-    earlier import wrote for the same source message — and nothing else. Scoped
-    to the conversation by the statement's own predicate.
+    Use the mapper's own ids to identify rows from earlier imports of the
+    same source messages. The delete also checks the conversation id.
     """
     from hermes_kawarimi.mapper import message_row_id
 
@@ -554,15 +556,63 @@ def _retired_row_ids(conv) -> list[str]:
     return [message_row_id(session_id, mid) for mid in conv.retired_message_ids]
 
 
-def _retire_folded_rows(cur, conv) -> None:
-    """Remove obsolete rows in the same transaction as their replacements.
+def _misordered_messages(
+    cur, conv: MappedConversation, retired: list[str]
+) -> list[tuple[MappedMessage, int]]:
+    """Find imported rows that need an earlier or later V29 tie-breaker.
 
-    A pre-fix import stored calls without prose as raw assistant JSON. A
-    supported call replaces that row in place. If no call or prose survives,
-    retire the raw row. Only results folded into a named call are retired;
-    unmatched results keep their own ids for repair.
+    The upserts have already locked and written every mapped row. A repaired
+    call first inserted after its answer can use the slot of the result it
+    just consumed. Only source-derived ids participate, never native rows.
     """
+    if not conv.metadata.get("hermes_session_id"):
+        return []
+    # Only a call or its separately retained result can reappear on repair.
+    tool_times = {
+        msg.created_at for msg in conv.messages if msg.role in (TOOL_CALLS_ROLE, TOOL_ROLE)
+    }
+    expected: dict[datetime, list[MappedMessage]] = defaultdict(list)
+    for msg in conv.messages:
+        if msg.created_at in tool_times:
+            expected[msg.created_at].append(msg)
+    ties = {ts: group for ts, group in expected.items() if len(group) > 1}
+    if not ties:
+        return []
+    ids = [msg.id for group in ties.values() for msg in group]
+    cur.execute(
+        "SELECT id::text, created_at, write_order FROM conversation_messages "
+        "WHERE conversation_id = %s AND id = ANY(%s::uuid[]) "
+        "ORDER BY created_at, write_order FOR UPDATE",
+        (conv.id, ids + retired),
+    )
+    slots: dict[datetime, list[tuple[str, int]]] = defaultdict(list)
+    for row_id, timestamp, order in cur.fetchall():
+        if timestamp in ties:
+            slots[timestamp].append((row_id, order))
+
+    obsolete = set(retired)
+    moves = []
+    for timestamp, group in ties.items():
+        occupied = slots[timestamp]
+        current = [key for key, _ in occupied if key not in obsolete]
+        wanted = [msg.id for msg in group]
+        if current == wanted:
+            continue
+        if len(current) != len(wanted) or set(current) != set(wanted):
+            raise RuntimeError("Cannot reconcile incomplete imported message ordering")
+        # Keep the source timestamp and the existing slots, even when an
+        # earlier import has already put the answer before the repaired call.
+        for msg, (prior_id, order) in zip(group, occupied):
+            if msg.id != prior_id:
+                moves.append((msg, order))
+    return moves
+
+
+def _retire_folded_rows(cur, conv: MappedConversation) -> None:
+    """Retire consumed rows and restore source order in the same transaction."""
     ids = _retired_row_ids(conv)
+    moves = _misordered_messages(cur, conv, ids)
+    ids.extend(msg.id for msg, _ in moves)
     if not ids:
         return
     cur.execute(
@@ -570,6 +620,15 @@ def _retire_folded_rows(cur, conv) -> None:
         "WHERE conversation_id = %s AND id = ANY(%s::uuid[])",
         (conv.id, ids),
     )
+    # write_order is GENERATED ALWAYS. Reinsert only displaced imported
+    # messages, preserving their UUIDs and reusing the vacated identity values.
+    for msg, order in moves:
+        cur.execute(
+            "INSERT INTO conversation_messages "
+            "(id, conversation_id, role, content, created_at, write_order) "
+            "OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s, %s)",
+            (msg.id, conv.id, msg.role, msg.content, msg.created_at, order),
+        )
 
 
 def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]:

@@ -58,6 +58,10 @@ pub struct ChatMessage {
     /// across checkpoints without interpreting the text of real tool results.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub result_missing: bool,
+    /// Imported assistant prose whose call could not be decoded. It must
+    /// survive checkpoints without closing the turn or declaring a tool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_preamble: bool,
     /// Name of the tool for tool results.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -76,6 +80,7 @@ impl ChatMessage {
             content_parts: Vec::new(),
             tool_call_id: None,
             result_missing: false,
+            is_preamble: false,
             name: None,
             tool_calls: None,
         }
@@ -89,6 +94,7 @@ impl ChatMessage {
             content_parts: Vec::new(),
             tool_call_id: None,
             result_missing: false,
+            is_preamble: false,
             name: None,
             tool_calls: None,
         }
@@ -104,6 +110,7 @@ impl ChatMessage {
             content_parts: parts,
             tool_call_id: None,
             result_missing: false,
+            is_preamble: false,
             name: None,
             tool_calls: None,
         }
@@ -117,8 +124,16 @@ impl ChatMessage {
             content_parts: Vec::new(),
             tool_call_id: None,
             result_missing: false,
+            is_preamble: false,
             name: None,
             tool_calls: None,
+        }
+    }
+
+    pub(crate) fn assistant_preamble(content: impl Into<String>) -> Self {
+        Self {
+            is_preamble: true,
+            ..Self::assistant(content)
         }
     }
 
@@ -133,6 +148,7 @@ impl ChatMessage {
             content_parts: Vec::new(),
             tool_call_id: None,
             result_missing: false,
+            is_preamble: false,
             name: None,
             tool_calls: if tool_calls.is_empty() {
                 None
@@ -158,6 +174,7 @@ impl ChatMessage {
             content_parts: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             result_missing: false,
+            is_preamble: false,
             name: Some(name.into()),
             tool_calls: None,
         }
@@ -1073,6 +1090,7 @@ mod tests {
             content_parts: Vec::new(),
             tool_call_id: Some(id.to_string()),
             result_missing: false,
+            is_preamble: false,
             name: Some(name.to_string()),
             tool_calls: None,
         };

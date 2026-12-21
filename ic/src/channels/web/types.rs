@@ -96,6 +96,9 @@ pub struct TurnInfo {
     /// of the raw tool-call JSON so the call itself stays visible.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preamble: Option<String>,
+    /// Imported prose following the last named call and preceding the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_tools: Option<String>,
     /// Durable standalone-notice row identity, also carried by its live event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice_id: Option<Uuid>,
