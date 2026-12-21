@@ -928,6 +928,40 @@ fn maybe_fallback_plaintext_dm(
     Some(build_plaintext_dm_stanza(to_jid.clone(), body.to_string()))
 }
 
+/// Decide the send when the recipient device list came back empty.
+///
+/// This is a fifth send-path site that never calls `OmemoManager::encrypt`:
+/// with no recipient devices there is nothing to encrypt to, so the G4
+/// classification at `encrypt` never runs. It is a *distinct* branch from the
+/// lookup-failure sites above — those call [`maybe_fallback_plaintext_dm`] with
+/// the error they already have, while this one has no error and must build its
+/// own — so it is a separate function that both settings can refuse:
+///
+/// - the channel's `allow_plaintext_fallback`, and
+/// - the OMEMO KEX policy, via [`kex_policy_refuses_plaintext_fallback`] under
+///   the `no_recipients` phase.
+///
+/// Passing `no_recipients` to [`maybe_fallback_plaintext_dm`] from a test would
+/// not exercise this branch, which is why it is testable on its own.
+fn no_recipients_plaintext_dm(
+    config: &XmppConfig,
+    to_jid: xmpp_parsers::jid::Jid,
+    body: String,
+    target_bare: &str,
+    policy: pq::OmemoKexPolicy,
+) -> Result<Option<xmpp_parsers::message::Message>, ChannelError> {
+    if config.allow_plaintext_fallback
+        && !kex_policy_refuses_plaintext_fallback(policy, target_bare, "no_recipients")
+    {
+        return Ok(Some(build_plaintext_dm_stanza(to_jid, body)));
+    }
+
+    Err(ChannelError::SendFailed {
+        name: "xmpp".into(),
+        reason: format!("no OMEMO recipient devices available for {target_bare}"),
+    })
+}
+
 fn is_sender_allowed_with_pairing(
     config: &XmppConfig,
     sender_bare: &str,
@@ -2322,19 +2356,7 @@ async fn build_outbound_dm_stanza(
     }
 
     if recipients.is_empty() {
-        // No recipient devices means `encrypt` is never called, so its G4
-        // classification never runs. Refuse the plaintext substitute here on
-        // the same terms the lookup-failure sites above do.
-        let policy = omemo.kex_policy();
-        if config.allow_plaintext_fallback
-            && !kex_policy_refuses_plaintext_fallback(policy, &target_bare, "no_recipients")
-        {
-            return Ok(Some(build_plaintext_dm_stanza(to_jid, body)));
-        }
-        return Err(ChannelError::SendFailed {
-            name: "xmpp".into(),
-            reason: format!("no OMEMO recipient devices available for {}", target_bare),
-        });
+        return no_recipients_plaintext_dm(config, to_jid, body, &target_bare, omemo.kex_policy());
     }
 
     let encrypted =
@@ -4207,30 +4229,90 @@ mod tests {
 
     /// `classical-only` is the documented migration escape hatch, so it must
     /// keep deferring to the channel setting rather than refusing.
+    ///
+    /// This exercises the real empty-recipient-list branch
+    /// ([`no_recipients_plaintext_dm`]), not [`maybe_fallback_plaintext_dm`]
+    /// with a `no_recipients` label: that helper takes an existing error, while
+    /// the branch it was standing in for has none and builds its own.
     #[test]
-    fn classical_only_still_honours_the_channel_fallback_setting() {
+    fn empty_recipient_list_still_honours_the_channel_fallback_setting() {
         use xmpp_parsers::jid::Jid;
 
         let mut config = test_config();
         config.allow_plaintext_fallback = true;
         let to_jid = "alice@example.com/phone".parse::<Jid>().expect("valid jid");
-        let err = ChannelError::SendFailed {
-            name: "xmpp".into(),
-            reason: "no OMEMO recipient devices available".into(),
-        };
 
-        let stanza = maybe_fallback_plaintext_dm(
-            &config,
-            &to_jid,
-            "hello",
-            "alice@example.com",
-            "no_recipients",
-            &err,
+        for policy in [
+            pq::OmemoKexPolicy::HybridFirst,
             pq::OmemoKexPolicy::ClassicalOnly,
-        )
-        .expect("classical-only keeps the channel fallback");
+        ] {
+            let stanza = no_recipients_plaintext_dm(
+                &config,
+                to_jid.clone(),
+                "hello".to_string(),
+                "alice@example.com",
+                policy,
+            )
+            .unwrap_or_else(|err| panic!("{policy} must keep the channel fallback: {err}"))
+            .expect("a plaintext DM stanza");
 
-        assert_eq!(extract_body_from_message(&stanza).as_deref(), Some("hello"));
+            assert_eq!(extract_body_from_message(&stanza).as_deref(), Some("hello"));
+        }
+    }
+
+    /// The empty-recipient-list branch is a separate send-path site: no error
+    /// exists, so it cannot go through [`maybe_fallback_plaintext_dm`], and
+    /// `encrypt` is never reached. `hybrid-required` must still refuse it.
+    #[test]
+    fn empty_recipient_list_is_refused_under_hybrid_required() {
+        use xmpp_parsers::jid::Jid;
+
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+        let to_jid = "alice@example.com/phone".parse::<Jid>().expect("valid jid");
+
+        let result = no_recipients_plaintext_dm(
+            &config,
+            to_jid,
+            "hello".to_string(),
+            "alice@example.com",
+            pq::OmemoKexPolicy::HybridRequired,
+        );
+
+        assert!(
+            matches!(result, Err(ChannelError::SendFailed { .. })),
+            "an empty recipient list must not become a plaintext DM under hybrid-required"
+        );
+    }
+
+    /// With the channel setting disabled, the empty-recipient-list branch must
+    /// fail closed under every policy, including `classical-only`.
+    #[test]
+    fn empty_recipient_list_is_refused_when_the_channel_disables_fallback() {
+        use xmpp_parsers::jid::Jid;
+
+        let mut config = test_config();
+        config.allow_plaintext_fallback = false;
+        let to_jid = "alice@example.com/phone".parse::<Jid>().expect("valid jid");
+
+        for policy in [
+            pq::OmemoKexPolicy::HybridFirst,
+            pq::OmemoKexPolicy::HybridRequired,
+            pq::OmemoKexPolicy::ClassicalOnly,
+        ] {
+            let result = no_recipients_plaintext_dm(
+                &config,
+                to_jid.clone(),
+                "hello".to_string(),
+                "alice@example.com",
+                policy,
+            );
+
+            assert!(
+                matches!(result, Err(ChannelError::SendFailed { .. })),
+                "{policy} must not produce a plaintext DM when the channel disables fallback"
+            );
+        }
     }
 
     #[test]

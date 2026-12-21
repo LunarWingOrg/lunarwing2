@@ -76,6 +76,32 @@ discharged gate; G2 and G7 remain blocked on a compatible session stack and a
 real client exchange; G1 and G6 remain maintainer decisions. No PQ wire code
 was written and the shipped path remains classical at every layer.
 
+**Status as of 2026-12-21, seventh #1240 pass:** this pass closed the two open
+items from the [sixth-pass review](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35604).
+It made no change to the wire protocol and **moved no gate**; G4 remains the
+only discharged one.
+
+1. **The empty-recipient-list branch is now exercised for real.** The sixth
+   pass's coverage test passed `no_recipients` to `maybe_fallback_plaintext_dm`,
+   which takes an *existing* error; the actual branch has no error and builds
+   its own, so the test never ran it. The branch is now
+   [`no_recipients_plaintext_dm`], with three tests over the real function:
+   kept under `hybrid-first` / `classical-only`, refused under
+   `hybrid-required`, and refused under every policy when the channel disables
+   the fallback.
+2. **The claim is narrowed to outbound OMEMO DMs.** The four send-path sites
+   are all in `build_outbound_dm_stanza`. Plaintext rooms are a separate
+   channel setting with separate handling: `build_outbound_groupchat_stanza`
+   has no plaintext substitute and errors when an encrypted room has no
+   recipient devices, and a room outside `encrypted_rooms` is a plaintext
+   groupchat by design, whatever `LUNARWING_OMEMO_KEX_POLICY` says.
+
+G2 and G7 remain blocked on a compatible session stack and a real client
+exchange; G1 and G6 remain deferred maintainer decisions
+([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555));
+G3's discovery half is still unwritten. No PQ wire code was written and the
+shipped path remains classical at every layer.
+
 - **Checked design inputs** against [revision 0.0.16][monocles-spec]
   (`f2bfba88d`) and the peer's fork. The §1.2 legacy-v0.3 incompatibility,
   §4.9.4 mandatory hybrid identity,
@@ -518,7 +544,16 @@ refuses, so the policy now overrides the channel setting under
 G4 still gives no channel-wide delivery guarantee: the *receive* path accepts
 an inbound plaintext message, and accepting an inbound cleartext message is not
 a negotiation this daemon performed. What changed is that this daemon no longer
-*emits* cleartext under a policy that forbids it.
+*emits* cleartext **on the outbound OMEMO DM path** under a policy that forbids
+it. That scope is deliberately narrow: the four sites above are all in
+`build_outbound_dm_stanza`, and **plaintext rooms are not covered by them**.
+A groupchat stanza is built by `build_outbound_groupchat_stanza` only for rooms
+in `encrypted_rooms`; that builder has no plaintext substitute at all — it
+returns an error when the room has no OMEMO recipient devices
+(`ic/src/channels/xmpp/mod.rs:2508–2515`) — and a room that is *not* in
+`encrypted_rooms` is sent as a plaintext groupchat by design, whatever the KEX
+policy says (`ic/src/channels/xmpp/mod.rs:1623–1625`). That is a separate
+channel setting with separate handling, not a fallback the OMEMO policy governs.
 
 **Property 2 is now enforced on the shipped receive path.** The rule is code:
 [`route_encrypted_namespace`] classifies an inbound `<encrypted>` element by
@@ -880,8 +915,15 @@ Before it, that policy value could be bypassed by
 reached. **No gate moved**: G4 was already Discharged, and this pass corrected
 an overstatement of what that discharge covered.
 
+The 2026-12-21 seventh pass made one refactor and no behavioural change to the
+send path: the empty-recipient-list branch moved into
+[`no_recipients_plaintext_dm`] so the branch the sixth pass claimed to cover is
+the one its tests actually call, and the record above is narrowed to outbound
+OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoManager::enforce_kex_policy`]: ../../ic/src/channels/xmpp/omemo/mod.rs#L167
@@ -914,7 +956,7 @@ an overstatement of what that discharge covered.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L274)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L293)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.
