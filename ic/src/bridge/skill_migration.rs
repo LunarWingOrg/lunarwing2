@@ -103,7 +103,7 @@ enum ReconcilePlan {
     Create,
     /// Refresh the primary record in place and retire the extra copies.
     Refresh {
-        primary: SkillRecord,
+        primary: Box<SkillRecord>,
         extras: Vec<SkillRecord>,
     },
 }
@@ -200,7 +200,7 @@ fn plan_reconciliation(records: &[SkillRecord]) -> ReconcilePlan {
         }
         None => ReconcilePlan::Create,
         Some((primary, rest)) => ReconcilePlan::Refresh {
-            primary: (*primary).clone(),
+            primary: Box::new((*primary).clone()),
             extras: rest.iter().map(|record| (*record).clone()).collect(),
         },
     }
@@ -635,7 +635,7 @@ mod tests {
     }
 
     fn as_dyn(store: &Arc<TestStore>) -> Arc<dyn Store> {
-        Arc::clone(store)
+        Arc::clone(store) as Arc<dyn Store>
     }
 
     async fn shared_skill_docs(store: &Arc<dyn Store>, project_id: ProjectId) -> Vec<MemoryDoc> {
