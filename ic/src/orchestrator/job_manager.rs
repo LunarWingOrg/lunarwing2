@@ -250,6 +250,11 @@ pub struct ContainerHandle {
     pub completion_event: Option<(bool, crate::history::ActivityId)>,
     /// Completion result from the worker (set when the worker reports done).
     pub completion_result: Option<CompletionResult>,
+    /// Set by `stop_job` when it claims the container before the worker
+    /// reported a completion. A distinct origin flag, not the display text of
+    /// the synthetic result, so a worker's own output that happens to match the
+    /// marker is never misread as a claimed stop (WI#1262 BIL-2).
+    pub stop_claimed: bool,
     /// Harness capability state (WI#326); `Some` only for harness-mode jobs.
     pub harness: Option<HarnessJobState>,
     // NOTE: auth_token is intentionally NOT in this struct.
@@ -447,6 +452,12 @@ pub struct CompletionResult {
     pub success: bool,
     pub message: Option<String>,
 }
+
+/// Marker `stop_job` writes when it claims a container before the worker
+/// reported a completion. The deferred waiter must not mistake this synthetic
+/// "stopped" result for a worker-reported failure (WI#1262 BIF-1): the path
+/// that requested the stop owns the terminal write.
+pub const CLAIMED_STOP_BEFORE_COMPLETION: &str = "Job stopped before reporting completion";
 
 /// Terminal-claim result for a container cancellation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -918,6 +929,7 @@ impl ContainerJobManager {
             worker_iteration: 0,
             completion_event: None,
             completion_result: None,
+            stop_claimed: false,
             harness: harness.as_ref().map(|req| HarnessJobState {
                 staging_dir: req.staging_dir.clone(),
                 write_back: req.write_back.clone(),
@@ -1325,9 +1337,10 @@ impl ContainerJobManager {
             // Claim the terminal path before container I/O: /complete and the
             // watcher must not start promotion while stop is awaiting SIGTERM.
             handle.state = ContainerState::Stopped;
+            handle.stop_claimed = true;
             handle.completion_result.get_or_insert(CompletionResult {
                 success: false,
-                message: Some("Job stopped before reporting completion".to_string()),
+                message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
             });
             handle.container_id.clone()
         };
@@ -2002,6 +2015,7 @@ mod tests {
                     worker_iteration: 0,
                     completion_event: None,
                     completion_result: None,
+                    stop_claimed: false,
                     harness: None,
                 },
             );
@@ -2220,6 +2234,7 @@ mod tests {
                     worker_iteration: 0,
                     completion_event: None,
                     completion_result: None,
+                    stop_claimed: false,
                     harness: Some(HarnessJobState {
                         staging_dir: Some(staging.clone()),
                         write_back: Some(harness::WriteBackPolicy::default()),
@@ -2302,6 +2317,7 @@ mod tests {
                     worker_iteration: 0,
                     completion_event: None,
                     completion_result: None,
+                    stop_claimed: false,
                     harness: Some(HarnessJobState {
                         staging_dir: Some(staging.clone()),
                         write_back: Some(harness::WriteBackPolicy::default()),

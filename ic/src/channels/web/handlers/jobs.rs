@@ -437,7 +437,8 @@ async fn cancel_sandbox_job(
             let status = match &error {
                 JobCancelError::Finalizing { .. }
                 | JobCancelError::NoActiveRuntime { .. }
-                | JobCancelError::ContextConflict { .. } => StatusCode::CONFLICT,
+                | JobCancelError::ContextConflict { .. }
+                | JobCancelError::StoredOutcomeConflict { .. } => StatusCode::CONFLICT,
                 JobCancelError::Scheduler { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, error.to_string())

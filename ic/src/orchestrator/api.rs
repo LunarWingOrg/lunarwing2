@@ -914,6 +914,7 @@ mod tests {
                 worker_iteration: 0,
                 completion_event: None,
                 completion_result: None,
+                stop_claimed: false,
                 harness: None,
             },
         );
@@ -1860,6 +1861,7 @@ mod tests {
                     worker_iteration: 0,
                     completion_event: None,
                     completion_result: None,
+                    stop_claimed: false,
                     harness: None,
                 },
             );

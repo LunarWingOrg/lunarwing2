@@ -48,10 +48,12 @@ use crate::history::{
 use crate::workspace::{MemoryChunk, MemoryDocument, WorkspaceEntry, WorkspaceFileContent};
 use crate::workspace::{SearchConfig, SearchResult};
 
-/// A `Database` wrapper that records `save_job_event` attempts.
+/// A `Database` wrapper that records `save_job_event` attempts and guarded
+/// terminal status writes.
 pub struct RecordingDb {
     inner: Arc<dyn Database>,
     job_event_attempts: std::sync::Mutex<Vec<(Uuid, String)>>,
+    terminal_status_attempts: std::sync::Mutex<Vec<(Uuid, String, Option<bool>)>>,
 }
 
 impl RecordingDb {
@@ -59,6 +61,7 @@ impl RecordingDb {
         Self {
             inner,
             job_event_attempts: std::sync::Mutex::new(Vec::new()),
+            terminal_status_attempts: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -67,6 +70,17 @@ impl RecordingDb {
     /// the point: the FK would mask them).
     pub fn job_event_attempts(&self) -> Vec<(Uuid, String)> {
         self.job_event_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Every `update_sandbox_job_status_if_active(job_id, status, success, ..)`
+    /// call that actually changed the row, in order. A skipped attempt (the
+    /// guarded write found the row already terminal) is not recorded, so a test
+    /// counts real terminal writes rather than attempts (WI#1262 BIF-4).
+    pub fn terminal_status_attempts(&self) -> Vec<(Uuid, String, Option<bool>)> {
+        self.terminal_status_attempts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -98,6 +112,36 @@ impl SandboxStore for RecordingDb {
         self.inner
             .update_sandbox_job_status(id, status, success, message, started_at, completed_at)
             .await
+    }
+    async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError> {
+        let wrote = self
+            .inner
+            .update_sandbox_job_status_if_active(
+                id,
+                status,
+                success,
+                message,
+                started_at,
+                completed_at,
+            )
+            .await?;
+        // WI#1262 BIA-2: count only writes that actually landed, so a skipped
+        // (already-terminal) attempt is not mistaken for a second terminal write.
+        if wrote {
+            self.terminal_status_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, status.to_string(), success));
+        }
+        Ok(wrote)
     }
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError> {
         self.inner.cleanup_stale_sandbox_jobs().await
@@ -620,6 +664,7 @@ delegate_database! {[RecordingSettingsDb]
         get_sandbox_job(&self, id: Uuid) -> Result<Option<SandboxJobRecord>, DatabaseError>;
         list_sandbox_jobs(&self) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
         update_sandbox_job_status( &self, id: Uuid, status: &str, success: Option<bool>, message: Option<&str>, started_at: Option<DateTime<Utc>>, completed_at: Option<DateTime<Utc>>, ) -> Result<(), DatabaseError>;
+        update_sandbox_job_status_if_active( &self, id: Uuid, status: &str, success: Option<bool>, message: Option<&str>, started_at: Option<DateTime<Utc>>, completed_at: Option<DateTime<Utc>>, ) -> Result<bool, DatabaseError>;
         cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError>;
         sandbox_job_summary(&self) -> Result<SandboxJobSummary, DatabaseError>;
         list_sandbox_jobs_for_user( &self, user_id: &str, ) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
@@ -658,6 +703,26 @@ impl SandboxStore for FaultingSettingsDb {
     ) -> Result<(), DatabaseError> {
         self.inner
             .update_sandbox_job_status(id, status, success, message, started_at, completed_at)
+            .await
+    }
+    async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError> {
+        self.inner
+            .update_sandbox_job_status_if_active(
+                id,
+                status,
+                success,
+                message,
+                started_at,
+                completed_at,
+            )
             .await
     }
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError> {

@@ -163,6 +163,42 @@ impl SandboxStore for LibSqlBackend {
         Ok(())
     }
 
+    async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError> {
+        let conn = self.connect().await?;
+        let updated = conn
+            .execute(
+                r#"
+                UPDATE agent_jobs SET
+                    status = ?2,
+                    success = COALESCE(?3, success),
+                    failure_reason = COALESCE(?4, failure_reason),
+                    started_at = COALESCE(?5, started_at),
+                    completed_at = COALESCE(?6, completed_at)
+                WHERE id = ?1 AND source = 'sandbox'
+                  AND status IN ('pending', 'creating', 'running', 'in_progress')
+                "#,
+                params![
+                    id.to_string(),
+                    status,
+                    success.map(|b| b as i64),
+                    message,
+                    fmt_opt_ts(&started_at),
+                    fmt_opt_ts(&completed_at),
+                ],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        Ok(updated > 0)
+    }
+
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError> {
         let conn = self.connect().await?;
         let now = fmt_ts(&Utc::now());

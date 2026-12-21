@@ -62,6 +62,7 @@ fn running_handle(job_id: Uuid) -> ContainerHandle {
         worker_iteration: 0,
         completion_event: None,
         completion_result: None,
+        stop_claimed: false,
         harness: Some(HarnessJobState {
             staging_dir: Some(PathBuf::from("unused-review-staging")),
             write_back: Some(harness::WriteBackPolicy::default()),

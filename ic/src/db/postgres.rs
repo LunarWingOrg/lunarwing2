@@ -408,6 +408,27 @@ impl SandboxStore for PgBackend {
             .await
     }
 
+    async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError> {
+        self.store
+            .update_sandbox_job_status_if_active(
+                id,
+                status,
+                success,
+                message,
+                started_at,
+                completed_at,
+            )
+            .await
+    }
+
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError> {
         self.store.cleanup_stale_sandbox_jobs().await
     }

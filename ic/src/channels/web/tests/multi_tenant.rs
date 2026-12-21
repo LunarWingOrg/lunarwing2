@@ -1384,6 +1384,7 @@ mod jobs_isolation {
             worker_iteration: 0,
             completion_event: None,
             completion_result: None,
+            stop_claimed: false,
             harness: Some(HarnessJobState {
                 staging_dir: None,
                 write_back: None,
