@@ -346,6 +346,20 @@ case "${1:-}" in
       "$(dirname "$0")/export-tenant.sh" "$tenant" "$@"
     ;;
   validate-migration-export-boundary) validate_boundary "$2"; exit 0 ;;
+  darkirc-contact)
+    # WI#1111: the pending-state preflight now defers to the key manager's
+    # authoritative settlement verdict. The fixture controls it explicitly so
+    # "unsettled pending blocks" and "settled pending passes" are both real
+    # behaviours rather than a default arm answering for both.
+    case "${2:-}" in
+      migration-ready)
+        [[ "${DARKIRC_FIXTURE_MIGRATION_READY:-0}" == 1 ]] || exit 1
+        exit 0
+        ;;
+      export-migration) exit 0 ;;
+      *) exit 0 ;;
+    esac
+    ;;
   stop-writers) exit 0 ;;
   writers-active)
     # This export fixture has no active-writers scenario: answer the contract
@@ -545,14 +559,64 @@ if PATH="$export_tmp/bin:$PATH" \
    LUNARWING_CONTAINER_RUNTIME=podman \
    LUNARWING_MIGRATE_DIR="$export_out" \
    bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce >"$export_tmp/export-pending.out" 2>&1; then
-  fail "export rejects pending DarkIRC state"
+  fail "export rejects unsettled pending DarkIRC state"
 else
-  pass "export rejects pending DarkIRC state"
+  pass "export rejects unsettled pending DarkIRC state"
+fi
+if ! grep -Fq 'unsettled pending key-exchange state' "$export_tmp/export-pending.out"; then
+  fail "unsettled pending rejection names the pending state"
+  cat "$export_tmp/export-pending.out"
+else
+  pass "unsettled pending rejection names the pending state"
 fi
 if [[ ! -e "$export_tmp/mt.log" ]]; then
   pass "pending-state rejection occurs before lifecycle mutation"
-else
+elif grep -qE 'stop-writers|migration-export-boundary' "$export_tmp/mt.log"; then
   fail "pending-state rejection occurs before lifecycle mutation"
+  cat "$export_tmp/mt.log"
+else
+  # WI#1111: the preflight now asks mt-admin for the authoritative settlement
+  # verdict. That read-only probe is expected; only lifecycle mutation is not.
+  pass "pending-state rejection occurs before lifecycle mutation"
+fi
+
+# WI#1111: a pending record the key manager proves settled must NOT wedge the
+# export. This is the boundary the shell previously refused outright, which left
+# every Stage-A-completed tenant unexportable while the helper accepted it.
+rm -f "$export_tmp/mt.log"
+if PATH="$export_tmp/bin:$PATH" \
+   DARKIRC_FIXTURE_MIGRATION_READY=1 \
+   LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
+   LUNARWING_CONTAINER_RUNTIME=podman \
+   LUNARWING_MIGRATE_DIR="$export_out" \
+   bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce --no-encrypt \
+     >"$export_tmp/export-pending-settled.out" 2>&1; then
+  pass "export proceeds when the key manager proves pending state settled"
+else
+  fail "export proceeds when the key manager proves pending state settled"
+  cat "$export_tmp/export-pending-settled.out"
+fi
+if grep -Fq 'unsettled pending key-exchange state' "$export_tmp/export-pending-settled.out"; then
+  fail "settled pending state is not refused by the preflight"
+else
+  pass "settled pending state is not refused by the preflight"
+fi
+if grep -Fq 'pending-secret' "$export_tmp/export-pending-settled.out"; then
+  fail "pending record contents never reach export output"
+else
+  pass "pending record contents never reach export output"
+fi
+# An absent helper verdict must fail closed, never degrade to "settled".
+rm -f "$export_tmp/mt.log"
+if PATH="$export_tmp/bin:$PATH" \
+   LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
+   LUNARWING_CONTAINER_RUNTIME=podman \
+   LUNARWING_MIGRATE_DIR="$export_out" \
+   bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
+     >"$export_tmp/export-pending-unverifiable.out" 2>&1; then
+  fail "export fails closed when the settlement verdict is unavailable"
+else
+  pass "export fails closed when the settlement verdict is unavailable"
 fi
 
 rm -rf "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/pending"
