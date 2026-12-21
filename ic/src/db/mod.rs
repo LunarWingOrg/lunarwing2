@@ -729,6 +729,15 @@ pub trait RoutineStore: Send + Sync {
 
 #[async_trait]
 pub trait ToolFailureStore: Send + Sync {
+    /// Record one tool failure, incrementing the tool's `error_count`.
+    ///
+    /// WI#1267: a row still carrying `repaired_at` belongs to an incident a
+    /// successful repair already closed, while `get_broken_tools` selects on
+    /// `repaired_at IS NULL`. Recording a failure therefore retires the
+    /// marker so the next incident is detectable again, and clears
+    /// `repair_attempts` so that incident gets its own repair budget. A row
+    /// with no repair marker is an unresolved incident and keeps both its
+    /// accumulated count and its attempt cap.
     async fn record_tool_failure(
         &self,
         tool_name: &str,
