@@ -53,6 +53,16 @@ MIN_KEYWORD_TAG_LENGTH = 3  # UTF-8 bytes: Rust compares String::len()
 # Mirrors ic/src/skills/registry.rs — a SKILL.md above this is rejected outright.
 MAX_PROMPT_FILE_SIZE = 64 * 1024
 
+# Mirrors ic/src/config/skills.rs :: SkillsConfig::default(). The daemon reads
+# SKILLS_MAX_ACTIVE / SKILLS_MAX_CONTEXT_TOKENS from the tenant env; these are
+# what an unconfigured tenant resolves to.
+DEFAULT_MAX_ACTIVE_SKILLS = 3
+DEFAULT_MAX_CONTEXT_TOKENS = 4000
+
+# The stock Engine V2 orchestrator passes a fixed literal budget to
+# ``select_skills`` and ignores SKILLS_MAX_CONTEXT_TOKENS (#1255).
+ENGINE_V2_MAX_CONTEXT_TOKENS = 4000
+
 # Mirrors ic/src/skills/mod.rs
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
@@ -360,6 +370,119 @@ class SelectionCheck:
         if self.expect_match:
             return selected_source and selected_installed
         return not selected_source and not selected_installed
+
+
+def prompt_content(skill_md: str) -> str | None:
+    """The body LunarWing would load as ``prompt_content``, or ``None``.
+
+    Port of ``parse_skill_md`` (``ic/src/skills/parser.rs``): strip a BOM and
+    leading newlines, require an opening ``---`` line, find the closing ``---``
+    on its own line, then take everything after that line with leading newlines
+    removed. ``None`` means the file is not parseable at all, so the caller must
+    not report a reachability verdict for it.
+    """
+    content = skill_md.removeprefix("\ufeff").lstrip("\n\r")
+    if not content.startswith("---"):
+        return None
+    after_first = content[3:]
+    newline = after_first.find("\n")
+    if newline == -1:
+        return None
+    body = after_first[newline + 1 :]
+    end = _closing_delimiter(body)
+    if end is None:
+        return None
+    after_yaml = body[end:]
+    line_end = after_yaml.find("\n")
+    prompt = after_yaml[line_end + 1 :] if line_end != -1 else ""
+    return prompt.lstrip("\n")
+
+
+def skill_context_token_cost(manifest: dict, body: str) -> int:
+    """Port of ``skill_context_token_cost`` (``ic/src/skills/selector.rs``).
+
+    A prompt more than twice the declared budget costs its real estimate
+    instead, and the cost is never zero, so a declared ``0`` cannot bypass
+    budgeting. Both selectors charge this cost against their total budget.
+    """
+    activation = manifest.get("activation") or {}
+    if not isinstance(activation, dict):
+        activation = {}
+    declared = activation.get("max_context_tokens")
+    declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else 0
+    approx = int(len(body.encode("utf-8")) * 0.25)
+    raw = approx if approx > declared * 2 else declared
+    return max(raw, 1)
+
+
+def engine_v2_token_cost(manifest: dict) -> int:
+    """Cost Engine V2's stock ``select_skills`` charges for this skill.
+
+    ``ic/crates/lunarwing_engine/orchestrator/default.py`` reads the declared
+    budget straight from the metadata and floors it at 1. It does not apply the
+    native selector's "prompt exceeds twice the declared budget" rule, so a
+    skill can cost more natively than under V2.
+    """
+    activation = manifest.get("activation") or {}
+    if not isinstance(activation, dict):
+        activation = {}
+    declared = activation.get("max_context_tokens")
+    declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else 1000
+    return max(declared, 1)
+
+
+def effective_budget(env: dict[str, str]) -> tuple[int, int]:
+    """The daemon's ``(max_active_skills, max_context_tokens)`` for *env*.
+
+    Mirrors ``SkillsConfig::resolve`` (``ic/src/config/skills.rs``): an unset or
+    unparsable variable keeps the default, matching ``parse_optional_env``,
+    which swallows a bad value rather than failing the daemon.
+    """
+    return (
+        _optional_int(env.get("SKILLS_MAX_ACTIVE"), DEFAULT_MAX_ACTIVE_SKILLS),
+        _optional_int(env.get("SKILLS_MAX_CONTEXT_TOKENS"), DEFAULT_MAX_CONTEXT_TOKENS),
+    )
+
+
+def _optional_int(raw: str | None, default: int) -> int:
+    try:
+        return int((raw or "").strip())
+    except ValueError:
+        return default
+
+
+def unreachable_reason(
+    manifest: dict, body: str, *, max_context_tokens: int, max_active_skills: int
+) -> str | None:
+    """Why no prompt can activate this installed skill, or ``None``.
+
+    Both selectors charge a skill's cost against a total budget and skip it when
+    it does not fit, whatever it scored, so a skill costing more than the whole
+    budget is unreachable rather than merely unlikely. The native selector
+    (``ic/src/skills/selector.rs``) applies the tenant's configured limit; the
+    stock Engine V2 orchestrator passes a fixed ``max_tokens=4000`` regardless of
+    configuration (#1255), so a skill reachable natively can still be unreachable
+    on a V2-routed tenant.
+
+    ``None`` is not proof of live selection: ``max_active_skills`` still caps how
+    many of the highest-scoring skills are kept, and a skill can lose that race.
+    """
+    native_cost = skill_context_token_cost(manifest, body)
+    if native_cost > max_context_tokens:
+        return (
+            f"costs {native_cost} tokens against the tenant's "
+            f"SKILLS_MAX_CONTEXT_TOKENS={max_context_tokens}: the native selector "
+            f"skips it, so no prompt can activate this skill"
+        )
+    v2_cost = engine_v2_token_cost(manifest)
+    if v2_cost > ENGINE_V2_MAX_CONTEXT_TOKENS:
+        return (
+            f"costs {v2_cost} tokens against Engine V2's fixed "
+            f"max_tokens={ENGINE_V2_MAX_CONTEXT_TOKENS}: a V2-routed turn skips it "
+            f"even though the native selector's budget "
+            f"({max_context_tokens}) admits it"
+        )
+    return None
 
 
 def parse_installed_manifest(skill_md: str) -> dict:
