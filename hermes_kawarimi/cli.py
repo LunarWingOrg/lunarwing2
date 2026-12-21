@@ -19,6 +19,13 @@ from hermes_kawarimi.config import ImportPlan, ImportPlanFormatError
 from hermes_kawarimi.extract import extract
 from hermes_kawarimi.mapper import map_agent
 from hermes_kawarimi.model import MappedAgent
+from hermes_kawarimi.skills_install import (
+    DEFAULT_MAX_ACTIVE_SKILLS,
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    parse_installed_manifest,
+    prompt_content,
+    unreachable_reason,
+)
 
 # --------------------------------------------------------------------------- #
 # Output (rich if available, plain otherwise — dry-run must work anywhere)
@@ -104,6 +111,7 @@ def _render_skills(skills: list) -> None:
     flattened = [s for s in skills if "/" in s.source_rel]
     risky = [s for s in skills if s.warnings]
     with_sidecars = [s for s in skills if s.sidecar_count]
+    unreachable = [s for s in skills if _dry_run_unreachable(s)]
 
     out(f"  total discovered  : {len(skills)}")
     out(f"  with sidecars     : {len(with_sidecars)}")
@@ -119,6 +127,19 @@ def _render_skills(skills: list) -> None:
             f"dropped."
         )
         out("  [dim]Raise MAX_DISCOVERED_SKILLS, split the skills root, or prune.[/dim]")
+
+    if unreachable:
+        out("")
+        out(
+            f"  [bold red]UNREACHABLE[/bold red] — {len(unreachable)} skill(s) cost more "
+            f"than a stock tenant's budget ({DEFAULT_MAX_CONTEXT_TOKENS} tokens):"
+        )
+        for skill in unreachable:
+            out(f"  ! {skill.source_rel} -> skills/{skill.name}/: {_dry_run_unreachable(skill)}")
+        out(
+            "  [dim]A skill the selector's budget loop skips can never be activated. "
+            "Lower its declared budget or raise SKILLS_MAX_CONTEXT_TOKENS on the tenant.[/dim]"
+        )
 
     out("")
     for skill in skills[:20]:
@@ -149,6 +170,24 @@ def _render_skills(skills: list) -> None:
         total = sum(len(s.warnings) for s in risky)
         if total > shown:
             out(f"  … and {total - shown} more")
+
+
+def _dry_run_unreachable(skill) -> str | None:
+    """Why a mapped skill would be unreachable on a stock tenant, or ``None``.
+
+    A dry run has no provisioned tenant to read ``SKILLS_MAX_CONTEXT_TOKENS``
+    from, so this judges the mapped skill against the defaults an unconfigured
+    tenant resolves to. The apply path re-checks against the real tenant env.
+    """
+    body = prompt_content(skill.skill_md)
+    if body is None:
+        return None
+    return unreachable_reason(
+        parse_installed_manifest(skill.skill_md),
+        body,
+        max_context_tokens=DEFAULT_MAX_CONTEXT_TOKENS,
+        max_active_skills=DEFAULT_MAX_ACTIVE_SKILLS,
+    )
 
 
 def _extract_and_map(
