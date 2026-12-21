@@ -19,10 +19,15 @@ from hermes_kawarimi.skills_install import (
     MAX_PROMPT_FILE_SIZE,
     SkillInstallError,
     compare_fields,
+    effective_budget,
+    engine_v2_token_cost,
     install_skills,
     parse_installed_manifest,
+    prompt_content,
     resolve_destinations,
     score_manifest,
+    skill_context_token_cost,
+    unreachable_reason,
     verify_selection,
 )
 
@@ -347,6 +352,139 @@ class InstallSafetyTest(unittest.TestCase):
             report = install_skills([self._mapped()], skills_dir)
             self.assertTrue(report.ok)
             self.assertTrue((skills_dir / "demo" / "SKILL.md").is_file())
+
+
+class PromptContentTest(unittest.TestCase):
+    """The body LunarWing loads, ported from ``parse_skill_md``."""
+
+    def test_body_is_everything_after_the_closing_delimiter(self) -> None:
+        self.assertEqual(
+            prompt_content("---\nname: x\n---\n\nHello.\n"),
+            "Hello.\n",
+        )
+
+    def test_bom_and_leading_newlines_are_stripped(self) -> None:
+        self.assertEqual(prompt_content("\ufeff\n---\nname: x\n---\n\nHello.\n"), "Hello.\n")
+
+    def test_trailing_characters_on_the_opening_delimiter_are_skipped(self) -> None:
+        self.assertEqual(prompt_content("--- \nname: x\n---\n\nHello.\n"), "Hello.\n")
+
+    def test_missing_frontmatter_is_unparseable(self) -> None:
+        self.assertIsNone(prompt_content("no frontmatter here"))
+
+    def test_unterminated_frontmatter_is_unparseable(self) -> None:
+        self.assertIsNone(prompt_content("---\nname: x\n\nHello.\n"))
+
+    def test_multi_byte_body_is_measured_in_bytes(self) -> None:
+        manifest = {"activation": {"max_context_tokens": 2000}}
+        body = "é" * 100  # 200 UTF-8 bytes
+        self.assertEqual(skill_context_token_cost(manifest, body), 2000)
+
+
+class TokenCostTest(unittest.TestCase):
+    """``skill_context_token_cost`` and Engine V2's own cost rule."""
+
+    def test_declared_budget_is_the_cost_when_the_prompt_fits(self) -> None:
+        self.assertEqual(
+            skill_context_token_cost({"activation": {"max_context_tokens": 4096}}, "short"),
+            4096,
+        )
+
+    def test_oversized_prompt_costs_its_estimate(self) -> None:
+        body = "x" * 40_000  # ~10,000 estimated tokens, far above 2 * 100
+        self.assertEqual(
+            skill_context_token_cost({"activation": {"max_context_tokens": 100}}, body),
+            10_000,
+        )
+
+    def test_cost_is_never_zero(self) -> None:
+        self.assertEqual(skill_context_token_cost({"activation": {"max_context_tokens": 0}}, ""), 1)
+
+    def test_missing_budget_uses_the_serde_default(self) -> None:
+        # ActivationCriteria defaults max_context_tokens to 2000, not 0.
+        self.assertEqual(skill_context_token_cost({}, "x" * 8), 2000)
+
+    def test_missing_activation_block_uses_the_serde_default(self) -> None:
+        self.assertEqual(skill_context_token_cost({"activation": None}, "x" * 8), 2000)
+
+    def test_non_integer_budget_falls_back_to_the_default(self) -> None:
+        self.assertEqual(
+            skill_context_token_cost({"activation": {"max_context_tokens": "4096"}}, "x" * 8),
+            2000,
+        )
+
+    def test_v2_cost_ignores_the_prompt_size(self) -> None:
+        # Engine V2 charges the declared budget directly, with no fallback.
+        self.assertEqual(
+            engine_v2_token_cost({"activation": {"max_context_tokens": 100}}),
+            100,
+        )
+
+    def test_v2_cost_defaults_to_1000_when_undeclared(self) -> None:
+        self.assertEqual(engine_v2_token_cost({}), 1000)
+
+
+class EffectiveBudgetTest(unittest.TestCase):
+    """``SkillsConfig::resolve`` semantics for an unset or bad value."""
+
+    def test_unset_keeps_the_defaults(self) -> None:
+        self.assertEqual(effective_budget({}), (3, 4000))
+
+    def test_configured_values_win(self) -> None:
+        self.assertEqual(
+            effective_budget({"SKILLS_MAX_ACTIVE": "5", "SKILLS_MAX_CONTEXT_TOKENS": "9000"}),
+            (5, 9000),
+        )
+
+    def test_whitespace_is_tolerated(self) -> None:
+        self.assertEqual(effective_budget({"SKILLS_MAX_CONTEXT_TOKENS": " 5000 "}), (3, 5000))
+
+    def test_unparsable_value_keeps_the_default(self) -> None:
+        self.assertEqual(effective_budget({"SKILLS_MAX_CONTEXT_TOKENS": "junk"}), (3, 4000))
+
+    def test_empty_value_keeps_the_default(self) -> None:
+        self.assertEqual(effective_budget({"SKILLS_MAX_ACTIVE": ""}), (3, 4000))
+
+
+class UnreachableReasonTest(unittest.TestCase):
+    """Both selectors' budget loops, reported separately."""
+
+    def _manifest(self, budget: int) -> dict:
+        return {"activation": {"max_context_tokens": budget}}
+
+    def test_cost_above_the_native_budget_is_unreachable(self) -> None:
+        reason = unreachable_reason(
+            self._manifest(4096), "short", max_context_tokens=4000, max_active_skills=3
+        )
+        self.assertIn("SKILLS_MAX_CONTEXT_TOKENS=4000", reason)
+
+    def test_reachable_within_both_budgets(self) -> None:
+        self.assertIsNone(
+            unreachable_reason(
+                self._manifest(2000), "short", max_context_tokens=4000, max_active_skills=3
+            )
+        )
+
+    def test_exact_fit_is_reachable(self) -> None:
+        # select_skills keeps a skill when cost <= budget_remaining.
+        self.assertIsNone(
+            unreachable_reason(
+                self._manifest(4000), "short", max_context_tokens=4000, max_active_skills=3
+            )
+        )
+
+    def test_one_over_the_budget_is_unreachable(self) -> None:
+        self.assertIsNotNone(
+            unreachable_reason(
+                self._manifest(4001), "short", max_context_tokens=4000, max_active_skills=3
+            )
+        )
+
+    def test_raised_native_budget_still_reports_the_fixed_v2_budget(self) -> None:
+        reason = unreachable_reason(
+            self._manifest(4096), "short", max_context_tokens=5000, max_active_skills=3
+        )
+        self.assertIn("Engine V2", reason)
 
 
 if __name__ == "__main__":

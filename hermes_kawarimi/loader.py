@@ -48,9 +48,12 @@ from hermes_kawarimi.model import MappedAgent
 from hermes_kawarimi.skills_install import (
     SkillInstallError,
     compare_fields,
+    effective_budget,
     install_skills,
     parse_installed_manifest,
+    prompt_content,
     source_manifest,
+    unreachable_reason,
     verify_selection,
 )
 from lunarwing_mt_onboard import secrets_ops
@@ -309,12 +312,26 @@ def _install_skills(
     result.warnings.extend(report.warnings)
     result.warnings.extend(f"skill not installed: {r}" for r in report.rejected)
 
+    max_active, max_tokens = effective_budget(env)
     for installed in report.installed:
-        _verify_installed_skill(installed.name, installed.path, mapped, result)
+        _verify_installed_skill(
+            installed.name,
+            installed.path,
+            mapped,
+            result,
+            max_active_skills=max_active,
+            max_context_tokens=max_tokens,
+        )
 
 
 def _verify_installed_skill(
-    name: str, path: str, mapped: MappedAgent, result: ImportResult
+    name: str,
+    path: str,
+    mapped: MappedAgent,
+    result: ImportResult,
+    *,
+    max_active_skills: int,
+    max_context_tokens: int,
 ) -> None:
     """Re-read the installed SKILL.md and score it against the Hermes source.
 
@@ -322,6 +339,11 @@ def _verify_installed_skill(
     the text this importer just wrote only proves the write round-tripped, so a
     lossy translation would pass every check. ``source_frontmatter`` carries the
     original Hermes frontmatter for exactly this comparison.
+
+    Reachability is checked against the tenant's *effective* limits rather than
+    the declared ones: a skill can install byte-perfectly, pass every selection
+    probe here, and still be unreachable on the running tenant because its cost
+    exceeds the selector's total budget.
     """
     source = next((s for s in mapped.skills if s.name == name), None)
     if source is None:
@@ -333,7 +355,8 @@ def _verify_installed_skill(
         )
         return
     try:
-        on_disk = parse_installed_manifest(Path(path, "SKILL.md").read_text(encoding="utf-8"))
+        installed_text = Path(path, "SKILL.md").read_text(encoding="utf-8")
+        on_disk = parse_installed_manifest(installed_text)
     except (OSError, SkillInstallError) as exc:
         result.warnings.append(f"{name}: could not re-read installed SKILL.md: {exc}")
         return
@@ -342,11 +365,13 @@ def _verify_installed_skill(
     messages = _probe_messages(original)
     checks = verify_selection(original, on_disk, messages)
     differences = compare_fields(original, on_disk)
+    unreachable = _unreachable_note(installed_text, on_disk, max_active_skills, max_context_tokens)
     result.skill_checks.append(
         {
             "name": name,
             "path": path,
             "field_differences": differences,
+            "unreachable": unreachable,
             "checks": [
                 {
                     "message": c.message,
@@ -367,6 +392,31 @@ def _verify_installed_skill(
             )
     for difference in differences:
         result.warnings.append(f"{name}: field differs after install — {difference}")
+    if unreachable:
+        result.warnings.append(f"{name}: installed but unreachable — {unreachable}")
+
+
+def _unreachable_note(
+    installed_text: str,
+    manifest: dict,
+    max_active_skills: int,
+    max_context_tokens: int,
+) -> str | None:
+    """Report a skill no prompt can activate, or ``None`` when it is reachable.
+
+    An unparseable body has no cost to compute, so it reports nothing here
+    rather than guessing; discovery rejects such a file on its own.
+    """
+    body = prompt_content(installed_text)
+    if body is None:
+        return None
+    reason = unreachable_reason(
+        manifest,
+        body,
+        max_context_tokens=max_context_tokens,
+        max_active_skills=max_active_skills,
+    )
+    return reason
 
 
 def _probe_messages(manifest: dict) -> list[tuple[str, bool]]:
