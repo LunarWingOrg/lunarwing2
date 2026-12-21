@@ -15,16 +15,14 @@ cargo-fuzz targets stay excluded.
 
 A covered call is exempt only when a `safety:` comment documents it: the
 marker must open a comment (line, doc or block, any capitalisation) that is
-on the call line, on a line its multiline expression continues from, or in
-the comment block directly above that expression, and it must carry a
-nonempty reason. A bare marker, a marker quoted inside a comment or a
-string literal, and a comment belonging to an earlier statement do not
-exempt anything.
+on the call line, elsewhere in the expression (including its closing line),
+or in the comment block directly above it. Each nonempty reason documents
+one call. A bare marker, a marker quoted inside a comment or a string
+literal, and explanations for other statements or match arms do not count.
 
-The checker reads sources from the working tree, so an explicit `--head`
-is only honoured when the checkout matches that revision; a mismatched
-checkout is rejected with a diagnostic instead of reporting lines from the
-wrong source.
+The checker reads sources from the working tree. An explicit `--head`
+(including `HEAD`) requires the requested checkout and clean Rust inputs
+in the affected module trees, including declarations and possible aliases.
 
 Requires Python 3.10+ for PEP 604 union syntax such as `int | None`.
 """
@@ -48,7 +46,7 @@ SAFETY_MARKER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 REASON_PATTERN = re.compile(r"[A-Za-z0-9]")
-STATEMENT_ENDINGS = (";", "{", "}")
+DELIMITERS = re.compile(r"[;{},()\[\]]")
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 TEST_ATTR_PATTERN = re.compile(
     r"^\s*#\s*\[\s*(?:"
@@ -104,19 +102,18 @@ def run_git(*args: str) -> str:
     return result.stdout
 
 
-def lex_line(line: str, state: LexerState) -> tuple[str, list[str]]:
+def lex_line(line: str, state: LexerState) -> tuple[str, list[tuple[int, str]]]:
     """Return the `(code, comments)` views of one line, advancing `state`.
 
     `code` blanks comment, string and char-literal contents so brace
-    counting and pattern matching never see literals. `comments` holds one
-    entry per comment segment that touches this line, each starting with its
-    opening delimiter (`//`, `/*`) or with the text of a block comment
-    continued from an earlier line, so a marker inside a string literal is
-    never mistaken for a comment.
+    counting and pattern matching never see literals. `comments` holds the
+    starting column and text of each comment segment, including any block
+    comment continued from an earlier line.
     """
     chars = list(line)
     out = [" "] * len(chars)
-    comments: list[str] = [""] if state.block_comment_depth else []
+    comments: list[tuple[int, str]] = []
+    comment_start = 0
     i = 0
 
     while i < len(chars):
@@ -126,15 +123,14 @@ def lex_line(line: str, state: LexerState) -> tuple[str, list[str]]:
         if state.block_comment_depth:
             if ch == "/" and nxt == "*":
                 state.block_comment_depth += 1
-                comments[-1] += ch + nxt
                 i += 2
                 continue
             if ch == "*" and nxt == "/":
                 state.block_comment_depth -= 1
-                comments[-1] += ch + nxt
                 i += 2
+                if not state.block_comment_depth:
+                    comments.append((comment_start, line[comment_start:i]))
                 continue
-            comments[-1] += ch
             i += 1
             continue
 
@@ -173,11 +169,11 @@ def lex_line(line: str, state: LexerState) -> tuple[str, list[str]]:
             continue
 
         if ch == "/" and nxt == "/":
-            comments.append("//" + "".join(chars[i + 2:]))
+            comments.append((i, line[i:]))
             break
         if ch == "/" and nxt == "*":
             state.block_comment_depth += 1
-            comments.append(ch + nxt)
+            comment_start = i
             i += 2
             continue
         if ch == "r":
@@ -243,6 +239,8 @@ def lex_line(line: str, state: LexerState) -> tuple[str, list[str]]:
         out[i] = ch
         i += 1
 
+    if state.block_comment_depth:
+        comments.append((comment_start, line[comment_start:]))
     return "".join(out), comments
 
 
@@ -266,41 +264,98 @@ def has_safety_reason(comment: str) -> bool:
     return REASON_PATTERN.search(match["reason"].replace("*/", " ")) is not None
 
 
-def statement_start(codes: list[str], raw_lines: list[str], line_no: int) -> int:
-    """1-based first line of the statement that contains `line_no`.
+Position = tuple[int, int]  # one-based line, zero-based column
+Token = tuple[int, int, str]
 
-    A blank line or a line whose code ends a statement (`;`, `{`, `}`) stops
-    the walk, so a comment belonging to an earlier statement is never
-    attributed to this call. A comment-only line inside a multiline
-    expression stays part of the statement.
+
+def nearby_call(tokens: list[Token], index: int, step: int) -> Position | None:
+    """Find the nearest covered call in this expression, in either direction.
+
+    Commas separate arms and arguments, except inside a nested group crossed
+    on the way to the call (e.g. a tuple in its receiver or its own arguments).
+    Skip brace groups nested inside parentheses or brackets: a struct pattern
+    may be part of an assertion, but a call inside a match needs its own reason.
     """
-    index = line_no
-    while index > 1:
-        previous_raw = raw_lines[index - 2]
-        previous_code = codes[index - 2].strip()
-        if not previous_raw.strip():
+    opening, closing = ("([", ")]") if step > 0 else (")]", "([")
+    enter_block = "{" if step > 0 else "}"
+    depth = blocks = 0
+    for index in range(index, len(tokens) if step > 0 else -1, step):
+        line, column, kind = tokens[index]
+        if depth and kind in ("{", "}"):
+            blocks += 1 if kind == enter_block else -1
+            continue
+        if blocks:
+            continue
+        if kind == "call":
+            return line, column
+        if kind == "{" and step < 0 and index and tokens[index - 1][2] == "call":
+            return tokens[index - 1][:2]  # brace-delimited macro, e.g. assert! { ... }
+        if kind in (";", "{", "}") or (kind in (",", "blank") and not depth):
             break
-        if previous_code.endswith(STATEMENT_ENDINGS):
-            break
-        index -= 1
-    return index
+        if kind in opening:
+            depth += 1
+        elif kind in closing and depth:
+            depth -= 1
+    return None
 
 
-def safety_reason_for_call(
-    raw_lines: list[str], codes: list[str], comments: list[list[str]], line_no: int
-) -> bool:
-    """Whether a nonempty safety reason documents the call on `line_no`.
+def reason_target(tokens: list[Token], index: int, code: str) -> Position | None:
+    """Attach a trailing comment to the left and a leading one to the right."""
+    _, column, _ = tokens[index]
+    before = code[:column].rstrip()
+    if not before:
+        return nearby_call(tokens, index + 1, 1)
+    if before.endswith((";", ",", "{", "}")):
+        after = code[column:].lstrip()
+        if after and after[0] not in "})],;":
+            # A block comment introducing another expression on the same line.
+            return nearby_call(tokens, index + 1, 1)
+        if before.endswith("{"):
+            return nearby_call(tokens, index - 2, -1)  # condition, never its body
+        # Step over the trailing separator, including `; }` or `},` on a
+        # single line. Never carry the reason forward to the next statement.
+        end = index - 1
+        if before.endswith((";", ",")):
+            end -= 1
+            before = before[:-1].rstrip()
+        if before.endswith("}"):
+            end -= 1
+            if before[:-1].rstrip().endswith(";"):
+                end -= 1
+        return nearby_call(tokens, end, -1)
+    return nearby_call(tokens, index - 1, -1) or nearby_call(tokens, index + 1, 1)
 
-    Accepted placements: on the call line itself, on another line of the same
-    (possibly multiline) statement, or in the comment block directly above
-    that statement with no blank line in between.
-    """
-    start = statement_start(codes, raw_lines, line_no)
-    return any(
-        has_safety_reason(segment)
-        for index in range(start, line_no + 1)
-        for segment in comments[index - 1]
-    )
+
+def documented_calls(
+    lines: list[str], codes: list[str], calls: set[Position], reasons: list[Position]
+) -> set[Position]:
+    """Bind each reason once, including calls on unchanged lines in the search."""
+    if not reasons:
+        return set()
+    tokens = [(line, col, "call") for line, col in calls]
+    tokens.extend((line, col, "reason") for line, col in reasons)
+    for line, code in enumerate(codes, 1):
+        if not lines[line - 1].strip():
+            tokens.append((line, 0, "blank"))
+        tokens.extend((line, m.start(), m[0]) for m in DELIMITERS.finditer(code))
+    tokens.sort()
+
+    documented = set()
+    # A standalone reason between arguments or before the closing delimiter
+    # can also document the enclosing call. Never cross an intervening block.
+    owners: list[Position | None] = []
+    for i, (line, _, kind) in enumerate(tokens):
+        if kind in ("(", "[", "{"):
+            owners.append(tokens[i - 1][:2] if i and tokens[i - 1][2] == "call" else None)
+        elif kind in (")", "]", "}") and owners:
+            owners.pop()
+        elif kind == "reason":
+            call = reason_target(tokens, i, codes[line - 1])
+            if call is None and owners:
+                call = owners[-1]
+            if call is not None:
+                documented.add(call)
+    return documented
 
 
 def is_test_item(line: str, pending_test_attr: bool) -> tuple[bool, bool]:
@@ -457,12 +512,17 @@ def module_code(text: str) -> str:
     return "\n".join(lex_line(line, lexer)[0] for line in text.split("\n"))
 
 
-def lex_file(text: str) -> tuple[list[str], list[str], list[list[str]]]:
-    """Split `text` into `(raw_lines, code_lines, comment_segments_per_line)`."""
+def lex_file(text: str) -> tuple[list[str], list[str], list[Position]]:
+    """Return raw lines, sanitized code and positions of genuine safety reasons."""
     raw_lines = text.splitlines()
     lexer = LexerState()
-    views = [lex_line(line, lexer) for line in raw_lines]
-    return raw_lines, [code for code, _ in views], [comment for _, comment in views]
+    codes = []
+    reasons = []
+    for number, line in enumerate(raw_lines, 1):
+        code, comments = lex_line(line, lexer)
+        codes.append(code)
+        reasons.extend((number, col) for col, segment in comments if has_safety_reason(segment))
+    return raw_lines, codes, reasons
 
 
 def indirect_module_names(src: pathlib.Path) -> set[str] | None:
@@ -513,6 +573,11 @@ def module_gates(parent: pathlib.Path) -> dict[str, set[bool]] | None:
     return gates
 
 
+def module_root(path: pathlib.Path) -> pathlib.Path | None:
+    """The source tree consulted for parent declarations and sibling aliases."""
+    return next((p for p in path.parents if p.name == "src"), None)
+
+
 def is_cfg_test_module_path(
     path: pathlib.Path,
     cache: ModuleIndex | None = None,
@@ -522,7 +587,7 @@ def is_cfg_test_module_path(
     path = PROJECT_ROOT / path
     if not path.is_relative_to(PROJECT_ROOT):
         return False
-    src = next((p for p in path.parents if p.name == "src"), None)
+    src = module_root(path)
     if src is None or not src.is_relative_to(PROJECT_ROOT):
         return False
     parts = path.relative_to(src).with_suffix("").parts
@@ -577,6 +642,7 @@ def changed_files_between(base: str, head: str) -> list[pathlib.Path]:
     output = run_git(
         "diff",
         "--name-only",
+        "-z",
         "--relative",
         f"{base}...{head}",
         "--",
@@ -584,49 +650,55 @@ def changed_files_between(base: str, head: str) -> list[pathlib.Path]:
         "crates",
     )
     files = []
-    for line in output.splitlines():
+    for line in output.split("\0"):
         if line.endswith(".rs") and (line.startswith("src/") or line.startswith("crates/")):
             files.append(pathlib.Path(line))
     return files
 
 
-def working_tree_paths() -> list[pathlib.Path]:
-    """Rust paths under `src/` and `crates/` the working tree does not hold at HEAD."""
-    output = run_git("diff", "--name-only", "--relative", "HEAD", "--", "src", "crates")
-    return [pathlib.Path(line) for line in output.splitlines() if line]
+def working_tree_paths(commit: str) -> set[pathlib.Path]:
+    """Include both ends of renames and untracked files, even ignored ones.
+
+    Module lookup uses is_file() and rglob(), neither of which observes Git
+    ignore rules. A new sibling can introduce a #[path] or include! alias.
+    """
+    paths = ("--", "src", "crates")
+    tracked = run_git("diff", "--name-only", "--relative", "--no-renames", "-z", commit, *paths)
+    untracked = run_git("ls-files", "--others", "-z", *paths)
+    return {pathlib.Path(p) for p in (tracked + untracked).split("\0") if p.endswith(".rs")}
 
 
 def verify_head_revision(head: str) -> str:
-    """Resolve `head` to a commit, or fail with a clear diagnostic."""
+    """Pin an explicit head once for the checkout check and all diffs."""
     try:
-        return run_git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
+        head_commit = run_git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
     except subprocess.CalledProcessError as error:
         raise CheckoutMismatchError(
             f"cannot resolve --head {head!r} to a commit in this repository"
         ) from error
-
-
-def verify_checkout_matches_head(head: str, changed: list[pathlib.Path]) -> None:
-    """Reject a checkout that does not hold the requested `head` revision.
-
-    The diff positions come from `base...head`, but sources are read from the
-    working tree. When the checkout is at another revision — or carries
-    uncommitted edits to a file the diff touches — the checker would report a
-    diagnosis for lines that are absent from the requested revision.
-    """
-    head_commit = verify_head_revision(head)
     current = run_git("rev-parse", "HEAD").strip()
     if head_commit != current:
         raise CheckoutMismatchError(
             f"--head {head!r} is {head_commit} but the checkout is at {current}; "
             f"check out {head_commit} (or pass --head HEAD) so the sources match the diff"
         )
-    dirty = sorted(str(path) for path in working_tree_paths() if path in set(changed))
+    return head_commit
+
+
+def verify_checkout_matches_head(head: str, changed: list[pathlib.Path]) -> None:
+    """Check the changed sources and all Rust files used to classify them."""
+    inputs = {path for path in changed if not is_test_only_path(path)}
+    if not inputs:
+        return
+    roots = {root for path in inputs if (root := module_root(path)) is not None}
+    dirty = sorted(
+        str(path) for path in working_tree_paths(head)
+        if path in inputs or not roots.isdisjoint(path.parents)
+    )
     if dirty:
         raise CheckoutMismatchError(
-            f"the working tree has uncommitted changes in files --head {head!r} "
-            f"touches ({', '.join(dirty)}); commit or stash them so the sources "
-            "match the diff"
+            f"uncommitted changes in Rust sources or module context for --head {head} "
+            f"({', '.join(dirty)}); use a clean checkout so the sources match the diff"
         )
 
 
@@ -634,22 +706,23 @@ def file_violations(
     path: pathlib.Path, added_lines: set[int], text: str
 ) -> list[tuple[str, int, str]]:
     """Covered panic forms on `added_lines` of one production source."""
-    lines, sanitized, comments = lex_file(text)
+    lines, sanitized, reasons = lex_file(text)
+    calls = {
+        (line_no, match.start())
+        for line_no, code in enumerate(sanitized, 1)
+        for match in PANIC_PATTERN.finditer(code)
+    }
+    if not calls:
+        return []
+    documented = documented_calls(lines, sanitized, calls, reasons)
+    uncovered = {line for line, _ in calls - documented}
     contexts = line_test_contexts(lines)
     test_context_lines = brace_based_panic_scan(lines)
-    violations: list[tuple[str, int, str]] = []
-
-    for line_no in sorted(added_lines):
-        if line_no < 1 or line_no > len(lines):
-            continue
-        if contexts[line_no - 1] or line_no in test_context_lines:
-            continue
-        if safety_reason_for_call(lines, sanitized, comments, line_no):
-            continue
-        if PANIC_PATTERN.search(sanitized[line_no - 1]):
-            violations.append((str(path), line_no, lines[line_no - 1].rstrip()))
-
-    return violations
+    return [
+        (str(path), line_no, lines[line_no - 1].rstrip())
+        for line_no in sorted(added_lines & uncovered)
+        if not contexts[line_no - 1] and line_no not in test_context_lines
+    ]
 
 
 def collect_violations(
@@ -659,7 +732,7 @@ def collect_violations(
     module_cache = ModuleIndex()
 
     if enforce_head:
-        verify_head_revision(head)
+        head = verify_head_revision(head)
     changed_files = changed_rust_files(base, head)
     if enforce_head:
         verify_checkout_matches_head(head, changed_files)
@@ -691,8 +764,8 @@ def report(violations: list[tuple[str, int, str]]) -> int:
     print("Covered forms: panic!(..), .unwrap(), .expect(..), assert!,")
     print("assert_eq!(..) and assert_ne!(..) on lines the diff adds.")
     print("An invariant that cannot fail needs a safety comment with a nonempty")
-    print("reason: '// safety: <reason>' on the call line, on another line of the")
-    print("same statement, or in the comment block directly above it.")
+    print("reason per call: '// safety: <reason>' directly above the expression or")
+    print("within it, including its closing line. Keep statements and match arms separate.")
     print("")
     for path, line_no, line in violations[:20]:
         print(f"{path}:{line_no}: {line}")
@@ -704,7 +777,7 @@ def report(violations: list[tuple[str, int, str]]) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base")
-    parser.add_argument("--head", required=False, default="HEAD")
+    parser.add_argument("--head", help="require this checkout and clean Rust module inputs")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
@@ -717,7 +790,10 @@ def main() -> int:
         parser.error("--base is required unless --self-test is used")
 
     try:
-        violations = collect_violations(args.base, args.head, enforce_head=args.head != "HEAD")
+        explicit = args.head is not None
+        violations = collect_violations(
+            args.base, args.head if explicit else "HEAD", enforce_head=explicit
+        )
     except CheckoutMismatchError as error:
         print(f"::error::panic-policy: {error}", file=sys.stderr)
         return 2
@@ -761,7 +837,7 @@ class CheckNoPanicsTests(unittest.TestCase):
         )
 
     def test_changed_files_are_relative_to_core_project(self) -> None:
-        output = "src/agent.rs\ncrates/example/src/lib.rs\nic/src/wrong.rs\nREADME.md\n"
+        output = "src/agent.rs\0crates/example/src/lib.rs\0ic/src/wrong.rs\0README.md\0"
         with mock.patch(f"{__name__}.run_git", return_value=output) as run:
             files = changed_rust_files("base", "head")
 
@@ -772,6 +848,7 @@ class CheckNoPanicsTests(unittest.TestCase):
         run.assert_called_once_with(
             "diff",
             "--name-only",
+            "-z",
             "--relative",
             "base...head",
             "--",
@@ -1236,6 +1313,55 @@ class CheckNoPanicsTests(unittest.TestCase):
                     collect_violations(base, head, enforce_head=True)
             self.assertIn("uncommitted changes", str(caught.exception))
 
+    def test_explicit_head_rejects_dirty_module_inputs(self) -> None:
+        # Exercise argument parsing as well as the checkout guard: HEAD is
+        # also the spelling used by the wrapper when CI_COMMIT_SHA is unset.
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)
+        ):
+            base, head = self._checkout_fixture(directory)
+            parent = PROJECT_ROOT / "src/lib.rs"
+            child = PROJECT_ROOT / "src/changed.rs"
+            for path, replacement in (
+                (parent, "#[cfg(test)]\nmod changed;\nmod vanished;\n"),
+                (parent, None),
+                (child, "pub fn f() {}\n"),
+                (child, None),
+            ):
+                original = path.read_text()
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_text(replacement)
+                for revision in (head, "HEAD"):
+                    args = ["check_no_panics.py", "--base", base, "--head", revision]
+                    with (
+                        self.subTest(path=path.name, missing=replacement is None, head=revision),
+                        mock.patch.object(sys, "argv", args),
+                        mock.patch("builtins.print") as output,
+                    ):
+                        self.assertEqual(main(), 2)
+                        self.assertIn(path.name, output.call_args.args[0])
+                path.write_text(original)
+
+    def test_head_checks_sibling_aliases_only_in_the_relevant_source_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)
+        ):
+            base, head = self._checkout_fixture(directory)
+            (PROJECT_ROOT / "crates/helper/src/lib.rs").write_text("mod unrelated;\n")
+            self.assertEqual(len(collect_violations(base, head, enforce_head=True)), 1)
+            alias = PROJECT_ROOT / "src/alias.rs"
+            alias.write_text('#[path = "changed.rs"] mod production;\n')
+            with self.assertRaisesRegex(CheckoutMismatchError, "alias.rs"):
+                collect_violations(base, head, enforce_head=True)
+            (PROJECT_ROOT / ".gitignore").write_text("src/alias.rs\n")
+            with self.assertRaisesRegex(CheckoutMismatchError, "alias.rs"):
+                collect_violations(base, head, enforce_head=True)
+            run_git("add", "-f", "src/alias.rs")
+            with self.assertRaisesRegex(CheckoutMismatchError, "alias.rs"):
+                collect_violations(base, head, enforce_head=True)
+
     def test_head_rejects_an_unknown_revision(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch(f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)):
@@ -1404,6 +1530,19 @@ class CheckNoPanicsTests(unittest.TestCase):
                 "    serde_json::to_string(&meta).expect(\n"
                 '        "declarations serialize",\n    );\n}}\n'
             ),
+            "inside arguments": (
+                "fn f() {\n    Some(1).expect(\n"
+                '        // safety: Some is present\n        "present",\n    );\n}\n'
+            ),
+            "after last argument": (
+                "fn f() {\n    Some(1).expect(\n"
+                '        "present",\n        // safety: Some is present\n    );\n}\n'
+            ),
+            "condition": "if Some(true).unwrap() { // safety: Some is present\n}\n",
+            "nested pattern": "assert!(matches!(x, Item { .. })); // safety: fixed variant\n",
+            "brace macro": "assert! { true } // safety: constant\n",
+            "block comment before closing brace": "fn f() { assert!(true); /* safety: true */ }\n",
+            "single-line body": "fn f() { Some(1).unwrap(); } // safety: Some is present\n",
         }
         for name, text in accepted.items():
             with self.subTest(placement=name):
@@ -1431,7 +1570,7 @@ class CheckNoPanicsTests(unittest.TestCase):
                 "fn f() {\n    // safety: only strings and lists of strings\n\n"
                 f"    {call}\n}}\n"
             ),
-            "marker inside a string literal": (
+            "marker quoted in a comment": (
                 "fn f() {\n"
                 f'    {call} // message was "// safety: inline"\n'
                 "}\n"
@@ -1440,6 +1579,14 @@ class CheckNoPanicsTests(unittest.TestCase):
                 "fn f() {\n    let label = \"x\"; // safety: literal\n"
                 f"    {call}\n}}\n"
             ),
+            "reason outside a nested match": (
+                "let _ = Some(match v {\n"
+                f"    true => {call[:-1]},\n    false => String::new(),\n"
+                "}); // safety: outer expression\n"
+            ),
+            "condition comment does not cover body": (
+                f"if enabled {{ // safety: always enabled\n    {call}\n}}\n"
+            ),
         }
         for name, text in rejected.items():
             with self.subTest(form=name):
@@ -1447,7 +1594,7 @@ class CheckNoPanicsTests(unittest.TestCase):
                     pathlib.Path("src/example.rs"), {1, 2, 3, 4, 5}, text
                 )
                 self.assertEqual(len(violations), 1, text)
-                self.assertIn('.expect("declarations serialize");', violations[0][2])
+                self.assertIn(call[:-1], violations[0][2])
 
     def test_safety_reason_does_not_leak_to_other_calls(self) -> None:
         text = (
@@ -1460,6 +1607,76 @@ class CheckNoPanicsTests(unittest.TestCase):
             file_violations(pathlib.Path("src/example.rs"), {2, 3}, text),
             [("src/example.rs", 3, '    second().expect("b");')],
         )
+
+    def test_safety_reason_stays_with_its_match_arm(self) -> None:
+        text = (
+            "fn f(v: bool) {\n"
+            "    match v {\n"
+            "        true => Some(1).unwrap(), // safety: Some is present\n"
+            '        false => panic!("unhandled"),\n'
+            "    };\n"
+            "}\n"
+        )
+        for added in ({3, 4}, {4}):
+            with self.subTest(added=added):
+                self.assertEqual(
+                    file_violations(pathlib.Path("src/example.rs"), added, text),
+                    [("src/example.rs", 4, '        false => panic!("unhandled"),')],
+                )
+
+    def test_trailing_reason_on_block_arm_never_documents_next_arm(self) -> None:
+        for separator in ("", ","):
+            text = (
+                "match v {\n"
+                f"    true => {{ Some(1).unwrap() }}{separator} // safety: Some is present\n"
+                '    false => panic!("unhandled"),\n'
+                "}\n"
+            )
+            self.assertEqual(
+                file_violations(pathlib.Path("src/f.rs"), {2, 3}, text),
+                [("src/f.rs", 3, '    false => panic!("unhandled"),')],
+            )
+
+    def test_safety_reasons_are_per_call_even_on_one_line(self) -> None:
+        for code, allowed in (
+            ("Some(1).unwrap(); panic!(); // safety: first", False),
+            ("/* safety: first */ Some(1).unwrap(); panic!();", False),
+            ("Some(1).unwrap(); let _n = 2; // safety: second", False),
+            ("Some(1).unwrap(); /* safety: first */ panic!();", False),
+            ("/* safety: first */ Some(1).unwrap(); Some(2).unwrap(); // safety: second", True),
+            ("let _ = (a.unwrap(), b.unwrap()); // safety: second", False),
+            ("let _ = (a.unwrap() /* safety: first */, b.unwrap() /* safety: second */);", True),
+        ):
+            with self.subTest(code=code):
+                text = f"fn f() {{\n    {code}\n}}\n"
+                self.assertEqual(not file_violations(pathlib.Path("src/f.rs"), {2}, text), allowed)
+
+    def test_multiline_reason_on_closing_line_covers_only_its_call(self) -> None:
+        text = (
+            "fn f() {\n"
+            "    let _n = Some(1).expect(\n"
+            '        "present, not a ); delimiter",\n'
+            "    ); // safety: Some is present\n"
+            "    other.unwrap();\n"
+            "}\n"
+        )
+        path = pathlib.Path("src/f.rs")
+        self.assertEqual(file_violations(path, {2}, text), [])
+        self.assertEqual(
+            file_violations(path, {2, 5}, text), [(str(path), 5, "    other.unwrap();")]
+        )
+
+    def test_nested_commas_do_not_split_the_receiver_from_its_reason(self) -> None:
+        text = (
+            "fn f() {\n"
+            "    // SAFETY: only strings and lists of strings\n"
+            "    let declarations = serde_json::to_string(&(\n"
+            "        &meta.name, &meta.description, &meta.activation,\n"
+            "    ))\n"
+            '    .expect("serializable");\n'
+            "}\n"
+        )
+        self.assertEqual(file_violations(pathlib.Path("src/f.rs"), {6}, text), [])
 
     def test_safety_marker_spellings(self) -> None:
         for comment, accepted in (
@@ -1485,13 +1702,12 @@ class CheckNoPanicsTests(unittest.TestCase):
     def test_safety_marker_inside_a_string_literal_is_not_a_comment(self) -> None:
         text = (
             "fn f() {\n"
-            '    let note = "the panic is deliberate";\n'
-            '    value.expect("boom");\n'
+            '    value.expect("// safety: a string is not a comment");\n'
             "}\n"
         )
         self.assertEqual(
-            file_violations(pathlib.Path("src/example.rs"), {3}, text),
-            [("src/example.rs", 3, '    value.expect("boom");')],
+            file_violations(pathlib.Path("src/example.rs"), {2}, text),
+            [("src/example.rs", 2, '    value.expect("// safety: a string is not a comment");')],
         )
 
 
