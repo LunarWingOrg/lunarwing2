@@ -102,6 +102,26 @@ exchange; G1 and G6 remain deferred maintainer decisions
 G3's discovery half is still unwritten. No PQ wire code was written and the
 shipped path remains classical at every layer.
 
+**Status as of 2026-12-21, eighth #1240 pass:** this pass implemented the
+**discovery half of G3 as code**, which every earlier pass had recorded as
+unimplemented. `disco#info` and the XEP-0115 caps hash derived from it now
+advertise the OMEMO namespace this daemon can actually receive:
+[`advertised_omemo_features`] builds the published set from
+[`ADVERTISED_NAMESPACES`], the same list [`route_encrypted_namespace`] routes
+on, so the advertisement and the receive path cannot drift apart.
+[`advertises_namespace`] is `const`, and two compile-time assertions fail the
+build if a namespace this path cannot process is ever advertised.
+
+**No gate moved to Discharged.** G4 remains the only discharged gate. What G3
+gained is a *classical* signal: [`advertises_post_quantum_omemo`] returns
+[`OFFERS_POST_QUANTUM`], which is `false`, so no post-quantum feature and no
+post-quantum PEP node is published. That is deliberate — publishing a PQ node
+this daemon cannot receive would tell a peer to begin a session that cannot
+complete. G3 stays **partial**, and G2 and G7 remain blocked on a compatible
+session stack and a real client exchange; G1 and G6 remain deferred maintainer
+decisions. No PQ wire code was written and the shipped path remains classical
+at every layer.
+
 - **Checked design inputs** against [revision 0.0.16][monocles-spec]
   (`f2bfba88d`) and the peer's fork. The §1.2 legacy-v0.3 incompatibility,
   §4.9.4 mandatory hybrid identity,
