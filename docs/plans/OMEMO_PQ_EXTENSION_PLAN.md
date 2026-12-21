@@ -228,7 +228,7 @@ Two possible peers have been identified:
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
-| G3 | Capability discovery with the downgrade rule written down | **Design written; routing half enforced, discovery half open** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4) and the namespace-routing half is now code too: [`route_encrypted_namespace`] refuses every foreign namespace on the receive path. The **discovery** half — the explicit disco/PEP signal the gate's row asks for — is not implemented and cannot be while there is no stack to discover; no feature is published. |
+| G3 | Capability discovery with the downgrade rule written down | **Partial: routing and discovery both enforced, classical only** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code too: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
@@ -240,6 +240,8 @@ discharged: G1 and G6 also need a maintainer decision, and none of G1, G3, G5 or
 G6 can be *tested* while G2 and G7 are blocked. No gate moved to Discharged in
 this pass, and no PQ wire code exists. The 2026-12-21 pass moved no gate either;
 it corrected the record of what the routing fix closed and added one test.
+The later 2026-12-21 pass moved no gate to Discharged either: it implemented the
+discovery half of G3 as code, in classical form only.
 
 **Evidence reviewed on 2026-12-20** against revision 0.0.16 and the fork's
 source:
