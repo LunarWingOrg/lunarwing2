@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +53,21 @@ MIN_KEYWORD_TAG_LENGTH = 3  # UTF-8 bytes: Rust compares String::len()
 
 # Mirrors ic/src/skills/registry.rs — a SKILL.md above this is rejected outright.
 MAX_PROMPT_FILE_SIZE = 64 * 1024
+
+# Mirrors ic/src/config/skills.rs :: SkillsConfig::default(). The daemon reads
+# SKILLS_MAX_ACTIVE / SKILLS_MAX_CONTEXT_TOKENS from the tenant env; these are
+# what an unconfigured tenant resolves to.
+DEFAULT_MAX_ACTIVE_SKILLS = 3
+DEFAULT_MAX_CONTEXT_TOKENS = 4000
+_USIZE_MAX = 2 * sys.maxsize + 1
+
+# The stock Engine V2 orchestrator passes a fixed literal budget to
+# ``select_skills`` and ignores SKILLS_MAX_CONTEXT_TOKENS (#1255).
+ENGINE_V2_MAX_CONTEXT_TOKENS = 4000
+
+# Mirrors ic/src/skills/mod.rs :: default_max_context_tokens, applied by serde
+# when a manifest omits the field.
+DEFAULT_SKILL_CONTEXT_TOKENS = 2000
 
 # Mirrors ic/src/skills/mod.rs
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -360,6 +376,139 @@ class SelectionCheck:
         if self.expect_match:
             return selected_source and selected_installed
         return not selected_source and not selected_installed
+
+
+def prompt_content(skill_md: str) -> str | None:
+    """The body LunarWing would load as ``prompt_content``, or ``None``.
+
+    Port of ``parse_skill_md`` (``ic/src/skills/parser.rs``): strip a BOM and
+    leading newlines, require an opening ``---`` line, find the closing ``---``
+    on its own line, then take everything after that line with leading newlines
+    removed. ``None`` means the file is not parseable at all, so the caller must
+    not report a reachability verdict for it.
+    """
+    content = skill_md.removeprefix("\ufeff").lstrip("\n\r")
+    if not content.startswith("---"):
+        return None
+    after_first = content[3:]
+    newline = after_first.find("\n")
+    if newline == -1:
+        return None
+    body = after_first[newline + 1 :]
+    end = _closing_delimiter(body)
+    if end is None:
+        return None
+    after_yaml = body[end:]
+    line_end = after_yaml.find("\n")
+    prompt = after_yaml[line_end + 1 :] if line_end != -1 else ""
+    return prompt.lstrip("\n")
+
+
+def _declared_budget(manifest: dict) -> int:
+    """The manifest's declared budget, or the serde default when absent.
+
+    ``ActivationCriteria`` deserializes a missing ``max_context_tokens`` as
+    ``default_max_context_tokens`` (``ic/src/skills/mod.rs``), so an omitted
+    field is not a zero budget. A non-integer value cannot come from a parsed
+    manifest and falls back the same way rather than guessing a number.
+    """
+    activation = manifest.get("activation") or {}
+    if not isinstance(activation, dict):
+        return DEFAULT_SKILL_CONTEXT_TOKENS
+    declared = activation.get("max_context_tokens")
+    if isinstance(declared, bool) or not isinstance(declared, int):
+        return DEFAULT_SKILL_CONTEXT_TOKENS
+    return declared
+
+
+def skill_context_token_cost(manifest: dict, body: str) -> int:
+    """Port of ``skill_context_token_cost`` (``ic/src/skills/selector.rs``).
+
+    A prompt more than twice the declared budget costs its real estimate
+    instead, and the cost is never zero, so a declared ``0`` cannot bypass
+    budgeting. Only the native selector uses the prompt estimate.
+    """
+    declared = _declared_budget(manifest)
+    approx = len(body.encode("utf-8")) // 4
+    raw = approx if approx > declared * 2 else declared
+    return max(raw, 1)
+
+
+def engine_v2_token_cost(manifest: dict) -> int:
+    """Cost Engine V2's stock ``select_skills`` charges for this skill.
+
+    The bridge copies the loaded declaration, including the serde default,
+    into V2 metadata. The orchestrator's 1000 fallback for absent metadata
+    therefore doesn't apply to these imports.
+    """
+    return max(_declared_budget(manifest), 1)
+
+
+def effective_budget(env: dict[str, str]) -> tuple[int | None, int | None]:
+    """Resolve native slots and tokens, marking invalid settings with ``None``.
+
+    ``parse_optional_env::<usize>`` defaults only absent or empty values.
+    Invalid settings fail daemon configuration; the importer must warn.
+    """
+    return (
+        _optional_usize(env.get("SKILLS_MAX_ACTIVE"), DEFAULT_MAX_ACTIVE_SKILLS),
+        _optional_usize(env.get("SKILLS_MAX_CONTEXT_TOKENS"), DEFAULT_MAX_CONTEXT_TOKENS),
+    )
+
+
+def _optional_usize(raw: str | None, default: int) -> int | None:
+    if raw is None or raw == "":
+        return default
+    if not re.fullmatch(r"\+?[0-9]+", raw):
+        return None
+    digits = raw.removeprefix("+").lstrip("0") or "0"
+    if len(digits) > len(str(_USIZE_MAX)):
+        return None
+    value = int(digits)
+    return value if value <= _USIZE_MAX else None
+
+
+def unreachable_reason(
+    manifest: dict, body: str, *, max_context_tokens: int | None, max_active_skills: int | None
+) -> str | None:
+    """Report a discovery rejection or the selector(s) whose limits exclude a skill.
+
+    ``None`` means no known rejection or skip. Invalid native settings are
+    reported once per tenant by the loader. A fit never guarantees selection.
+    """
+    declared = _declared_budget(manifest)
+    if not 0 <= declared <= _USIZE_MAX:
+        return "rejected at discovery: activation.max_context_tokens is outside the usize range"
+
+    # registry.rs rejects a positive declaration when the estimate exceeds
+    # twice that value. In exactly this case the native cost is the estimate.
+    native_cost = skill_context_token_cost(manifest, body)
+    if declared > 0 and native_cost > 2 * declared:
+        return (
+            f"rejected at discovery: estimated {native_cost} tokens exceed twice "
+            f"the declared max_context_tokens={declared}"
+        )
+
+    # Stock V2 always has three slots and a fixed budget (#1255).
+    v2_cost = engine_v2_token_cost(manifest)
+    v2_fits = v2_cost <= ENGINE_V2_MAX_CONTEXT_TOKENS
+    native_fits = None
+    if max_active_skills is not None and max_context_tokens is not None:
+        native_fits = max_active_skills > 0 and native_cost <= max_context_tokens
+    if native_fits is not False and v2_fits:
+        return None
+
+    native = "indeterminate"
+    if native_fits is not None:
+        native = (
+            f"{'fits' if native_fits else 'skipped'} (token cost {native_cost}, "
+            f"SKILLS_MAX_ACTIVE={max_active_skills}, "
+            f"SKILLS_MAX_CONTEXT_TOKENS={max_context_tokens})"
+        )
+    return (
+        f"native selector: {native}; stock Engine V2: {'fits' if v2_fits else 'skipped'} "
+        f"(token cost {v2_cost}, fixed max_tokens={ENGINE_V2_MAX_CONTEXT_TOKENS})"
+    )
 
 
 def parse_installed_manifest(skill_md: str) -> dict:
