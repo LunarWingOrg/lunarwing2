@@ -823,7 +823,10 @@ mod tests {
         assert_eq!(turns[0].tool_calls.len(), 1);
         assert_eq!(turns[0].tool_calls[0].name, "memory");
         assert!(turns[0].tool_calls[0].has_result);
-        assert_eq!(turns[0].tool_calls[0].result_preview.as_deref(), Some("stored"));
+        assert_eq!(
+            turns[0].tool_calls[0].result_preview.as_deref(),
+            Some("stored")
+        );
     }
 
     /// WI#1263: prose written alongside the calls survives without becoming a

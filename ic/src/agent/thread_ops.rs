@@ -2199,9 +2199,7 @@ impl Agent {
 /// prose written alongside the calls survives without becoming a second
 /// assistant answer. Anything else — malformed JSON, a row that is neither
 /// shape — is rejected and the row is skipped, exactly as before.
-fn parsed_tool_calls_row(
-    content: &str,
-) -> Option<(Vec<serde_json::Value>, Option<String>)> {
+fn parsed_tool_calls_row(content: &str) -> Option<(Vec<serde_json::Value>, Option<String>)> {
     match serde_json::from_str::<serde_json::Value>(content).ok()? {
         serde_json::Value::Array(calls) => Some((calls, None)),
         serde_json::Value::Object(mut envelope) => {
@@ -2279,8 +2277,7 @@ fn rebuild_chat_messages_from_db(
                     for c in &calls {
                         let call_id = c["call_id"].as_str().unwrap_or("call_0").to_string();
                         let name = c["name"].as_str().unwrap_or("unknown").to_string();
-                        let content = if let Some(err) = c.get("error").and_then(|v| v.as_str())
-                        {
+                        let content = if let Some(err) = c.get("error").and_then(|v| v.as_str()) {
                             format!("Error: {}", err)
                         } else if let Some(res) = c.get("result").and_then(|v| v.as_str()) {
                             res.to_string()

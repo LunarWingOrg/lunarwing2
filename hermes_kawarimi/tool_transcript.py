@@ -320,7 +320,11 @@ def fold_session_messages(
             continue
         if role == ASSISTANT_ROLE and msg.tool_calls:
             row = _transcript_row(msg, session_id, pending, warnings)
-            if row is not None:
+            if row is None:
+                # Nothing importable survived; an earlier import may still own
+                # this id, so retire it rather than leave the old raw row.
+                retired.append(msg.id)
+            else:
                 rows.append(row)
             continue
         rows.append(_Row(msg.id, role, msg.timestamp, msg.content or ""))
