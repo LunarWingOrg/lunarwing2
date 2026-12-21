@@ -595,6 +595,16 @@ def working_tree_paths() -> list[pathlib.Path]:
     return [pathlib.Path(line) for line in output.splitlines() if line]
 
 
+def verify_head_revision(head: str) -> str:
+    """Resolve `head` to a commit, or fail with a clear diagnostic."""
+    try:
+        return run_git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
+    except subprocess.CalledProcessError as error:
+        raise CheckoutMismatchError(
+            f"cannot resolve --head {head!r} to a commit in this repository"
+        ) from error
+
+
 def verify_checkout_matches_head(head: str, changed: list[pathlib.Path]) -> None:
     """Reject a checkout that does not hold the requested `head` revision.
 
@@ -603,12 +613,7 @@ def verify_checkout_matches_head(head: str, changed: list[pathlib.Path]) -> None
     uncommitted edits to a file the diff touches — the checker would report a
     diagnosis for lines that are absent from the requested revision.
     """
-    try:
-        head_commit = run_git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
-    except subprocess.CalledProcessError as error:
-        raise CheckoutMismatchError(
-            f"cannot resolve --head {head!r} to a commit in this repository"
-        ) from error
+    head_commit = verify_head_revision(head)
     current = run_git("rev-parse", "HEAD").strip()
     if head_commit != current:
         raise CheckoutMismatchError(
@@ -652,6 +657,8 @@ def collect_violations(
     violations: list[tuple[str, int, str]] = []
     module_cache = ModuleIndex()
 
+    if enforce_head:
+        verify_head_revision(head)
     changed_files = changed_rust_files(base, head)
     if enforce_head:
         verify_checkout_matches_head(head, changed_files)
@@ -1166,6 +1173,84 @@ class CheckNoPanicsTests(unittest.TestCase):
                         ):
                             violations = collect_violations("base", "head")
                         self.assertEqual(violations, [] if exempt else [(str(path), 2, bad_line)])
+
+    def _checkout_fixture(self, directory: str) -> tuple[str, str]:
+        """Build a repo whose head revision adds a panic and a missing file."""
+        with mock.patch(f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)):
+            run_git("init", "-q")
+
+            def snapshot() -> str:
+                run_git("add", "src", "crates")
+                tree = run_git("write-tree").strip()
+                commit = run_git(
+                    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit-tree", tree, "-m", "fixture", *parents,
+                ).strip()
+                run_git("update-ref", "refs/heads/fixture", commit)
+                run_git("checkout", "-q", "-B", "fixture", commit)
+                return commit
+
+            parents: list[str] = []
+            src = PROJECT_ROOT / "src"
+            src.mkdir(parents=True)
+            (PROJECT_ROOT / "crates" / "helper" / "src").mkdir(parents=True)
+            (PROJECT_ROOT / "crates" / "helper" / "src" / "lib.rs").write_text("")
+            (src / "lib.rs").write_text("mod changed;\nmod vanished;\n")
+            (src / "changed.rs").write_text("pub fn f() {}\n")
+            (src / "vanished.rs").write_text("pub fn g() {}\n")
+            base = snapshot()
+            parents = ["-p", base]
+            (src / "changed.rs").write_text(
+                'pub fn f() {\n    panic!("invalid");\n}\n'
+            )
+            (src / "vanished.rs").unlink()
+            return base, snapshot()
+
+    def _checkout_violations(self, directory: str) -> list[tuple[str, int, str]]:
+        with mock.patch(f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)):
+            base, head_commit = self._checkout_fixture(directory)
+            return collect_violations(base, head_commit, enforce_head=True)
+
+    def test_head_is_checked_under_two_checkouts(self) -> None:
+        # The same diff must give the same answer wherever it is run: two
+        # independent checkouts of the requested head agree on the added
+        # panic. A checkout at a different revision is refused instead of
+        # answering from the wrong source.
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            violations = self._checkout_violations(first)
+            self.assertEqual(violations, [("src/changed.rs", 2, '    panic!("invalid");')])
+            self.assertEqual(self._checkout_violations(second), violations)
+
+            with mock.patch(f"{__name__}.PROJECT_ROOT", pathlib.Path(first)):
+                base = run_git("rev-parse", "HEAD^").strip()
+                with self.assertRaises(CheckoutMismatchError):
+                    collect_violations(base, base, enforce_head=True)
+
+    def test_head_rejects_a_checkout_with_uncommitted_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch(f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)):
+                base, head = self._checkout_fixture(directory)
+                (PROJECT_ROOT / "src" / "changed.rs").write_text("pub fn f() {}\n")
+                with self.assertRaises(CheckoutMismatchError) as caught:
+                    collect_violations(base, head, enforce_head=True)
+            self.assertIn("uncommitted changes", str(caught.exception))
+
+    def test_head_rejects_an_unknown_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch(f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)):
+                self._checkout_fixture(directory)
+                with self.assertRaises(CheckoutMismatchError):
+                    collect_violations("HEAD", "does-not-exist", enforce_head=True)
+
+    def test_missing_file_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch(f"{__name__}.PROJECT_ROOT", pathlib.Path(directory)):
+                base, head = self._checkout_fixture(directory)
+                self.assertFalse((PROJECT_ROOT / "src" / "vanished.rs").exists())
+                self.assertEqual(
+                    collect_violations(base, head, enforce_head=True),
+                    [("src/changed.rs", 2, '    panic!("invalid");')],
+                )
 
     def test_module_ownership_with_real_git_diff_and_sibling_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch(
