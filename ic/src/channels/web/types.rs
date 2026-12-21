@@ -90,6 +90,12 @@ pub struct TurnInfo {
     pub turn_number: usize,
     pub user_input: String,
     pub response: Option<String>,
+    /// Assistant prose written alongside the turn's tool calls (WI#1263).
+    ///
+    /// Kept out of `response` so it never reads as a second answer, and out
+    /// of the raw tool-call JSON so the call itself stays visible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preamble: Option<String>,
     /// Durable standalone-notice row identity, also carried by its live event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice_id: Option<Uuid>,

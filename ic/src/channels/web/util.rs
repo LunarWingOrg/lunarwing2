@@ -134,6 +134,12 @@ pub fn build_turns_from_db_messages(
         } else if msg.role == ASSISTANT_ROLE || is_notice_role(&msg.role) {
             turns.push(standalone_turn(turn_number, msg));
             turn_number += 1;
+        } else if msg.role == TOOL_CALLS_ROLE {
+            // A tool transcript with no question of its own — a routine or an
+            // imported fragment that starts mid-turn. It keeps its calls and
+            // its prose instead of vanishing or leaking raw call JSON.
+            turns.push(standalone_tool_turn(turn_number, msg));
+            turn_number += 1;
         }
     }
     turns
@@ -162,6 +168,7 @@ fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessag
         turn_number,
         user_input: msg.content.clone(),
         response: None,
+        preamble: None,
         notice_id: None,
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
@@ -172,12 +179,40 @@ fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessag
     }
 }
 
+/// A tool transcript that belongs to no user message (WI#1263).
+///
+/// Routine and imported fragments can start mid-turn. The row is not a
+/// conversation role, so it must never become an assistant answer; it is
+/// surfaced as an entry that carries only its calls and the prose that
+/// accompanied them.
+fn standalone_tool_turn(
+    turn_number: usize,
+    msg: &crate::history::ConversationMessage,
+) -> TurnInfo {
+    let row = history_tool_calls(msg);
+    let tool_calls = row.calls;
+    TurnInfo {
+        turn_number,
+        user_input: String::new(),
+        response: None,
+        preamble: row.assistant_text,
+        notice_id: None,
+        state: "Completed".to_string(),
+        started_at: msg.created_at.to_rfc3339(),
+        completed_at: Some(msg.created_at.to_rfc3339()),
+        reasoning: reasoning_summary(&tool_calls),
+        tool_calls,
+        recovery: None,
+    }
+}
+
 /// An assistant row or mission notice that belongs to no user message.
 fn standalone_turn(turn_number: usize, msg: &crate::history::ConversationMessage) -> TurnInfo {
     TurnInfo {
         turn_number,
         user_input: String::new(),
         response: Some(msg.content.clone()),
+        preamble: None,
         notice_id: is_notice_role(&msg.role).then_some(msg.id),
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
@@ -234,7 +269,9 @@ fn set_response(turn: &mut TurnInfo, assistant_msg: &crate::history::Conversatio
 /// Attach the turn's own rows: tool transcript, answer, interruption marker.
 ///
 /// Adjacency rules are unchanged for ordinary and legacy rows; a notice row is
-/// the only thing a turn may see past.
+/// the only thing a turn may see past. Successive `tool_calls` rows are all
+/// taken — one assistant turn may call tools more than once before answering,
+/// and an imported transcript (WI#1263) carries one row per call sequence.
 fn fill_turn_from_rows<'a, I>(
     turn: &mut TurnInfo,
     iter: &mut std::iter::Peekable<I>,
@@ -242,8 +279,14 @@ fn fill_turn_from_rows<'a, I>(
 ) where
     I: Iterator<Item = &'a crate::history::ConversationMessage>,
 {
-    if let Some(tc_msg) = take_owned_row(iter, notices, TOOL_CALLS_ROLE) {
-        turn.tool_calls = history_tool_calls(tc_msg);
+    while let Some(tc_msg) = take_owned_row(iter, notices, TOOL_CALLS_ROLE) {
+        let row = history_tool_calls(tc_msg);
+        turn.tool_calls.extend(row.calls);
+        // Prose that accompanied the calls is kept, never surfaced as a
+        // second assistant answer.
+        if turn.preamble.is_none() && row.assistant_text.is_some() {
+            turn.preamble = row.assistant_text;
+        }
     }
     if let Some(assistant_msg) = take_owned_row(iter, notices, ASSISTANT_ROLE) {
         set_response(turn, assistant_msg);
@@ -280,22 +323,70 @@ fn apply_recovery_marker(turn: &mut TurnInfo, status: Option<&HistoryRecovery>) 
     turn.recovery = Some(status.recovery.clone());
 }
 
-fn history_tool_calls(msg: &crate::history::ConversationMessage) -> Vec<ToolCallInfo> {
-    match serde_json::from_str::<Vec<serde_json::Value>>(&msg.content) {
-        Ok(calls) => calls
-            .iter()
-            .map(|call| ToolCallInfo {
-                name: call["name"].as_str().unwrap_or("unknown").to_string(),
-                has_result: call.get("result_preview").is_some(),
-                has_error: call.get("error").is_some(),
-                result_preview: call["result_preview"].as_str().map(String::from),
-                error: call["error"].as_str().map(String::from),
-            })
-            .collect(),
+/// One `tool_calls` row: its call summaries plus any assistant prose.
+///
+/// The durable row is normally a bare JSON array. An imported transcript
+/// (WI#1263) may instead carry `{"calls": [...], "assistant_text": "..."}` so
+/// prose written alongside the calls survives without becoming a second answer.
+struct HistoryToolCalls {
+    calls: Vec<ToolCallInfo>,
+    assistant_text: Option<String>,
+}
+
+fn history_tool_calls(msg: &crate::history::ConversationMessage) -> HistoryToolCalls {
+    let parsed = serde_json::from_str::<serde_json::Value>(&msg.content);
+    let (calls, assistant_text) = match parsed {
+        Ok(serde_json::Value::Array(calls)) => (calls, None),
+        Ok(serde_json::Value::Object(mut envelope)) => {
+            let text = envelope
+                .remove("assistant_text")
+                .and_then(|value| value.as_str().map(String::from));
+            match envelope.remove("calls") {
+                Some(serde_json::Value::Array(calls)) => (calls, text),
+                _ => {
+                    tracing::warn!(
+                        message_id = %msg.id,
+                        "tool_calls envelope in DB has no calls array, skipping"
+                    );
+                    return HistoryToolCalls {
+                        calls: Vec::new(),
+                        assistant_text: text,
+                    };
+                }
+            }
+        }
+        Ok(_) => {
+            tracing::warn!(
+                message_id = %msg.id,
+                "tool_calls row in DB is neither an array nor an envelope, skipping"
+            );
+            return HistoryToolCalls {
+                calls: Vec::new(),
+                assistant_text: None,
+            };
+        }
         Err(error) => {
             tracing::warn!(message_id = %msg.id, "Malformed tool_calls JSON in DB, skipping: {error}");
-            Vec::new()
+            return HistoryToolCalls {
+                calls: Vec::new(),
+                assistant_text: None,
+            };
         }
+    };
+
+    HistoryToolCalls {
+        calls: calls.iter().map(tool_call_info).collect(),
+        assistant_text,
+    }
+}
+
+fn tool_call_info(call: &serde_json::Value) -> ToolCallInfo {
+    ToolCallInfo {
+        name: call["name"].as_str().unwrap_or("unknown").to_string(),
+        has_result: call.get("result_preview").is_some(),
+        has_error: call.get("error").is_some(),
+        result_preview: call["result_preview"].as_str().map(String::from),
+        error: call["error"].as_str().map(String::from),
     }
 }
 

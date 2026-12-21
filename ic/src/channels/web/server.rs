@@ -2290,6 +2290,7 @@ async fn chat_history_handler(
                     turn_number: t.turn_number,
                     user_input: t.user_input.clone(),
                     response: t.response.clone(),
+                    preamble: None,
                     notice_id: None,
                     state: format!("{:?}", t.state),
                     started_at: t.started_at.to_rfc3339(),
