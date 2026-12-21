@@ -105,6 +105,7 @@ Selection is read from the gateway's correlated status event
 | Veto | same request containing `forbidden-rehearsal` | **none emitted** | excluded |
 | Positive, after restart | same positive prompt | **`kestrel-runbook`** | selected |
 | Veto, after restart | same veto prompt | **none emitted** | excluded |
+| `qmd`, separate turn | "Search my notes and knowledge base for documents about the rehearsal persona." | **`qmd`** | selected |
 
 The positive/veto pair discriminates selection from a budget skip: both turns
 carry the same prompt and the same installed file, and only the exclusion phrase
@@ -154,9 +155,11 @@ exactly.
   agent reaches for `shell` (searching for the sidecar), which the gate holds.
   Selection is proven by the correlated status event; a full live marker read
   would need a sandbox policy change, as on the first rehearsal.
-- **`qmd` was not exercised live.** Its installed keywords are mapper-synthesized
-  from the description because the Hermes frontmatter declares no `triggers` or
-  `activation`. The importer reports the difference rather than claiming fidelity.
+- **`qmd` selection is proven, its fidelity is not.** The separate turn activates
+  `qmd`, but its installed keywords are mapper-synthesized from the description
+  because the Hermes frontmatter declares no `triggers` or `activation`. The
+  importer reports the difference rather than claiming fidelity. Its runtime
+  prerequisite (Node ≥ 22) is a separate matter from selection.
 - **#1255 remains open separately**: stock Engine V2 ignores configured
   `SKILLS_MAX_ACTIVE` / `SKILLS_MAX_CONTEXT_TOKENS`. This run used stock limits
   deliberately and does not test a raised tenant limit.
@@ -181,7 +184,8 @@ PostgreSQL destination at the repaired tree:
 2. All nine imported paths are indexed with zero pending repair, before and
    after a real daemon restart; the canonical phrase is retrievable by search.
 3. One prompt selects `kestrel-runbook` and one containing the exclusion vetoes
-   it, before and after restart, read from the correlated status event.
+   it, before and after restart, read from the correlated status event, and
+   `qmd` activates on its own separate turn.
 4. All three imported secrets decrypt byte-exact against the source.
 5. Both provider stores survive: three Mem0 points including the single-element
    tag list, and two active Enfold facts with the superseded row excluded.
