@@ -577,6 +577,23 @@ pub trait SandboxStore: Send + Sync {
         started_at: Option<DateTime<Utc>>,
         completed_at: Option<DateTime<Utc>>,
     ) -> Result<(), DatabaseError>;
+    /// Terminal write that only lands while the row is still non-terminal.
+    ///
+    /// WI#1262: several writers race to finish a sandbox job — the `/complete`
+    /// callback, the cancel path, the unreported-exit watcher and the deferred
+    /// waiter. An unconditional write from the last of them would overwrite an
+    /// already-persisted outcome (and could turn an observation timeout into a
+    /// terminal one). Returns whether a row was actually updated, so callers
+    /// can log a lost race instead of assuming they wrote the final state.
+    async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError>;
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError>;
     async fn sandbox_job_summary(&self) -> Result<SandboxJobSummary, DatabaseError>;
     async fn list_sandbox_jobs_for_user(

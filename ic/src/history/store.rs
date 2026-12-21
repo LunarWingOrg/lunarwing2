@@ -801,6 +801,39 @@ impl Store {
         Ok(())
     }
 
+    /// Terminal-only variant of [`Self::update_sandbox_job_status`].
+    ///
+    /// WI#1262: the write is skipped unless the row is still in a non-terminal
+    /// status, so a late writer cannot overwrite an outcome another writer
+    /// already persisted. `true` means this call set the terminal status.
+    pub async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError> {
+        let conn = self.conn().await?;
+        let updated = conn
+            .execute(
+                r#"
+                UPDATE agent_jobs SET
+                    status = $2,
+                    success = COALESCE($3, success),
+                    failure_reason = COALESCE($4, failure_reason),
+                    started_at = COALESCE($5, started_at),
+                    completed_at = COALESCE($6, completed_at)
+                WHERE id = $1 AND source = 'sandbox'
+                  AND status IN ('pending', 'creating', 'running', 'in_progress')
+                "#,
+                &[&id, &status, &success, &message, &started_at, &completed_at],
+            )
+            .await?;
+        Ok(updated > 0)
+    }
+
     /// Mark any sandbox jobs left in "running" or "creating" as "interrupted".
     ///
     /// Called on startup to handle jobs that were running when the process died.
