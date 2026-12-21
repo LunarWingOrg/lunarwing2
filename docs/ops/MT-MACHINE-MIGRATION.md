@@ -249,8 +249,12 @@ The tenant is now stopped on the old host (PostgreSQL remains up for the dump;
 you may stop it too). Use `--no-quiesce` only if `mt-admin writers-active
 <tenant>` exits 1 and prints `stopped` — export requires both, so a
 precondition error (which also exits 1) can never masquerade as a quiesced
-tenant (WI#393 FL-5). DarkIRC export refuses pending, candidate,
-journal, rollback, interrupted-manifest, or unresolved ledger state before any
+tenant (WI#393 FL-5). DarkIRC export refuses candidate, journal, rollback,
+interrupted-manifest, or unresolved ledger state before any lifecycle
+mutation. Pending key-exchange state is decided by the key manager, not by
+the shell: export asks `darkirc-contact migration-ready` for the
+authoritative verdict and refuses unless it proves every pending record
+settled, so an unavailable or negative verdict still fails closed before any
 lifecycle mutation.
 
 Export preflight accepts the unquoted env values written by mt-admin and the
@@ -265,7 +269,9 @@ retires it, and it is deliberately not carried: export writes only the typed
 `state/darkirc` from the generic archive entirely, so no pending secret ever
 enters the bundle. Because that record's durable reservation and active config
 both already match it, `upgrade-tenant`, `export-tenant`, `patch-env`, and
-`darkirc-contact adopt` all accept it. Do **not** hand-delete
+`darkirc-contact adopt` all accept it — the export preflight reaches that
+verdict through `darkirc-contact migration-ready` rather than refusing a
+non-empty pending directory on sight. Do **not** hand-delete
 `key-exchange/pending/*.json` — a record that no longer matches its ledger
 reservation fails closed with `RecoveryRequired` instead.
 
