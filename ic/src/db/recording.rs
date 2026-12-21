@@ -122,11 +122,8 @@ impl SandboxStore for RecordingDb {
         started_at: Option<DateTime<Utc>>,
         completed_at: Option<DateTime<Utc>>,
     ) -> Result<bool, DatabaseError> {
-        self.terminal_status_attempts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((id, status.to_string(), success));
-        self.inner
+        let wrote = self
+            .inner
             .update_sandbox_job_status_if_active(
                 id,
                 status,
@@ -135,7 +132,16 @@ impl SandboxStore for RecordingDb {
                 started_at,
                 completed_at,
             )
-            .await
+            .await?;
+        // WI#1262 BIA-2: count only writes that actually landed, so a skipped
+        // (already-terminal) attempt is not mistaken for a second terminal write.
+        if wrote {
+            self.terminal_status_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((id, status.to_string(), success));
+        }
+        Ok(wrote)
     }
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError> {
         self.inner.cleanup_stale_sandbox_jobs().await

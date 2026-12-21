@@ -268,8 +268,11 @@ impl JobCanceller {
             report.persisted = true;
             return;
         };
+        // WI#1262 BIA-2: use the same guarded write as the deferred waiter so
+        // the two cancellation paths cannot both land. Whichever writes first
+        // keeps the reason; the other is skipped instead of overwriting it.
         match store
-            .update_sandbox_job_status(
+            .update_sandbox_job_status_if_active(
                 job_id,
                 "cancelled",
                 Some(false),
@@ -279,7 +282,9 @@ impl JobCanceller {
             )
             .await
         {
-            Ok(()) => report.persisted = true,
+            // Ok(false) means the row is already terminal (a prior cancel or the
+            // deferred backfill won); the cancellation is still durable.
+            Ok(_) => report.persisted = true,
             Err(error) => {
                 tracing::warn!(job_id = %job_id, %error, "Failed to persist job cancellation");
                 report.persistence_error = Some(error.to_string());

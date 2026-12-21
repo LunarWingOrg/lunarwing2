@@ -306,8 +306,17 @@ async fn deliver_sandbox_result(
     }
     if state == JobState::Cancelled {
         // The cancel path owns the terminal row; this only backfills a
-        // cancellation that never reached the store.
-        persist_deferred_outcome(store.as_deref(), job_id, JobState::Cancelled, false, "").await;
+        // cancellation that never reached the store. Carry the same reason the
+        // cancel path writes so whichever guarded write lands first keeps it
+        // (WI#1262 BIA-2).
+        persist_deferred_outcome(
+            store.as_deref(),
+            job_id,
+            JobState::Cancelled,
+            false,
+            crate::orchestrator::job_cancel::USER_CANCEL_REASON,
+        )
+        .await;
         reply.send(job_id, JobState::Cancelled, "");
         return;
     }
@@ -333,12 +342,13 @@ async fn deliver_sandbox_result(
         // moved to a terminal state (an unreported exit, a cancel whose store
         // write failed) still leaves the row at `running`. Backfill it. A
         // still-running context writes nothing — an observation timeout is not
-        // an outcome.
+        // an outcome. Derive success from the resolved state: a Completed
+        // context must not be stored as completed/success=false (BIA-3).
         persist_deferred_outcome(
             store.as_deref(),
             job_id,
             state,
-            false,
+            matches!(state, JobState::Completed),
             "No worker output was available at the last check.",
         )
         .await;
@@ -934,17 +944,6 @@ impl CreateJobTool {
         Ok(grants)
     }
 
-    /// Persist a sandbox job record (fire-and-forget).
-    fn persist_job(&self, record: SandboxJobRecord) {
-        if let Some(store) = self.store.clone() {
-            tokio::spawn(async move {
-                if let Err(e) = store.save_sandbox_job(&record).await {
-                    tracing::warn!(job_id = %record.id, "Failed to persist sandbox job: {}", e);
-                }
-            });
-        }
-    }
-
     /// Transition a sandbox job's state in the ContextManager (awaited).
     ///
     /// Best-effort: logs on failure (job may have been cleaned up already).
@@ -1406,7 +1405,24 @@ impl CreateJobTool {
                 )));
             }
         } else {
-            self.persist_job(record);
+            // WI#1262 BIA-1: await the insert before dispatch so the `running`
+            // mark and the deferred terminal write both see a row. A
+            // fire-and-forget insert could land after an early result; the
+            // guarded terminal update would then skip the missing row and lose
+            // the outcome. Fail closed like the harness path — without the row
+            // the outcome cannot be persisted.
+            if let Some(store) = &self.store
+                && let Err(e) = store.save_sandbox_job(&record).await
+            {
+                self.update_context_state(
+                    job_id,
+                    JobState::Failed,
+                    Some(format!("failed to persist sandbox job: {e}")),
+                );
+                return Err(ToolError::ExecutionFailed(format!(
+                    "failed to persist sandbox job: {e}"
+                )));
+            }
         }
 
         let reply = self.reserve_reply(
@@ -3591,6 +3607,9 @@ impl Tool for JobPromptTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the libSQL-gated persistence tests call SandboxStore methods
+    // directly; the PostgreSQL-only test build would report it unused (BIA-4).
+    #[cfg(feature = "libsql")]
     use crate::db::SandboxStore;
 
     #[test]
@@ -4435,51 +4454,227 @@ mod tests {
 
     /// A context another writer already moved to a terminal state, with no
     /// handle result and no stored row (an unreported exit whose `/complete`
-    /// never arrived), must still leave a terminal row behind.
+    /// never arrived), must still leave a terminal row behind. The success flag
+    /// must follow the resolved state: a Completed context is not stored as
+    /// completed/success=false (WI#1262 BIA-3).
     #[cfg(feature = "libsql")]
     #[tokio::test]
     async fn deferred_sandbox_backfills_a_terminal_context_without_a_result() {
         use crate::db::recording::RecordingDb;
 
+        for (state, status, success) in [
+            (JobState::Failed, "failed", false),
+            (JobState::Completed, "completed", true),
+        ] {
+            let channels = ChannelManager::new();
+            let tool = release_tool(&channels);
+            let reply = tool
+                .reserve_reply(&routed_job_context(), true, None)
+                .unwrap();
+            let (inner, _dir) = crate::testing::test_db().await;
+            let store = Arc::new(RecordingDb::new(inner));
+            let job_id = Uuid::new_v4();
+            store
+                .save_sandbox_job(&running_sandbox_record(job_id))
+                .await
+                .unwrap();
+            let contexts = tool.context_manager;
+            contexts
+                .register_sandbox_job(job_id, "user-1", "test", "test")
+                .await
+                .unwrap();
+            contexts
+                .update_context(job_id, |ctx| ctx.transition_to(state, None))
+                .await
+                .unwrap()
+                .unwrap();
+
+            deliver_sandbox_result(
+                reply,
+                job_id,
+                tool.job_manager.unwrap(),
+                contexts,
+                Some(store.clone() as Arc<dyn Database>),
+            )
+            .await;
+
+            assert_eq!(
+                store.terminal_status_attempts(),
+                vec![(job_id, status.to_string(), Some(success))],
+                "unexpected backfill for {status}"
+            );
+            let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+            assert_eq!(record.status, status);
+            assert_eq!(record.success, Some(success));
+            assert!(record.completed_at.is_some());
+        }
+    }
+
+    /// WI#1262 BIA-2: the deferred backfill and the cancel path both write
+    /// `cancelled`. Whichever guarded write lands first keeps the reason; the
+    /// other is skipped, so exactly one terminal write occurs in either order.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_writes_once_in_either_order() {
+        use crate::db::recording::RecordingDb;
+        use crate::orchestrator::job_cancel::USER_CANCEL_REASON;
+
+        for waiter_first in [true, false] {
+            let channels = ChannelManager::new();
+            let tool = release_tool(&channels);
+            let reply = tool
+                .reserve_reply(&routed_job_context(), true, None)
+                .unwrap();
+            let (inner, _dir) = crate::testing::test_db().await;
+            let store = Arc::new(RecordingDb::new(inner));
+            let job_id = Uuid::new_v4();
+            store
+                .save_sandbox_job(&running_sandbox_record(job_id))
+                .await
+                .unwrap();
+            let jm = tool.job_manager.unwrap();
+            let contexts = tool.context_manager;
+            contexts
+                .register_sandbox_job(job_id, "user-1", "test", "test")
+                .await
+                .unwrap();
+            jm.containers
+                .write()
+                .await
+                .insert(job_id, completed_handle(job_id));
+            let canceller = JobCanceller::new(Some(contexts.clone()))
+                .with_store(store.clone() as Arc<dyn Database>);
+
+            if waiter_first {
+                // The waiter observes the cancelled context and backfills first.
+                contexts
+                    .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                deliver_sandbox_result(
+                    reply,
+                    job_id,
+                    jm,
+                    contexts.clone(),
+                    Some(store.clone() as Arc<dyn Database>),
+                )
+                .await;
+                canceller
+                    .cancel(job_id, CancelPolicy::AllowContextOnly)
+                    .await
+                    .unwrap();
+            } else {
+                // The cancel path synchronizes and persists first.
+                canceller
+                    .cancel(job_id, CancelPolicy::AllowContextOnly)
+                    .await
+                    .unwrap();
+                deliver_sandbox_result(
+                    reply,
+                    job_id,
+                    jm,
+                    contexts.clone(),
+                    Some(store.clone() as Arc<dyn Database>),
+                )
+                .await;
+            }
+
+            assert_eq!(
+                store.terminal_status_attempts(),
+                vec![(job_id, "cancelled".to_string(), Some(false))],
+                "exactly one terminal write for waiter_first={waiter_first}"
+            );
+            let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+            assert_eq!(record.status, "cancelled");
+            assert_eq!(record.failure_reason.as_deref(), Some(USER_CANCEL_REASON));
+            assert!(record.completed_at.is_some());
+        }
+    }
+
+    /// WI#1262 BIA-1: once the initial insert is awaited before dispatch, an
+    /// early deferred outcome is durable and `job_status` reports it from the
+    /// DB after the in-memory context is evicted — never a frozen `running`.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn deferred_outcome_survives_context_eviction_in_job_status() {
         let channels = ChannelManager::new();
         let tool = release_tool(&channels);
         let reply = tool
             .reserve_reply(&routed_job_context(), true, None)
             .unwrap();
-        let (inner, _dir) = crate::testing::test_db().await;
-        let store = Arc::new(RecordingDb::new(inner));
+        let (store, _dir) = crate::testing::test_db().await;
         let job_id = Uuid::new_v4();
         store
             .save_sandbox_job(&running_sandbox_record(job_id))
             .await
             .unwrap();
+        let jm = tool.job_manager.unwrap();
         let contexts = tool.context_manager;
         contexts
             .register_sandbox_job(job_id, "user-1", "test", "test")
             .await
             .unwrap();
-        contexts
-            .update_context(job_id, |ctx| ctx.transition_to(JobState::Failed, None))
+        jm.containers
+            .write()
             .await
-            .unwrap()
-            .unwrap();
+            .insert(job_id, completed_handle(job_id));
 
-        deliver_sandbox_result(
-            reply,
-            job_id,
-            tool.job_manager.unwrap(),
-            contexts,
+        deliver_sandbox_result(reply, job_id, jm, contexts.clone(), Some(store.clone())).await;
+        // Evict the in-memory context so job_status must use the DB fallback.
+        contexts.remove_job(job_id).await.unwrap();
+
+        let status_tool = JobStatusTool::new(contexts).with_store(store);
+        let output = status_tool
+            .execute(
+                serde_json::json!({ "job_id": job_id.to_string() }),
+                &routed_job_context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.result["status"], "completed");
+        assert_eq!(output.result["success"], serde_json::json!(true));
+        assert_eq!(output.result["source"], "database");
+        assert!(output.result["completed_at"].is_string());
+    }
+
+    /// WI#1262 BIA-1: the ordinary worker's initial insert is awaited before
+    /// dispatch, so the row exists before the `running` mark or any terminal
+    /// write. The insert is durable even though dispatch itself cannot start a
+    /// container in the test environment.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn ordinary_worker_insert_is_awaited_before_dispatch() {
+        use crate::db::recording::RecordingDb;
+
+        let channels = ChannelManager::new();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let tool = release_tool(&channels).with_sandbox(
+            Arc::new(ContainerJobManager::new(
+                crate::orchestrator::job_manager::ContainerJobConfig::default(),
+                crate::orchestrator::TokenStore::new(),
+            )),
             Some(store.clone() as Arc<dyn Database>),
+        );
+        let options = SandboxExecutionOptions {
+            explicit_dir: None,
+            wait: false,
+            credential_grants: vec![],
+            mcp_servers: vec![],
+            max_iterations: DEFAULT_WORKER_ITERATIONS,
+            harness: None,
+        };
+        // Dispatch may fail (no container runtime here); the awaited insert must
+        // already be durable regardless of how dispatch resolves.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            tool.execute_sandbox("test task", options, &routed_job_context()),
         )
         .await;
-
-        assert_eq!(
-            store.terminal_status_attempts(),
-            vec![(job_id, "failed".to_string(), Some(false))]
-        );
-        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
-        assert_eq!(record.status, "failed");
-        assert!(record.completed_at.is_some());
+        let jobs = store.list_sandbox_jobs().await.unwrap();
+        assert_eq!(jobs.len(), 1, "initial insert must land before dispatch");
+        assert_eq!(jobs[0].status, "creating");
     }
 
     /// WI#1262 ordering: the `running` mark runs in its own task, so a job
