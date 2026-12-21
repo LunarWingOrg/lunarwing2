@@ -687,10 +687,11 @@ mod promotion {
 async fn stop_refuses_when_a_worker_result_already_owns_the_handle() {
     let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
     let job_id = Uuid::new_v4();
-    mgr.containers
-        .write()
-        .await
-        .insert(job_id, running_handle(job_id));
+    // A plain worker handle: no write-back promotion, so the only refusal a
+    // stop can hit here is the worker-result ownership check.
+    let mut handle = running_handle(job_id);
+    handle.harness = None;
+    mgr.containers.write().await.insert(job_id, handle);
 
     mgr.complete_job(
         job_id,

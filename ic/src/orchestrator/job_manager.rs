@@ -1328,12 +1328,6 @@ impl ContainerJobManager {
             if handle.state == ContainerState::Finalizing {
                 return Err(OrchestratorError::JobFinalizing { job_id });
             }
-            if handle.container_id.is_empty() {
-                return Err(OrchestratorError::InvalidContainerState {
-                    job_id,
-                    state: "creating (no container ID yet)".to_string(),
-                });
-            }
             // WI#1262 (checklist item 4): whichever path claims the handle
             // first owns the terminal outcome. A worker result recorded by
             // `/complete` or the exit watcher is a genuine outcome — stop must
@@ -1344,6 +1338,12 @@ impl ContainerJobManager {
             // its own claim still ran a second terminal write.
             if handle.completion_result.is_some() && !handle.stop_claimed {
                 return Err(OrchestratorError::JobAlreadyCompleted { job_id });
+            }
+            if handle.container_id.is_empty() {
+                return Err(OrchestratorError::InvalidContainerState {
+                    job_id,
+                    state: "creating (no container ID yet)".to_string(),
+                });
             }
             // Claim the terminal path before container I/O: /complete and the
             // watcher must not start promotion while stop is awaiting SIGTERM.
