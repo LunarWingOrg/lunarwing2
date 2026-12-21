@@ -2192,6 +2192,31 @@ impl Agent {
     }
 }
 
+/// Read a `tool_calls` row's call summaries and any assistant prose.
+///
+/// The durable row is normally a bare JSON array. An imported transcript
+/// (WI#1263) may instead carry `{"calls": [...], "assistant_text": "..."}` so
+/// prose written alongside the calls survives without becoming a second
+/// assistant answer. Anything else — malformed JSON, a row that is neither
+/// shape — is rejected and the row is skipped, exactly as before.
+fn parsed_tool_calls_row(
+    content: &str,
+) -> Option<(Vec<serde_json::Value>, Option<String>)> {
+    match serde_json::from_str::<serde_json::Value>(content).ok()? {
+        serde_json::Value::Array(calls) => Some((calls, None)),
+        serde_json::Value::Object(mut envelope) => {
+            let assistant_text = envelope
+                .remove("assistant_text")
+                .and_then(|value| value.as_str().map(String::from));
+            match envelope.remove("calls") {
+                Some(serde_json::Value::Array(calls)) => Some((calls, assistant_text)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Rebuild full LLM-compatible `ChatMessage` sequence from DB messages.
 ///
 /// Parses `role="tool_calls"` rows to reconstruct `assistant_with_tool_calls`
@@ -2212,61 +2237,65 @@ fn rebuild_chat_messages_from_db(
                 result.push(ChatMessage::assistant(&msg.content))
             }
             ConversationRole::ToolCalls => {
-                // Try to parse the enriched JSON and rebuild tool messages.
-                if let Ok(calls) = serde_json::from_str::<Vec<serde_json::Value>>(&msg.content) {
-                    if calls.is_empty() {
-                        continue;
-                    }
-
-                    // Check if this is an enriched row (has call_id) or legacy
-                    let has_call_id = calls
-                        .first()
-                        .and_then(|c| c.get("call_id"))
-                        .and_then(|v| v.as_str())
-                        .is_some();
-
-                    if has_call_id {
-                        // Build assistant_with_tool_calls + tool_result messages
-                        let tool_calls: Vec<ToolCall> = calls
-                            .iter()
-                            .map(|c| ToolCall {
-                                id: c["call_id"].as_str().unwrap_or("call_0").to_string(),
-                                name: c["name"].as_str().unwrap_or("unknown").to_string(),
-                                arguments: c
-                                    .get("parameters")
-                                    .cloned()
-                                    .unwrap_or(serde_json::json!({})),
-                                reasoning: None,
-                            })
-                            .collect();
-
-                        // The assistant text for tool_calls is always None here;
-                        // the final assistant response comes as a separate
-                        // "assistant" row after this tool_calls row.
-                        result.push(ChatMessage::assistant_with_tool_calls(None, tool_calls));
-
-                        // Emit tool_result messages for each call
-                        for c in &calls {
-                            let call_id = c["call_id"].as_str().unwrap_or("call_0").to_string();
-                            let name = c["name"].as_str().unwrap_or("unknown").to_string();
-                            let content = if let Some(err) = c.get("error").and_then(|v| v.as_str())
-                            {
-                                format!("Error: {}", err)
-                            } else if let Some(res) = c.get("result").and_then(|v| v.as_str()) {
-                                res.to_string()
-                            } else if let Some(preview) =
-                                c.get("result_preview").and_then(|v| v.as_str())
-                            {
-                                preview.to_string()
-                            } else {
-                                "OK".to_string()
-                            };
-                            result.push(ChatMessage::tool_result(call_id, name, content));
-                        }
-                    }
-                    // Legacy rows without call_id: skip (will appear as
-                    // simple user/assistant pairs, same as before this fix).
+                let Some((calls, assistant_text)) = parsed_tool_calls_row(&msg.content) else {
+                    continue;
+                };
+                if calls.is_empty() {
+                    continue;
                 }
+
+                // Check if this is an enriched row (has call_id) or legacy
+                let has_call_id = calls
+                    .first()
+                    .and_then(|c| c.get("call_id"))
+                    .and_then(|v| v.as_str())
+                    .is_some();
+
+                if has_call_id {
+                    // Build assistant_with_tool_calls + tool_result messages
+                    let tool_calls: Vec<ToolCall> = calls
+                        .iter()
+                        .map(|c| ToolCall {
+                            id: c["call_id"].as_str().unwrap_or("call_0").to_string(),
+                            name: c["name"].as_str().unwrap_or("unknown").to_string(),
+                            arguments: c
+                                .get("parameters")
+                                .cloned()
+                                .unwrap_or(serde_json::json!({})),
+                            reasoning: None,
+                        })
+                        .collect();
+
+                    // Native rows carry no assistant text here; the final
+                    // response comes as a separate "assistant" row. An
+                    // imported transcript (WI#1263) may carry prose that
+                    // accompanied the calls, which belongs on this message.
+                    result.push(ChatMessage::assistant_with_tool_calls(
+                        assistant_text,
+                        tool_calls,
+                    ));
+
+                    // Emit tool_result messages for each call
+                    for c in &calls {
+                        let call_id = c["call_id"].as_str().unwrap_or("call_0").to_string();
+                        let name = c["name"].as_str().unwrap_or("unknown").to_string();
+                        let content = if let Some(err) = c.get("error").and_then(|v| v.as_str())
+                        {
+                            format!("Error: {}", err)
+                        } else if let Some(res) = c.get("result").and_then(|v| v.as_str()) {
+                            res.to_string()
+                        } else if let Some(preview) =
+                            c.get("result_preview").and_then(|v| v.as_str())
+                        {
+                            preview.to_string()
+                        } else {
+                            "OK".to_string()
+                        };
+                        result.push(ChatMessage::tool_result(call_id, name, content));
+                    }
+                }
+                // Legacy rows without call_id: skip (will appear as
+                // simple user/assistant pairs, same as before this fix).
             }
             // Display markers never reach the model, and an unregistered role
             // is treated exactly like a marker.
