@@ -2348,6 +2348,16 @@ use crate::agent::BrokenTool;
 #[cfg(feature = "postgres")]
 impl Store {
     /// Record a tool failure (upsert: increment count if exists).
+    ///
+    /// WI#1267: a row still carrying `repaired_at` belongs to an incident a
+    /// successful repair already closed, and `get_broken_tools` filters on
+    /// `repaired_at IS NULL` — so incrementing the same row without retiring
+    /// the marker hid every later incident from the detector forever. The next
+    /// failure retires the marker so the incident is detectable again, and
+    /// clears `repair_attempts` so the new incident gets its own repair budget
+    /// (the old one may already be exhausted). `error_count` is deliberately
+    /// kept: `mark_tool_repaired` zeroes it, so any count on a repaired row is
+    /// genuine post-repair evidence and belongs to the incident now opening.
     pub async fn record_tool_failure(
         &self,
         tool_name: &str,
@@ -2362,6 +2372,11 @@ impl Store {
             ON CONFLICT (tool_name) DO UPDATE SET
                 error_message = $2,
                 error_count = tool_failures.error_count + 1,
+                repair_attempts = CASE
+                    WHEN tool_failures.repaired_at IS NOT NULL THEN 0
+                    ELSE tool_failures.repair_attempts
+                END,
+                repaired_at = NULL,
                 last_failure = NOW()
             "#,
             &[&tool_name, &error_message],
