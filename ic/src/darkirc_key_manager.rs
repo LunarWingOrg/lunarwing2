@@ -8504,38 +8504,38 @@ my_dm_chacha_secret = "{bob_private}"
 
         // And the journal phases Stage B will drive are still refused by
         // recovery, so a forged activation journal cannot finish itself.
-        assert!(matches!(
-            JournalPhase::parse("activation_started"),
-            Ok(JournalPhase::ActivationStarted)
-        ));
+        // Keep the operation valid so only the phase can cause rejection.
+        let transaction_id = "0".repeat(32);
+        let path = format!("{TRANSACTIONS_DIR}/{transaction_id}.json");
+        let mut journal = serde_json::json!({
+            "schema": "lunarwing.darkirc-transaction/v1",
+            "transaction_id": transaction_id,
+            "operation": "exchange-complete",
+            "operation_kind": "exchange-complete",
+            "scope_id": SCOPE,
+            "new_config_hash": format!("sha256:{}", "a".repeat(64)),
+            "new_ledger_hash": format!("sha256:{}", "b".repeat(64)),
+            "config_candidate": format!("{CANDIDATES_DIR}/{transaction_id}.toml"),
+            "ledger_candidate": format!("{CANDIDATES_DIR}/{transaction_id}.ledger.json"),
+            "phase": JournalPhase::Prepared.as_str(),
+        });
+        let control = serde_json::to_vec(&journal).expect("render prepared journal");
+        parse_journal_unbound(&control, &path).expect("prepared exchange journal is accepted");
         for phase in [
             JournalPhase::ActivationStarted.as_str(),
             JournalPhase::LocallyActivated.as_str(),
             JournalPhase::RollbackStarted.as_str(),
             JournalPhase::RolledBack.as_str(),
             JournalPhase::RevocationTombstoneCommitted.as_str(),
+            JournalPhase::RevocationRemovalCommitted.as_str(),
             JournalPhase::PairLocalCoordinator.as_str(),
         ] {
-            let transaction_id = "0".repeat(32);
-            let journal = serde_json::json!({
-                "schema": "lunarwing.darkirc-transaction/v1",
-                "transaction_id": transaction_id,
-                "operation": "exchange-activation",
-                "operation_kind": "exchange-activation",
-                "scope_id": SCOPE,
-                "new_config_hash": format!("sha256:{}", "a".repeat(64)),
-                "new_ledger_hash": format!("sha256:{}", "b".repeat(64)),
-                "config_candidate": format!("{CANDIDATES_DIR}/{transaction_id}.toml"),
-                "ledger_candidate": format!("{CANDIDATES_DIR}/{transaction_id}.ledger.json"),
-                "phase": phase,
-            });
+            JournalPhase::parse(phase).expect("recognized future phase");
+            journal["phase"] = phase.into();
             let bytes = serde_json::to_vec(&journal).expect("render journal");
             assert!(
                 matches!(
-                    parse_journal_unbound(
-                        &bytes,
-                        &format!("{TRANSACTIONS_DIR}/{transaction_id}.json")
-                    ),
+                    parse_journal_unbound(&bytes, &path),
                     Err(KeyManagerError::RecoveryRequired)
                 ),
                 "journal phase {phase} must stay unrecoverable until its stage lands"

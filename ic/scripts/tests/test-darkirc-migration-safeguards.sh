@@ -347,17 +347,24 @@ case "${1:-}" in
     ;;
   validate-migration-export-boundary) validate_boundary "$2"; exit 0 ;;
   darkirc-contact)
-    # WI#1111: the pending-state preflight now defers to the key manager's
-    # authoritative settlement verdict. The fixture controls it explicitly so
-    # "unsettled pending blocks" and "settled pending passes" are both real
-    # behaviours rather than a default arm answering for both.
     case "${2:-}" in
       migration-ready)
-        [[ "${DARKIRC_FIXTURE_MIGRATION_READY:-0}" == 1 ]] || exit 1
-        exit 0
+        # Model mt-admin's write-capable registry init even on refusal.
+        registry="${LUNARWING_PORTS_REGISTRY:?}"
+        if jq -e '.version == 18' "$registry" >/dev/null; then
+          jq '.version = 19' "$registry" >"$registry.next" || exit 1
+          mv "$registry.next" "$registry" || exit 1
+        fi
+        jq -e --arg tenant "$3" '.tenants[$tenant].enable_darkirc == true' "$registry" >/dev/null || exit 1
+        exec "$(dirname "$0")/fixture-migration-ready"
         ;;
-      export-migration) exit 0 ;;
-      *) exit 0 ;;
+      export-migration)
+        umask 077
+        manifest="$(dirname "$0")/../home/$3/lunarwing/state/darkirc/key-exchange/darkirc-contacts-v1.json"
+        printf '{"schema":"darkirc-contacts-v1","contacts":[]}\n' >"$manifest"
+        ;;
+      validate-migration) jq -e '.schema == "darkirc-contacts-v1"' >/dev/null ;;
+      *) exit 1 ;;
     esac
     ;;
   stop-writers) exit 0 ;;
@@ -549,74 +556,106 @@ else
 fi
 rm -f "$export_tmp/home/alpha/lunarwing/state/darkirc/darkirc_config.toml"
 
-# Recreate the export fixture with a pending transaction. The preflight must
-# abort before invoking stop-writers or creating an output bundle.
+# Exercise pending state on an enabled tenant, as required by real dispatch.
+cat >"$export_tmp/ports.json" <<'JSON'
+{"version":18,"tenants":{"alpha":{"enable_darkirc":true,"darkirc_scope_id":"00112233445566778899aabbccddeeff"}}}
+JSON
+cp "$export_tmp/ports.json" "$export_tmp/ports.before"
+cat >"$export_tmp/scripts/fixture-migration-ready" <<'READY'
+#!/usr/bin/env bash
+printf 'checked\n' >>"$(dirname "$0")/../ready.log"
+[[ "${DARKIRC_FIXTURE_MIGRATION_READY:?}" == 1 ]]
+READY
+chmod +x "$export_tmp/scripts/fixture-migration-ready"
 mkdir -p "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/pending"
 printf 'pending-secret\n' >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/pending/offer.json"
-rm -f "$export_tmp/mt.log"
-if PATH="$export_tmp/bin:$PATH" \
-   LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
-   LUNARWING_CONTAINER_RUNTIME=podman \
-   LUNARWING_MIGRATE_DIR="$export_out" \
-   bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce >"$export_tmp/export-pending.out" 2>&1; then
-  fail "export rejects unsettled pending DarkIRC state"
+pending_out="$export_tmp/pending-out"
+mkdir -m 0700 "$pending_out"
+pending_export() {
+  local ready="$1"
+  shift
+  rm -f "$export_tmp/mt.log" "$export_tmp/ready.log"
+  PATH="$export_tmp/bin:$PATH" \
+    DARKIRC_FIXTURE_MIGRATION_READY="$ready" \
+    LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
+    LUNARWING_CONTAINER_RUNTIME=podman \
+    LUNARWING_MIGRATE_DIR="$pending_out" \
+    bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce --no-encrypt "$@"
+}
+
+for ready in 0 1; do
+  cp "$export_tmp/ports.before" "$export_tmp/ports.json"
+  preview="$export_tmp/preview-$ready.out"
+  if ! pending_export "$ready" --dry-run >"$preview" 2>&1 \
+      || ! grep -Fq 'migration-ready deferred until export' "$preview" \
+      || grep -Fq 'pending-secret' "$preview"; then
+    fail "preview reports deferred readiness without pending contents (ready=$ready)"
+  else
+    pass "preview reports deferred readiness without pending contents (ready=$ready)"
+  fi
+  if [[ -e "$export_tmp/mt.log" || -e "$export_tmp/ready.log" ]] \
+      || ! cmp -s "$export_tmp/ports.before" "$export_tmp/ports.json" \
+      || [[ -n "$(find "$pending_out" -mindepth 1 -print -quit)" ]]; then
+    fail "preview leaves v18 registry untouched without dispatch or output (ready=$ready)"
+  else
+    pass "preview leaves v18 registry untouched without dispatch or output (ready=$ready)"
+  fi
+done
+
+# A preview never enters the export boundary, even with inherited context.
+if LUNARWING_MT_EXPORT_BOUNDARY_TENANT=alpha pending_export 1 --dry-run \
+    >"$export_tmp/preview-inherited.out" 2>&1 && [[ ! -e "$export_tmp/mt.log" ]]; then
+  pass "preview skips inherited boundary dispatch"
 else
-  pass "export rejects unsettled pending DarkIRC state"
+  fail "preview skips inherited boundary dispatch"
 fi
-if ! grep -Fq 'unsettled pending key-exchange state' "$export_tmp/export-pending.out"; then
-  fail "unsettled pending rejection names the pending state"
-  cat "$export_tmp/export-pending.out"
+
+assert_pending_refused() {
+  local reason="$1" output="$export_tmp/export-$1.out"
+  if pending_export "$2" >"$output" 2>&1 \
+      || ! grep -Fq 'unsettled pending key-exchange state' "$output" \
+      || [[ "$(cat "$export_tmp/mt.log" 2>/dev/null)" != 'darkirc-contact migration-ready alpha' ]] \
+      || [[ -n "$(find "$pending_out" -mindepth 1 -print -quit)" ]]; then
+    fail "$reason helper blocks export before lifecycle operations"
+  else
+    pass "$reason helper blocks export before lifecycle operations"
+  fi
+}
+assert_pending_refused rejecting 0
+assert_file_contains "enabled tenant reaches the rejecting helper" "$export_tmp/ready.log" checked
+if jq -e '.version == 19' "$export_tmp/ports.json" >/dev/null; then
+  pass "real readiness dispatch exercises the fixture registry migration"
 else
-  pass "unsettled pending rejection names the pending state"
+  fail "real readiness dispatch exercises the fixture registry migration"
 fi
-if [[ ! -e "$export_tmp/mt.log" ]]; then
-  pass "pending-state rejection occurs before lifecycle mutation"
-elif grep -qE 'stop-writers|migration-export-boundary' "$export_tmp/mt.log"; then
-  fail "pending-state rejection occurs before lifecycle mutation"
-  cat "$export_tmp/mt.log"
-else
-  # WI#1111: the preflight now asks mt-admin for the authoritative settlement
-  # verdict. That read-only probe is expected; only lifecycle mutation is not.
-  pass "pending-state rejection occurs before lifecycle mutation"
-fi
+mv "$export_tmp/scripts/fixture-migration-ready" "$export_tmp/ready.disabled"
+assert_pending_refused unavailable 1
+mv "$export_tmp/ready.disabled" "$export_tmp/scripts/fixture-migration-ready"
 
 # WI#1111: a pending record the key manager proves settled must NOT wedge the
 # export. This is the boundary the shell previously refused outright, which left
 # every Stage-A-completed tenant unexportable while the helper accepted it.
-rm -f "$export_tmp/mt.log"
-if PATH="$export_tmp/bin:$PATH" \
-   DARKIRC_FIXTURE_MIGRATION_READY=1 \
-   LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
-   LUNARWING_CONTAINER_RUNTIME=podman \
-   LUNARWING_MIGRATE_DIR="$export_out" \
-   bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce --no-encrypt \
-     >"$export_tmp/export-pending-settled.out" 2>&1; then
+if pending_export 1 >"$export_tmp/export-pending-settled.out" 2>&1; then
   pass "export proceeds when the key manager proves pending state settled"
 else
   fail "export proceeds when the key manager proves pending state settled"
   cat "$export_tmp/export-pending-settled.out"
 fi
-if grep -Fq 'unsettled pending key-exchange state' "$export_tmp/export-pending-settled.out"; then
-  fail "settled pending state is not refused by the preflight"
+assert_file_contains "enabled tenant reaches the accepting helper" "$export_tmp/ready.log" checked
+assert_file_contains "real export validates the inherited boundary" \
+  "$export_tmp/mt.log" "validate-migration-export-boundary alpha"
+bundle="$(find "$pending_out" -name 'alpha-migrate-*.tar' -print -quit)"
+if [[ -n "$bundle" ]] && tar -tf "$bundle" ./darkirc-contacts-v1.json >/dev/null \
+    && tar -xOf "$bundle" ./state.tar.gz | tar -tzf - >"$export_tmp/state.list" \
+    && ! grep -Eq '(^|/)darkirc(/|$)' "$export_tmp/state.list"; then
+  pass "settled export carries the typed manifest and excludes generic DarkIRC state"
 else
-  pass "settled pending state is not refused by the preflight"
+  fail "settled export carries the typed manifest and excludes generic DarkIRC state"
 fi
 if grep -Fq 'pending-secret' "$export_tmp/export-pending-settled.out"; then
   fail "pending record contents never reach export output"
 else
   pass "pending record contents never reach export output"
-fi
-# An absent helper verdict must fail closed, never degrade to "settled".
-rm -f "$export_tmp/mt.log"
-if PATH="$export_tmp/bin:$PATH" \
-   LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
-   LUNARWING_CONTAINER_RUNTIME=podman \
-   LUNARWING_MIGRATE_DIR="$export_out" \
-   bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
-     >"$export_tmp/export-pending-unverifiable.out" 2>&1; then
-  fail "export fails closed when the settlement verdict is unavailable"
-else
-  pass "export fails closed when the settlement verdict is unavailable"
 fi
 
 rm -rf "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/pending"

@@ -251,11 +251,12 @@ you may stop it too). Use `--no-quiesce` only if `mt-admin writers-active
 precondition error (which also exits 1) can never masquerade as a quiesced
 tenant (WI#393 FL-5). DarkIRC export refuses candidate, journal, rollback,
 interrupted-manifest, or unresolved ledger state before any lifecycle
-mutation. Pending key-exchange state is decided by the key manager, not by
-the shell: export asks `darkirc-contact migration-ready` for the
-authoritative verdict and refuses unless it proves every pending record
-settled, so an unavailable or negative verdict still fails closed before any
-lifecycle mutation.
+mutation. For a nonempty pending directory, `--dry-run` reports that the
+readiness check is deferred. Even a readiness probe can upgrade the ports
+registry or create lock files. A real export calls `darkirc-contact migration-ready`
+and refuses to proceed if the key manager is unavailable or cannot prove every
+pending record settled. It rechecks readiness under the lifecycle and DarkIRC
+writer locks before quiescing the tenant.
 
 Export preflight accepts the unquoted env values written by mt-admin and the
 quoted values written by web/CLI onboarding. It decodes quotes for master-key

@@ -446,6 +446,11 @@ darkirc_pending_state_unsettled() {
   [[ -e "$path" || -L "$path" ]] || return 1
   [[ -d "$path" && ! -L "$path" ]] || return 0
   find "$path" -mindepth 1 -print -quit 2>/dev/null | grep -q . || return 1
+  # Even a readiness probe can migrate the ports registry and create locks.
+  if $DRY_RUN; then
+    note "[dry-run] DarkIRC pending state: darkirc-contact migration-ready deferred until export"
+    return 1
+  fi
   mt_has_darkirc_migration || return 0
   "$MT" darkirc-contact migration-ready "$TENANT" >/dev/null 2>&1 || return 0
   return 1
@@ -567,7 +572,7 @@ RUNTIME="$(pick_runtime || true)"
 # Re-enter through mt-admin before lifecycle mutation or snapshot writes.
 # mt-admin owns both locks and validates their inherited descriptors in this child.
 EXPORT_BOUNDARY_HELD=false
-if [[ -n "${LUNARWING_MT_EXPORT_BOUNDARY_TENANT:-}" ]]; then
+if ! $DRY_RUN && [[ -n "${LUNARWING_MT_EXPORT_BOUNDARY_TENANT:-}" ]]; then
   [[ "$LUNARWING_MT_EXPORT_BOUNDARY_TENANT" == "$TENANT" \
     && "${LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_TENANT:-}" == "$TENANT" \
     && "${LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_FD:-}" =~ ^[0-9]+$ \
