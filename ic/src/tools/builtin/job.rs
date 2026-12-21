@@ -3578,6 +3578,7 @@ impl Tool for JobPromptTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::SandboxStore;
 
     #[test]
     fn harness_dir_guard_cleans_until_dispatch_succeeds() {
