@@ -42,6 +42,21 @@ compatible session stack and a real client exchange, and G1 and G6 are still
 maintainer decisions. No PQ wire code was written and the shipped path remains
 classical at every layer.
 
+**Status as of 2026-12-21, fifth #1240 pass:** a review of the fourth pass
+found that its account of the routing fix overstated what the old code did.
+Corrected here and in the inventory: the old plaintext branch was **not** gated
+by `allow_plaintext_fallback` — only the decrypt-failure and parse-failure
+paths were — so a stanza with no *recognized* payload had its own `<body>`
+accepted for a DM and for an unencrypted groupchat alike, whatever that setting
+said. No ciphertext was ever extracted from the foreign element. A new test
+covers the refusal with the fallback **disabled**, which the three existing
+refusal tests did not. G3's discovery half remains unimplemented: nothing is
+advertised over disco or PEP, and refusing a namespace is not evidence of a
+negotiated post-quantum session. **No gate moved.** G4 is still the only
+discharged gate; G2 and G7 remain blocked on a compatible session stack and a
+real client exchange; G1 and G6 remain maintainer decisions. No PQ wire code
+was written and the shipped path remains classical at every layer.
+
 - **Checked design inputs** against [revision 0.0.16][monocles-spec]
   (`f2bfba88d`) and the peer's fork. The §1.2 legacy-v0.3 incompatibility,
   §4.9.4 mandatory hybrid identity,
@@ -168,7 +183,7 @@ Two possible peers have been identified:
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
-| G3 | Capability discovery with the downgrade rule written down | **Design written; routing half enforced** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4) and the namespace-routing half is now code too: [`route_encrypted_namespace`] refuses every foreign namespace on the receive path. Discovery itself is not implemented because there is no stack to discover. |
+| G3 | Capability discovery with the downgrade rule written down | **Design written; routing half enforced, discovery half open** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4) and the namespace-routing half is now code too: [`route_encrypted_namespace`] refuses every foreign namespace on the receive path. The **discovery** half — the explicit disco/PEP signal the gate's row asks for — is not implemented and cannot be while there is no stack to discover; no feature is published. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
@@ -178,7 +193,8 @@ A gate marked **design written** has the artefact its row in
 [Gates before implementation](#gates-before-implementation) asks for. It is not
 discharged: G1 and G6 also need a maintainer decision, and none of G1, G3, G5 or
 G6 can be *tested* while G2 and G7 are blocked. No gate moved to Discharged in
-this pass, and no PQ wire code exists.
+this pass, and no PQ wire code exists. The 2026-12-21 pass moved no gate either;
+it corrected the record of what the routing fix closed and added one test.
 
 **Evidence reviewed on 2026-12-20** against revision 0.0.16 and the fork's
 source:
@@ -476,20 +492,45 @@ as [`EncryptedRoute::Unsupported`] before parsing, decrypting or falling back.
 can no longer reach the legacy session cipher.
 
 This closed a gap the earlier passes did not test for, and it is worth stating
-plainly because it was a *silent* failure rather than a refused one: before this
-change, an `<encrypted xmlns='urn:monocles:omemo-pq:1'>` stanza was not matched
-by `find_omemo_payload` at all, so it fell through to the `else` branch and the
-message was handled as **plaintext**. With `allow_plaintext_fallback` enabled —
-which is the default in `test_config` and a supported operator setting — a peer
-speaking the PQ namespace had its ciphertext body delivered to the model as if
-it were cleartext, with no diagnostic. That is precisely the "never silently
-reinterprets" property G4 is named for, on the receive side rather than the
-send side.
+plainly because it was a *silent* failure rather than a refused one. Before this
+change, `find_omemo_payload` matched only
+`eu.siacs.conversations.axolotl`, so an
+`<encrypted xmlns='urn:monocles:omemo-pq:1'>` stanza was not matched at all and
+fell through to the `else` branch of the payload lookup, which handled the
+message as **plaintext**.
+
+Two properties of that old branch matter, and the first is the one an earlier
+draft of this section got wrong:
+
+- **The fall-through was not gated by `allow_plaintext_fallback`.** The old
+  `else` branch called `extract_body_from_message` unconditionally. Only the
+  decrypt-failure and parse-failure paths inside the matched branch consulted
+  that setting. So a stanza with no *recognized* payload had its separate
+  `<body>` accepted for a DM and for an unencrypted groupchat alike, whether or
+  not the operator had enabled plaintext fallback. The exposure was wider than
+  "when `allow_plaintext_fallback` is enabled".
+- **No ciphertext was ever extracted from the foreign element.** The old
+  handler delivered the stanza's own `<body>`, not anything decoded out of the
+  unrecognized `<encrypted>` child. The body is attacker-supplied plaintext
+  either way, which is what makes the silent reinterpretation the defect.
+
+A peer speaking the PQ namespace therefore had its stanza's `<body>` delivered
+to the model as if it were a cleartext message, with no diagnostic. That is
+precisely the "never silently reinterprets" property G4 is named for, on the
+receive side rather than the send side. The refusal now runs before any of the
+three branches, so it holds for every message type and independently of
+`allow_plaintext_fallback`; the test plan covers both settings.
 
 What this is not: there is still no PQ stack. `route_encrypted_namespace`
 returns `Unsupported` for **every** foreign namespace, because this path speaks
 exactly one. A future PQ stack routes by namespace to *itself*, not to the
 legacy cipher. Discovery, bundle verification and negotiation remain unwritten.
+
+So the routing half of G3 is code, and the discovery half is not: there is no
+disco feature published, no PEP node, and nothing that could tell a peer whether
+this daemon supports an extension. Refusing a namespace is the opposite of
+advertising one, and a refusal test is not evidence that any post-quantum
+session was ever negotiated — none was, and none can be on this stack.
 
 [`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
@@ -828,10 +869,21 @@ and the receive-path refusal above. G4 remains the sole completed gate.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L242)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L274)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.
+7. **Check the namespace refusal.** Four `xmpp::tests` cases cover it:
+   `foreign_namespace_omemo_payload_is_refused_and_never_falls_back` (DM,
+   fallback on), `foreign_namespace_payload_is_refused_with_plaintext_fallback_disabled`
+   (DM, fallback off — the refusal is independent of that setting),
+   `foreign_namespace_payload_is_refused_even_with_a_legacy_payload_present`
+   (mixed container, refused outright) and
+   `foreign_namespace_payload_is_refused_in_an_unencrypted_groupchat` (the
+   branch that took the old ungated plaintext path).
+   `payload_finders_separate_legacy_from_foreign_namespaces` pins the two
+   finders directly. All of these assert a *refusal*; none observes a
+   negotiated session, and none can — there is no PQ stack to negotiate with.
 
 ## Out of scope
 

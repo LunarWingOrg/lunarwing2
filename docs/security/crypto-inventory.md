@@ -229,8 +229,14 @@ classifies an `<encrypted>` element by its namespace alone; anything that is
 not `eu.siacs.conversations.axolotl` is refused before parsing, decrypting or
 plaintext fallback, and the refusal records `from` and `namespace` only. Before
 this rule the payload finder simply did not match a foreign namespace, so such a
-stanza fell through to the plaintext branch and its body was delivered as
-cleartext whenever `allow_plaintext_fallback` was enabled.
+stanza fell through to the plaintext branch and its own `<body>` was delivered
+as cleartext. That branch was not gated by `allow_plaintext_fallback` — only the
+decrypt-failure and parse-failure paths were — so the exposure covered a DM and
+an unencrypted groupchat regardless of that setting. No ciphertext was ever
+extracted from the foreign element; the delivered value was the stanza's
+attacker-supplied body. The refusal now precedes all three branches. This is
+namespace refusal, not capability discovery: nothing is advertised, and no
+post-quantum session is negotiated.
 
 The tests cover three narrower claims:
 
