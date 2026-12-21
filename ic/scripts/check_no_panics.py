@@ -43,7 +43,7 @@ PANIC_PATTERN = re.compile(
     r"\.(?:unwrap|expect)\(|(?<!_)assert(?:_eq|_ne)?!|(?<![A-Za-z0-9_])panic\s*!"
 )
 SAFETY_MARKER_PATTERN = re.compile(
-    r"(?:^|//|/\*|\*)\s*safety\s*:\s*(?P<reason>[^\n]*)",
+    r"(?://|/\*)?\s*safety\s*:\s*(?P<reason>[^\n]*)",
     re.IGNORECASE,
 )
 REASON_PATTERN = re.compile(r"[A-Za-z0-9]")
@@ -103,17 +103,19 @@ def run_git(*args: str) -> str:
     return result.stdout
 
 
-def lex_line(line: str, state: LexerState) -> tuple[str, str]:
+def lex_line(line: str, state: LexerState) -> tuple[str, list[str]]:
     """Return the `(code, comments)` views of one line, advancing `state`.
 
     `code` blanks comment, string and char-literal contents so brace
-    counting and pattern matching never see literals. `comments` keeps only
-    comment text with its delimiters, so a marker inside a string literal is
+    counting and pattern matching never see literals. `comments` holds one
+    entry per comment segment that touches this line, each starting with its
+    opening delimiter (`//`, `/*`) or with the text of a block comment
+    continued from an earlier line, so a marker inside a string literal is
     never mistaken for a comment.
     """
     chars = list(line)
     out = [" "] * len(chars)
-    comments: list[str] = []
+    comments: list[str] = [""] if state.block_comment_depth else []
     i = 0
 
     while i < len(chars):
@@ -123,15 +125,15 @@ def lex_line(line: str, state: LexerState) -> tuple[str, str]:
         if state.block_comment_depth:
             if ch == "/" and nxt == "*":
                 state.block_comment_depth += 1
-                comments.append(ch + nxt)
+                comments[-1] += ch + nxt
                 i += 2
                 continue
             if ch == "*" and nxt == "/":
                 state.block_comment_depth -= 1
-                comments.append(ch + nxt)
+                comments[-1] += ch + nxt
                 i += 2
                 continue
-            comments.append(ch)
+            comments[-1] += ch
             i += 1
             continue
 
@@ -170,7 +172,7 @@ def lex_line(line: str, state: LexerState) -> tuple[str, str]:
             continue
 
         if ch == "/" and nxt == "/":
-            comments.append("".join(chars[i:]))
+            comments.append("//" + "".join(chars[i + 2:]))
             break
         if ch == "/" and nxt == "*":
             state.block_comment_depth += 1
@@ -240,7 +242,7 @@ def lex_line(line: str, state: LexerState) -> tuple[str, str]:
         out[i] = ch
         i += 1
 
-    return "".join(out), "".join(comments)
+    return "".join(out), comments
 
 
 def sanitize_line(line: str, state: LexerState) -> str:
@@ -248,18 +250,19 @@ def sanitize_line(line: str, state: LexerState) -> str:
     return lex_line(line, state)[0]
 
 
-def has_safety_reason(comments: str) -> bool:
-    """True when a comment carries a `safety:` marker with a nonempty reason.
+def has_safety_reason(comment: str) -> bool:
+    """True when one comment segment opens with a `safety:` marker that
+    carries a nonempty reason.
 
     An empty marker (`// safety:`, `/* safety: */`) documents nothing, so it
-    does not exempt anything. The reason must contain at least one
-    alphanumeric character; block-comment terminators do not count.
+    does not exempt anything; the reason needs at least one alphanumeric
+    character. The marker must open the comment, so a marker merely quoted
+    inside a comment is not a safety explanation.
     """
-    for match in SAFETY_MARKER_PATTERN.finditer(comments):
-        reason = match["reason"].replace("*/", " ")
-        if REASON_PATTERN.search(reason):
-            return True
-    return False
+    match = SAFETY_MARKER_PATTERN.match(comment)
+    if match is None:
+        return False
+    return REASON_PATTERN.search(match["reason"].replace("*/", " ")) is not None
 
 
 def statement_start(codes: list[str], raw_lines: list[str], line_no: int) -> int:
@@ -283,7 +286,7 @@ def statement_start(codes: list[str], raw_lines: list[str], line_no: int) -> int
 
 
 def safety_reason_for_call(
-    raw_lines: list[str], codes: list[str], comments: list[str], line_no: int
+    raw_lines: list[str], codes: list[str], comments: list[list[str]], line_no: int
 ) -> bool:
     """Whether a nonempty safety reason documents the call on `line_no`.
 
@@ -292,7 +295,11 @@ def safety_reason_for_call(
     that statement with no blank line in between.
     """
     start = statement_start(codes, raw_lines, line_no)
-    return any(has_safety_reason(comments[index - 1]) for index in range(start, line_no + 1))
+    return any(
+        has_safety_reason(segment)
+        for index in range(start, line_no + 1)
+        for segment in comments[index - 1]
+    )
 
 
 def is_test_item(line: str, pending_test_attr: bool) -> tuple[bool, bool]:
@@ -449,8 +456,8 @@ def module_code(text: str) -> str:
     return "\n".join(lex_line(line, lexer)[0] for line in text.split("\n"))
 
 
-def lex_file(text: str) -> tuple[list[str], list[str], list[str]]:
-    """Split `text` into `(raw_lines, code_lines, comment_lines)`."""
+def lex_file(text: str) -> tuple[list[str], list[str], list[list[str]]]:
+    """Split `text` into `(raw_lines, code_lines, comment_segments_per_line)`."""
     raw_lines = text.splitlines()
     lexer = LexerState()
     views = [lex_line(line, lexer) for line in raw_lines]
@@ -1229,6 +1236,155 @@ class CheckNoPanicsTests(unittest.TestCase):
                     '    value.expect("production module");',
                 ),
             ],
+        )
+
+    # --- covered panic forms -------------------------------------------------
+
+    def test_covered_panic_forms(self) -> None:
+        source = "fn prod() {\n    %s\n}\n"
+        for code in (
+            'panic!("invalid");',
+            'std::panic!("invalid");',
+            "value.unwrap();",
+            'value.expect("boom");',
+            "assert!(ready);",
+            "assert_eq!(left, right);",
+            "assert_ne!(left, right);",
+        ):
+            with self.subTest(code=code):
+                text = source % code
+                self.assertEqual(
+                    file_violations(pathlib.Path("src/example.rs"), {2}, text),
+                    [("src/example.rs", 2, f"    {code}")],
+                )
+
+    def test_uncovered_forms_stay_quiet(self) -> None:
+        source = "fn prod() {\n    %s\n}\n"
+        for code in (
+            "debug_assert!(ready);",
+            "let handle = not_panic!(value);",
+            "let total = left + right;",
+            'let label = "panic!(x)";',
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    file_violations(pathlib.Path("src/example.rs"), {2}, source % code),
+                    [],
+                )
+
+    def test_collect_violations_reports_an_explicit_panic(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = pathlib.Path(directory)
+            source = project_root / "src" / "fixture.rs"
+            source.parent.mkdir()
+            source.write_text(
+                'fn prod() {\n    panic!("invalid");\n}\n', encoding="utf-8"
+            )
+
+            with (
+                mock.patch(f"{__name__}.PROJECT_ROOT", project_root),
+                mock.patch(
+                    f"{__name__}.changed_rust_files",
+                    return_value=[pathlib.Path("src/fixture.rs")],
+                ),
+                mock.patch(f"{__name__}.added_lines_for_file", return_value={2}),
+            ):
+                violations = collect_violations("base", "head")
+
+        self.assertEqual(violations, [("src/fixture.rs", 2, '    panic!("invalid");')])
+
+    # --- safety explanations -------------------------------------------------
+
+    def test_safety_reason_accepted_placements(self) -> None:
+        call = 'serde_json::to_string(&meta).expect("declarations serialize");'
+        accepted = {
+            "inline lowercase": f"fn f() {{\n    {call} // safety: only strings\n}}\n",
+            "inline uppercase": f"fn f() {{\n    {call} // SAFETY: only strings\n}}\n",
+            "line above": (
+                "fn f() {\n    // SAFETY: only strings and lists of strings\n"
+                f"    {call}\n}}\n"
+            ),
+            "block above": (
+                "fn f() {\n    /* safety: only strings and lists of strings */\n"
+                f"    {call}\n}}\n"
+            ),
+            "inside multiline expression": (
+                "fn f() {\n    serde_json::to_string(&meta)\n"
+                "        // safety: only strings and lists of strings\n"
+                f"        .expect(\"declarations serialize\");\n}}\n"
+            ),
+            "multiline call, reason above": (
+                "fn f() {\n    // safety: only strings and lists of strings\n"
+                "    serde_json::to_string(&meta).expect(\n"
+                '        "declarations serialize",\n    );\n}}\n'
+            ),
+        }
+        for name, text in accepted.items():
+            with self.subTest(placement=name):
+                self.assertEqual(
+                    file_violations(pathlib.Path("src/example.rs"), {1, 2, 3, 4, 5}, text),
+                    [],
+                )
+
+    def test_safety_reason_rejected_forms(self) -> None:
+        call = 'serde_json::to_string(&meta).expect("declarations serialize");'
+        rejected = {
+            "empty inline marker": f"fn f() {{\n    {call} // safety:\n}}\n",
+            "empty marker with space": f"fn f() {{\n    {call} // safety: \n}}\n",
+            "empty uppercase marker": f"fn f() {{\n    {call} // SAFETY:\n}}\n",
+            "empty block marker": f"fn f() {{\n    {call} /* safety: */\n}}\n",
+            "no comment": f"fn f() {{\n    {call}\n}}\n",
+            "unrelated comment above": (
+                "fn f() {\n    // the record is stored verbatim\n" f"    {call}\n}}\n"
+            ),
+            "comment belonging to the previous statement": (
+                "fn f() {\n    let name = meta.name.clone(); // safety: set at build time\n"
+                f"    {call}\n}}\n"
+            ),
+            "comment separated by a blank line": (
+                "fn f() {\n    // safety: only strings and lists of strings\n\n"
+                f"    {call}\n}}\n"
+            ),
+            "marker inside a string literal": (
+                "fn f() {\n"
+                f'    {call} // message was "// safety: inline"\n'
+                "}\n"
+            ),
+            "marker in a trailing comment of another statement": (
+                "fn f() {\n    let label = \"x\"; // safety: literal\n"
+                f"    {call}\n}}\n"
+            ),
+        }
+        for name, text in rejected.items():
+            with self.subTest(form=name):
+                violations = file_violations(
+                    pathlib.Path("src/example.rs"), {1, 2, 3, 4, 5}, text
+                )
+                self.assertEqual(len(violations), 1, text)
+                self.assertIn('.expect("declarations serialize");', violations[0][2])
+
+    def test_safety_reason_does_not_leak_to_other_calls(self) -> None:
+        text = (
+            "fn f() {\n"
+            '    first().expect("a"); // safety: first is infallible\n'
+            '    second().expect("b");\n'
+            "}\n"
+        )
+        self.assertEqual(
+            file_violations(pathlib.Path("src/example.rs"), {2, 3}, text),
+            [("src/example.rs", 3, '    second().expect("b");')],
+        )
+
+    def test_safety_marker_inside_a_string_literal_is_not_a_comment(self) -> None:
+        text = (
+            "fn f() {\n"
+            '    let note = "the panic is deliberate";\n'
+            '    value.expect("boom");\n'
+            "}\n"
+        )
+        self.assertEqual(
+            file_violations(pathlib.Path("src/example.rs"), {3}, text),
+            [("src/example.rs", 3, '    value.expect("boom");')],
         )
 
 
