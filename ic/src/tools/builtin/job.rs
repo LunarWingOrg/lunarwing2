@@ -1559,10 +1559,8 @@ impl CreateJobTool {
             // result on the next poll instead.
             if matches!(
                 jm.stop_job(job_id).await,
-                Err(
-                    OrchestratorError::JobFinalizing { .. }
-                        | OrchestratorError::JobAlreadyCompleted { .. }
-                )
+                Err(OrchestratorError::JobFinalizing { .. }
+                    | OrchestratorError::JobAlreadyCompleted { .. })
             ) {
                 continue;
             }

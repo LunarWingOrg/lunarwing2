@@ -261,6 +261,15 @@ impl Agent {
                         "Job {job_id} is finalizing write-back promotion; cancellation is refused — retry once it completes."
                     ));
                 }
+                // WI#1262 (checklist item 4): a worker result already owns the
+                // handle. Stopping nothing and then claiming a cancellation
+                // would report `cancelled` while the row keeps the worker's
+                // outcome, so refuse before the context and store move.
+                Err(crate::error::OrchestratorError::JobAlreadyCompleted { .. }) => {
+                    return Ok(format!(
+                        "Job {job_id} already reported a result; the outcome was preserved and the job was not cancelled."
+                    ));
+                }
                 Err(error) => {
                     tracing::warn!(job_id = %uuid, "Failed to stop job container: {error}");
                 }
@@ -291,8 +300,12 @@ impl Agent {
             {
                 tracing::warn!(job_id = %uuid, "Failed to persist agent cancellation: {error}");
             }
-            if let Err(error) = store
-                .update_sandbox_job_status(
+            // WI#1262 (checklist item 4): guard this terminal write like every
+            // other one. An unconditional write here could overwrite a
+            // completion, cancellation or deferred outcome that landed first,
+            // leaving two terminal statuses for one job.
+            match store
+                .update_sandbox_job_status_if_active(
                     uuid,
                     "cancelled",
                     Some(false),
@@ -302,7 +315,14 @@ impl Agent {
                 )
                 .await
             {
-                tracing::warn!(job_id = %uuid, "Failed to persist sandbox cancellation: {error}");
+                Ok(true) => {}
+                Ok(false) => tracing::debug!(
+                    job_id = %uuid,
+                    "Sandbox cancellation not persisted: row already terminal"
+                ),
+                Err(error) => {
+                    tracing::warn!(job_id = %uuid, "Failed to persist sandbox cancellation: {error}");
+                }
             }
         }
 
