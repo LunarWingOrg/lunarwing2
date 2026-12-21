@@ -872,6 +872,36 @@ fn session_only_remote_bundle(jid: &str, device_id: u32) -> RemoteDeviceBundle {
     }
 }
 
+/// Whether the OMEMO KEX policy forbids substituting a plaintext DM.
+///
+/// A plaintext DM is not a classical session — it is no session at all — so
+/// `hybrid-required` must refuse it even when the channel's
+/// `allow_plaintext_fallback` would allow it. The send-path fallback sites run
+/// *before* `OmemoManager::encrypt`, so they never reach its G4 classification;
+/// without this check a fail-closed policy could still emit cleartext.
+fn kex_policy_refuses_plaintext_fallback(
+    policy: pq::OmemoKexPolicy,
+    target_bare: &str,
+    phase: &str,
+) -> bool {
+    if policy.permits_plaintext_fallback() {
+        return false;
+    }
+
+    tracing::error!(
+        target = %target_bare,
+        phase,
+        policy = %policy,
+        "XMPP plaintext DM fallback refused by the OMEMO KEX policy"
+    );
+    true
+}
+
+/// Build the plaintext DM stanza that stands in for a failed OMEMO lookup.
+///
+/// Returns `None` when the fallback is refused, so the caller keeps the
+/// original error. Two independent settings can refuse it: the channel's
+/// `allow_plaintext_fallback`, and the OMEMO key-establishment policy.
 fn maybe_fallback_plaintext_dm(
     config: &XmppConfig,
     to_jid: &xmpp_parsers::jid::Jid,
@@ -879,8 +909,13 @@ fn maybe_fallback_plaintext_dm(
     target_bare: &str,
     phase: &str,
     err: &ChannelError,
+    policy: pq::OmemoKexPolicy,
 ) -> Option<xmpp_parsers::message::Message> {
     if !config.allow_plaintext_fallback {
+        return None;
+    }
+
+    if kex_policy_refuses_plaintext_fallback(policy, target_bare, phase) {
         return None;
     }
 
@@ -2185,9 +2220,16 @@ async fn build_outbound_dm_stanza(
         .await
     {
         let target_bare = bare_jid(&to_jid.to_string()).to_string();
-        if let Some(stanza) =
-            maybe_fallback_plaintext_dm(config, &to_jid, &body, &target_bare, "local_publish", &err)
-        {
+        let policy = omemo.kex_policy();
+        if let Some(stanza) = maybe_fallback_plaintext_dm(
+            config,
+            &to_jid,
+            &body,
+            &target_bare,
+            "local_publish",
+            &err,
+            policy,
+        ) {
             return Ok(Some(stanza));
         }
         return Err(err);
@@ -2218,6 +2260,7 @@ async fn build_outbound_dm_stanza(
                 &target_bare,
                 "recipient_devices",
                 &err,
+                omemo.kex_policy(),
             ) {
                 return Ok(Some(stanza));
             }
@@ -2268,6 +2311,7 @@ async fn build_outbound_dm_stanza(
                     &target_bare,
                     "own_devices",
                     &err,
+                    omemo.kex_policy(),
                 ) {
                     return Ok(Some(stanza));
                 }
@@ -2278,7 +2322,13 @@ async fn build_outbound_dm_stanza(
     }
 
     if recipients.is_empty() {
-        if config.allow_plaintext_fallback {
+        // No recipient devices means `encrypt` is never called, so its G4
+        // classification never runs. Refuse the plaintext substitute here on
+        // the same terms the lookup-failure sites above do.
+        let policy = omemo.kex_policy();
+        if config.allow_plaintext_fallback
+            && !kex_policy_refuses_plaintext_fallback(policy, &target_bare, "no_recipients")
+        {
             return Ok(Some(build_plaintext_dm_stanza(to_jid, body)));
         }
         return Err(ChannelError::SendFailed {
@@ -4062,6 +4112,7 @@ mod tests {
             "alice@example.com",
             "recipient_devices",
             &err,
+            pq::OmemoKexPolicy::HybridFirst,
         )
         .expect("plaintext fallback stanza");
 
@@ -4088,6 +4139,7 @@ mod tests {
             "alice@example.com",
             "local_publish",
             &err,
+            pq::OmemoKexPolicy::HybridFirst,
         )
         .expect("plaintext fallback stanza");
 
@@ -4114,9 +4166,71 @@ mod tests {
             "alice@example.com",
             "recipient_devices",
             &err,
+            pq::OmemoKexPolicy::HybridFirst,
         );
 
         assert!(stanza.is_none());
+    }
+
+    /// The regression this pass exists for: the channel setting says plaintext
+    /// fallback is allowed, but `hybrid-required` must still refuse it. These
+    /// sites run before `OmemoManager::encrypt`, so its G4 classification never
+    /// sees the attempt.
+    #[test]
+    fn hybrid_required_refuses_plaintext_fallback_even_when_channel_allows_it() {
+        use xmpp_parsers::jid::Jid;
+
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+        let to_jid = "alice@example.com/phone".parse::<Jid>().expect("valid jid");
+        let err = ChannelError::SendFailed {
+            name: "xmpp".into(),
+            reason: "timed out waiting for XMPP IQ response".into(),
+        };
+
+        for phase in ["local_publish", "recipient_devices", "own_devices"] {
+            let stanza = maybe_fallback_plaintext_dm(
+                &config,
+                &to_jid,
+                "hello",
+                "alice@example.com",
+                phase,
+                &err,
+                pq::OmemoKexPolicy::HybridRequired,
+            );
+            assert!(
+                stanza.is_none(),
+                "{phase} must not produce a plaintext DM under hybrid-required"
+            );
+        }
+    }
+
+    /// `classical-only` is the documented migration escape hatch, so it must
+    /// keep deferring to the channel setting rather than refusing.
+    #[test]
+    fn classical_only_still_honours_the_channel_fallback_setting() {
+        use xmpp_parsers::jid::Jid;
+
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+        let to_jid = "alice@example.com/phone".parse::<Jid>().expect("valid jid");
+        let err = ChannelError::SendFailed {
+            name: "xmpp".into(),
+            reason: "no OMEMO recipient devices available".into(),
+        };
+
+        let stanza = maybe_fallback_plaintext_dm(
+            &config,
+            &to_jid,
+            "hello",
+            "alice@example.com",
+            "no_recipients",
+            &err,
+            pq::OmemoKexPolicy::ClassicalOnly,
+        )
+        .expect("classical-only keeps the channel fallback");
+
+        assert_eq!(extract_body_from_message(&stanza).as_deref(), Some("hello"));
     }
 
     #[test]
