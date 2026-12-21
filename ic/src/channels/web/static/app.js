@@ -2798,6 +2798,9 @@ function loadHistory(before, beforeId, options) {
           maybeInsertTimeSeparator(fragment, turn.started_at);
           fragment.appendChild(createMessageElement('user', turn.user_input, { timestamp: turn.started_at }));
         }
+        if (turn.preamble) {
+          fragment.appendChild(createMessageElement('assistant', turn.preamble, { timestamp: turn.started_at }));
+        }
         if (turn.reasoning) {
           fragment.appendChild(createReasoningSummaryElement(turn.reasoning, false));
         }
@@ -2848,6 +2851,9 @@ function loadHistory(before, beforeId, options) {
         if (turn.user_input) {
           const userDiv = createMessageElement('user', turn.user_input, { timestamp: turn.started_at });
           fragment.appendChild(userDiv);
+        }
+        if (turn.preamble) {
+          fragment.appendChild(createMessageElement('assistant', turn.preamble, { timestamp: turn.started_at }));
         }
         if (turn.reasoning) {
           fragment.appendChild(createReasoningSummaryElement(turn.reasoning, false));
