@@ -289,8 +289,8 @@ fn fill_turn_from_rows<'a, I>(
         let row = history_tool_calls(tc_msg);
         turn.tool_calls.extend(row.calls);
         // Prose that accompanied the calls is kept, never surfaced as a
-        // second assistant answer.
-        if turn.preamble.is_none() && row.assistant_text.is_some() {
+        // second assistant answer. The first sequence that carries any wins.
+        if turn.preamble.is_none() {
             turn.preamble = row.assistant_text;
         }
     }

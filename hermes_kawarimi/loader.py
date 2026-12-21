@@ -568,7 +568,7 @@ def _retire_folded_rows(cur, conv) -> None:
         return
     cur.execute(
         "DELETE FROM conversation_messages "
-        "WHERE conversation_id = %s AND id = ANY(%s)",
+        "WHERE conversation_id = %s AND id = ANY(%s::uuid[])",
         (conv.id, ids),
     )
 
