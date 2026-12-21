@@ -286,6 +286,47 @@ async (spec) => {
 """
 
 
+@pytest.mark.parametrize("older_page", [False, True])
+async def test_unsupported_call_prose_keeps_the_final_answer(gateway_page, older_page):
+    turns = [
+        _question("Completed", preamble="going to check", response="final"),
+        _question("Completed", user_input="second", tool_calls=[{"name": "read"}],
+                  after_tools="after reading", response="done"),
+    ]
+    spec = {"pages": [{"body": _page(turns)}]}
+    if older_page:
+        spec["preload"] = _page([_notice(1)], has_more=True)
+        spec["cursor"] = {"before": "2026-12-18T10:00:05Z", "id": "cursor-id"}
+    result = await gateway_page.evaluate(_DRIVER, spec)
+    assert result["end"]["users"] == ["the question", "second"]
+    items = gateway_page.locator("#chat-messages :is(.message.assistant .message-content, .tool-call-name)")
+    assert [s.strip() for s in await items.all_text_contents()] == [
+        "going to check", "final", "✓ read", "after reading", "done",
+    ] + (["notice 1"] if older_page else [])
+
+
+@pytest.mark.parametrize("older_page", [False, True])
+async def test_imported_tool_history_preserves_order_and_missing_output(gateway_page, older_page):
+    fixture = Path(__file__).resolve().parents[2] / "fixtures/kawarimi_tool_history.json"
+    turn = _question(**json.loads(fixture.read_text())["turn"])
+    spec = {"pages": [{"body": _page([turn])}]}
+    if older_page:
+        spec["preload"] = _page([_notice(1)], has_more=True)
+        spec["cursor"] = {"before": "2026-12-18T10:00:05Z", "id": "cursor-id"}
+    result = await gateway_page.evaluate(_DRIVER, spec)
+    assert result["end"]["users"] == ["Check and save."]
+    headers = gateway_page.locator("#chat-messages .tool-calls-header")
+    assert await headers.all_text_contents() == ["2 tools used · 1 result unavailable", "1 tool used"]
+    await headers.first.click()
+    await headers.last.click()
+    items = gateway_page.locator("#chat-messages :is(.message.assistant .message-content, .tool-call-name)")
+    assert [s.strip() for s in await items.all_text_contents()] == [
+        "First, check.", "✓ memory", "? search (result unavailable)",
+        "Next, save.", "✓ write", "Done.",
+    ] + (["notice 1"] if older_page else [])
+    assert await gateway_page.locator(".tool-call-preview").all_text_contents() == ["stored", "saved"]
+
+
 @pytest.mark.parametrize("state", PENDING_STATES)
 @pytest.mark.parametrize("notices", [1, 3])
 async def test_trailing_notices_keep_pending_live_work(gateway_page, state, notices):

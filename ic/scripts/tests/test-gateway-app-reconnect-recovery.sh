@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(process.argv[2], 'utf8');
-const names = ['connectSSE', 'isCurrentThread', 'loadHistory', 'loadPendingGates',
+const names = ['connectSSE', 'isCurrentThread', 'loadHistory', 'appendTurnTools', 'loadPendingGates',
   'liveEpoch', 'bumpLiveEpoch',
   'renderPendingGates', 'rememberPendingGate', 'forgetPendingGate',
   'showApproval', 'humanizeToolName', 'queryByDataAttribute', 'handleAuthRequired',

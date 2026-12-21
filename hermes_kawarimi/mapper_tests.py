@@ -31,8 +31,7 @@ def _snapshot() -> HermesAgentSnapshot:
     )
     session.messages = [
         HermesMessage(id=1, role="USER", content="hello", timestamp=1700000001.0),
-        HermesMessage(id=2, role="assistant", content=None, tool_calls='{"t":1}', timestamp=1700000002.0),
-        HermesMessage(id=3, role="tool", content=None, tool_calls=None, timestamp=1700000003.0),
+        HermesMessage(id=2, role="assistant", content="hi there", timestamp=1700000002.0),
     ]
     snap.sessions = [session]
     snap.env = {
@@ -67,14 +66,15 @@ class ConversationMappingTest(unittest.TestCase):
         self.assertEqual(conv.channel, "telegram")
         self.assertEqual(conv.thread_id, "thread-9")
         self.assertEqual(conv.metadata["hermes_session_id"], "sess-1")
-        self.assertEqual(len(conv.messages), 3)
+        self.assertEqual(len(conv.messages), 2)
         # role lowercased
         self.assertEqual(conv.messages[0].role, "user")
         self.assertEqual(conv.messages[0].content, "hello")
-        # None content + tool_calls -> tool_calls string
-        self.assertEqual(conv.messages[1].content, '{"t":1}')
-        # both None -> ""
-        self.assertEqual(conv.messages[2].content, "")
+        self.assertEqual(conv.messages[1].role, "assistant")
+        self.assertEqual(conv.messages[1].content, "hi there")
+        # A plain conversation consumes nothing and retires nothing.
+        self.assertEqual(conv.retired_message_ids, [])
+        self.assertEqual(mapped.warnings, [])
 
     def test_uuid_determinism(self) -> None:
         a = map_agent(_snapshot())

@@ -18,6 +18,9 @@ pub const USER_ROLE: &str = "user";
 pub const ASSISTANT_ROLE: &str = "assistant";
 /// Tool-call transcript captured as JSON.
 pub const TOOL_CALLS_ROLE: &str = "tool_calls";
+/// A Hermes result without a safe association. Retained for re-import only;
+/// never use the raw output as conversation text or a model tool result.
+pub const UNASSOCIATED_TOOL_ROLE: &str = "tool";
 /// Marker row written when a turn is stopped by `/interrupt`.
 ///
 /// The classic loop (`agent/thread_ops.rs`) and the Engine V2 bridge
@@ -44,11 +47,16 @@ pub const CONVERSATION_ROLES: [&str; 2] = [USER_ROLE, ASSISTANT_ROLE];
 /// path; their content is JSON, never conversation text.
 pub const TOOL_CALL_ROLES: [&str; 1] = [TOOL_CALLS_ROLE];
 
-/// Display-only marker roles: they drive UI state and are never replayed.
-pub const MARKER_ROLES: [&str; 2] = [INTERRUPTED_ROLE, TURN_RECOVERY_ROLE];
+/// Rows used for display state or import reconciliation, never replayed.
+pub const MARKER_ROLES: [&str; 3] = [INTERRUPTED_ROLE, TURN_RECOVERY_ROLE, UNASSOCIATED_TOOL_ROLE];
 
-/// Every machine-written row: tool transcripts plus display markers.
-pub const BOOKKEEPING_ROLES: [&str; 3] = [TOOL_CALLS_ROLE, INTERRUPTED_ROLE, TURN_RECOVERY_ROLE];
+/// Every machine-written row: tool transcripts plus markers.
+pub const BOOKKEEPING_ROLES: [&str; 4] = [
+    TOOL_CALLS_ROLE,
+    INTERRUPTED_ROLE,
+    TURN_RECOVERY_ROLE,
+    UNASSOCIATED_TOOL_ROLE,
+];
 
 /// Assistant-authored rows that are independent events rather than answers.
 ///
@@ -60,13 +68,14 @@ pub const NOTICE_ROLES: [&str; 1] = [MISSION_NOTICE_ROLE];
 ///
 /// Add new roles here *and* to [`classify_conversation_role`]; the census
 /// tests fail until both agree.
-pub const ALL_ROLES: [&str; 6] = [
+pub const ALL_ROLES: [&str; 7] = [
     USER_ROLE,
     ASSISTANT_ROLE,
     TOOL_CALLS_ROLE,
     INTERRUPTED_ROLE,
     TURN_RECOVERY_ROLE,
     MISSION_NOTICE_ROLE,
+    UNASSOCIATED_TOOL_ROLE,
 ];
 
 /// Classification of a durable `conversation_messages.role` value.
@@ -78,7 +87,7 @@ pub enum ConversationRole {
     Assistant,
     /// Tool-call transcript reconstructed into tool messages.
     ToolCalls,
-    /// Display-only marker; never replayed and never used as content.
+    /// Bookkeeping marker; never replayed and never used as content.
     Marker,
     /// Assistant-authored independent event (WI#1210). Replayed as assistant
     /// text, but it answers no question and owns no turn's tools.
@@ -98,7 +107,7 @@ pub fn classify_conversation_role(role: &str) -> ConversationRole {
         USER_ROLE => ConversationRole::User,
         ASSISTANT_ROLE => ConversationRole::Assistant,
         TOOL_CALLS_ROLE => ConversationRole::ToolCalls,
-        INTERRUPTED_ROLE | TURN_RECOVERY_ROLE => ConversationRole::Marker,
+        INTERRUPTED_ROLE | TURN_RECOVERY_ROLE | UNASSOCIATED_TOOL_ROLE => ConversationRole::Marker,
         MISSION_NOTICE_ROLE => ConversationRole::Notice,
         _ => ConversationRole::Unknown,
     }

@@ -179,6 +179,9 @@ def _read_messages(
                 timestamp=_as_float(d.get("timestamp")),
                 tool_calls=_opt_str(d.get("tool_calls")),
                 tool_name=_opt_str(d.get("tool_name")),
+                # Absent on older Hermes homes; the fold then matches a result
+                # to its call by tool name or position (WI#1263).
+                tool_call_id=_opt_str(d.get("tool_call_id")),
             )
         )
     return out

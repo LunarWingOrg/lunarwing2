@@ -2192,6 +2192,29 @@ impl Agent {
     }
 }
 
+/// Read a `tool_calls` row's call summaries and any assistant prose.
+///
+/// The durable row is normally a bare JSON array. An imported transcript
+/// (WI#1263) may instead carry `{"calls": [...], "assistant_text": "..."}` so
+/// prose written alongside the calls survives without becoming a second
+/// assistant answer. Anything else — malformed JSON, a row that is neither
+/// shape — is rejected and the row is skipped, exactly as before.
+fn parsed_tool_calls_row(content: &str) -> Option<(Vec<serde_json::Value>, Option<String>)> {
+    match serde_json::from_str::<serde_json::Value>(content).ok()? {
+        serde_json::Value::Array(calls) => Some((calls, None)),
+        serde_json::Value::Object(mut envelope) => {
+            let assistant_text = envelope
+                .remove("assistant_text")
+                .and_then(|value| value.as_str().map(String::from));
+            match envelope.remove("calls") {
+                Some(serde_json::Value::Array(calls)) => Some((calls, assistant_text)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Rebuild full LLM-compatible `ChatMessage` sequence from DB messages.
 ///
 /// Parses `role="tool_calls"` rows to reconstruct `assistant_with_tool_calls`
@@ -2212,61 +2235,71 @@ fn rebuild_chat_messages_from_db(
                 result.push(ChatMessage::assistant(&msg.content))
             }
             ConversationRole::ToolCalls => {
-                // Try to parse the enriched JSON and rebuild tool messages.
-                if let Ok(calls) = serde_json::from_str::<Vec<serde_json::Value>>(&msg.content) {
-                    if calls.is_empty() {
-                        continue;
+                let Some((calls, assistant_text)) = parsed_tool_calls_row(&msg.content) else {
+                    continue;
+                };
+                if calls.is_empty() {
+                    if let Some(text) = assistant_text.filter(|text| !text.is_empty()) {
+                        result.push(ChatMessage::assistant_preamble(text));
                     }
-
-                    // Check if this is an enriched row (has call_id) or legacy
-                    let has_call_id = calls
-                        .first()
-                        .and_then(|c| c.get("call_id"))
-                        .and_then(|v| v.as_str())
-                        .is_some();
-
-                    if has_call_id {
-                        // Build assistant_with_tool_calls + tool_result messages
-                        let tool_calls: Vec<ToolCall> = calls
-                            .iter()
-                            .map(|c| ToolCall {
-                                id: c["call_id"].as_str().unwrap_or("call_0").to_string(),
-                                name: c["name"].as_str().unwrap_or("unknown").to_string(),
-                                arguments: c
-                                    .get("parameters")
-                                    .cloned()
-                                    .unwrap_or(serde_json::json!({})),
-                                reasoning: None,
-                            })
-                            .collect();
-
-                        // The assistant text for tool_calls is always None here;
-                        // the final assistant response comes as a separate
-                        // "assistant" row after this tool_calls row.
-                        result.push(ChatMessage::assistant_with_tool_calls(None, tool_calls));
-
-                        // Emit tool_result messages for each call
-                        for c in &calls {
-                            let call_id = c["call_id"].as_str().unwrap_or("call_0").to_string();
-                            let name = c["name"].as_str().unwrap_or("unknown").to_string();
-                            let content = if let Some(err) = c.get("error").and_then(|v| v.as_str())
-                            {
-                                format!("Error: {}", err)
-                            } else if let Some(res) = c.get("result").and_then(|v| v.as_str()) {
-                                res.to_string()
-                            } else if let Some(preview) =
-                                c.get("result_preview").and_then(|v| v.as_str())
-                            {
-                                preview.to_string()
-                            } else {
-                                "OK".to_string()
-                            };
-                            result.push(ChatMessage::tool_result(call_id, name, content));
-                        }
-                    }
-                    // Legacy rows without call_id: skip (will appear as
-                    // simple user/assistant pairs, same as before this fix).
+                    continue;
                 }
+
+                // Check if this is an enriched row (has call_id) or legacy
+                let has_call_id = calls
+                    .first()
+                    .and_then(|c| c.get("call_id"))
+                    .and_then(|v| v.as_str())
+                    .is_some();
+
+                if has_call_id {
+                    // Build assistant_with_tool_calls + tool_result messages
+                    let tool_calls: Vec<ToolCall> = calls
+                        .iter()
+                        .map(|c| ToolCall {
+                            id: c["call_id"].as_str().unwrap_or("call_0").to_string(),
+                            name: c["name"].as_str().unwrap_or("unknown").to_string(),
+                            arguments: c
+                                .get("parameters")
+                                .cloned()
+                                .unwrap_or(serde_json::json!({})),
+                            reasoning: None,
+                        })
+                        .collect();
+
+                    // Native rows carry no assistant text here; the final
+                    // response comes as a separate "assistant" row. An
+                    // imported transcript (WI#1263) may carry prose that
+                    // accompanied the calls, which belongs on this message.
+                    result.push(ChatMessage::assistant_with_tool_calls(
+                        assistant_text,
+                        tool_calls,
+                    ));
+
+                    // Emit tool_result messages for each call
+                    for c in &calls {
+                        let call_id = c["call_id"].as_str().unwrap_or("call_0").to_string();
+                        let name = c["name"].as_str().unwrap_or("unknown").to_string();
+                        if c["result_missing"] == true {
+                            result.push(ChatMessage::missing_tool_result(call_id, name));
+                            continue;
+                        }
+                        let content = if let Some(err) = c.get("error").and_then(|v| v.as_str()) {
+                            format!("Error: {}", err)
+                        } else if let Some(res) = c.get("result").and_then(|v| v.as_str()) {
+                            res.to_string()
+                        } else if let Some(preview) =
+                            c.get("result_preview").and_then(|v| v.as_str())
+                        {
+                            preview.to_string()
+                        } else {
+                            "OK".to_string()
+                        };
+                        result.push(ChatMessage::tool_result(call_id, name, content));
+                    }
+                }
+                // Legacy rows without call_id: skip (will appear as
+                // simple user/assistant pairs, same as before this fix).
             }
             // Display markers never reach the model, and an unregistered role
             // is treated exactly like a marker.
@@ -2567,6 +2600,228 @@ mod tests {
         // final assistant
         assert_eq!(result[4].role, crate::llm::Role::Assistant);
         assert_eq!(result[4].content, "I found some results.");
+    }
+
+    /// WI#1263: an imported transcript row replays its calls and their results
+    /// exactly like a native row, and keeps the prose that accompanied them on
+    /// the assistant message that owns the calls.
+    #[test]
+    fn test_rebuild_chat_messages_with_imported_tool_call_envelope() {
+        let envelope = serde_json::json!({
+            "calls": [
+                {"name": "memory", "call_id": "abc123456", "result": "stored", "result_preview": "stored"}
+            ],
+            "assistant_text": "I will check.",
+        });
+        let messages = vec![
+            make_db_msg("user", "remember this"),
+            make_db_msg("tool_calls", &envelope.to_string()),
+            make_db_msg("assistant", "Done."),
+        ];
+        let result = rebuild_chat_messages_from_db(&messages);
+
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[1].role, crate::llm::Role::Assistant);
+        assert_eq!(result[1].content, "I will check.");
+        let calls = result[1].tool_calls.as_ref().expect("calls replayed");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "memory");
+        assert_eq!(calls[0].id, "abc123456");
+        assert_eq!(result[2].role, crate::llm::Role::Tool);
+        assert_eq!(result[2].tool_call_id, Some("abc123456".to_string()));
+        assert_eq!(result[2].content, "stored");
+        assert_eq!(result[3].content, "Done.");
+    }
+
+    /// The adapter checks the stored rows and the browser replays the turn
+    /// from this fixture. Exercise the actual restore and checkpoint paths too.
+    #[test]
+    fn imported_batches_survive_thread_restore_and_history_projection() {
+        use crate::channels::web::types::TurnInfo;
+        use crate::channels::web::util::build_turns_from_db_messages;
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kawarimi_tool_history.json"
+        ))
+        .unwrap();
+        let rows: Vec<_> = fixture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let content = row[2]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| row[2].to_string());
+                make_db_msg(row[1].as_str().unwrap(), &content)
+            })
+            .collect();
+        let durable = build_turns_from_db_messages(&rows);
+        assert_eq!(durable.len(), 1);
+        let mut thread = Thread::new(Uuid::new_v4());
+        thread.restore_from_messages(rebuild_chat_messages_from_db(&rows));
+        assert_eq!(thread.turns.len(), 1);
+        let replay = thread.messages();
+        let content: Vec<_> = replay.iter().map(|msg| msg.content.as_str()).collect();
+        assert_eq!(
+            content,
+            [
+                "Check and save.",
+                "First, check.",
+                "stored",
+                "Tool result unavailable in imported history.",
+                "Next, save.",
+                "saved",
+                "Done.",
+            ]
+        );
+        assert!(replay[3].result_missing);
+        let first = replay[1].tool_calls.as_ref().unwrap();
+        let second = replay[4].tool_calls.as_ref().unwrap();
+        assert_eq!((first.len(), second.len()), (2, 1));
+        for (call, result) in [(&first[0], 2), (&first[1], 3), (&second[0], 5)] {
+            assert_eq!(replay[result].tool_call_id.as_ref(), Some(&call.id));
+            assert_eq!(replay[result].name.as_ref(), Some(&call.name));
+        }
+        assert_ne!(first[0].id, second[0].id);
+        let restored = TurnInfo::from(&thread.turns[0]);
+        let checkpoint = serde_json::to_string(&replay).unwrap();
+        thread.restore_from_messages(serde_json::from_str(&checkpoint).unwrap());
+        let resumed = TurnInfo::from(&thread.turns[0]);
+        for turn in [&durable[0], &restored, &resumed] {
+            let value = serde_json::to_value(turn).unwrap();
+            for (key, expected) in fixture["turn"].as_object().unwrap() {
+                assert_eq!(&value[key], expected, "{key}");
+            }
+            assert!(!value.to_string().contains("unassigned"));
+        }
+    }
+
+    #[test]
+    fn unsupported_call_prose_does_not_consume_the_final_answer() {
+        use crate::channels::web::types::TurnInfo;
+        use crate::channels::web::util::build_turns_from_db_messages;
+
+        let rows = [
+            make_db_msg("user", "question"),
+            make_db_msg(
+                "tool_calls",
+                r#"{"calls":[],"assistant_text":"going to check"}"#,
+            ),
+            make_db_msg("tool", "private result"),
+            make_db_msg("assistant", "final"),
+        ];
+        let durable = build_turns_from_db_messages(&rows);
+        assert_eq!(durable.len(), 1);
+        let check = |turn: &TurnInfo| {
+            assert_eq!(turn.preamble.as_deref(), Some("going to check"));
+            assert_eq!(turn.response.as_deref(), Some("final"));
+            assert_eq!(turn.state, "Completed");
+            assert!(turn.tool_calls.is_empty());
+            assert!(turn.after_tools.is_none());
+        };
+        check(&durable[0]);
+        let mut thread = Thread::new(Uuid::new_v4());
+        let mut messages = rebuild_chat_messages_from_db(&rows);
+        for _ in 0..2 {
+            thread.restore_from_messages(messages);
+            assert_eq!(thread.turns.len(), 1);
+            check(&TurnInfo::from(&thread.turns[0]));
+            let replay = thread.messages();
+            assert_eq!(
+                replay
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>(),
+                ["question", "going to check", "final"]
+            );
+            assert!(replay[1].is_preamble);
+            assert!(!replay[2].is_preamble);
+            assert!(replay.iter().all(|m| m.tool_calls.is_none()));
+            messages = serde_json::from_value(serde_json::to_value(replay).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn unsupported_prose_stays_on_its_side_of_named_calls() {
+        use crate::channels::web::types::TurnInfo;
+        use crate::channels::web::util::build_turns_from_db_messages;
+
+        let rows = [
+            make_db_msg("user", "question"),
+            make_db_msg("tool_calls", r#"{"calls":[],"assistant_text":"before"}"#),
+            make_db_msg("tool", "ignored"),
+            make_db_msg(
+                "tool_calls",
+                r#"{"calls":[{"name":"read","call_id":"one","result":"output"}],"assistant_text":"reading"}"#,
+            ),
+            make_db_msg("tool_calls", r#"{"calls":[],"assistant_text":"after"}"#),
+            make_db_msg("assistant", "final"),
+        ];
+        let durable = build_turns_from_db_messages(&rows);
+        let mut thread = Thread::new(Uuid::new_v4());
+        thread.restore_from_messages(rebuild_chat_messages_from_db(&rows));
+        let restored = TurnInfo::from(&thread.turns[0]);
+        for turn in [&durable[0], &restored] {
+            assert_eq!(turn.preamble.as_deref(), Some("before\n\nreading"));
+            assert_eq!(turn.tool_calls.len(), 1);
+            assert_eq!(turn.after_tools.as_deref(), Some("after"));
+            assert_eq!(turn.response.as_deref(), Some("final"));
+        }
+        let replay = thread.messages();
+        assert_eq!(
+            replay
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["question", "before\n\nreading", "output", "after", "final"]
+        );
+    }
+
+    #[test]
+    fn native_calls_keep_their_default_result_and_literal_output() {
+        let messages = [
+            make_db_msg("user", "test"),
+            make_db_msg(
+                "tool_calls",
+                r#"[
+                {"name":"a","call_id":"one"},
+                {"name":"b","call_id":"two","result":"Tool result unavailable in imported history."}
+            ]"#,
+            ),
+            make_db_msg("assistant", "done"),
+        ];
+        let mut thread = Thread::new(Uuid::new_v4());
+        thread.restore_from_messages(rebuild_chat_messages_from_db(&messages));
+        let replay = thread.messages();
+        assert_eq!(replay[2].content, "OK");
+        assert!(!replay[3].result_missing);
+        assert_eq!(
+            replay[3].content,
+            "Tool result unavailable in imported history."
+        );
+        assert!(
+            !serde_json::to_string(&replay)
+                .unwrap()
+                .contains("result_missing")
+        );
+    }
+
+    /// WI#1263: an envelope with no calls array, or a row that is neither
+    /// shape, is skipped rather than replayed as model context.
+    #[test]
+    fn test_rebuild_chat_messages_skips_unusable_tool_call_rows() {
+        let no_calls = serde_json::json!({"assistant_text": "only prose"});
+        let messages = vec![
+            make_db_msg("user", "Hi"),
+            make_db_msg("tool_calls", &no_calls.to_string()),
+            make_db_msg("tool_calls", "42"),
+            make_db_msg("assistant", "Done"),
+        ];
+        let result = rebuild_chat_messages_from_db(&messages);
+
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().all(|message| message.tool_calls.is_none()));
     }
 
     #[test]

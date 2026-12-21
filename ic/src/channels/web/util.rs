@@ -1,10 +1,11 @@
 //! Shared utility functions for the web gateway.
 
+use crate::agent::session::append_preamble;
 use crate::channels::StatusUpdate;
 use crate::channels::web::types::{ReasoningSummary, ToolCallInfo, ToolDecisionDto, TurnInfo};
 use crate::history::roles::{
-    ASSISTANT_ROLE, INTERRUPTED_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE,
-    is_notice_role,
+    ASSISTANT_ROLE, INTERRUPTED_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, UNASSOCIATED_TOOL_ROLE,
+    USER_ROLE, is_notice_role,
 };
 
 pub fn reasoning_summary(tool_calls: &[ToolCallInfo]) -> Option<ReasoningSummary> {
@@ -96,6 +97,56 @@ struct HistoryRecovery {
     recovery: crate::channels::web::types::TurnRecoveryInfo,
 }
 
+/// The first batch introduces the turn. With no named calls, all recoverable
+/// prose is the introduction; otherwise leftover prose follows the last call.
+fn turn_preambles(
+    calls: &mut [ToolCallInfo],
+    trailing: Option<String>,
+) -> (Option<String>, Option<String>) {
+    match calls.first_mut() {
+        Some(first) => (first.preamble.take(), trailing),
+        None => (trailing, None),
+    }
+}
+
+/// Both history routes must present restored turns the same way as durable rows.
+impl From<&crate::agent::session::Turn> for TurnInfo {
+    fn from(turn: &crate::agent::session::Turn) -> Self {
+        let mut tool_calls: Vec<_> = turn
+            .tool_calls
+            .iter()
+            .map(|tc| ToolCallInfo {
+                name: tc.name.clone(),
+                preamble: tc.preamble.clone().filter(|text| !text.is_empty()),
+                result_missing: tc.result_missing,
+                has_result: tc.result.is_some(),
+                has_error: tc.error.is_some(),
+                result_preview: tc.result.as_ref().map(|result| match result {
+                    serde_json::Value::String(s) => truncate_preview(s, 500),
+                    other => truncate_preview(&other.to_string(), 500),
+                }),
+                error: tc.error.clone(),
+            })
+            .collect();
+        let (preamble, after_tools) =
+            turn_preambles(&mut tool_calls, turn.trailing_preamble.clone());
+        Self {
+            turn_number: turn.turn_number,
+            user_input: turn.user_input.clone(),
+            response: turn.response.clone(),
+            preamble,
+            after_tools,
+            notice_id: None,
+            state: format!("{:?}", turn.state),
+            started_at: turn.started_at.to_rfc3339(),
+            completed_at: turn.completed_at.map(|dt| dt.to_rfc3339()),
+            reasoning: reasoning_summary(&tool_calls),
+            tool_calls,
+            recovery: None,
+        }
+    }
+}
+
 /// Pair user/tool/assistant rows and overlay recovery markers by user-message id.
 ///
 /// A mission notice (WI#1210) is an independent event: it never completes the
@@ -110,7 +161,14 @@ pub fn build_turns_from_db_messages(
     let mut turn_number = 0;
     let mut iter = messages
         .iter()
-        .filter(|msg| msg.role != TURN_RECOVERY_ROLE)
+        // Unassociated Hermes results remain inert `tool` rows for repair.
+        // They must not split a question from its transcript or final answer.
+        .filter(|msg| {
+            !matches!(
+                msg.role.as_str(),
+                TURN_RECOVERY_ROLE | UNASSOCIATED_TOOL_ROLE
+            )
+        })
         .peekable();
 
     while let Some(msg) = iter.next() {
@@ -133,6 +191,14 @@ pub fn build_turns_from_db_messages(
             }
         } else if msg.role == ASSISTANT_ROLE || is_notice_role(&msg.role) {
             turns.push(standalone_turn(turn_number, msg));
+            turn_number += 1;
+        } else if msg.role == TOOL_CALLS_ROLE
+            && let Some(turn) = standalone_tool_turn(turn_number, msg)
+        {
+            // A tool transcript the turn above did not consume — it follows an
+            // answer, or opens a fragment with no question of its own. It keeps
+            // its calls instead of vanishing or leaking raw call JSON.
+            turns.push(turn);
             turn_number += 1;
         }
     }
@@ -162,6 +228,8 @@ fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessag
         turn_number,
         user_input: msg.content.clone(),
         response: None,
+        preamble: None,
+        after_tools: None,
         notice_id: None,
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
@@ -172,12 +240,46 @@ fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessag
     }
 }
 
+/// A tool transcript that belongs to no user message (WI#1263).
+///
+/// Routine and imported fragments can start mid-turn, or follow an answer that
+/// already closed the question. The row is not a conversation role, so it must
+/// never become an assistant answer; when it carries calls or prose it is
+/// surfaced as an entry of its own, and when it carries neither it is dropped
+/// so an unreadable row never shows up as an empty entry.
+fn standalone_tool_turn(
+    turn_number: usize,
+    msg: &crate::history::ConversationMessage,
+) -> Option<TurnInfo> {
+    let row = history_tool_calls(msg);
+    if row.calls.is_empty() && row.assistant_text.is_none() {
+        return None;
+    }
+    let tool_calls = row.calls;
+    Some(TurnInfo {
+        turn_number,
+        user_input: String::new(),
+        response: None,
+        preamble: row.assistant_text,
+        after_tools: None,
+        notice_id: None,
+        state: "Completed".to_string(),
+        started_at: msg.created_at.to_rfc3339(),
+        completed_at: Some(msg.created_at.to_rfc3339()),
+        reasoning: reasoning_summary(&tool_calls),
+        tool_calls,
+        recovery: None,
+    })
+}
+
 /// An assistant row or mission notice that belongs to no user message.
 fn standalone_turn(turn_number: usize, msg: &crate::history::ConversationMessage) -> TurnInfo {
     TurnInfo {
         turn_number,
         user_input: String::new(),
         response: Some(msg.content.clone()),
+        preamble: None,
+        after_tools: None,
         notice_id: is_notice_role(&msg.role).then_some(msg.id),
         state: "Completed".to_string(),
         started_at: msg.created_at.to_rfc3339(),
@@ -234,7 +336,9 @@ fn set_response(turn: &mut TurnInfo, assistant_msg: &crate::history::Conversatio
 /// Attach the turn's own rows: tool transcript, answer, interruption marker.
 ///
 /// Adjacency rules are unchanged for ordinary and legacy rows; a notice row is
-/// the only thing a turn may see past.
+/// the only thing a turn may see past. Successive `tool_calls` rows are all
+/// taken — one assistant turn may call tools more than once before answering,
+/// and an imported transcript (WI#1263) carries one row per call sequence.
 fn fill_turn_from_rows<'a, I>(
     turn: &mut TurnInfo,
     iter: &mut std::iter::Peekable<I>,
@@ -242,9 +346,18 @@ fn fill_turn_from_rows<'a, I>(
 ) where
     I: Iterator<Item = &'a crate::history::ConversationMessage>,
 {
-    if let Some(tc_msg) = take_owned_row(iter, notices, TOOL_CALLS_ROLE) {
-        turn.tool_calls = history_tool_calls(tc_msg);
+    let mut pending = None;
+    while let Some(tc_msg) = take_owned_row(iter, notices, TOOL_CALLS_ROLE) {
+        let mut row = history_tool_calls(tc_msg);
+        if let Some(text) = row.assistant_text {
+            append_preamble(&mut pending, text);
+        }
+        if let Some(first) = row.calls.first_mut() {
+            first.preamble = pending.take();
+        }
+        turn.tool_calls.extend(row.calls);
     }
+    (turn.preamble, turn.after_tools) = turn_preambles(&mut turn.tool_calls, pending);
     if let Some(assistant_msg) = take_owned_row(iter, notices, ASSISTANT_ROLE) {
         set_response(turn, assistant_msg);
     }
@@ -280,22 +393,72 @@ fn apply_recovery_marker(turn: &mut TurnInfo, status: Option<&HistoryRecovery>) 
     turn.recovery = Some(status.recovery.clone());
 }
 
-fn history_tool_calls(msg: &crate::history::ConversationMessage) -> Vec<ToolCallInfo> {
-    match serde_json::from_str::<Vec<serde_json::Value>>(&msg.content) {
-        Ok(calls) => calls
-            .iter()
-            .map(|call| ToolCallInfo {
-                name: call["name"].as_str().unwrap_or("unknown").to_string(),
-                has_result: call.get("result_preview").is_some(),
-                has_error: call.get("error").is_some(),
-                result_preview: call["result_preview"].as_str().map(String::from),
-                error: call["error"].as_str().map(String::from),
-            })
-            .collect(),
+/// One `tool_calls` row: its call summaries plus any assistant prose.
+///
+/// The durable row is normally a bare JSON array. An imported transcript
+/// (WI#1263) may instead carry `{"calls": [...], "assistant_text": "..."}` so
+/// prose written alongside the calls survives without becoming a second answer.
+struct HistoryToolCalls {
+    calls: Vec<ToolCallInfo>,
+    assistant_text: Option<String>,
+}
+
+fn history_tool_calls(msg: &crate::history::ConversationMessage) -> HistoryToolCalls {
+    let parsed = serde_json::from_str::<serde_json::Value>(&msg.content);
+    let (calls, assistant_text) = match parsed {
+        Ok(serde_json::Value::Array(calls)) => (calls, None),
+        Ok(serde_json::Value::Object(mut envelope)) => {
+            let text = envelope
+                .remove("assistant_text")
+                .and_then(|value| value.as_str().map(String::from));
+            match envelope.remove("calls") {
+                Some(serde_json::Value::Array(calls)) => (calls, text),
+                _ => {
+                    tracing::warn!(
+                        message_id = %msg.id,
+                        "tool_calls envelope in DB has no calls array, skipping"
+                    );
+                    return HistoryToolCalls {
+                        calls: Vec::new(),
+                        assistant_text: text,
+                    };
+                }
+            }
+        }
+        Ok(_) => {
+            tracing::warn!(
+                message_id = %msg.id,
+                "tool_calls row in DB is neither an array nor an envelope, skipping"
+            );
+            return HistoryToolCalls {
+                calls: Vec::new(),
+                assistant_text: None,
+            };
+        }
         Err(error) => {
             tracing::warn!(message_id = %msg.id, "Malformed tool_calls JSON in DB, skipping: {error}");
-            Vec::new()
+            return HistoryToolCalls {
+                calls: Vec::new(),
+                assistant_text: None,
+            };
         }
+    };
+
+    HistoryToolCalls {
+        calls: calls.iter().map(tool_call_info).collect(),
+        assistant_text,
+    }
+}
+
+fn tool_call_info(call: &serde_json::Value) -> ToolCallInfo {
+    ToolCallInfo {
+        name: call["name"].as_str().unwrap_or("unknown").to_string(),
+        preamble: None,
+        result_missing: call["result_missing"] == true,
+        has_result: call.get("result_preview").is_some(),
+        has_error: call.get("error").is_some(),
+        result_preview: call["result_preview"].as_str().map(String::from),
+        error: call["error"].as_str().map(String::from),
     }
 }
 
@@ -703,6 +866,124 @@ mod tests {
             turns[1].response.as_deref(),
             Some("Routine executed: found 2 issues")
         );
+    }
+
+    /// WI#1263: an imported turn keeps its final answer, its call sequence and
+    /// its result association, and never shows raw call JSON as an answer.
+    #[test]
+    fn imported_tool_call_rows_render_as_calls_not_answers() {
+        let calls = serde_json::json!([
+            {"name": "memory", "call_id": "abc123456", "result_preview": "stored", "result": "stored"}
+        ]);
+        let messages = vec![
+            make_msg(USER_ROLE, "remember this", 0),
+            make_msg(TOOL_CALLS_ROLE, &calls.to_string(), 1),
+            make_msg(ASSISTANT_ROLE, "Done.", 2),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1, "one question must stay one entry");
+        assert_eq!(turns[0].user_input, "remember this");
+        assert_eq!(turns[0].response.as_deref(), Some("Done."));
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(turns[0].tool_calls[0].name, "memory");
+        assert!(turns[0].tool_calls[0].has_result);
+        assert_eq!(
+            turns[0].tool_calls[0].result_preview.as_deref(),
+            Some("stored")
+        );
+    }
+
+    /// WI#1263: prose written alongside the calls survives without becoming a
+    /// second assistant reply.
+    #[test]
+    fn imported_envelope_keeps_prose_out_of_the_response() {
+        let envelope = serde_json::json!({
+            "calls": [{"name": "search", "call_id": "abc123456", "result_preview": "found"}],
+            "assistant_text": "I will check.",
+        });
+        let messages = vec![
+            make_msg(USER_ROLE, "what is up?", 0),
+            make_msg(TOOL_CALLS_ROLE, &envelope.to_string(), 1),
+            make_msg(ASSISTANT_ROLE, "All good.", 2),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].response.as_deref(), Some("All good."));
+        assert_eq!(turns[0].preamble.as_deref(), Some("I will check."));
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert!(
+            !format!("{turns:?}").contains("\"calls\""),
+            "raw call JSON must not reach the rendered turn"
+        );
+    }
+
+    /// WI#1263: two successive call sequences stay one turn with both calls.
+    #[test]
+    fn successive_tool_call_rows_both_join_the_turn() {
+        let first = serde_json::json!([
+            {"name": "memory", "call_id": "aaa111111", "result": "r1"},
+            {"name": "search", "call_id": "aaa111112", "result": "r2"},
+        ]);
+        let second = serde_json::json!([{"name": "write", "call_id": "bbb222222", "result": "r3"}]);
+        let messages = vec![
+            make_msg(USER_ROLE, "do it", 0),
+            make_msg(TOOL_CALLS_ROLE, &first.to_string(), 1),
+            make_msg(TOOL_CALLS_ROLE, &second.to_string(), 2),
+            make_msg(ASSISTANT_ROLE, "Finished.", 3),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        let names: Vec<&str> = turns[0]
+            .tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        assert_eq!(names, ["memory", "search", "write"]);
+        assert_eq!(turns[0].response.as_deref(), Some("Finished."));
+    }
+
+    /// WI#1263: a transcript row no question owns keeps its calls instead of
+    /// disappearing, and an unreadable one never becomes an empty entry.
+    #[test]
+    fn an_unowned_tool_transcript_keeps_its_calls() {
+        let calls = serde_json::json!([{"name": "shell", "call_id": "ccc333333", "result": "ok"}]);
+        let messages = vec![
+            make_msg(USER_ROLE, "question", 0),
+            make_msg(ASSISTANT_ROLE, "answer", 1),
+            make_msg(TOOL_CALLS_ROLE, &calls.to_string(), 2),
+            make_msg(TOOL_CALLS_ROLE, "not json", 3),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 2, "malformed row must not add an entry");
+        assert_eq!(turns[0].response.as_deref(), Some("answer"));
+        assert_eq!(turns[1].user_input, "");
+        assert!(turns[1].response.is_none());
+        assert_eq!(turns[1].tool_calls.len(), 1);
+        assert_eq!(turns[1].tool_calls[0].name, "shell");
+    }
+
+    /// WI#1263: an envelope without a calls array is reported, not rendered.
+    #[test]
+    fn an_envelope_without_calls_is_not_rendered() {
+        let envelope = serde_json::json!({"assistant_text": "only prose"});
+        let messages = vec![
+            make_msg(USER_ROLE, "question", 0),
+            make_msg(TOOL_CALLS_ROLE, &envelope.to_string(), 1),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].tool_calls.is_empty());
+        assert_eq!(turns[0].preamble.as_deref(), Some("only prose"));
     }
 
     #[test]

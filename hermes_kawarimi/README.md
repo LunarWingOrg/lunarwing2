@@ -51,10 +51,92 @@ structurally cannot occur here — there is no restore and no rekey.
 | `config.yaml` (raw) | `memory_documents` `imported/hermes-config.json` (reference copy) |
 | `config.yaml` (top-level scalars) | `settings` keys `hermes.<key>` (namespaced, never clobbers LunarWing's own keys) |
 | `state.db` `sessions` / `messages` | `conversations` / `conversation_messages` (deterministic `uuid5` ids) |
+| `state.db` assistant row with `tool_calls` + matched `tool` rows | one `conversation_messages` row with `role="tool_calls"` (see below) |
 | `.env` + `auth.json` (credentials) | `secrets` (AES-256-GCM via `secrets_ops.insert_secret`) |
 | `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` |
 | `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` |
+
+## Imported tool calls (WI#1263)
+
+Hermes records a turn that calls tools as an **assistant row whose `tool_calls`
+column holds the call list**, followed by one **`tool` row per result**.
+LunarWing's durable shape is different: one `role="tool_calls"` row holding a
+JSON array of call summaries, followed by the assistant row that carries the
+final answer (`ic/src/agent/thread_ops.rs::persist_tool_calls`).
+
+Copying source rows one-for-one lost the call: the old mapper coalesced
+`content` **or** `tool_calls` into the single `conversation_messages.content`
+column, so a call-only row surfaced its raw call JSON as a second assistant
+reply, a mixed prose+call row dropped the call entirely, and the `tool` rows
+never reached the chat view at all. `tool_transcript.py` folds a session into
+LunarWing's own shape instead:
+
+| Source rows | Written rows |
+|---|---|
+| assistant row with named calls (with or without prose) | one `tool_calls` row, keyed by the calling row's source id |
+| unsupported call with prose | `tool_calls` row with `{"calls": [], "assistant_text": "..."}` |
+| matched, nonempty `tool` result | folded into the call as `result` / `result_preview` |
+| unmatched or ambiguous nonempty result | retained under its source id as an inert `tool` row, excluded from chat and model context |
+| missing or empty result | `result_missing: true` on the affected call; no result row written |
+| assistant row with the final answer | unchanged `assistant` row |
+
+* **Matching stops at the next non-tool message.** Only the consecutive
+  results immediately after a calling assistant message belong to that batch.
+  Explicit ids must match and any supplied name must agree. For older sources
+  without result ids, a unique name can identify a remaining call. With no
+  labels, the importer accepts a complete positional sequence (including
+  nameless slots) or a single remaining pair. Ambiguous results stay separate.
+* **Call arguments are not persisted.** LunarWing's own writer does not store
+  them either; imported rows must not widen that. `call_id` is a port of
+  `llm::generate_tool_call_id` (9 base-62 chars), because imported rows are
+  replayed into provider context and some providers reject other id shapes.
+  Matched results follow the native truncation budgets (500-byte preview,
+  1000-byte head+tail result). Unassociated results retain their original
+  content for repair.
+* **Prose alongside a call is preserved**, in an envelope
+  `{"calls": [...], "assistant_text": "..."}`. The gateway places the first
+  batch's text on the turn and later preambles on the first call of each
+  batch. Chat and restored model context show each text before its own calls,
+  followed by one final answer. Native rows keep the bare array.
+  If a declaration is unreadable, its prose stays before the next batch or
+  final answer. It declares no tools and cannot complete the turn. A valid
+  empty call list on an ordinary answer with no tool rows stays an answer.
+* **Unavailable output** is labelled “result unavailable” in chat. Restored
+  context pairs the call with “Tool result unavailable in imported history.”
+  Native calls without the marker keep their existing behavior.
+* **Unsupported shapes are reported, never silently dropped**: invalid JSON, a
+  non-array payload, a call entry with no usable name, a result with no
+  matching call, or a missing or blank result. Warnings identify the session,
+  source message and, where applicable, call position without arguments or
+  result values.
+
+### Already imported rows
+
+Existing rows change only on re-import. Keep a backup and the original Hermes
+source. Reusing a tenant name requires `--force` and can overwrite later changes
+to documents, conversations, messages, settings and same-named secrets.
+
+The loader uses stable source-derived ids. In one transaction it updates
+supported calling rows and removes the separate result rows whose
+output was folded. For malformed or entirely nameless calls it keeps any
+assistant prose. **If there is no usable call and no prose, re-import deletes
+the previous raw assistant row** to keep call arguments out of chat. Nonempty
+unassociated results remain stored under their own ids. A blank result leaves
+any previous separate result row untouched. After correcting the source, a
+subsequent import can associate the output and retire that separate row.
+
+When timestamps tie, Hermes orders messages by source id. PostgreSQL uses
+`write_order` (migration V29). Before writing tied calls or results, the
+loader records the existing order, including native messages. A repaired
+call stays with its exchange, even when a later native question has the
+same timestamp. If an earlier repair already displaced the answer, re-import
+uses the source question and call sequence to bring it back. The loader
+reuses slots freed by consumed results or shifts imported rows to make room
+on the original question's side of the native message. UUIDs,
+timestamps and native `write_order` values stay unchanged. If there is no
+room between those neighbors, the import reports the conflict and rolls
+back the database transaction. Check the source timestamps before retrying.
 
 ## Memory providers (Mem0, Enfold)
 
@@ -326,10 +408,12 @@ hermes_kawarimi/
 ├── skills_mapper.py   # HermesSkill -> MappedSkill (flatten + translate)
 ├── skills_install.py  # MappedSkill -> <skills dir>/<name>/ + fidelity check
 ├── mapper.py       # snapshot -> MappedAgent (pure, deterministic)
+├── tool_transcript.py  # source rows -> LunarWing tool_calls rows (WI#1263)
 ├── loader.py       # --apply: provision + populate live DB + secrets + skills
 ├── config.py       # ImportPlan (JSON save/resume)
 ├── cli.py          # `inspect` + `import`
 ├── model_tests.py / extract_tests.py / mapper_tests.py
+├── tool_transcript_tests.py
 ├── skills_extract_tests.py / skills_mapper_tests.py / skills_install_tests.py
 ├── memory_providers_tests.py
 ├── config_tests.py / loader_tests.py / loader_populate_tests.py
@@ -343,6 +427,7 @@ hermes_kawarimi/
 # Unit tests (no root, no DB) — all twelve modules
 python3 -m unittest hermes_kawarimi.model_tests \
   hermes_kawarimi.extract_tests hermes_kawarimi.mapper_tests \
+  hermes_kawarimi.tool_transcript_tests \
   hermes_kawarimi.skills_extract_tests hermes_kawarimi.skills_mapper_tests \
   hermes_kawarimi.skills_install_tests hermes_kawarimi.memory_providers_tests \
   hermes_kawarimi.config_tests hermes_kawarimi.loader_tests \

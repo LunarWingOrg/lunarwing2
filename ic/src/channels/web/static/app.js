@@ -2798,12 +2798,7 @@ function loadHistory(before, beforeId, options) {
           maybeInsertTimeSeparator(fragment, turn.started_at);
           fragment.appendChild(createMessageElement('user', turn.user_input, { timestamp: turn.started_at }));
         }
-        if (turn.reasoning) {
-          fragment.appendChild(createReasoningSummaryElement(turn.reasoning, false));
-        }
-        if (turn.tool_calls && turn.tool_calls.length > 0) {
-          fragment.appendChild(createToolCallsSummaryElement(turn.tool_calls));
-        }
+        appendTurnTools(fragment, turn);
         if (turn.failure_kind && turn.error) {
           fragment.appendChild(createMessageElement('system', turn.failure_kind + ': ' + turn.error));
         }
@@ -2849,12 +2844,7 @@ function loadHistory(before, beforeId, options) {
           const userDiv = createMessageElement('user', turn.user_input, { timestamp: turn.started_at });
           fragment.appendChild(userDiv);
         }
-        if (turn.reasoning) {
-          fragment.appendChild(createReasoningSummaryElement(turn.reasoning, false));
-        }
-        if (turn.tool_calls && turn.tool_calls.length > 0) {
-          fragment.appendChild(createToolCallsSummaryElement(turn.tool_calls));
-        }
+        appendTurnTools(fragment, turn);
         if (turn.failure_kind && turn.error) {
           fragment.appendChild(createMessageElement('system', turn.failure_kind + ': ' + turn.error));
         }
@@ -3003,6 +2993,28 @@ function renderReasoningSummary(element, reasoning) {
   }
 }
 
+// Keep each imported preamble immediately before the calls it introduced.
+function appendTurnTools(fragment, turn) {
+  const appendPreamble = (text) => {
+    fragment.appendChild(createMessageElement('assistant', text, { timestamp: turn.started_at }));
+  };
+  if (turn.preamble) appendPreamble(turn.preamble);
+  if (turn.reasoning) {
+    fragment.appendChild(createReasoningSummaryElement(turn.reasoning, false));
+  }
+  let batch = [];
+  for (const call of turn.tool_calls || []) {
+    if (call.preamble) {
+      if (batch.length) fragment.appendChild(createToolCallsSummaryElement(batch));
+      batch = [];
+      appendPreamble(call.preamble);
+    }
+    batch.push(call);
+  }
+  if (batch.length) fragment.appendChild(createToolCallsSummaryElement(batch));
+  if (turn.after_tools) appendPreamble(turn.after_tools);
+}
+
 function createToolCallsSummaryElement(toolCalls) {
   const div = document.createElement('div');
   div.className = 'tool-calls-summary';
@@ -3010,6 +3022,10 @@ function createToolCallsSummaryElement(toolCalls) {
   const header = document.createElement('div');
   header.className = 'tool-calls-header';
   header.textContent = toolCalls.length + ' tool' + (toolCalls.length !== 1 ? 's' : '') + ' used';
+  const missing = toolCalls.filter((tc) => tc.result_missing).length;
+  if (missing) {
+    header.textContent += ` · ${missing} result${missing === 1 ? '' : 's'} unavailable`;
+  }
   div.appendChild(header);
 
   const list = document.createElement('div');
@@ -3019,10 +3035,10 @@ function createToolCallsSummaryElement(toolCalls) {
     const item = document.createElement('div');
     item.className = 'tool-call-item' + (tc.has_error ? ' tool-error' : '');
 
-    const icon = tc.has_error ? '\u2717' : '\u2713';
+    const icon = tc.result_missing ? '?' : tc.has_error ? '\u2717' : '\u2713';
     const nameSpan = document.createElement('span');
     nameSpan.className = 'tool-call-name';
-    nameSpan.textContent = icon + ' ' + tc.name;
+    nameSpan.textContent = icon + ' ' + tc.name + (tc.result_missing ? ' (result unavailable)' : '');
     item.appendChild(nameSpan);
 
     if (tc.result_preview) {

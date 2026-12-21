@@ -90,6 +90,15 @@ pub struct TurnInfo {
     pub turn_number: usize,
     pub user_input: String,
     pub response: Option<String>,
+    /// Prose introducing the first batch of tool calls (WI#1263).
+    ///
+    /// Kept out of `response` so it never reads as a second answer, and out
+    /// of the raw tool-call JSON so the call itself stays visible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preamble: Option<String>,
+    /// Imported prose following the last named call and preceding the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_tools: Option<String>,
     /// Durable standalone-notice row identity, also carried by its live event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice_id: Option<Uuid>,
@@ -114,6 +123,12 @@ pub struct TurnRecoveryInfo {
 #[derive(Debug, Serialize)]
 pub struct ToolCallInfo {
     pub name: String,
+    /// Prose introducing a later batch, shown immediately before this call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preamble: Option<String>,
+    /// No source output could be associated with this imported call.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub result_missing: bool,
     pub has_result: bool,
     pub has_error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
