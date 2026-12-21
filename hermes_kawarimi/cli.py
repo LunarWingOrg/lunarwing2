@@ -22,6 +22,7 @@ from hermes_kawarimi.model import MappedAgent
 from hermes_kawarimi.skills_install import (
     DEFAULT_MAX_ACTIVE_SKILLS,
     DEFAULT_MAX_CONTEXT_TOKENS,
+    SkillInstallError,
     parse_installed_manifest,
     prompt_content,
     unreachable_reason,
@@ -178,12 +179,21 @@ def _dry_run_unreachable(skill) -> str | None:
     A dry run has no provisioned tenant to read ``SKILLS_MAX_CONTEXT_TOKENS``
     from, so this judges the mapped skill against the defaults an unconfigured
     tenant resolves to. The apply path re-checks against the real tenant env.
+
+    A dry run must work without pyyaml, so an unparseable manifest reports
+    nothing here rather than raising: the mapper already emitted its own
+    warning, and this check is an addition to the report, not a precondition
+    for it.
     """
     body = prompt_content(skill.skill_md)
     if body is None:
         return None
+    try:
+        manifest = parse_installed_manifest(skill.skill_md)
+    except SkillInstallError:
+        return None
     return unreachable_reason(
-        parse_installed_manifest(skill.skill_md),
+        manifest,
         body,
         max_context_tokens=DEFAULT_MAX_CONTEXT_TOKENS,
         max_active_skills=DEFAULT_MAX_ACTIVE_SKILLS,
