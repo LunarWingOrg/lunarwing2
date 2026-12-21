@@ -83,8 +83,15 @@ downgrade is still visible:
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
   XMPP's separate `allow_plaintext_fallback` setting can permit a plaintext DM
   on lookup failure or when no recipients are available, before encryption
-  is attempted (`xmpp/mod.rs:875–894,2260–2277`). G4 does not guarantee
-  encrypted delivery across the channel.
+  is attempted (`xmpp/mod.rs:875–894,2260–2277`). Those four send-path sites
+  never reach `encrypt`, so they do not see the G4 classification: under
+  `hybrid-required` they are now refused by
+  [`OmemoKexPolicy::permits_plaintext_fallback`](../../ic/src/channels/xmpp/omemo/pq.rs),
+  which overrides `allow_plaintext_fallback` for that policy value only.
+  `hybrid-first` and `classical-only` still defer to the channel setting. G4
+  does not guarantee encrypted delivery across the channel: an *inbound*
+  plaintext message is still accepted on the receive path, which is not a
+  negotiation this daemon performed.
   For bridge-backed XMPP, set the policy in the `xmpp-bridge` process
   environment. On managed tenants this is
   `/home/<tenant>/lunarwing/env/xmpp-bridge.env` on both systemd and OpenRC.
@@ -211,6 +218,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:167`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
 | OMEMO (startup) | `pq::log_omemo_kex_startup`, from `OmemoManager::new` | `env`, `policy`, and a fixed `reason` (`invalid-input`) for invalid settings |
 | OMEMO (namespace refusal) | `handle_message_stanza`, from `find_foreign_omemo_payload` | `from`, `namespace` — names only, no payload bytes |
+| OMEMO (plaintext fallback refusal) | `kex_policy_refuses_plaintext_fallback`, from the four send-path fallback sites | `target`, `phase`, `policy` — names only, no message body |
 
 The OMEMO row is *classification* telemetry, not negotiated telemetry:
 libsignal-protocol-c exposes a session version but no algorithm identifier, so
