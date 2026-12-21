@@ -2166,16 +2166,15 @@ mod tests {
     /// re-arm a tool that is still wedged (#73, #1043, #1063).
     #[cfg(feature = "libsql")]
     #[tokio::test]
-    async fn unresolved_incident_keeps_its_attempt_cap() {        let cm = Arc::new(ContextManager::new(10));
+    async fn unresolved_incident_keeps_its_attempt_cap() {
+        let cm = Arc::new(ContextManager::new(10));
         let (db, _tmp_dir) = crate::testing::test_db().await;
 
         for _ in 0..5 {
             db.record_tool_failure("wedged-tool", "boom").await.unwrap();
         }
         for _ in 0..3 {
-            db.increment_repair_attempts("wedged-tool")
-                .await
-                .unwrap();
+            db.increment_repair_attempts("wedged-tool").await.unwrap();
         }
 
         let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
@@ -2213,7 +2212,9 @@ mod tests {
         let (db, _tmp_dir) = crate::testing::test_db().await;
 
         for _ in 0..5 {
-            db.record_tool_failure("one-shot-tool", "boom").await.unwrap();
+            db.record_tool_failure("one-shot-tool", "boom")
+                .await
+                .unwrap();
         }
         // The first incident already spent its only attempt.
         db.increment_repair_attempts("one-shot-tool").await.unwrap();
