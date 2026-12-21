@@ -89,8 +89,8 @@ struct SkillRecord {
 enum RecordState {
     /// An unmodified migration-managed copy: safe to refresh in place.
     Managed,
-    /// Retired by an approved prune. Never reactivated by a re-import.
-    Archived,
+    /// Archived or demoted. Never refreshed, retired, or reactivated.
+    Inactive,
     /// Edited, superseded, or ambiguous. Never overwritten.
     Conflict,
 }
@@ -135,22 +135,45 @@ fn skill_doc_name(doc: &MemoryDoc, meta: Option<&V2SkillMetadata>) -> String {
         .to_string()
 }
 
-fn classify_record(record: &SkillRecord) -> RecordState {
+fn classify_record(
+    record: &SkillRecord,
+    skill: &LoadedSkill,
+    sidecar: Option<&RegistrySidecar>,
+) -> RecordState {
     let Some(meta) = record.meta.as_ref() else {
         return RecordState::Conflict;
     };
-    if meta.archived_at.is_some() {
-        return RecordState::Archived;
+    if meta.trust != skill.trust || !registry_origin_matches(meta, sidecar) {
+        return RecordState::Conflict;
     }
-    if is_locally_edited(&record.doc, meta) || is_superseded(meta) {
+    if meta.archived_at.is_some() || meta.deprecated_at.is_some() {
+        return RecordState::Inactive;
+    }
+    if is_locally_edited(&record.doc, meta, skill) || is_superseded(meta) {
         return RecordState::Conflict;
     }
     RecordState::Managed
 }
 
-/// The durable body no longer matches the hash recorded when it was written.
-fn is_locally_edited(doc: &MemoryDoc, meta: &V2SkillMetadata) -> bool {
-    meta.content_hash.is_empty() || compute_content_hash(&doc.content) != meta.content_hash
+/// Hash only declarations owned by the importer, independently of the body
+/// and of V2-managed metrics and lifecycle state.
+fn declaration_hash(meta: &V2SkillMetadata) -> String {
+    // SAFETY: this tuple contains only strings, string vectors and a usize.
+    let declarations = serde_json::to_string(&(&meta.name, &meta.description, &meta.activation))
+        .expect("skill declarations are JSON serializable");
+    compute_content_hash(&declarations)
+}
+
+fn is_locally_edited(doc: &MemoryDoc, meta: &V2SkillMetadata, skill: &LoadedSkill) -> bool {
+    if meta.content_hash.is_empty() || compute_content_hash(&doc.content) != meta.content_hash {
+        return true;
+    }
+    match &meta.v1_declaration_hash {
+        Some(baseline) => declaration_hash(meta) != *baseline,
+        // Legacy records have no evidence of which side changed. Only adopt
+        // a baseline on agreement; preserve divergent declarations verbatim.
+        None => !declarations_match(meta, skill),
+    }
 }
 
 /// The record has left migration ownership: patched, versioned, re-sourced,
@@ -169,17 +192,20 @@ fn is_superseded(meta: &V2SkillMetadata) -> bool {
 /// Conflict handling is deliberately conservative: any record that is edited,
 /// superseded, or ambiguous freezes the whole name. Nothing is overwritten and
 /// no second active copy is created around it.
-fn plan_reconciliation(records: &[SkillRecord]) -> ReconcilePlan {
+fn plan_reconciliation(
+    records: &[SkillRecord],
+    skill: &LoadedSkill,
+    sidecar: Option<&RegistrySidecar>,
+) -> ReconcilePlan {
     let mut managed: Vec<&SkillRecord> = Vec::new();
-    let mut archived = false;
 
     for record in records {
-        match classify_record(record) {
+        match classify_record(record, skill, sidecar) {
             RecordState::Managed => managed.push(record),
-            RecordState::Archived => archived = true,
+            RecordState::Inactive => continue,
             RecordState::Conflict => {
                 return ReconcilePlan::Skip(
-                    "durable skill record was edited, superseded, or is ambiguous",
+                    "durable skill was edited, superseded, ambiguous, or from a different origin",
                 );
             }
         }
@@ -195,8 +221,8 @@ fn plan_reconciliation(records: &[SkillRecord]) -> ReconcilePlan {
     });
 
     match managed.split_first() {
-        None if archived => {
-            ReconcilePlan::Skip("every durable skill record for this name is archived")
+        None if !records.is_empty() => {
+            ReconcilePlan::Skip("all durable copies are archived or demoted")
         }
         None => ReconcilePlan::Create,
         Some((primary, rest)) => ReconcilePlan::Refresh {
@@ -218,12 +244,29 @@ fn is_registry_managed(records: &[SkillRecord], skill: &LoadedSkill) -> bool {
         })
 }
 
-/// Whether the durable record already reflects the current v1 source.
-fn source_matches(doc: &MemoryDoc, meta: &V2SkillMetadata, skill: &LoadedSkill) -> bool {
-    doc.content == skill.prompt_content
-        && meta.name == skill.manifest.name
+/// A package and a local skill can share both a name and a trust tier.
+/// Even partial evidence of a pull rules out a sidecar-free replacement.
+fn registry_origin_matches(meta: &V2SkillMetadata, sidecar: Option<&RegistrySidecar>) -> bool {
+    match sidecar {
+        Some(origin) => {
+            meta.registry_url.as_ref() == Some(&origin.registry_url)
+                && meta.registry_slug == origin.slug
+                && meta.registry_publisher == origin.publisher
+        }
+        None => {
+            meta.registry_url.is_none()
+                && meta.registry_slug.is_none()
+                && meta.registry_publisher.is_none()
+                && meta.registry_version.is_none()
+                && meta.registry_content_hash.is_none()
+                && meta.pulled_at.is_none()
+        }
+    }
+}
+
+fn declarations_match(meta: &V2SkillMetadata, skill: &LoadedSkill) -> bool {
+    meta.name == skill.manifest.name
         && meta.description == skill.manifest.description
-        && meta.content_hash == skill.content_hash
         && activation_matches(&meta.activation, &skill.manifest.activation)
 }
 
@@ -237,13 +280,18 @@ fn activation_matches(stored: &ActivationCriteria, source: &ActivationCriteria) 
 
 /// Apply the source-derived fields while preserving trust, provenance,
 /// metrics, and lifecycle state already recorded on the durable document.
-fn refreshed_metadata(existing: &V2SkillMetadata, skill: &LoadedSkill) -> V2SkillMetadata {
+fn refreshed_metadata(
+    existing: &V2SkillMetadata,
+    skill: &LoadedSkill,
+    sidecar: Option<RegistrySidecar>,
+) -> V2SkillMetadata {
     let mut meta = existing.clone();
     meta.name = skill.manifest.name.clone();
     meta.description = skill.manifest.description.clone();
     meta.activation = skill.manifest.activation.clone();
     meta.content_hash = skill.content_hash.clone();
-    stamp_registry_sidecar(&mut meta, &skill.source);
+    meta.v1_declaration_hash = Some(declaration_hash(&meta));
+    stamp_registry_sidecar(&mut meta, sidecar);
     meta
 }
 
@@ -278,7 +326,9 @@ async fn reconcile_skill(
         return Ok(0);
     }
 
-    match plan_reconciliation(records) {
+    // Stamp the same provenance snapshot that was checked for every copy.
+    let sidecar = read_registry_sidecar(&skill.source);
+    match plan_reconciliation(records, skill, sidecar.as_ref()) {
         ReconcilePlan::Skip(reason) => {
             tracing::warn!(
                 skill = %skill.name(),
@@ -288,7 +338,7 @@ async fn reconcile_skill(
             Ok(0)
         }
         ReconcilePlan::Create => {
-            let doc = v1_skill_to_memory_doc(skill, project_id);
+            let doc = v1_skill_to_memory_doc(skill, project_id, sidecar);
             store.save_memory_doc(&doc).await?;
             tracing::debug!(
                 skill = %skill.name(),
@@ -299,7 +349,7 @@ async fn reconcile_skill(
         }
         ReconcilePlan::Refresh { primary, extras } => {
             let mut written = 0;
-            if refresh_primary(&primary, skill, store).await? {
+            if refresh_primary(&primary, skill, sidecar, store).await? {
                 written += 1;
             }
             for extra in &extras {
@@ -316,16 +366,22 @@ async fn reconcile_skill(
 async fn refresh_primary(
     primary: &SkillRecord,
     skill: &LoadedSkill,
+    sidecar: Option<RegistrySidecar>,
     store: &Arc<dyn Store>,
 ) -> Result<bool, EngineError> {
     let Some(meta) = primary.meta.as_ref() else {
         return Ok(false);
     };
-    if source_matches(&primary.doc, meta, skill) {
+    if meta.v1_declaration_hash.is_some()
+        && primary.doc.content == skill.prompt_content
+        && meta.content_hash == skill.content_hash
+        && declarations_match(meta, skill)
+    {
         tracing::debug!(skill = %skill.name(), "v1 skill already current; nothing to do");
         return Ok(false);
     }
-    let Some(mut doc) = with_metadata(&primary.doc, &refreshed_metadata(meta, skill)) else {
+    let refreshed = refreshed_metadata(meta, skill, sidecar);
+    let Some(mut doc) = with_metadata(&primary.doc, &refreshed) else {
         tracing::warn!(skill = %skill.name(), "failed to serialize refreshed skill metadata");
         return Ok(false);
     };
@@ -356,7 +412,11 @@ async fn retire_duplicate(
 }
 
 /// Convert a single v1 `LoadedSkill` to a v2 `MemoryDoc`.
-fn v1_skill_to_memory_doc(skill: &LoadedSkill, project_id: ProjectId) -> MemoryDoc {
+fn v1_skill_to_memory_doc(
+    skill: &LoadedSkill,
+    project_id: ProjectId,
+    sidecar: Option<RegistrySidecar>,
+) -> MemoryDoc {
     let mut meta = V2SkillMetadata {
         name: skill.manifest.name.clone(),
         description: skill.manifest.description.clone(),
@@ -369,7 +429,8 @@ fn v1_skill_to_memory_doc(skill: &LoadedSkill, project_id: ProjectId) -> MemoryD
         ..serde_json::from_str::<V2SkillMetadata>("{}").unwrap()
     };
 
-    stamp_registry_sidecar(&mut meta, &skill.source);
+    meta.v1_declaration_hash = Some(declaration_hash(&meta));
+    stamp_registry_sidecar(&mut meta, sidecar);
 
     let mut doc = MemoryDoc::new(
         project_id,
@@ -400,8 +461,8 @@ struct RegistrySidecar {
 /// B-3: stamp registry provenance from a `.registry.json` sidecar next to
 /// the skill's SKILL.md, if present (written at install time for catalog
 /// pulls). Missing sidecar = locally-authored → provenance stays untouched.
-fn stamp_registry_sidecar(meta: &mut V2SkillMetadata, source: &SkillSource) {
-    if let Some(provenance) = read_registry_sidecar(source) {
+fn stamp_registry_sidecar(meta: &mut V2SkillMetadata, sidecar: Option<RegistrySidecar>) {
+    if let Some(provenance) = sidecar {
         meta.registry_url = Some(provenance.registry_url);
         meta.registry_publisher = provenance.publisher;
         meta.registry_slug = provenance.slug;
@@ -432,6 +493,7 @@ fn read_registry_sidecar(source: &SkillSource) -> Option<RegistrySidecar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::store_adapter::reload_knowledge_doc;
     use lunarwing_skills::types::SkillManifest;
     use std::path::PathBuf;
     use tokio::sync::RwLock;
@@ -451,7 +513,8 @@ mod tests {
             },
             prompt_content: content.to_string(),
             trust: SkillTrust::Trusted,
-            source: SkillSource::User(PathBuf::from("/tmp/test")),
+            // No ambient sidecar; provenance tests supply their own directories.
+            source: SkillSource::Bundled(PathBuf::from(name)),
             content_hash: lunarwing_skills::compute_hash(content),
             compiled_patterns: vec![],
             lowercased_keywords: vec!["test".to_string()],
@@ -485,27 +548,39 @@ mod tests {
             }
         }
 
-        /// Simulate a daemon restart: rebuild from the persisted JSON form.
+        /// Use the workspace store's YAML frontmatter and Markdown codec.
         async fn reloaded(&self) -> Self {
-            let persisted = self.docs.read().await.clone();
+            let docs = self.docs.read().await;
             Self {
-                docs: RwLock::new(
-                    persisted
-                        .into_iter()
-                        .map(|doc| {
-                            let json = serde_json::to_string(&doc).expect("serialize doc");
-                            serde_json::from_str::<MemoryDoc>(&json).expect("deserialize doc")
-                        })
-                        .collect(),
-                ),
+                docs: RwLock::new(docs.iter().map(reload_knowledge_doc).collect()),
             }
         }
 
         /// Seed a document exactly as the migration would have written it.
         async fn seed_migrated(&self, skill: &LoadedSkill, project_id: ProjectId) -> MemoryDoc {
-            let doc = v1_skill_to_memory_doc(skill, project_id);
+            let doc =
+                v1_skill_to_memory_doc(skill, project_id, read_registry_sidecar(&skill.source));
             self.save_memory_doc(&doc).await.expect("seed doc");
             doc
+        }
+
+        async fn assert_preserved_on_reload(
+            &self,
+            skill: &LoadedSkill,
+            project_id: ProjectId,
+        ) -> Arc<Self> {
+            let store = Arc::new(self.reloaded().await);
+            let before = serde_json::to_value(&*store.docs.read().await).unwrap();
+            let writes =
+                migrate_v1_skill_list(std::slice::from_ref(skill), &as_dyn(&store), project_id)
+                    .await
+                    .unwrap();
+            assert_eq!(writes, 0);
+            assert_eq!(
+                serde_json::to_value(&*store.docs.read().await).unwrap(),
+                before
+            );
+            store
         }
     }
 
@@ -652,7 +727,10 @@ mod tests {
         shared_skill_docs(store, project_id)
             .await
             .into_iter()
-            .filter(|doc| meta_of(doc).archived_at.is_none())
+            .filter(|doc| {
+                let meta = meta_of(doc);
+                meta.archived_at.is_none() && meta.deprecated_at.is_none()
+            })
             .collect()
     }
 
@@ -711,7 +789,7 @@ mod tests {
     fn test_v1_skill_converts_to_memory_doc() {
         let skill = make_v1_skill("test-skill", "Test prompt content");
         let project_id = ProjectId::new();
-        let doc = v1_skill_to_memory_doc(&skill, project_id);
+        let doc = v1_skill_to_memory_doc(&skill, project_id, None);
 
         assert_eq!(doc.doc_type, DocType::Skill);
         assert_eq!(doc.title, "skill:test-skill");
@@ -867,8 +945,7 @@ mod tests {
         let store = Arc::new(TestStore::new());
         let dyn_store = as_dyn(&store);
 
-        // Pre-fix state: two unmodified managed copies under one name, the
-        // newer one matching the current source.
+        // Two managed copies under one name; the newer one matches the source.
         let stale = deploy_skill("Old body.", 2000, "forbidden");
         let stale_doc = store.seed_migrated(&stale, project_id).await;
         let current = deploy_skill("New body.", 2000, "paused");
@@ -943,6 +1020,119 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].content, "Operator edited body.");
         assert_eq!(meta_of(&docs[0]).activation.max_context_tokens, 4096);
+    }
+
+    #[tokio::test]
+    async fn durable_declaration_edits_survive_replay_and_source_changes() {
+        let project = ProjectId::new();
+        let store = TestStore::new();
+        let original = deploy_skill("Deploy.", 4096, "forbidden");
+        store.seed_migrated(&original, project).await;
+        let source = deploy_skill("Deploy.", 4000, "paused");
+        let store = Arc::new(store.reloaded().await);
+        assert_eq!(
+            migrate_v1_skill_list(std::slice::from_ref(&source), &as_dyn(&store), project)
+                .await
+                .unwrap(),
+            1
+        );
+        let store = store.assert_preserved_on_reload(&source, project).await;
+        let mut doc = active_docs(&as_dyn(&store), project).await.remove(0);
+        let imported = meta_of(&doc);
+        assert_eq!(imported.activation.max_context_tokens, 4000);
+        assert_eq!(imported.activation.exclude_keywords, ["paused"]);
+        let mut edited = imported.clone();
+        edited.activation.exclude_keywords = vec!["manual".into()];
+        doc.metadata = serde_json::to_value(edited).unwrap();
+        store.save_memory_doc(&doc).await.unwrap();
+        let store = store.assert_preserved_on_reload(&source, project).await;
+        let active = active_docs(&as_dyn(&store), project).await;
+        assert!(select_names(&active, "deploy manual").is_empty());
+        assert_eq!(select_names(&active, "deploy paused"), ["deploy"]);
+
+        // Neither an independent budget edit nor a description edit can be
+        // discarded when a new body arrives, even on the older duplicate.
+        let replacement = deploy_skill("Replacement.", 4000, "paused");
+        store.seed_migrated(&source, project).await;
+        let mut budget = imported.clone();
+        budget.activation.max_context_tokens = 1234;
+        let mut description = imported;
+        description.description = "Operator description".into();
+        for edit in [budget, description] {
+            doc.metadata = serde_json::to_value(edit).unwrap();
+            store.save_memory_doc(&doc).await.unwrap();
+            store
+                .assert_preserved_on_reload(&replacement, project)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_declarations_need_agreement_before_adoption() {
+        let project = ProjectId::new();
+        let store = TestStore::new();
+        let original = deploy_skill("Deploy.", 4096, "forbidden");
+        let mut doc = store.seed_migrated(&original, project).await;
+        doc.metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("v1_declaration_hash");
+        store.save_memory_doc(&doc).await.unwrap();
+        let changed = deploy_skill("Deploy.", 4000, "paused");
+        store.assert_preserved_on_reload(&changed, project).await;
+
+        let store = Arc::new(store.reloaded().await);
+        assert_eq!(
+            migrate_v1_skill_list(std::slice::from_ref(&original), &as_dyn(&store), project)
+                .await
+                .unwrap(),
+            1
+        );
+        let store = store.assert_preserved_on_reload(&original, project).await;
+        assert_eq!(
+            migrate_v1_skill_list(&[changed], &as_dyn(&store), project)
+                .await
+                .unwrap(),
+            1
+        );
+        let updated = store.load_memory_doc(doc.id).await.unwrap().unwrap();
+        assert_eq!(meta_of(&updated).activation.exclude_keywords, ["paused"]);
+    }
+
+    #[tokio::test]
+    async fn demoted_copy_never_displaces_active_skill_in_either_order() {
+        let project = ProjectId::new();
+        let current = deploy_skill("Current.", 4000, "paused");
+        let old = deploy_skill("Old.", 4096, "forbidden");
+        for offset in [-1, 1] {
+            let store = TestStore::new();
+            let mut demoted = store.seed_migrated(&old, project).await;
+            let mut meta = meta_of(&demoted);
+            meta.deprecated_at = Some(chrono::Utc::now());
+            meta.deprecation_reason = "Manual demotion".into();
+            demoted.metadata = serde_json::to_value(meta).unwrap();
+            store.save_memory_doc(&demoted).await.unwrap();
+            store.assert_preserved_on_reload(&current, project).await;
+
+            let active = store.seed_migrated(&current, project).await;
+            demoted.updated_at = active.updated_at + chrono::Duration::seconds(offset);
+            store.save_memory_doc(&demoted).await.unwrap();
+            let store = store.assert_preserved_on_reload(&current, project).await;
+            let changed = deploy_skill("Updated.", 4000, "paused");
+            assert_eq!(
+                migrate_v1_skill_list(&[changed], &as_dyn(&store), project)
+                    .await
+                    .unwrap(),
+                1
+            );
+            let visible = active_docs(&as_dyn(&store), project).await;
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].id, active.id);
+            assert_eq!(visible[0].content, "Updated.");
+            let saved = store.load_memory_doc(demoted.id).await.unwrap().unwrap();
+            assert_eq!(saved.content, demoted.content);
+            assert_eq!(saved.metadata, demoted.metadata);
+        }
     }
 
     /// WI#1261: an archived skill stays archived — re-import never reactivates.
@@ -1089,6 +1279,67 @@ mod tests {
         assert_eq!(other_docs[0].content, "Other project body.");
     }
 
+    fn package_skill(dir: &std::path::Path, slug: &str) -> LoadedSkill {
+        let mut skill = deploy_skill("Registry body.", 2000, "forbidden");
+        skill.trust = SkillTrust::Installed;
+        skill.source = SkillSource::Installed(dir.to_owned());
+        std::fs::write(
+            dir.join(".registry.json"),
+            serde_json::json!({
+                "registry_url": "https://registry.example.com",
+                "slug": slug,
+                "publisher": "acme",
+                "content_hash": skill.content_hash,
+                "pulled_at": "2026-09-16T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        skill
+    }
+
+    #[tokio::test]
+    async fn trust_and_registry_conflicts_freeze_the_entire_name_in_both_directions() {
+        let project = ProjectId::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let mut local = deploy_skill("User body.", 4000, "paused");
+        local.source = SkillSource::User(local_dir.path().to_owned());
+        let package_dir = tempfile::tempdir().unwrap();
+        let installed = package_skill(package_dir.path(), "acme/deploy");
+        let mut trust_only = installed.clone();
+        trust_only.source = SkillSource::Installed(local_dir.path().to_owned());
+        let mut origin_only = installed.clone();
+        origin_only.trust = SkillTrust::Trusted;
+        origin_only.source = SkillSource::User(package_dir.path().to_owned());
+
+        for other in [&installed, &trust_only, &origin_only] {
+            for (stored, incoming) in [(&local, other), (other, &local)] {
+                let store = TestStore::new();
+                store.seed_migrated(stored, project).await;
+                store.assert_preserved_on_reload(incoming, project).await;
+                // Adding a matching copy must not permit retirement of the
+                // conflicting copy, even when the matching one is newest.
+                store.seed_migrated(incoming, project).await;
+                store.assert_preserved_on_reload(incoming, project).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_registry_slug_is_a_conflict_even_at_equal_trust() {
+        let project = ProjectId::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = package_skill(dir.path(), "acme/deploy");
+        first.trust = SkillTrust::Trusted;
+        first.source = SkillSource::User(dir.path().to_owned());
+        let store = TestStore::new();
+        store.seed_migrated(&first, project).await;
+        package_skill(dir.path(), "acme/another");
+        let mut other = deploy_skill("Another package.", 2000, "forbidden");
+        other.source = first.source;
+        store.assert_preserved_on_reload(&other, project).await;
+    }
+
     /// The installed-registry guard still wins over a re-import.
     #[tokio::test]
     async fn installed_registry_guard_still_skips() {
@@ -1163,7 +1414,7 @@ mod tests {
         // contract the mismatch silently broke).
         let mut skill = make_v1_skill("my-skill", "Test prompt content");
         skill.source = SkillSource::User(skill_dir);
-        let doc = v1_skill_to_memory_doc(&skill, ProjectId::new());
+        let doc = v1_skill_to_memory_doc(&skill, ProjectId::new(), Some(provenance));
         let meta: V2SkillMetadata = serde_json::from_value(doc.metadata).unwrap();
         assert_eq!(
             meta.registry_url.as_deref(),
