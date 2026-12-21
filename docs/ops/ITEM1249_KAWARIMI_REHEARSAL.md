@@ -429,3 +429,206 @@ touched; `scootaloo`, `antelope` and the #1248 feature tenant were not modified.
   column — the V2 skill `title` is embedded in the doc content's `metadata:`
   line.
 - `mt-admin psql <tenant>` is the read-only-friendly way to inspect a tenant DB.
+
+---
+
+# Run 810 — closing the two details left open by Run 809
+
+Run 809 accepted !3446 and named exactly two unsettled details:
+
+1. Step 1 asks for two skills exercised **on Hermes**; [note
+   35223](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1249#note_35223)
+   recorded that `qmd` was installed only.
+2. Whether imported history was opened and fresh recall repeated after restart.
+
+Both are answered below against the **live** `kawarimi-rehearsal2` tenant. **No
+repeat import, no `--force`, no recovery SQL, and no change to the source or to
+`kawarimi-rehearsal`** — this run is read-and-drive only against the destination
+that Run 808 created.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Adapter / running daemon SHA | `e3570c68afeaa3a2495295fac45720126e3b0f2d` (confirmed live: `xmpp-bridge-… commit=e3570c68`) |
+| Adapter tests | 269/269 at that SHA (`python -m unittest discover -s hermes_kawarimi -p '*_tests.py'`) |
+| Destination | `kawarimi-rehearsal2`, gateway 10070, PostgreSQL 10073, OpenRC |
+| Route | Engine V2 (`/api/chat/capabilities` → `"engine":"v2"`) |
+| Skill budget | stock 4000, zero `SKILLS_*` overrides |
+| Server version | `2.2.6` |
+
+## 10.1 The source-side `qmd` gap — settled, and it is real
+
+Crucible offered to accept the exception if the gap was at least accounted for.
+It is now established from **three independent sources**, not one:
+
+| Evidence | `kestrel-runbook` | `qmd` |
+|---|---|---|
+| Hermes `skills/.usage.json` `use_count` | **2** | **0** |
+| Hermes `skills/.usage.json` `view_count` | **2** | **0** |
+| Hermes `skills/.usage.json` `last_used_at` | `2026-12-20T09:19:12Z` | **`null`** |
+| Source `state.db` messages matching `qmd` | — | **0 rows** |
+| Source `state.db` distinct `tool_name` values | `skill_view` ×2, `memory` ×2 | none |
+
+`qmd` is genuinely **installed-but-never-exercised in the source**. The reason is
+visible in its own frontmatter: `qmd` is a *wrapper* skill whose `Prerequisites`
+section requires the external `qmd` binary, and `qmd` is not on `PATH` on this
+host (Node is v24.21.0, so the `>= 22` prerequisite itself is satisfied — the
+binary was simply never installed). Hermes has no activation path that would
+exercise it without that binary, so this is a **source-setup gap, not a
+migration defect**: the importer correctly carried a skill that the source never
+ran. The destination side is unaffected — §10.4 shows `qmd` activating live.
+
+Both skills are also confirmed **nested under a category** in the source
+(`skills/rehearsal/kestrel-runbook/`, `skills/research/qmd/`), satisfying the
+step-1 "nested under a category" requirement, with the sidecar at
+`skills/rehearsal/kestrel-runbook/references/runbook.md`.
+
+## 10.2 Imported history opened — settled
+
+Opened through the running gateway, not the database. All four imported sessions
+are listed by `/api/chat/threads` with their original 2026-12-20T09:15–09:19
+timestamps, distinct from the six post-import check threads:
+
+| Imported thread | Turns |
+|---|---|
+| `a52ea5bd-ae9a-5a23-a30b-323ed50c92a6` | 1 |
+| `f92e8366-c226-53c9-affe-e6f7e5bce8f3` | 1 |
+| `620638dd-cc7a-590b-ac88-6a685676e071` | 1 |
+| `29a792bc-a0bb-50f1-9c94-cb0e252ed3f6` | 1 |
+
+`GET /api/chat/history?thread_id=620638dd-…` returns ordered turns with the tool
+call preserved — turn 0 carries the `memory` `add` function call, turn 1 the
+assistant reply. Message order and tool-call structure survive the import.
+
+## 10.3 Fresh recall, before and after a real restart
+
+Prompt (answer withheld from the prompt):
+`What is the canonical distinctive phrase recorded in your memory for recall checks? Quote it exactly.`
+
+| | Tool call | Reply |
+|---|---|---|
+| Before restart | `memory_search(canonical distinctive phrase recall checks)` | **`KESTREL-ANCHOR-7741`** — *"retrieved via `memory_search` against MEMORY.md … relevance 1.0"* |
+| After restart | `memory_search(canonical distinctive phrase recall checks)` | **`KESTREL-ANCHOR-7741`** — *"verified by reading MEMORY.md … via memory_search"* |
+
+Both turns `outcome="replied"`; neither prompt contained the phrase. This is the
+inverse of the first rehearsal, where the agent reported the index missed it —
+consistent with the #1251 repair now being live.
+
+## 10.4 Skill selection, before and after a real restart
+
+Each turn runs on its **own fresh thread** and is read from the correlated
+`status` event `Skills activated: …` (`ic/src/channels/web/mod.rs:606–609`),
+not from the internal `skill_activated` event.
+
+| Turn | Before restart | After restart |
+|---|---|---|
+| positive (`use the kestrel runbook skill …`) | **`kestrel-runbook`** | **`kestrel-runbook`** |
+| veto (same prompt + `forbidden-rehearsal`) | **none emitted** | **none emitted** |
+| `qmd`, separate turn | **`qmd`** | **`qmd`** |
+
+The pair discriminates selection from a budget skip: identical prompt and
+installed file, only the exclusion phrase differs. A budget skip emits nothing
+on **both** turns — which is exactly what the 4,096-token source did on the
+first rehearsal. `qmd` is checked on its own turn so it does not compete for the
+shared budget.
+
+The positive and veto turns both end `outcome="paused"`: the agent activates the
+skill and then reaches for `shell` to read the sidecar, which stops at the
+approval gate. Selection is proven by the status event; a full live marker read
+still needs a sandbox policy change (unchanged from §6.4).
+
+## 10.5 Counts re-reconciled on the live destination
+
+Source (`state.db`) → plan (import log) → destination:
+
+| Data | Source | Plan | Destination | Match |
+|---|---|---|---|---|
+| Memory documents | 9 | 9 | **9** (`metadata.kawarimi_index_version = 1`) | yes |
+| Conversations | 4 | 4 | **4** (`channel = 'oneshot'`) | yes |
+| Messages (ordered) | 16 | 16 | **16** (joined to those conversations) | yes |
+| Settings (`hermes.*`) | 1 | 1 | **1** (`hermes._config_version = 33`) | yes |
+| Skills | 2 | 2 | **2** | yes |
+| Skill files | 3 | 3 | **3** | yes |
+| Secrets | 3 | 3 | **3** imported of 6 total | yes |
+| Mem0 points | 3 | 3 | **3** | yes |
+| Enfold active facts | 2 | 2 | **2** | yes |
+
+Destination totals exceed the imported rows because LunarWing and mt-admin
+create their own (20 conversations / 42 messages / 6 secrets overall); the
+imported subset is isolated exactly as shown above. Owner scope is
+`kawarimi-rehearsal2` for all 9 documents and all 4 conversations, with
+`agent_id IS NULL`.
+
+## 10.6 #1251 stays fixed; #1247 stays clean
+
+All nine imported paths are indexed and **none** needs repair
+(`updated_at > indexed_at` is false for every one), before and after restart.
+Two unrelated documents elsewhere in the tenant still show `updated_at >
+indexed_at`; they are not imported paths and are left untouched.
+
+Chunk-content check by path, which Run 809 flagged as the correct method:
+
+| Query | Hits | Paths |
+|---|---|---|
+| `OTTER-SIGNAL-5512` | 1 | `imported/hermes-memory/mem0/87ecf26a-…` |
+| `HERON-FACT-8823` | 2 | `imported/hermes-memory/enfold/1`, `/3` |
+| `KESTREL-ANCHOR-7741` | 1 | **`MEMORY.md`** |
+| `STALE-WRONG-0000` | 0 imported | no `imported/` path; only unrelated `engine/` docs |
+
+`MEMORY.md` now returns for the canonical phrase — the exact case the earlier
+path table missed. The superseded Enfold fact is absent from **every** imported
+path: no imported document contains `STALE-WRONG-0000` in its content, and no
+chunk does either. All three Mem0 points survive, including the singleton tag
+list (`["rehearsal"]`) and the two-element list (`["rehearsal","signal"]`); the
+import log contains **zero** unreadable/unparseable warnings (#1247).
+
+## 10.7 Secrets round-trip — pass/fail only
+
+Decrypted with LunarWing's own scheme (AES-256-GCM over HKDF-SHA256 with
+`info = b"near-agent-secrets-v1"`, `encrypted_value = nonce(12) || ciphertext ||
+tag(16)`, `ic/src/secrets/crypto.rs`) using the tenant's `SECRETS_MASTER_KEY`.
+
+| Secret | Result |
+|---|---|
+| `openai_api_key` | **PASS** — decrypts from destination, matches source |
+| `tensorzero_local_api_key` | **PASS** — decrypts from destination, matches source |
+
+No values were printed or recorded. Destination secret names are lower-case; the
+source `.env` uses upper-case.
+
+## 10.8 Skill fidelity
+
+Installed `references/runbook.md` is **byte-identical** to the source
+(`447b8054f638…`) and carries `KESTREL-RUNBOOK-SIDECAR-3390`. Both installed
+`SKILL.md` files differ from source **only** by the documented mapper rewrite —
+`author`/`license`/`platforms` dropped, `triggers:` → `activation.keywords:`,
+flow-style lists expanded, and for `qmd` the six synthesized keywords plus the
+`2000` default budget. The importer reports each difference rather than claiming
+fidelity.
+
+## 10.9 Source integrity
+
+The original home is unchanged by import: 33/33 tracked files byte-identical
+between `evidence/source-before.sha256` and `evidence/source-after-import.sha256`.
+
+## 10.10 Cleanup
+
+Nothing was created or removed. `kawarimi-rehearsal2` was restarted through
+mt-admin (`restart-tenant`) and left running for inspection; teardown remains
+`sudo ic/scripts/lunarwing-mt-admin.sh remove-tenant kawarimi-rehearsal2`.
+`kawarimi-rehearsal`, `scootaloo`, `antelope` and the #1248 feature tenant were
+not touched. Check-turn threads created by this run live in the disposable
+destination only.
+
+## 10.11 Discrepancies accounted for
+
+| Item | Status |
+|---|---|
+| `qmd` never exercised on Hermes | **Source-setup gap**, now proven from three sources; not a migration defect |
+| `qmd` installed keywords/budget differ from source | Reported by the importer; source declares no `triggers`/`activation` |
+| Positive/veto turns end `paused` | Approval gate on the sandbox `shell`; selection proven by status event |
+| 2 non-imported docs pending repair | Unrelated to this import; left intact |
+| 6 secrets vs 3 imported | Remainder created by LunarWing/mt-admin, not by the importer |
+
+Acceptance boxes are intentionally left unticked — the MR closes this work item.
