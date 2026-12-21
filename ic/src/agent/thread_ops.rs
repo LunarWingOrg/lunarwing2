@@ -2598,6 +2598,54 @@ mod tests {
         assert_eq!(result[4].content, "I found some results.");
     }
 
+    /// WI#1263: an imported transcript row replays its calls and their results
+    /// exactly like a native row, and keeps the prose that accompanied them on
+    /// the assistant message that owns the calls.
+    #[test]
+    fn test_rebuild_chat_messages_with_imported_tool_call_envelope() {
+        let envelope = serde_json::json!({
+            "calls": [
+                {"name": "memory", "call_id": "abc123456", "result": "stored", "result_preview": "stored"}
+            ],
+            "assistant_text": "I will check.",
+        });
+        let messages = vec![
+            make_db_msg("user", "remember this"),
+            make_db_msg("tool_calls", &envelope.to_string()),
+            make_db_msg("assistant", "Done."),
+        ];
+        let result = rebuild_chat_messages_from_db(&messages);
+
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[1].role, crate::llm::Role::Assistant);
+        assert_eq!(result[1].content, "I will check.");
+        let calls = result[1].tool_calls.as_ref().expect("calls replayed");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "memory");
+        assert_eq!(calls[0].id, "abc123456");
+        assert_eq!(result[2].role, crate::llm::Role::Tool);
+        assert_eq!(result[2].tool_call_id, Some("abc123456".to_string()));
+        assert_eq!(result[2].content, "stored");
+        assert_eq!(result[3].content, "Done.");
+    }
+
+    /// WI#1263: an envelope with no calls array, or a row that is neither
+    /// shape, is skipped rather than replayed as model context.
+    #[test]
+    fn test_rebuild_chat_messages_skips_unusable_tool_call_rows() {
+        let no_calls = serde_json::json!({"assistant_text": "only prose"});
+        let messages = vec![
+            make_db_msg("user", "Hi"),
+            make_db_msg("tool_calls", &no_calls.to_string()),
+            make_db_msg("tool_calls", "42"),
+            make_db_msg("assistant", "Done"),
+        ];
+        let result = rebuild_chat_messages_from_db(&messages);
+
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().all(|message| message.tool_calls.is_none()));
+    }
+
     #[test]
     fn test_rebuild_chat_messages_legacy_tool_calls_skipped() {
         // Legacy format: no call_id field
