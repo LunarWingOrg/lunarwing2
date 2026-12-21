@@ -2166,8 +2166,7 @@ mod tests {
     /// re-arm a tool that is still wedged (#73, #1043, #1063).
     #[cfg(feature = "libsql")]
     #[tokio::test]
-    async fn unresolved_incident_keeps_its_attempt_cap() {
-        let cm = Arc::new(ContextManager::new(10));
+    async fn unresolved_incident_keeps_its_attempt_cap() {        let cm = Arc::new(ContextManager::new(10));
         let (db, _tmp_dir) = crate::testing::test_db().await;
 
         for _ in 0..5 {
@@ -2198,6 +2197,55 @@ mod tests {
         assert!(
             repair.detect_broken_tools().await.is_empty(),
             "duplicate notifications stay suppressed"
+        );
+    }
+
+    /// WI#1267: the new incident must get its own repair budget even when the
+    /// limit is one. Before the fix the old exhausted budget survived, so a
+    /// single-attempt tool went terminal immediately after one repair.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn repaired_tool_with_attempt_limit_of_one_gets_a_fresh_budget() {
+        let cm = Arc::new(ContextManager::new(10));
+        let builder = Arc::new(MockBuilder::new());
+        let tools = Arc::new(ToolRegistry::new());
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        for _ in 0..5 {
+            db.record_tool_failure("one-shot-tool", "boom").await.unwrap();
+        }
+        // The first incident already spent its only attempt.
+        db.increment_repair_attempts("one-shot-tool").await.unwrap();
+        db.mark_tool_repaired("one-shot-tool").await.unwrap();
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 1)
+            .with_store(Arc::clone(&db))
+            .with_builder(
+                Arc::clone(&builder) as Arc<dyn crate::tools::SoftwareBuilder>,
+                tools,
+            );
+
+        for _ in 0..5 {
+            db.record_tool_failure("one-shot-tool", "boom again")
+                .await
+                .unwrap();
+        }
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(
+            detected.len(),
+            1,
+            "the new incident must reach the repair loop"
+        );
+        assert_eq!(
+            detected[0].repair_attempts, 0,
+            "the new incident must start with its own budget, not the spent one"
+        );
+        assert!(
+            matches!(
+                repair.repair_broken_tool(&detected[0]).await.unwrap(),
+                RepairResult::Success { .. }
+            ),
+            "a fresh incident must still be repairable at a limit of one"
         );
     }
 }
