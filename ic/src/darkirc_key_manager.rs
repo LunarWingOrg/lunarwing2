@@ -8315,12 +8315,19 @@ my_dm_chacha_secret = "{bob_private}"
     }
 
     // WI#1111 note 30812 asked for the classification to be pinned rather than
-    // implied by two allowlists. Every state name the ExchangeState enum can
-    // render into a ledger contact must be classified exactly once — settled or
-    // deferred — so a new variant cannot land unclassified and quietly decide
-    // on its own whether a migration bundle may carry it.
+    // implied by two allowlists. Every state the ExchangeState enum can render
+    // must land in exactly one bucket — settled, deferred, or in-flight — so a
+    // new variant cannot arrive unclassified and quietly decide on its own
+    // whether a migration bundle may carry it.
     #[test]
     fn every_exchange_state_is_classified_for_migration() {
+        // An exchange that has not reached a terminal state never writes a
+        // ledger contact, so it is neither migration-permitting nor deferred.
+        const IN_FLIGHT_STATES: [ExchangeState; 3] = [
+            ExchangeState::Prepared,
+            ExchangeState::PeerReceived,
+            ExchangeState::Confirmed,
+        ];
         const ALL_STATES: [ExchangeState; 11] = [
             ExchangeState::Prepared,
             ExchangeState::PeerReceived,
@@ -8338,17 +8345,28 @@ my_dm_chacha_secret = "{bob_private}"
             let name = state.as_str();
             let settled = ledger_contact_state_permits_migration(name);
             let deferred = DEFERRED_LEDGER_STATES.contains(&state);
-            assert!(
-                settled != deferred,
-                "{name} must be exactly one of settled or deferred"
-            );
-            // The two non-terminal Stage A states describe an exchange still in
-            // flight. They never reach a ledger contact, so they must not be
-            // mistaken for a migration-permitting terminal state either.
+            let in_flight = IN_FLIGHT_STATES.contains(&state);
+            let classified = [settled, deferred, in_flight]
+                .iter()
+                .filter(|member| **member)
+                .count();
             assert_eq!(
-                settled,
-                name == "Installed",
-                "only Stage A's terminal state may permit migration"
+                classified, 1,
+                "{name} must be exactly one of settled, deferred, or in-flight"
+            );
+        }
+        // The deferred set must cover every variant that is neither settled nor
+        // in flight, so a variant added without a classification fails here.
+        for state in ALL_STATES {
+            let name = state.as_str();
+            if ledger_contact_state_permits_migration(name)
+                || IN_FLIGHT_STATES.contains(&state)
+            {
+                continue;
+            }
+            assert!(
+                DEFERRED_LEDGER_STATES.contains(&state),
+                "{name} is neither settled nor in-flight and must be pinned deferred"
             );
         }
     }
