@@ -2178,7 +2178,8 @@ mod tests {
                 .unwrap();
         }
 
-        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3).with_store(db);
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
 
         // Announced once, then suppressed on every later sweep.
         assert_eq!(repair.detect_broken_tools().await.len(), 1);
