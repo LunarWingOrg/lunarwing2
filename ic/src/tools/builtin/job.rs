@@ -211,6 +211,59 @@ async fn stored_sandbox_result(
     Some((state, record.failure_reason.unwrap_or_default()))
 }
 
+/// One terminal row for the deferred path, or `None` when the notice is not a
+/// terminal outcome (an observation timeout must never become one).
+fn deferred_terminal_status(state: JobState) -> Option<&'static str> {
+    match state {
+        JobState::Completed => Some("completed"),
+        JobState::Failed => Some("failed"),
+        JobState::Stuck => Some("stuck"),
+        JobState::Cancelled => Some("cancelled"),
+        JobState::Pending | JobState::InProgress | JobState::Submitted | JobState::Accepted => None,
+    }
+}
+
+/// WI#1262: the deferred path delivered a notice but never wrote an outcome, so
+/// `job_status` fell back to a row frozen at `running` once the in-memory
+/// context was gone. Persist the terminal status here, guarded at the SQL
+/// level so a `/complete`, cancel or watcher write that already landed wins.
+async fn persist_deferred_outcome(
+    store: Option<&dyn Database>,
+    job_id: Uuid,
+    state: JobState,
+    success: bool,
+    message: &str,
+) {
+    let Some(status) = deferred_terminal_status(state) else {
+        return;
+    };
+    let Some(store) = store else {
+        return;
+    };
+    let message = (!message.is_empty()).then_some(message);
+    match store
+        .update_sandbox_job_status_if_active(
+            job_id,
+            status,
+            Some(success),
+            message,
+            None,
+            Some(Utc::now()),
+        )
+        .await
+    {
+        Ok(true) => tracing::info!(%job_id, status, "Persisted deferred sandbox outcome"),
+        Ok(false) => tracing::debug!(
+            %job_id,
+            status,
+            "Deferred sandbox outcome already terminal in the store; keeping the first writer"
+        ),
+        Err(error) => {
+            tracing::warn!(%job_id, status, "Failed to persist deferred sandbox outcome: {error}");
+        }
+    }
+}
+
 async fn deliver_sandbox_result(
     reply: DeferredReply,
     job_id: Uuid,
@@ -252,6 +305,9 @@ async fn deliver_sandbox_result(
         manager.cleanup_job(job_id).await;
     }
     if state == JobState::Cancelled {
+        // The cancel path owns the terminal row; this only backfills a
+        // cancellation that never reached the store.
+        persist_deferred_outcome(store.as_deref(), job_id, JobState::Cancelled, false, "").await;
         reply.send(job_id, JobState::Cancelled, "");
         return;
     }
@@ -263,11 +319,9 @@ async fn deliver_sandbox_result(
         } else {
             sandbox_completion_state(result.success, result.message.as_deref())
         };
-        reply.send(
-            job_id,
-            outcome,
-            result.message.as_deref().unwrap_or_default(),
-        );
+        let message = result.message.as_deref().unwrap_or_default();
+        persist_deferred_outcome(store.as_deref(), job_id, outcome, result.success, message).await;
+        reply.send(job_id, outcome, message);
         return;
     }
     if let Some((outcome, output)) =
@@ -943,6 +997,50 @@ impl CreateJobTool {
         }
     }
 
+    /// Update sandbox job status in DB (fire-and-forget), skipping a row that
+    /// already reached a terminal status.
+    ///
+    /// WI#1262: the sandbox insert and its `running` mark run in separate
+    /// tasks, so a short job can be persisted as terminal before `running` is
+    /// written — the unconditional update then resurrected a finished row as
+    /// `running` forever.
+    fn update_status_if_active(
+        &self,
+        job_id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<String>,
+        started_at: Option<chrono::DateTime<Utc>>,
+        completed_at: Option<chrono::DateTime<Utc>>,
+    ) {
+        if let Some(store) = self.store.clone() {
+            let status = status.to_string();
+            tokio::spawn(async move {
+                match store
+                    .update_sandbox_job_status_if_active(
+                        job_id,
+                        &status,
+                        success,
+                        message.as_deref(),
+                        started_at,
+                        completed_at,
+                    )
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => tracing::debug!(
+                        job_id = %job_id,
+                        status,
+                        "Skipped sandbox status update: job already terminal"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(job_id = %job_id, "Failed to update sandbox job status: {}", e);
+                    }
+                }
+            });
+        }
+    }
+
     /// Execute via Scheduler (persists to DB + spawns worker), or fall back to
     /// ContextManager-only if the scheduler isn't available yet.
     async fn execute_local(
@@ -1346,9 +1444,10 @@ impl CreateJobTool {
         // job_prompt and restarts can already tell harness jobs apart from
         // plain worker jobs — no post-start mode update is needed.
 
-        // Container started successfully.
+        // Container started successfully. WI#1262: this mark must not
+        // resurrect a job that already finished in the store.
         let now = Utc::now();
-        self.update_status(job_id, "running", None, None, Some(now), None);
+        self.update_status_if_active(job_id, "running", None, None, Some(now), None);
 
         let release_turn = reply.is_some();
         if !wait || release_turn {
