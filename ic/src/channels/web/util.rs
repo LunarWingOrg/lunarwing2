@@ -134,11 +134,13 @@ pub fn build_turns_from_db_messages(
         } else if msg.role == ASSISTANT_ROLE || is_notice_role(&msg.role) {
             turns.push(standalone_turn(turn_number, msg));
             turn_number += 1;
-        } else if msg.role == TOOL_CALLS_ROLE {
-            // A tool transcript with no question of its own — a routine or an
-            // imported fragment that starts mid-turn. It keeps its calls and
-            // its prose instead of vanishing or leaking raw call JSON.
-            turns.push(standalone_tool_turn(turn_number, msg));
+        } else if msg.role == TOOL_CALLS_ROLE
+            && let Some(turn) = standalone_tool_turn(turn_number, msg)
+        {
+            // A tool transcript the turn above did not consume — it follows an
+            // answer, or opens a fragment with no question of its own. It keeps
+            // its calls instead of vanishing or leaking raw call JSON.
+            turns.push(turn);
             turn_number += 1;
         }
     }
@@ -181,17 +183,21 @@ fn new_pending_turn(turn_number: usize, msg: &crate::history::ConversationMessag
 
 /// A tool transcript that belongs to no user message (WI#1263).
 ///
-/// Routine and imported fragments can start mid-turn. The row is not a
-/// conversation role, so it must never become an assistant answer; it is
-/// surfaced as an entry that carries only its calls and the prose that
-/// accompanied them.
+/// Routine and imported fragments can start mid-turn, or follow an answer that
+/// already closed the question. The row is not a conversation role, so it must
+/// never become an assistant answer; when it carries calls or prose it is
+/// surfaced as an entry of its own, and when it carries neither it is dropped
+/// so an unreadable row never shows up as an empty entry.
 fn standalone_tool_turn(
     turn_number: usize,
     msg: &crate::history::ConversationMessage,
-) -> TurnInfo {
+) -> Option<TurnInfo> {
     let row = history_tool_calls(msg);
+    if row.calls.is_empty() && row.assistant_text.is_none() {
+        return None;
+    }
     let tool_calls = row.calls;
-    TurnInfo {
+    Some(TurnInfo {
         turn_number,
         user_input: String::new(),
         response: None,
@@ -203,7 +209,7 @@ fn standalone_tool_turn(
         reasoning: reasoning_summary(&tool_calls),
         tool_calls,
         recovery: None,
-    }
+    })
 }
 
 /// An assistant row or mission notice that belongs to no user message.
@@ -794,6 +800,121 @@ mod tests {
             turns[1].response.as_deref(),
             Some("Routine executed: found 2 issues")
         );
+    }
+
+    /// WI#1263: an imported turn keeps its final answer, its call sequence and
+    /// its result association, and never shows raw call JSON as an answer.
+    #[test]
+    fn imported_tool_call_rows_render_as_calls_not_answers() {
+        let calls = serde_json::json!([
+            {"name": "memory", "call_id": "abc123456", "result_preview": "stored", "result": "stored"}
+        ]);
+        let messages = vec![
+            make_msg(USER_ROLE, "remember this", 0),
+            make_msg(TOOL_CALLS_ROLE, &calls.to_string(), 1),
+            make_msg(ASSISTANT_ROLE, "Done.", 2),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1, "one question must stay one entry");
+        assert_eq!(turns[0].user_input, "remember this");
+        assert_eq!(turns[0].response.as_deref(), Some("Done."));
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(turns[0].tool_calls[0].name, "memory");
+        assert!(turns[0].tool_calls[0].has_result);
+        assert_eq!(turns[0].tool_calls[0].result_preview.as_deref(), Some("stored"));
+    }
+
+    /// WI#1263: prose written alongside the calls survives without becoming a
+    /// second assistant reply.
+    #[test]
+    fn imported_envelope_keeps_prose_out_of_the_response() {
+        let envelope = serde_json::json!({
+            "calls": [{"name": "search", "call_id": "abc123456", "result_preview": "found"}],
+            "assistant_text": "I will check.",
+        });
+        let messages = vec![
+            make_msg(USER_ROLE, "what is up?", 0),
+            make_msg(TOOL_CALLS_ROLE, &envelope.to_string(), 1),
+            make_msg(ASSISTANT_ROLE, "All good.", 2),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].response.as_deref(), Some("All good."));
+        assert_eq!(turns[0].preamble.as_deref(), Some("I will check."));
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert!(
+            !format!("{turns:?}").contains("\"calls\""),
+            "raw call JSON must not reach the rendered turn"
+        );
+    }
+
+    /// WI#1263: two successive call sequences stay one turn with both calls.
+    #[test]
+    fn successive_tool_call_rows_both_join_the_turn() {
+        let first = serde_json::json!([
+            {"name": "memory", "call_id": "aaa111111", "result": "r1"},
+            {"name": "search", "call_id": "aaa111112", "result": "r2"},
+        ]);
+        let second = serde_json::json!([{"name": "write", "call_id": "bbb222222", "result": "r3"}]);
+        let messages = vec![
+            make_msg(USER_ROLE, "do it", 0),
+            make_msg(TOOL_CALLS_ROLE, &first.to_string(), 1),
+            make_msg(TOOL_CALLS_ROLE, &second.to_string(), 2),
+            make_msg(ASSISTANT_ROLE, "Finished.", 3),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        let names: Vec<&str> = turns[0]
+            .tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        assert_eq!(names, ["memory", "search", "write"]);
+        assert_eq!(turns[0].response.as_deref(), Some("Finished."));
+    }
+
+    /// WI#1263: a transcript row no question owns keeps its calls instead of
+    /// disappearing, and an unreadable one never becomes an empty entry.
+    #[test]
+    fn an_unowned_tool_transcript_keeps_its_calls() {
+        let calls = serde_json::json!([{"name": "shell", "call_id": "ccc333333", "result": "ok"}]);
+        let messages = vec![
+            make_msg(USER_ROLE, "question", 0),
+            make_msg(ASSISTANT_ROLE, "answer", 1),
+            make_msg(TOOL_CALLS_ROLE, &calls.to_string(), 2),
+            make_msg(TOOL_CALLS_ROLE, "not json", 3),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 2, "malformed row must not add an entry");
+        assert_eq!(turns[0].response.as_deref(), Some("answer"));
+        assert_eq!(turns[1].user_input, "");
+        assert!(turns[1].response.is_none());
+        assert_eq!(turns[1].tool_calls.len(), 1);
+        assert_eq!(turns[1].tool_calls[0].name, "shell");
+    }
+
+    /// WI#1263: an envelope without a calls array is reported, not rendered.
+    #[test]
+    fn an_envelope_without_calls_is_not_rendered() {
+        let envelope = serde_json::json!({"assistant_text": "only prose"});
+        let messages = vec![
+            make_msg(USER_ROLE, "question", 0),
+            make_msg(TOOL_CALLS_ROLE, &envelope.to_string(), 1),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].tool_calls.is_empty());
+        assert_eq!(turns[0].preamble.as_deref(), Some("only prose"));
     }
 
     #[test]
