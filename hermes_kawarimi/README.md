@@ -255,43 +255,39 @@ tenant selected the skill.
 installed the rows are already committed; the report has to say what did not land
 rather than abort a populated tenant.
 
-### Reachability against the tenant's budget
+### Skill discovery and selection budgets
 
-A skill can install byte-perfectly, pass every fidelity check above, and still be
-impossible to activate. Both selectors charge a skill's cost against a **total**
-budget and skip any skill that does not fit, whatever it scored
-(`prefilter_skills`, `ic/src/skills/selector.rs:87-99`; `select_skills`,
-`ic/crates/lunarwing_engine/orchestrator/default.py:966-978`). A skill costing
-more than the whole budget is therefore never selected by any prompt — silently,
-since nothing in discovery or install rejects it.
+`inspect` and dry-run import check the mapped `SKILL.md` against stock defaults.
+If the adapter cannot parse the file (including when PyYAML is unavailable),
+the report says **budget unchecked**. `--apply` rechecks the installed file
+using the provisioned tenant's settings. A plain Hermes source without
+frontmatter still gets this check, though source comparison is unavailable.
 
-The adapter now checks this explicitly. `skill_context_token_cost` ports the
-native cost rule: the declared `activation.max_context_tokens`, or the prompt's
-real estimate (~0.25 tokens/byte) when the prompt is more than twice the declared
-budget, floored at 1 so a declared `0` cannot bypass budgeting. A missing budget
-is `2000`, matching `default_max_context_tokens` (`ic/src/skills/mod.rs`), not
-zero. `effective_budget` mirrors `SkillsConfig::resolve`
-(`ic/src/config/skills.rs`) from the provisioned tenant env, so a configured
-tenant is judged by its own limits.
+**Discovery comes first.** The registry estimates tokens as the UTF-8 byte
+length of the prompt body divided by four, rounded down. If that estimate
+exceeds twice a **positive** `activation.max_context_tokens`, the registry
+rejects the skill before selection (`ic/src/skills/registry.rs`). The mapper
+uses 2,000 when the declaration is missing. The bridge carries the loaded
+declaration into Engine V2.
 
-The two selectors do not agree on the budget, and the report says so separately:
+**Selection depends on the route.** When either selector would skip the skill,
+the report names both outcomes. Each cost has a minimum of one token.
 
-| Selector | Budget | Cost |
-|---|---|---|
-| Native | `SKILLS_MAX_CONTEXT_TOKENS` (default 4000) | declared, or the prompt estimate when it exceeds 2× declared |
-| Stock Engine V2 | **fixed `max_tokens=4000`**, ignoring tenant config (#1255) | declared, floored at 1 |
+| Selector | Slots | Total tokens | Cost after discovery |
+|---|---|---|---|
+| Native | `SKILLS_MAX_ACTIVE` (default 3) | `SKILLS_MAX_CONTEXT_TOKENS` (default 4,000) | Declaration, or the prompt estimate for a zero declaration |
+| Stock Engine V2 | Fixed at 3 | Fixed at 4,000 (#1255) | Declaration (zero costs one token) |
 
-So raising `SKILLS_MAX_CONTEXT_TOKENS` can make a skill reachable natively while a
-V2-routed turn still skips it — the tenant's gateway route decides which applies.
-A dry run has no tenant env, so it judges the mapped skill against the stock
-defaults and prints an `UNREACHABLE` block; `--apply` re-checks against the real
-env and adds `installed but unreachable` to the report warnings. The fix is
-either a lower declared budget on the skill or a higher
-`SKILLS_MAX_CONTEXT_TOKENS` on the tenant.
+An absent or empty tenant setting uses its default. An invalid unsigned
+integer makes the native result **indeterminate** and triggers a warning.
+Zero native slots prevent native selection even if the skill fits the token
+budget. Selection also depends on scoring, exclusions and competition for slots.
 
-This is a budget calculation, not evidence of live selection: `max_active_skills`
-still caps how many of the highest-scoring skills are kept, and a skill can lose
-that race.
+For example, a 2,000-token skill fits stock V2 even when the native limit is
+1,000. Raising the tenant limit to 5,000 lets a 4,096-token skill fit natively;
+stock V2 still skips it. To fit both, check the prompt size before reducing
+the declaration. A 32,400-byte body estimates to 8,100 tokens, so lowering
+4,096 to 4,000 would cause a discovery rejection. Shorten that prompt first.
 
 ## Usage
 
@@ -555,7 +551,7 @@ a silent skip and never an executed payload.
   the runtime re-embeds them.
 - **The selection check is a file comparison.** `skills_install.verify_selection`
   compares the original Hermes manifest with the installed one, and the
-  reachability check compares a skill's cost with the tenant's budget. Neither
+  budget check models discovery and the two selectors separately. Neither
   proves a live tenant selected a skill; that still needs a tenant rehearsal.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
   linear in the collection (about 8s for 7,000 points on the reference host).

@@ -313,6 +313,16 @@ def _install_skills(
     result.warnings.extend(f"skill not installed: {r}" for r in report.rejected)
 
     max_active, max_tokens = effective_budget(env)
+    invalid = []
+    if max_active is None:
+        invalid.append("SKILLS_MAX_ACTIVE")
+    if max_tokens is None:
+        invalid.append("SKILLS_MAX_CONTEXT_TOKENS")
+    if invalid:
+        result.warnings.append(
+            f"native skill budget indeterminate: invalid {', '.join(invalid)}; "
+            "the daemon requires unsigned decimal integers"
+        )
     for installed in report.installed:
         _verify_installed_skill(
             installed.name,
@@ -330,8 +340,8 @@ def _verify_installed_skill(
     mapped: MappedAgent,
     result: ImportResult,
     *,
-    max_active_skills: int,
-    max_context_tokens: int,
+    max_active_skills: int | None,
+    max_context_tokens: int | None,
 ) -> None:
     """Re-read the installed SKILL.md and score it against the Hermes source.
 
@@ -340,37 +350,39 @@ def _verify_installed_skill(
     lossy translation would pass every check. ``source_frontmatter`` carries the
     original Hermes frontmatter for exactly this comparison.
 
-    Reachability is checked against the tenant's *effective* limits rather than
-    the declared ones: a skill can install byte-perfectly, pass every selection
-    probe here, and still be unreachable on the running tenant because its cost
-    exceeds the selector's total budget.
+    Discovery and selection budgets depend only on the installed file and
+    tenant settings. They can be checked even without source frontmatter.
     """
     source = next((s for s in mapped.skills if s.name == name), None)
-    if source is None:
-        return
-    if not source.source_frontmatter:
+    frontmatter = source.source_frontmatter if source else None
+    if not frontmatter:
         result.warnings.append(
             f"{name}: no original Hermes frontmatter available — "
             f"installed skill could not be compared against its source"
         )
-        return
     try:
         installed_text = Path(path, "SKILL.md").read_text(encoding="utf-8")
         on_disk = parse_installed_manifest(installed_text)
-    except (OSError, SkillInstallError) as exc:
-        result.warnings.append(f"{name}: could not re-read installed SKILL.md: {exc}")
+    except (OSError, UnicodeDecodeError, SkillInstallError) as exc:
+        result.warnings.append(
+            f"{name}: could not re-read installed SKILL.md; budget unchecked: {exc}"
+        )
         return
 
-    original = source_manifest(source.source_frontmatter)
-    messages = _probe_messages(original)
-    checks = verify_selection(original, on_disk, messages)
-    differences = compare_fields(original, on_disk)
+    checks = []
+    differences = []
+    if frontmatter:
+        original = source_manifest(frontmatter)
+        checks = verify_selection(original, on_disk, _probe_messages(original))
+        differences = compare_fields(original, on_disk)
     unreachable = _unreachable_note(installed_text, on_disk, max_active_skills, max_context_tokens)
     result.skill_checks.append(
         {
             "name": name,
             "path": path,
+            "source_compared": bool(frontmatter),
             "field_differences": differences,
+            "native_limits_valid": max_active_skills is not None and max_context_tokens is not None,
             "unreachable": unreachable,
             "checks": [
                 {
@@ -393,30 +405,25 @@ def _verify_installed_skill(
     for difference in differences:
         result.warnings.append(f"{name}: field differs after install — {difference}")
     if unreachable:
-        result.warnings.append(f"{name}: installed but unreachable — {unreachable}")
+        result.warnings.append(f"{name}: installed skill — {unreachable}")
 
 
 def _unreachable_note(
     installed_text: str,
     manifest: dict,
-    max_active_skills: int,
-    max_context_tokens: int,
+    max_active_skills: int | None,
+    max_context_tokens: int | None,
 ) -> str | None:
-    """Report a skill no prompt can activate, or ``None`` when it is reachable.
-
-    An unparseable body has no cost to compute, so it reports nothing here
-    rather than guessing; discovery rejects such a file on its own.
-    """
+    """Check the installed prompt independently of the source comparison."""
     body = prompt_content(installed_text)
     if body is None:
-        return None
-    reason = unreachable_reason(
+        return "budget unchecked: could not parse installed prompt"
+    return unreachable_reason(
         manifest,
         body,
         max_context_tokens=max_context_tokens,
         max_active_skills=max_active_skills,
     )
-    return reason
 
 
 def _probe_messages(manifest: dict) -> list[tuple[str, bool]]:

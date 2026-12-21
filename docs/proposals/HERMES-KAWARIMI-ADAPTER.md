@@ -165,9 +165,9 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   ancestors are refused before `mkdir`, the publish is an atomic swap through a
   sibling backup rename, and each installed file is re-read and compared with the
   **original Hermes frontmatter** (not the mapped text) by a Python port of
-  `score_skill`. Each installed skill's cost is also checked against the tenant's
-  effective context budget, because a skill costing more than the whole budget is
-  skipped by both selectors and can never be activated.
+  `score_skill` when source frontmatter is available. The adapter checks the
+  installed prompt against the registry's discovery limit, then reports budget
+  skips separately for the configured native selector and stock Engine V2.
 - **Phase 2 — memory providers (done):** Mem0 OSS (local Qdrant) and Enfold
   (`memory_store.db`) facts → one `memory_documents` row each, read by
   `memory_providers.py`. Qdrant points are decoded with a restricted opcode

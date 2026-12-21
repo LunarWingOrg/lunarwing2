@@ -18,7 +18,7 @@ from hermes_kawarimi import __version__
 from hermes_kawarimi.config import ImportPlan, ImportPlanFormatError
 from hermes_kawarimi.extract import extract
 from hermes_kawarimi.mapper import map_agent
-from hermes_kawarimi.model import MappedAgent
+from hermes_kawarimi.model import MappedAgent, MappedSkill
 from hermes_kawarimi.skills_install import (
     DEFAULT_MAX_ACTIVE_SKILLS,
     DEFAULT_MAX_CONTEXT_TOKENS,
@@ -104,7 +104,7 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
 LUNARWING_SKILL_CAP = 100
 
 
-def _render_skills(skills: list) -> None:
+def _render_skills(skills: list[MappedSkill]) -> None:
     """Report how skills would land: flattening, caps, and per-skill risk."""
     out("")
     out("[bold]Skills[/bold] (Hermes skills/ -> LunarWing skills/<name>/):")
@@ -112,12 +112,13 @@ def _render_skills(skills: list) -> None:
     flattened = [s for s in skills if "/" in s.source_rel]
     risky = [s for s in skills if s.warnings]
     with_sidecars = [s for s in skills if s.sidecar_count]
-    unreachable = [s for s in skills if _dry_run_unreachable(s)]
+    budget_notes = [(s, _dry_run_unreachable(s)) for s in skills]
+    warned = sum(1 for skill, note in budget_notes if skill.warnings or note)
 
     out(f"  total discovered  : {len(skills)}")
     out(f"  with sidecars     : {len(with_sidecars)}")
     out(f"  need flattening   : {len(flattened)}  (category dir dropped)")
-    out(f"  with warnings     : {len(risky)}")
+    out(f"  with warnings     : {warned}")
 
     if len(skills) > LUNARWING_SKILL_CAP:
         over = len(skills) - LUNARWING_SKILL_CAP
@@ -129,22 +130,22 @@ def _render_skills(skills: list) -> None:
         )
         out("  [dim]Raise MAX_DISCOVERED_SKILLS, split the skills root, or prune.[/dim]")
 
-    if unreachable:
+    if any(note for _, note in budget_notes):
         out("")
+        out("  [bold yellow]Skill budget warnings (stock defaults):[/bold yellow]")
+        for skill, note in budget_notes:
+            if note:
+                out(f"  ! {skill.source_rel} -> skills/{skill.name}/: {note}")
         out(
-            f"  [bold red]UNREACHABLE[/bold red] — {len(unreachable)} skill(s) cost more "
-            f"than a stock tenant's budget ({DEFAULT_MAX_CONTEXT_TOKENS} tokens):"
-        )
-        for skill in unreachable:
-            out(f"  ! {skill.source_rel} -> skills/{skill.name}/: {_dry_run_unreachable(skill)}")
-        out(
-            "  [dim]A skill the selector's budget loop skips can never be activated. "
-            "Lower its declared budget or raise SKILLS_MAX_CONTEXT_TOKENS on the tenant.[/dim]"
+            "  [dim]SKILLS_MAX_CONTEXT_TOKENS affects only the native selector. "
+            "For stock Engine V2, keep the declaration within its fixed budget. "
+            "Shorten the prompt first if its estimate would exceed twice the new "
+            "positive declaration.[/dim]"
         )
 
     out("")
-    for skill in skills[:20]:
-        mark = "!" if skill.warnings else " "
+    for skill, budget_note in budget_notes[:20]:
+        mark = "!" if skill.warnings or budget_note else " "
         extras = []
         if "/" in skill.source_rel:
             extras.append("flatten")
@@ -173,25 +174,16 @@ def _render_skills(skills: list) -> None:
             out(f"  … and {total - shown} more")
 
 
-def _dry_run_unreachable(skill) -> str | None:
-    """Why a mapped skill would be unreachable on a stock tenant, or ``None``.
-
-    A dry run has no provisioned tenant to read ``SKILLS_MAX_CONTEXT_TOKENS``
-    from, so this judges the mapped skill against the defaults an unconfigured
-    tenant resolves to. The apply path re-checks against the real tenant env.
-
-    A dry run must work without pyyaml, so an unparseable manifest reports
-    nothing here rather than raising: the mapper already emitted its own
-    warning, and this check is an addition to the report, not a precondition
-    for it.
-    """
+def _dry_run_unreachable(skill: MappedSkill) -> str | None:
+    """Preview the mapped skill under stock limits; flag unavailable checks."""
     body = prompt_content(skill.skill_md)
     if body is None:
-        return None
+        return "budget unchecked: could not parse mapped prompt"
     try:
         manifest = parse_installed_manifest(skill.skill_md)
     except SkillInstallError:
-        return None
+        # The extractor's flat fallback can succeed silently without PyYAML.
+        return "budget unchecked: could not parse mapped frontmatter (PyYAML required)"
     return unreachable_reason(
         manifest,
         body,

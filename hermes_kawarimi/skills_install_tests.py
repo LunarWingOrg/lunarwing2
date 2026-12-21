@@ -420,8 +420,8 @@ class TokenCostTest(unittest.TestCase):
             100,
         )
 
-    def test_v2_cost_defaults_to_1000_when_undeclared(self) -> None:
-        self.assertEqual(engine_v2_token_cost({}), 1000)
+    def test_bridge_carries_the_deserialized_default_to_v2(self) -> None:
+        self.assertEqual(engine_v2_token_cost({"activation": {"keywords": ["deploy"]}}), 2000)
 
 
 class EffectiveBudgetTest(unittest.TestCase):
@@ -436,11 +436,17 @@ class EffectiveBudgetTest(unittest.TestCase):
             (5, 9000),
         )
 
-    def test_whitespace_is_tolerated(self) -> None:
-        self.assertEqual(effective_budget({"SKILLS_MAX_CONTEXT_TOKENS": " 5000 "}), (3, 5000))
+    def test_unsigned_decimal_including_zero_and_optional_plus(self) -> None:
+        self.assertEqual(
+            effective_budget({"SKILLS_MAX_ACTIVE": "0", "SKILLS_MAX_CONTEXT_TOKENS": "+5000"}),
+            (0, 5000),
+        )
 
-    def test_unparsable_value_keeps_the_default(self) -> None:
-        self.assertEqual(effective_budget({"SKILLS_MAX_CONTEXT_TOKENS": "junk"}), (3, 4000))
+    def test_invalid_usize_is_indeterminate(self) -> None:
+        for raw in ("junk", "-1", "5_000", " 5000 ", "１２", str(2**64), "9" * 5000):
+            with self.subTest(raw=raw[:20]):
+                self.assertEqual(effective_budget({"SKILLS_MAX_ACTIVE": raw}), (None, 4000))
+                self.assertEqual(effective_budget({"SKILLS_MAX_CONTEXT_TOKENS": raw}), (3, None))
 
     def test_empty_value_keeps_the_default(self) -> None:
         self.assertEqual(effective_budget({"SKILLS_MAX_ACTIVE": ""}), (3, 4000))
@@ -452,11 +458,57 @@ class UnreachableReasonTest(unittest.TestCase):
     def _manifest(self, budget: int) -> dict:
         return {"activation": {"max_context_tokens": budget}}
 
-    def test_cost_above_the_native_budget_is_unreachable(self) -> None:
+    def test_cost_above_both_budgets(self) -> None:
         reason = unreachable_reason(
             self._manifest(4096), "short", max_context_tokens=4000, max_active_skills=3
         )
+        self.assertIn("native selector: skipped", reason)
         self.assertIn("SKILLS_MAX_CONTEXT_TOKENS=4000", reason)
+        self.assertIn("stock Engine V2: skipped", reason)
+
+    def test_native_skip_does_not_imply_v2_skip(self) -> None:
+        for slots, tokens, cause in (
+            (3, 1000, "SKILLS_MAX_CONTEXT_TOKENS=1000"),
+            (3, 0, "SKILLS_MAX_CONTEXT_TOKENS=0"),
+            (0, 4000, "SKILLS_MAX_ACTIVE=0"),
+        ):
+            with self.subTest(slots=slots, tokens=tokens):
+                reason = unreachable_reason(
+                    self._manifest(2000), "short",
+                    max_context_tokens=tokens, max_active_skills=slots,
+                )
+                self.assertIn("native selector: skipped", reason)
+                self.assertIn(cause, reason)
+                self.assertIn("stock Engine V2: fits", reason)
+                self.assertNotIn("no prompt", reason)
+
+    def test_zero_declaration_uses_utf8_estimate_only_on_native(self) -> None:
+        reason = unreachable_reason(
+            self._manifest(0), "é" * 9000, max_context_tokens=4000, max_active_skills=3
+        )
+        self.assertIn("native selector: skipped (token cost 4500,", reason)
+        self.assertIn("stock Engine V2: fits (token cost 1,", reason)
+
+    def test_discovery_rejects_only_above_twice_a_positive_declaration(self) -> None:
+        for declared, size, rejected in (
+            (100, 800, False),
+            (100, 803, False),
+            (100, 804, True),
+            (4096, 32400, False),
+            (4000, 32400, True),
+        ):
+            with self.subTest(declared=declared, size=size):
+                reason = unreachable_reason(
+                    self._manifest(declared), "x" * size,
+                    max_context_tokens=4000, max_active_skills=3,
+                )
+                self.assertEqual("rejected at discovery" in (reason or ""), rejected)
+                if rejected:
+                    self.assertNotIn("skipped", reason)
+                elif declared == 100:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn("stock Engine V2: skipped", reason)
 
     def test_reachable_within_both_budgets(self) -> None:
         self.assertIsNone(
@@ -484,7 +536,8 @@ class UnreachableReasonTest(unittest.TestCase):
         reason = unreachable_reason(
             self._manifest(4096), "short", max_context_tokens=5000, max_active_skills=3
         )
-        self.assertIn("Engine V2", reason)
+        self.assertIn("native selector: fits", reason)
+        self.assertIn("stock Engine V2: skipped", reason)
 
 
 if __name__ == "__main__":

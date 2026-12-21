@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,7 @@ MAX_PROMPT_FILE_SIZE = 64 * 1024
 # what an unconfigured tenant resolves to.
 DEFAULT_MAX_ACTIVE_SKILLS = 3
 DEFAULT_MAX_CONTEXT_TOKENS = 4000
+_USIZE_MAX = 2 * sys.maxsize + 1
 
 # The stock Engine V2 orchestrator passes a fixed literal budget to
 # ``select_skills`` and ignores SKILLS_MAX_CONTEXT_TOKENS (#1255).
@@ -66,10 +68,6 @@ ENGINE_V2_MAX_CONTEXT_TOKENS = 4000
 # Mirrors ic/src/skills/mod.rs :: default_max_context_tokens, applied by serde
 # when a manifest omits the field.
 DEFAULT_SKILL_CONTEXT_TOKENS = 2000
-
-# Engine V2's select_skills defaults an absent budget to 1000 in Python, not to
-# the serde default, because it reads the metadata dict rather than a manifest.
-ENGINE_V2_DEFAULT_SKILL_TOKENS = 1000
 
 # Mirrors ic/src/skills/mod.rs
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -406,8 +404,8 @@ def prompt_content(skill_md: str) -> str | None:
     return prompt.lstrip("\n")
 
 
-def _declared_budget(manifest: dict, *, default: int) -> int:
-    """The manifest's declared budget, or *default* when it is absent.
+def _declared_budget(manifest: dict) -> int:
+    """The manifest's declared budget, or the serde default when absent.
 
     ``ActivationCriteria`` deserializes a missing ``max_context_tokens`` as
     ``default_max_context_tokens`` (``ic/src/skills/mod.rs``), so an omitted
@@ -416,10 +414,10 @@ def _declared_budget(manifest: dict, *, default: int) -> int:
     """
     activation = manifest.get("activation") or {}
     if not isinstance(activation, dict):
-        return default
+        return DEFAULT_SKILL_CONTEXT_TOKENS
     declared = activation.get("max_context_tokens")
     if isinstance(declared, bool) or not isinstance(declared, int):
-        return default
+        return DEFAULT_SKILL_CONTEXT_TOKENS
     return declared
 
 
@@ -428,10 +426,10 @@ def skill_context_token_cost(manifest: dict, body: str) -> int:
 
     A prompt more than twice the declared budget costs its real estimate
     instead, and the cost is never zero, so a declared ``0`` cannot bypass
-    budgeting. Both selectors charge this cost against their total budget.
+    budgeting. Only the native selector uses the prompt estimate.
     """
-    declared = _declared_budget(manifest, default=DEFAULT_SKILL_CONTEXT_TOKENS)
-    approx = int(len(body.encode("utf-8")) * 0.25)
+    declared = _declared_budget(manifest)
+    approx = len(body.encode("utf-8")) // 4
     raw = approx if approx > declared * 2 else declared
     return max(raw, 1)
 
@@ -439,66 +437,78 @@ def skill_context_token_cost(manifest: dict, body: str) -> int:
 def engine_v2_token_cost(manifest: dict) -> int:
     """Cost Engine V2's stock ``select_skills`` charges for this skill.
 
-    ``ic/crates/lunarwing_engine/orchestrator/default.py`` reads the declared
-    budget straight from the metadata and floors it at 1. It does not apply the
-    native selector's "prompt exceeds twice the declared budget" rule, so a
-    skill can cost more natively than under V2.
+    The bridge copies the loaded declaration, including the serde default,
+    into V2 metadata. The orchestrator's 1000 fallback for absent metadata
+    therefore doesn't apply to these imports.
     """
-    return max(_declared_budget(manifest, default=ENGINE_V2_DEFAULT_SKILL_TOKENS), 1)
+    return max(_declared_budget(manifest), 1)
 
 
-def effective_budget(env: dict[str, str]) -> tuple[int, int]:
-    """The daemon's ``(max_active_skills, max_context_tokens)`` for *env*.
+def effective_budget(env: dict[str, str]) -> tuple[int | None, int | None]:
+    """Resolve native slots and tokens, marking invalid settings with ``None``.
 
-    Mirrors ``SkillsConfig::resolve`` (``ic/src/config/skills.rs``): an unset or
-    unparsable variable keeps the default, matching ``parse_optional_env``,
-    which swallows a bad value rather than failing the daemon.
+    ``parse_optional_env::<usize>`` defaults only absent or empty values.
+    Invalid settings fail daemon configuration; the importer must warn.
     """
     return (
-        _optional_int(env.get("SKILLS_MAX_ACTIVE"), DEFAULT_MAX_ACTIVE_SKILLS),
-        _optional_int(env.get("SKILLS_MAX_CONTEXT_TOKENS"), DEFAULT_MAX_CONTEXT_TOKENS),
+        _optional_usize(env.get("SKILLS_MAX_ACTIVE"), DEFAULT_MAX_ACTIVE_SKILLS),
+        _optional_usize(env.get("SKILLS_MAX_CONTEXT_TOKENS"), DEFAULT_MAX_CONTEXT_TOKENS),
     )
 
 
-def _optional_int(raw: str | None, default: int) -> int:
-    try:
-        return int((raw or "").strip())
-    except ValueError:
+def _optional_usize(raw: str | None, default: int) -> int | None:
+    if raw is None or raw == "":
         return default
+    if not re.fullmatch(r"\+?[0-9]+", raw):
+        return None
+    digits = raw.removeprefix("+").lstrip("0") or "0"
+    if len(digits) > len(str(_USIZE_MAX)):
+        return None
+    value = int(digits)
+    return value if value <= _USIZE_MAX else None
 
 
 def unreachable_reason(
-    manifest: dict, body: str, *, max_context_tokens: int, max_active_skills: int
+    manifest: dict, body: str, *, max_context_tokens: int | None, max_active_skills: int | None
 ) -> str | None:
-    """Why no prompt can activate this installed skill, or ``None``.
+    """Report a discovery rejection or the selector(s) whose limits exclude a skill.
 
-    Both selectors charge a skill's cost against a total budget and skip it when
-    it does not fit, whatever it scored, so a skill costing more than the whole
-    budget is unreachable rather than merely unlikely. The native selector
-    (``ic/src/skills/selector.rs``) applies the tenant's configured limit; the
-    stock Engine V2 orchestrator passes a fixed ``max_tokens=4000`` regardless of
-    configuration (#1255), so a skill reachable natively can still be unreachable
-    on a V2-routed tenant.
-
-    ``None`` is not proof of live selection: ``max_active_skills`` still caps how
-    many of the highest-scoring skills are kept, and a skill can lose that race.
+    ``None`` means no known rejection or skip. Invalid native settings are
+    reported once per tenant by the loader. A fit never guarantees selection.
     """
+    declared = _declared_budget(manifest)
+    if not 0 <= declared <= _USIZE_MAX:
+        return "rejected at discovery: activation.max_context_tokens is outside the usize range"
+
+    # registry.rs rejects a positive declaration when the estimate exceeds
+    # twice that value. In exactly this case the native cost is the estimate.
     native_cost = skill_context_token_cost(manifest, body)
-    if native_cost > max_context_tokens:
+    if declared > 0 and native_cost > 2 * declared:
         return (
-            f"costs {native_cost} tokens against the tenant's "
-            f"SKILLS_MAX_CONTEXT_TOKENS={max_context_tokens}: the native selector "
-            f"skips it, so no prompt can activate this skill"
+            f"rejected at discovery: estimated {native_cost} tokens exceed twice "
+            f"the declared max_context_tokens={declared}"
         )
+
+    # Stock V2 always has three slots and a fixed budget (#1255).
     v2_cost = engine_v2_token_cost(manifest)
-    if v2_cost > ENGINE_V2_MAX_CONTEXT_TOKENS:
-        return (
-            f"costs {v2_cost} tokens against Engine V2's fixed "
-            f"max_tokens={ENGINE_V2_MAX_CONTEXT_TOKENS}: a V2-routed turn skips it "
-            f"even though the native selector's budget "
-            f"({max_context_tokens}) admits it"
+    v2_fits = v2_cost <= ENGINE_V2_MAX_CONTEXT_TOKENS
+    native_fits = None
+    if max_active_skills is not None and max_context_tokens is not None:
+        native_fits = max_active_skills > 0 and native_cost <= max_context_tokens
+    if native_fits is not False and v2_fits:
+        return None
+
+    native = "indeterminate"
+    if native_fits is not None:
+        native = (
+            f"{'fits' if native_fits else 'skipped'} (token cost {native_cost}, "
+            f"SKILLS_MAX_ACTIVE={max_active_skills}, "
+            f"SKILLS_MAX_CONTEXT_TOKENS={max_context_tokens})"
         )
-    return None
+    return (
+        f"native selector: {native}; stock Engine V2: {'fits' if v2_fits else 'skipped'} "
+        f"(token cost {v2_cost}, fixed max_tokens={ENGINE_V2_MAX_CONTEXT_TOKENS})"
+    )
 
 
 def parse_installed_manifest(skill_md: str) -> dict:

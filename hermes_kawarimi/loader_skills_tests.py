@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from hermes_kawarimi import loader
+from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.loader import (
     ImportResult,
     _install_skills,
@@ -19,8 +20,9 @@ from hermes_kawarimi.loader import (
     _skills_dir,
     _verify_installed_skill,
 )
-from hermes_kawarimi.model import MappedAgent, MappedSkill
+from hermes_kawarimi.model import HermesSkill, MappedAgent, MappedSkill
 from hermes_kawarimi.skills_install import SkillInstallError, source_manifest
+from hermes_kawarimi.skills_mapper import map_skill
 
 # Verification takes the tenant's effective limits explicitly: defaulting them
 # would let a test pass against stock limits while a configured tenant differs.
@@ -168,17 +170,23 @@ class VerifyInstalledSkillTest(unittest.TestCase):
             )
             self.assertTrue(any("field differs" in w for w in result.warnings))
 
-    def test_missing_source_frontmatter_is_reported_not_assumed(self) -> None:
-        skill = _skill()
-        skill.source_frontmatter = None
+    def test_plain_source_still_checks_the_installed_budget(self) -> None:
+        skill = map_skill(HermesSkill(dir_name="demo", source_rel="demo", raw="Plain prompt."))
         with tempfile.TemporaryDirectory() as tmp:
-            path = self._write(Path(tmp), skill.skill_md)
             result = ImportResult()
-            _verify_installed_skill(
-                "demo", path, MappedAgent(skills=[skill]), result, **_BUDGET
+            _install_skills(
+                {"SKILLS_DIR": tmp, "SKILLS_MAX_CONTEXT_TOKENS": "1000"},
+                ImportPlan(),
+                MappedAgent(skills=[skill]),
+                result,
             )
-            self.assertEqual(result.skill_checks, [])
-            self.assertTrue(any("no original Hermes frontmatter" in w for w in result.warnings))
+        self.assertTrue(any("no original Hermes frontmatter" in w for w in result.warnings))
+        check = result.skill_checks[0]
+        self.assertFalse(check["source_compared"])
+        self.assertEqual(check["checks"], [])
+        self.assertIn("native selector: skipped", check["unreachable"])
+        self.assertIn("stock Engine V2: fits", check["unreachable"])
+        self.assertFalse(any("installed but unreachable" in w for w in result.warnings))
 
     def test_unreadable_installed_file_is_a_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -195,7 +203,7 @@ class VerifyInstalledSkillTest(unittest.TestCase):
 
 
 class UnreachableSkillTest(unittest.TestCase):
-    """A skill can install byte-perfectly and still be impossible to activate."""
+    """Check the two selection budgets independently of source fidelity."""
 
     def _write(self, root: Path, skill_md: str) -> str:
         dest = root / "demo"
@@ -230,7 +238,12 @@ class UnreachableSkillTest(unittest.TestCase):
         # The kestrel-runbook rehearsal case: 4096 declared against a stock 4000.
         result = self._verify(self._budget_skill(4096), **_BUDGET)
         self.assertIn("4096", result.skill_checks[0]["unreachable"])
-        self.assertTrue(any("installed but unreachable" in w for w in result.warnings))
+        self.assertTrue(
+            any(
+                "native selector: skipped" in w and "stock Engine V2: skipped" in w
+                for w in result.warnings
+            )
+        )
 
     def test_budget_within_the_tenant_limit_is_reachable(self) -> None:
         result = self._verify(self._budget_skill(2000), **_BUDGET)
@@ -253,27 +266,32 @@ class UnreachableSkillTest(unittest.TestCase):
         note = result.skill_checks[0]["unreachable"]
         self.assertIn("SKILLS_MAX_CONTEXT_TOKENS", note)
 
-    def test_oversized_prompt_costs_its_estimate_not_the_declared_budget(self) -> None:
-        # skill_context_token_cost falls back to ~0.25 tokens/byte when the
-        # prompt is more than twice the declared budget, so a small declared
-        # budget does not keep a large skill reachable.
-        body = "x" * 40_000
-        skill_md = (
-            "---\nname: demo\nversion: 1.2.3\ndescription: deploy helper\n"
-            "activation:\n  keywords:\n    - deploy\n  max_context_tokens: 100\n"
-            f"---\n\n{body}\n"
-        )
-        skill = _skill(
-            skill_md=skill_md,
-            source_frontmatter={
-                "name": "demo",
-                "version": "1.2.3",
-                "description": "deploy helper",
-                "activation": {"keywords": ["deploy"], "max_context_tokens": 100},
-            },
-        )
+    def test_oversized_prompt_is_rejected_before_selection(self) -> None:
+        skill = self._budget_skill(100)
+        skill.skill_md = skill.skill_md.replace("Prompt.", "x" * 40_000)
         result = self._verify(skill, **_BUDGET)
-        self.assertIsNotNone(result.skill_checks[0]["unreachable"])
+        self.assertIn("rejected at discovery", result.skill_checks[0]["unreachable"])
+        self.assertFalse(any("skipped" in w for w in result.warnings))
+
+    def test_invalid_tenant_limits_warn_without_assuming_defaults(self) -> None:
+        result = ImportResult()
+        with tempfile.TemporaryDirectory() as tmp:
+            _install_skills(
+                {"SKILLS_DIR": tmp, "SKILLS_MAX_ACTIVE": "-1", "SKILLS_MAX_CONTEXT_TOKENS": "junk"},
+                ImportPlan(),
+                MappedAgent(skills=[self._budget_skill(4096)]),
+                result,
+            )
+        self.assertTrue(result.ok)
+        warnings = " ".join(result.warnings)
+        self.assertIn("indeterminate", warnings)
+        self.assertIn("SKILLS_MAX_ACTIVE", warnings)
+        self.assertIn("SKILLS_MAX_CONTEXT_TOKENS", warnings)
+        self.assertNotIn("junk", warnings)
+        self.assertNotIn("native selector: skipped", warnings)
+        self.assertIn("stock Engine V2: skipped", warnings)
+        self.assertFalse(result.skill_checks[0]["native_limits_valid"])
+        self.assertTrue(result.skill_checks[0]["checks"])
 
 
 class InstallSkillsWiringTest(unittest.TestCase):

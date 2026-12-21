@@ -1,14 +1,11 @@
-"""Unit tests for CLI argument -> ImportPlan wiring.
-
-No root or DB needed — these test parser/plan plumbing only.
-"""
+"""Unit tests for CLI argument wiring and read-only skill reports."""
 
 from __future__ import annotations
 
 import unittest
 from unittest import mock
 
-from hermes_kawarimi.cli import _dry_run_unreachable, _plan_from_args, build_parser
+from hermes_kawarimi.cli import _dry_run_unreachable, _plan_from_args, _render_skills, build_parser
 from hermes_kawarimi.model import MappedSkill
 
 
@@ -70,21 +67,32 @@ class DryRunUnreachableTest(unittest.TestCase):
     def test_fitting_skill_is_not_reported(self) -> None:
         self.assertIsNone(_dry_run_unreachable(self._mapped(2000)))
 
-    def test_missing_pyyaml_reports_nothing_rather_than_raising(self) -> None:
-        # A dry run has to work without pyyaml; extract already warns about it.
-        real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __import__
+    def _report(self, skill: MappedSkill) -> str:
+        lines = []
+        with mock.patch("hermes_kawarimi.cli.out", lambda msg="": lines.append(msg)):
+            _render_skills([skill])
+        return "\n".join(lines)
 
-        def no_yaml(name, *args, **kwargs):
-            if name == "yaml":
-                raise ImportError("no pyyaml")
-            return real_import(name, *args, **kwargs)
+    def test_dry_run_names_the_affected_selector_and_scopes_the_advice(self) -> None:
+        skill = self._mapped(0)
+        skill.skill_md = skill.skill_md.replace("Prompt.", "é" * 9000)
+        report = self._report(skill)
+        self.assertIn("native selector: skipped", report)
+        self.assertIn("stock Engine V2: fits", report)
+        self.assertIn("only the native selector", report)
+        self.assertNotIn("UNREACHABLE", report)
 
-        with mock.patch("builtins.__import__", side_effect=no_yaml):
-            self.assertIsNone(_dry_run_unreachable(self._mapped(4096)))
+    def test_missing_pyyaml_reports_unchecked_without_a_mapper_warning(self) -> None:
+        with mock.patch.dict("sys.modules", {"yaml": None}):
+            report = self._report(self._mapped(4096))
+        self.assertIn("budget unchecked", report)
+        self.assertIn("PyYAML", report)
+        self.assertIn("with warnings     : 1", report)
+        self.assertNotIn("UNREACHABLE", report)
 
-    def test_unparseable_skill_md_reports_nothing(self) -> None:
+    def test_unparseable_skill_md_reports_unchecked(self) -> None:
         skill = MappedSkill(name="demo", source_rel="demo", skill_md="no frontmatter\n")
-        self.assertIsNone(_dry_run_unreachable(skill))
+        self.assertIn("budget unchecked", _dry_run_unreachable(skill))
 
 
 if __name__ == "__main__":
