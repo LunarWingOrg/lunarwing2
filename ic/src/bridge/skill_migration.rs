@@ -158,9 +158,8 @@ fn classify_record(
 /// Hash only declarations owned by the importer, independently of the body
 /// and of V2-managed metrics and lifecycle state.
 fn declaration_hash(meta: &V2SkillMetadata) -> String {
-    // SAFETY: this tuple contains only strings, string vectors and a usize.
     let declarations = serde_json::to_string(&(&meta.name, &meta.description, &meta.activation))
-        .expect("skill declarations are JSON serializable");
+        .expect("skill declarations are JSON serializable"); // safety: only strings, lists of strings and a usize
     compute_content_hash(&declarations)
 }
 
