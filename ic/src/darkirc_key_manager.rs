@@ -8268,7 +8268,10 @@ my_dm_chacha_secret = "{bob_private}"
                 .contacts
                 .insert("alice".to_owned(), deferred_stage_contact(index, state));
             assert!(
-                matches!(validate_ledger(&ledger), Err(KeyManagerError::InvalidLedger)),
+                matches!(
+                    validate_ledger(&ledger),
+                    Err(KeyManagerError::InvalidLedger)
+                ),
                 "{state} must stay unreadable until its stage lands"
             );
         }
@@ -8281,8 +8284,11 @@ my_dm_chacha_secret = "{bob_private}"
     fn settled_state_with_stage_b_to_d_columns_is_refused() {
         let peer_fingerprint = public_fingerprint(&valid_public(80)).expect("peer fingerprint");
         let local_fingerprint = public_fingerprint(&valid_public(81)).expect("local fingerprint");
-        let mutations: [(&str, fn(&mut LedgerContact)); 5] = [
-            ("activation_deadline", |contact| contact.activation_deadline = 1),
+        type StageColumnMutation = (&'static str, fn(&mut LedgerContact));
+        let mutations: [StageColumnMutation; 5] = [
+            ("activation_deadline", |contact| {
+                contact.activation_deadline = 1
+            }),
             ("rollback_tx_id", |contact| {
                 contact.rollback_tx_id = "b".repeat(32);
             }),
@@ -8305,7 +8311,10 @@ my_dm_chacha_secret = "{bob_private}"
             mutate(&mut contact);
             ledger.contacts.insert("alice".to_owned(), contact);
             assert!(
-                matches!(validate_ledger(&ledger), Err(KeyManagerError::InvalidLedger)),
+                matches!(
+                    validate_ledger(&ledger),
+                    Err(KeyManagerError::InvalidLedger)
+                ),
                 "settled Installed contact with {column} set must fail closed"
             );
         }
@@ -8401,6 +8410,137 @@ my_dm_chacha_secret = "{bob_private}"
         }
         let config = fs::read(target.darkirc_dir().join(CONFIG_FILE)).expect("target config");
         assert_contact_field(&config, "bob", "dm_chacha_public", &pair.responder_public);
+    }
+
+    fn installed_pair() -> (PairFixture, String) {
+        let pair = prepared_pair();
+        let responder_fingerprint =
+            PublicFingerprint::from_encoded_public_key(&pair.responder_public)
+                .expect("responder fingerprint");
+        complete_exchange(
+            &pair.initiator,
+            SCOPE,
+            pair.response.public_artifact.as_bytes(),
+            &CompleteExchange {
+                exchange_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                contact_name: "bob",
+                expected_peer_fingerprint: &responder_fingerprint,
+                defer_apply: true,
+                now: EXCHANGE_NOW + 2,
+                attestation: &pair.attestation,
+            },
+        )
+        .expect("complete managed contact");
+        (pair, responder_fingerprint.as_str().to_owned())
+    }
+
+    // Stage B owns the transition out of Stage A's terminal state. Until it
+    // lands, the only non-test caller of remove_pending reachable for an
+    // `Installed` record must keep refusing it: retiring that record is what
+    // Stage B does after health-confirmed activation, never before.
+    #[test]
+    fn installed_pending_record_cannot_be_retired_before_stage_b_activation() {
+        let (pair, _) = installed_pair();
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+
+        // Cancellation is the operator's only manual retirement verb, and it
+        // must still refuse a record Stage A already installed.
+        assert!(matches!(
+            cancel_exchange_at(
+                &pair.initiator,
+                SCOPE,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                EXCHANGE_NOW + 3,
+            ),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        // Expiry collects live exchanges only; the terminal record survives.
+        let inventory = pending_inventory(&workspace, SCOPE).expect("inventory");
+        assert_eq!(inventory.entries.len(), 1);
+        assert_eq!(
+            inventory.entries[0].secret.state,
+            ExchangeState::Installed.as_str()
+        );
+        assert_eq!(inventory.active_count, 0);
+
+        // The record is still on disk and still settled for maintenance.
+        assert!(
+            workspace
+                .read_optional(&format!(
+                    "{PENDING_DIR}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+                ))
+                .expect("read pending")
+                .is_some()
+        );
+        migration_ready(&pair.initiator, SCOPE).expect("settled while Stage B is absent");
+    }
+
+    // Stage B may advance `Installed` to `LocallyActivated` only after health
+    // confirmation, and must roll back to a settled contact when health fails.
+    // Neither transition exists yet, so a ledger claiming one is unreadable and
+    // a pending record claiming one fails closed rather than passing as settled.
+    #[test]
+    fn stage_b_activation_transition_is_not_yet_reachable() {
+        let (pair, _) = installed_pair();
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        let mut secret = read_pending_secret(&workspace, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SCOPE)
+            .expect("installed pending secret");
+
+        // Claiming local activation without the real transition must not be
+        // readable as a pending record at all.
+        secret.state = ExchangeState::LocallyActivated.as_str().to_owned();
+        assert!(matches!(
+            pending_secret_bytes(&secret),
+            Err(KeyManagerError::InvalidExchangeArtifact)
+        ));
+
+        // A rollback claim is equally unreachable.
+        secret.state = ExchangeState::RolledBack.as_str().to_owned();
+        assert!(matches!(
+            pending_secret_bytes(&secret),
+            Err(KeyManagerError::InvalidExchangeArtifact)
+        ));
+
+        // And the journal phases Stage B will drive are still refused by
+        // recovery, so a forged activation journal cannot finish itself.
+        assert!(matches!(
+            JournalPhase::parse("activation_started"),
+            Ok(JournalPhase::ActivationStarted)
+        ));
+        for phase in [
+            JournalPhase::ActivationStarted.as_str(),
+            JournalPhase::LocallyActivated.as_str(),
+            JournalPhase::RollbackStarted.as_str(),
+            JournalPhase::RolledBack.as_str(),
+            JournalPhase::RevocationTombstoneCommitted.as_str(),
+            JournalPhase::PairLocalCoordinator.as_str(),
+        ] {
+            let transaction_id = "0".repeat(32);
+            let journal = serde_json::json!({
+                "schema": "lunarwing.darkirc-transaction/v1",
+                "transaction_id": transaction_id,
+                "operation": "exchange-activation",
+                "operation_kind": "exchange-activation",
+                "scope_id": SCOPE,
+                "new_config_hash": format!("sha256:{}", "a".repeat(64)),
+                "new_ledger_hash": format!("sha256:{}", "b".repeat(64)),
+                "config_candidate": format!("{CANDIDATES_DIR}/{transaction_id}.toml"),
+                "ledger_candidate": format!("{CANDIDATES_DIR}/{transaction_id}.ledger.json"),
+                "phase": phase,
+            });
+            let bytes = serde_json::to_vec(&journal).expect("render journal");
+            assert!(
+                matches!(
+                    parse_journal_unbound(
+                        &bytes,
+                        &format!("{TRANSACTIONS_DIR}/{transaction_id}.json")
+                    ),
+                    Err(KeyManagerError::RecoveryRequired)
+                ),
+                "journal phase {phase} must stay unrecoverable until its stage lands"
+            );
+        }
     }
 
     #[test]
