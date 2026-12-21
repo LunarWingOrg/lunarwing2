@@ -225,7 +225,7 @@ def _map_conversations(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
         for row in emitted:
             conv.messages.append(
                 MappedMessage(
-                    id=_uuid5(f"message:{session.id}:{row.source_id}"),
+                    id=message_row_id(session.id, row.source_id),
                     conversation_id=conv_id,
                     role=row.role,
                     content=row.content,
@@ -326,6 +326,15 @@ _EPOCH0 = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 def _uuid5(name: str) -> str:
     return str(uuid.uuid5(NAMESPACE, name))
+
+
+def message_row_id(session_id: str, source_message_id: int) -> str:
+    """Durable row id for one source message — the re-import update key.
+
+    Public because the loader retires rows the transcript fold consumed
+    (WI#1263) and must derive the same id.
+    """
+    return _uuid5(f"message:{session_id}:{source_message_id}")
 
 
 def _epoch(ts: float | None) -> datetime | None:

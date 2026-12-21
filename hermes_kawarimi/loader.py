@@ -539,6 +539,40 @@ def _wait_for_schema(db_url: str) -> None:
     )
 
 
+def _retired_row_ids(conv) -> list[str]:
+    """Ids of source rows the transcript fold consumed (WI#1263).
+
+    Ids are derived with the mapper's own helper, so this deletes the row an
+    earlier import wrote for the same source message — and nothing else. Scoped
+    to the conversation by the statement's own predicate.
+    """
+    from hermes_kawarimi.mapper import message_row_id
+
+    session_id = conv.metadata.get("hermes_session_id")
+    if not session_id:
+        return []
+    return [message_row_id(session_id, mid) for mid in conv.retired_message_ids]
+
+
+def _retire_folded_rows(cur, conv) -> None:
+    """Drop rows an earlier import wrote for messages the fold now consumes.
+
+    A pre-fix import stored a Hermes ``tool`` row as its own message and, when
+    the calling assistant row carried prose, stored the raw call JSON as a
+    second assistant answer. Re-importing overwrites the calling row in place
+    (``ON CONFLICT (id) DO UPDATE``), so the consumed rows have to be removed
+    explicitly or they would linger next to the corrected transcript.
+    """
+    ids = _retired_row_ids(conv)
+    if not ids:
+        return
+    cur.execute(
+        "DELETE FROM conversation_messages "
+        "WHERE conversation_id = %s AND id = ANY(%s)",
+        (conv.id, ids),
+    )
+
+
 def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]:
     """Write memory docs, conversations, and settings in one transaction."""
     import psycopg2
@@ -626,6 +660,7 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
                     "conversation_id = EXCLUDED.conversation_id",
                     (msg.id, msg.conversation_id, msg.role, msg.content, msg.created_at),
                 )
+            _retire_folded_rows(cur, conv)
 
         for setting in mapped.settings:
             cur.execute(

@@ -413,6 +413,82 @@ class PopulateTest(unittest.TestCase):
         self.assertEqual(sum(row["indexed_at"] is None for row in rows), 151)
 
 
+class RetireFoldedRowsTest(unittest.TestCase):
+    """WI#1263: rows an earlier import wrote for folded source messages go."""
+
+    def _conv_with_retired(self) -> MappedConversation:
+        conv = MappedConversation(
+            id="c1",
+            channel="cli",
+            thread_id="t1",
+            started_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            last_activity=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            metadata={"imported_from": "hermes", "hermes_session_id": "sess-1"},
+        )
+        conv.messages = [
+            MappedMessage(
+                id="m1", conversation_id="c1", role="user", content="hi", created_at=datetime(2024, 1, 1, tzinfo=timezone.utc)
+            )
+        ]
+        conv.retired_message_ids = [3, 4]
+        return conv
+
+    def _mapped_with_retired(self) -> MappedAgent:
+        mapped = _mapped()
+        mapped.conversations = [self._conv_with_retired()]
+        return mapped
+
+    def test_retired_rows_are_deleted_for_this_conversation_only(self) -> None:
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", self._mapped_with_retired())
+
+        deletes = [
+            (sql, params)
+            for sql, params in fake._cursor.executed
+            if sql.lstrip().upper().startswith("DELETE FROM CONVERSATION_MESSAGES")
+        ]
+        self.assertEqual(len(deletes), 1)
+        sql, params = deletes[0]
+        self.assertIn("conversation_id", sql.lower())
+        self.assertEqual(params[0], "c1")
+        # Ids are derived by the mapper, so an earlier import's rows are hit.
+        from hermes_kawarimi.mapper import message_row_id
+
+        self.assertEqual(
+            params[1],
+            [message_row_id("sess-1", 3), message_row_id("sess-1", 4)],
+        )
+
+    def test_conversation_without_folded_rows_deletes_nothing(self) -> None:
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        deletes = [
+            sql
+            for sql, _ in fake._cursor.executed
+            if sql.lstrip().upper().startswith("DELETE FROM CONVERSATION_MESSAGES")
+        ]
+        self.assertEqual(deletes, [])
+
+    def test_missing_session_id_retires_nothing(self) -> None:
+        conv = self._conv_with_retired()
+        conv.metadata = {"imported_from": "hermes"}
+        mapped = _mapped()
+        mapped.conversations = [conv]
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", mapped)
+
+        deletes = [
+            sql
+            for sql, _ in fake._cursor.executed
+            if sql.lstrip().upper().startswith("DELETE FROM CONVERSATION_MESSAGES")
+        ]
+        self.assertEqual(deletes, [])
+
+
 class InsertSecretsTest(unittest.TestCase):
     def test_inserts_each_secret_and_counts(self) -> None:
         result = ImportResult()
