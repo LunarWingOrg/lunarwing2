@@ -23,6 +23,7 @@ from hermes_kawarimi.model import (
     MappedSetting,
 )
 from hermes_kawarimi.skills_mapper import map_skills
+from hermes_kawarimi.tool_transcript import fold_session_messages
 
 # Fixed namespace so conversation/message UUIDs are stable across runs.
 NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://lunarwing/hermes_kawarimi")
@@ -211,32 +212,27 @@ def _map_conversations(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
             metadata=metadata,
         )
 
-        for msg in session.messages:
+        # WI#1263: a turn that called tools is folded into LunarWing's own
+        # durable shape — one `tool_calls` row plus the final answer — instead
+        # of being copied row-for-row, which dropped the call or surfaced the
+        # raw call JSON as a second assistant reply.
+        emitted, retired, fold_warnings = fold_session_messages(
+            session.messages, session.id
+        )
+        out.warnings.extend(fold_warnings)
+        conv.retired_message_ids = retired
+
+        for row in emitted:
             conv.messages.append(
                 MappedMessage(
-                    id=_uuid5(f"message:{session.id}:{msg.id}"),
+                    id=_uuid5(f"message:{session.id}:{row.source_id}"),
                     conversation_id=conv_id,
-                    role=(msg.role or "user").lower(),
-                    content=_message_content(msg.content, msg.tool_calls),
-                    created_at=_epoch(msg.timestamp) or started,
+                    role=row.role,
+                    content=row.content,
+                    created_at=_epoch(row.timestamp) or started,
                 )
             )
         out.conversations.append(conv)
-
-
-def _message_content(content: str | None, tool_calls: str | None) -> str:
-    """conversation_messages.content is NOT NULL; coalesce a usable string.
-
-    Assistant messages that carry only a ``tool_name`` (no content, no
-    tool_calls) land as empty strings. Acceptable for v1; future enrichment
-    could synthesize a placeholder (e.g. "[tool: name]") so the imported
-    transcript keeps the tool-call marker visible.
-    """
-    if content:
-        return content
-    if tool_calls:
-        return tool_calls
-    return ""
 
 
 # --------------------------------------------------------------------------- #

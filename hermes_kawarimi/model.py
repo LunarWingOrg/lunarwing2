@@ -33,6 +33,9 @@ class HermesMessage:
     timestamp: float
     tool_calls: str | None = None
     tool_name: str | None = None
+    # Optional per-result call id (present on Hermes homes that record it);
+    # ``None`` means the result is matched positionally/by tool name instead.
+    tool_call_id: str | None = None
 
 
 @dataclass
@@ -163,6 +166,10 @@ class MappedConversation:
     last_activity: datetime
     metadata: dict[str, Any] = field(default_factory=dict)
     messages: list[MappedMessage] = field(default_factory=list)
+    # Source message ids consumed by a tool transcript (the Hermes ``tool``
+    # rows folded into a ``tool_calls`` row) and therefore never written as
+    # their own row. The loader deletes rows an earlier import wrote for them.
+    retired_message_ids: list[int] = field(default_factory=list)
 
 
 @dataclass
