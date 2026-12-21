@@ -14,11 +14,12 @@ not add. Test items (`#[test]`, `#[tokio::test]`, `#[rstest]`,
 cargo-fuzz targets stay excluded.
 
 A covered call is exempt only when a `safety:` comment documents it: the
-marker must open a comment (`//` or `/* */`, any capitalisation) that is on
-the call line, on a line its multiline expression continues from, or in the
-comment block directly above that expression, and it must carry a nonempty
-reason. A bare marker, a marker inside a string literal, or a comment
-belonging to an earlier statement does not exempt anything.
+marker must open a comment (line, doc or block, any capitalisation) that is
+on the call line, on a line its multiline expression continues from, or in
+the comment block directly above that expression, and it must carry a
+nonempty reason. A bare marker, a marker quoted inside a comment or a
+string literal, and a comment belonging to an earlier statement do not
+exempt anything.
 
 The checker reads sources from the working tree, so an explicit `--head`
 is only honoured when the checkout matches that revision; a mismatched
