@@ -38,7 +38,10 @@ activate contacts. An `Installed` record whose durable ledger reservation and
 active config both match it is nonetheless *settled* for maintenance: it no
 longer blocks `upgrade-tenant`, `export-tenant`, `patch-env`, or
 `darkirc-contact adopt`, because the exchange reached its terminal state and
-nothing in the migration payload depends on the record. It is never exported —
+nothing in the migration payload depends on the record. `export-tenant --dry-run`
+reports that readiness is deferred without invoking mt-admin. A real export
+asks `darkirc-contact migration-ready` and fails closed on an unavailable or
+negative verdict. The pending record is never exported —
 export carries contacts and the ledger only — and Stage B still owns its
 retirement. Do not hand-delete it: a record that stops matching its reservation
 fails closed with `RecoveryRequired`. These later surfaces remain separately

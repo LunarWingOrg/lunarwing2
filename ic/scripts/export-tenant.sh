@@ -410,7 +410,7 @@ darkirc_contacts_present() {
 darkirc_transactional_state_present() {
   local rel path
   [[ -d "$DARKIRC_DIR" ]] || return 1
-  for rel in key-exchange/pending key-exchange/candidates key-exchange/transactions key-exchange/rollback; do
+  for rel in key-exchange/candidates key-exchange/transactions key-exchange/rollback; do
     path="$DARKIRC_DIR/$rel"
     if [[ -e "$path" || -L "$path" ]] && [[ ! -d "$path" || -L "$path" ]]; then
       return 0
@@ -430,6 +430,29 @@ darkirc_transactional_state_present() {
   done
   # A ledger is metadata-only, but its presence means contacts require the
   # structured migration path rather than generic state.tar.gz.
+  return 1
+}
+
+# A non-empty key-exchange/pending is NOT decidable here. Whether it blocks a
+# migration depends on whether every record reached Stage A's terminal state
+# with a matching durable reservation and active config, which only the Rust key
+# manager can prove (ensure_pending_directory_settled). The shell used to refuse
+# any non-empty pending directory, which left a settled Stage-A tenant
+# unexportable even though the helper accepts it. Defer to the authoritative
+# verdict instead of re-deriving it, and fail closed whenever that verdict is
+# unavailable or negative.
+darkirc_pending_state_unsettled() {
+  local path="$DARKIRC_DIR/key-exchange/pending"
+  [[ -e "$path" || -L "$path" ]] || return 1
+  [[ -d "$path" && ! -L "$path" ]] || return 0
+  find "$path" -mindepth 1 -print -quit 2>/dev/null | grep -q . || return 1
+  # Even a readiness probe can migrate the ports registry and create locks.
+  if $DRY_RUN; then
+    note "[dry-run] DarkIRC pending state: darkirc-contact migration-ready deferred until export"
+    return 1
+  fi
+  mt_has_darkirc_migration || return 0
+  "$MT" darkirc-contact migration-ready "$TENANT" >/dev/null 2>&1 || return 0
   return 1
 }
 
@@ -476,7 +499,10 @@ mt_has_darkirc_migration() {
 }
 
 if darkirc_transactional_state_present; then
-  die "DarkIRC has pending/candidate/transaction/rollback state; resolve it before export"
+  die "DarkIRC has candidate/transaction/rollback state; resolve it before export"
+fi
+if darkirc_pending_state_unsettled; then
+  die "DarkIRC has unsettled pending key-exchange state; complete/cancel it before export"
 fi
 if darkirc_ledger_unresolved; then
   die "DarkIRC ledger has an unresolved or invalid state; complete/cancel it before export"
@@ -546,7 +572,7 @@ RUNTIME="$(pick_runtime || true)"
 # Re-enter through mt-admin before lifecycle mutation or snapshot writes.
 # mt-admin owns both locks and validates their inherited descriptors in this child.
 EXPORT_BOUNDARY_HELD=false
-if [[ -n "${LUNARWING_MT_EXPORT_BOUNDARY_TENANT:-}" ]]; then
+if ! $DRY_RUN && [[ -n "${LUNARWING_MT_EXPORT_BOUNDARY_TENANT:-}" ]]; then
   [[ "$LUNARWING_MT_EXPORT_BOUNDARY_TENANT" == "$TENANT" \
     && "${LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_TENANT:-}" == "$TENANT" \
     && "${LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_FD:-}" =~ ^[0-9]+$ \
