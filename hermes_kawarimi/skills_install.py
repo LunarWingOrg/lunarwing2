@@ -63,6 +63,14 @@ DEFAULT_MAX_CONTEXT_TOKENS = 4000
 # ``select_skills`` and ignores SKILLS_MAX_CONTEXT_TOKENS (#1255).
 ENGINE_V2_MAX_CONTEXT_TOKENS = 4000
 
+# Mirrors ic/src/skills/mod.rs :: default_max_context_tokens, applied by serde
+# when a manifest omits the field.
+DEFAULT_SKILL_CONTEXT_TOKENS = 2000
+
+# Engine V2's select_skills defaults an absent budget to 1000 in Python, not to
+# the serde default, because it reads the metadata dict rather than a manifest.
+ENGINE_V2_DEFAULT_SKILL_TOKENS = 1000
+
 # Mirrors ic/src/skills/mod.rs
 _SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
@@ -398,6 +406,23 @@ def prompt_content(skill_md: str) -> str | None:
     return prompt.lstrip("\n")
 
 
+def _declared_budget(manifest: dict, *, default: int) -> int:
+    """The manifest's declared budget, or *default* when it is absent.
+
+    ``ActivationCriteria`` deserializes a missing ``max_context_tokens`` as
+    ``default_max_context_tokens`` (``ic/src/skills/mod.rs``), so an omitted
+    field is not a zero budget. A non-integer value cannot come from a parsed
+    manifest and falls back the same way rather than guessing a number.
+    """
+    activation = manifest.get("activation") or {}
+    if not isinstance(activation, dict):
+        return default
+    declared = activation.get("max_context_tokens")
+    if isinstance(declared, bool) or not isinstance(declared, int):
+        return default
+    return declared
+
+
 def skill_context_token_cost(manifest: dict, body: str) -> int:
     """Port of ``skill_context_token_cost`` (``ic/src/skills/selector.rs``).
 
@@ -405,11 +430,7 @@ def skill_context_token_cost(manifest: dict, body: str) -> int:
     instead, and the cost is never zero, so a declared ``0`` cannot bypass
     budgeting. Both selectors charge this cost against their total budget.
     """
-    activation = manifest.get("activation") or {}
-    if not isinstance(activation, dict):
-        activation = {}
-    declared = activation.get("max_context_tokens")
-    declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else 0
+    declared = _declared_budget(manifest, default=DEFAULT_SKILL_CONTEXT_TOKENS)
     approx = int(len(body.encode("utf-8")) * 0.25)
     raw = approx if approx > declared * 2 else declared
     return max(raw, 1)
@@ -423,12 +444,7 @@ def engine_v2_token_cost(manifest: dict) -> int:
     native selector's "prompt exceeds twice the declared budget" rule, so a
     skill can cost more natively than under V2.
     """
-    activation = manifest.get("activation") or {}
-    if not isinstance(activation, dict):
-        activation = {}
-    declared = activation.get("max_context_tokens")
-    declared = declared if isinstance(declared, int) and not isinstance(declared, bool) else 1000
-    return max(declared, 1)
+    return max(_declared_budget(manifest, default=ENGINE_V2_DEFAULT_SKILL_TOKENS), 1)
 
 
 def effective_budget(env: dict[str, str]) -> tuple[int, int]:
