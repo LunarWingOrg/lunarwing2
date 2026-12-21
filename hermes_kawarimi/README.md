@@ -51,10 +51,65 @@ structurally cannot occur here — there is no restore and no rekey.
 | `config.yaml` (raw) | `memory_documents` `imported/hermes-config.json` (reference copy) |
 | `config.yaml` (top-level scalars) | `settings` keys `hermes.<key>` (namespaced, never clobbers LunarWing's own keys) |
 | `state.db` `sessions` / `messages` | `conversations` / `conversation_messages` (deterministic `uuid5` ids) |
+| `state.db` assistant row with `tool_calls` + the `tool` rows that follow | one `conversation_messages` row with `role="tool_calls"` (see below) |
 | `.env` + `auth.json` (credentials) | `secrets` (AES-256-GCM via `secrets_ops.insert_secret`) |
 | `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` |
 | `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` |
+
+## Imported tool calls (WI#1263)
+
+Hermes records a turn that calls tools as an **assistant row whose `tool_calls`
+column holds the call list**, followed by one **`tool` row per result**.
+LunarWing's durable shape is different: one `role="tool_calls"` row holding a
+JSON array of call summaries, followed by the assistant row that carries the
+final answer (`ic/src/agent/thread_ops.rs::persist_tool_calls`).
+
+Copying source rows one-for-one lost the call: the old mapper coalesced
+`content` **or** `tool_calls` into the single `conversation_messages.content`
+column, so a call-only row surfaced its raw call JSON as a second assistant
+reply, a mixed prose+call row dropped the call entirely, and the `tool` rows
+never reached the chat view at all. `tool_transcript.py` folds a session into
+LunarWing's own shape instead:
+
+| Source rows | Written rows |
+|---|---|
+| assistant row with `tool_calls` (with or without prose) | one `tool_calls` row, keyed by the calling row's source id |
+| the `tool` rows that follow | folded into that row's entries as `result` / `result_preview`; **not** written |
+| assistant row with the final answer | unchanged `assistant` row |
+
+* **Row ids stay derived from the source message id**, so a re-import updates
+  the calling row in place. The `tool` rows a fold consumes are reported as
+  `MappedConversation.retired_message_ids`, and the loader deletes the rows an
+  earlier import wrote for them.
+* **Call arguments are not persisted.** LunarWing's own writer does not store
+  them either; imported rows must not widen that. `call_id` is a port of
+  `llm::generate_tool_call_id` (9 base-62 chars), because imported rows are
+  replayed into provider context and some providers reject other id shapes.
+  Results follow the native truncation budgets (500-byte preview, 1000-byte
+  head+tail result).
+* **Prose alongside a call is preserved**, in an envelope
+  `{"calls": [...], "assistant_text": "..."}`. The gateway renders it as the
+  turn's preamble and the hydration path puts it on the assistant message that
+  owns the calls — never as a second assistant answer. Native rows keep the
+  bare array.
+* **Unsupported shapes are reported, never silently dropped**: invalid JSON, a
+  non-array payload, a call entry with no usable name, a result with no
+  matching call, or an empty result row. Warnings name the session and source
+  message id only — never arguments or result values.
+
+### Already imported rows
+
+An import performed **before** this fix is not repaired by itself: its rows are
+still the old shape. A re-import over the same Hermes source is the supported
+reconciliation — it overwrites the calling row in place (`ON CONFLICT (id) DO
+UPDATE`, so it becomes the native `tool_calls` row) and deletes the consumed
+`tool` rows. Note that `--force` is required to reuse a tenant name, and a
+re-import can overwrite later tenant changes to documents, conversations,
+messages, settings and same-named secrets; on a tenant that has changed since
+the original import, prefer restoring the source snapshot rather than replaying
+a stale one. Rows the fold could not import (an unsupported `tool_calls` shape)
+keep their previous content and stay visible exactly as before.
 
 ## Memory providers (Mem0, Enfold)
 
@@ -326,10 +381,12 @@ hermes_kawarimi/
 ├── skills_mapper.py   # HermesSkill -> MappedSkill (flatten + translate)
 ├── skills_install.py  # MappedSkill -> <skills dir>/<name>/ + fidelity check
 ├── mapper.py       # snapshot -> MappedAgent (pure, deterministic)
+├── tool_transcript.py  # source rows -> LunarWing tool_calls rows (WI#1263)
 ├── loader.py       # --apply: provision + populate live DB + secrets + skills
 ├── config.py       # ImportPlan (JSON save/resume)
 ├── cli.py          # `inspect` + `import`
 ├── model_tests.py / extract_tests.py / mapper_tests.py
+├── tool_transcript_tests.py
 ├── skills_extract_tests.py / skills_mapper_tests.py / skills_install_tests.py
 ├── memory_providers_tests.py
 ├── config_tests.py / loader_tests.py / loader_populate_tests.py
@@ -343,6 +400,7 @@ hermes_kawarimi/
 # Unit tests (no root, no DB) — all twelve modules
 python3 -m unittest hermes_kawarimi.model_tests \
   hermes_kawarimi.extract_tests hermes_kawarimi.mapper_tests \
+  hermes_kawarimi.tool_transcript_tests \
   hermes_kawarimi.skills_extract_tests hermes_kawarimi.skills_mapper_tests \
   hermes_kawarimi.skills_install_tests hermes_kawarimi.memory_providers_tests \
   hermes_kawarimi.config_tests hermes_kawarimi.loader_tests \
