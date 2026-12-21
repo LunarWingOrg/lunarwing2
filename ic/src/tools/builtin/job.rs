@@ -4226,7 +4226,7 @@ mod tests {
     }
 
     #[cfg(feature = "libsql")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn deferred_sandbox_persists_a_terminal_status() {
         use crate::db::recording::RecordingDb;
 
@@ -4279,7 +4279,7 @@ mod tests {
     /// An unreported exit reaches the deferred path as a failed handle, and a
     /// cancellation as a cancelled context. Both must leave a terminal row.
     #[cfg(feature = "libsql")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn deferred_sandbox_persists_failure_and_cancellation() {
         use crate::db::recording::RecordingDb;
 
@@ -4340,7 +4340,7 @@ mod tests {
     /// The guard: a terminal row written by `/complete` or cancellation is
     /// never overwritten by the deferred path, so the first writer wins.
     #[cfg(feature = "libsql")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn deferred_sandbox_never_overwrites_a_persisted_outcome() {
         let channels = ChannelManager::new();
         let tool = release_tool(&channels);
