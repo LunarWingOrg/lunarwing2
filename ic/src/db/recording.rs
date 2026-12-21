@@ -99,6 +99,26 @@ impl SandboxStore for RecordingDb {
             .update_sandbox_job_status(id, status, success, message, started_at, completed_at)
             .await
     }
+    async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError> {
+        self.inner
+            .update_sandbox_job_status_if_active(
+                id,
+                status,
+                success,
+                message,
+                started_at,
+                completed_at,
+            )
+            .await
+    }
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError> {
         self.inner.cleanup_stale_sandbox_jobs().await
     }
@@ -620,6 +640,7 @@ delegate_database! {[RecordingSettingsDb]
         get_sandbox_job(&self, id: Uuid) -> Result<Option<SandboxJobRecord>, DatabaseError>;
         list_sandbox_jobs(&self) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
         update_sandbox_job_status( &self, id: Uuid, status: &str, success: Option<bool>, message: Option<&str>, started_at: Option<DateTime<Utc>>, completed_at: Option<DateTime<Utc>>, ) -> Result<(), DatabaseError>;
+        update_sandbox_job_status_if_active( &self, id: Uuid, status: &str, success: Option<bool>, message: Option<&str>, started_at: Option<DateTime<Utc>>, completed_at: Option<DateTime<Utc>>, ) -> Result<bool, DatabaseError>;
         cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError>;
         sandbox_job_summary(&self) -> Result<SandboxJobSummary, DatabaseError>;
         list_sandbox_jobs_for_user( &self, user_id: &str, ) -> Result<Vec<SandboxJobRecord>, DatabaseError>;
@@ -658,6 +679,26 @@ impl SandboxStore for FaultingSettingsDb {
     ) -> Result<(), DatabaseError> {
         self.inner
             .update_sandbox_job_status(id, status, success, message, started_at, completed_at)
+            .await
+    }
+    async fn update_sandbox_job_status_if_active(
+        &self,
+        id: Uuid,
+        status: &str,
+        success: Option<bool>,
+        message: Option<&str>,
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DatabaseError> {
+        self.inner
+            .update_sandbox_job_status_if_active(
+                id,
+                status,
+                success,
+                message,
+                started_at,
+                completed_at,
+            )
             .await
     }
     async fn cleanup_stale_sandbox_jobs(&self) -> Result<u64, DatabaseError> {
