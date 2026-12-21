@@ -20,13 +20,32 @@ impl ToolFailureStore for LibSqlBackend {
     ) -> Result<(), DatabaseError> {
         let conn = self.connect().await?;
         let now = fmt_ts(&Utc::now());
+        // WI#1267: a row still carrying `repaired_at` belongs to an incident
+        // that a successful repair already closed. Its accumulated count is
+        // history, not evidence about the new failure, and `get_broken_tools`
+        // filters on `repaired_at IS NULL` — so incrementing without retiring
+        // the marker hid every later incident from the detector forever.
+        // The first failure after a repair therefore retires the marker and
+        // opens a fresh incident with its own count, timestamps and budget.
         conn.execute(
             r#"
                 INSERT INTO tool_failures (id, tool_name, error_message, error_count, last_failure)
                 VALUES (?1, ?2, ?3, 1, ?4)
                 ON CONFLICT (tool_name) DO UPDATE SET
                     error_message = ?3,
-                    error_count = tool_failures.error_count + 1,
+                    error_count = CASE
+                        WHEN tool_failures.repaired_at IS NOT NULL THEN 1
+                        ELSE tool_failures.error_count + 1
+                    END,
+                    repair_attempts = CASE
+                        WHEN tool_failures.repaired_at IS NOT NULL THEN 0
+                        ELSE tool_failures.repair_attempts
+                    END,
+                    first_failure = CASE
+                        WHEN tool_failures.repaired_at IS NOT NULL THEN ?4
+                        ELSE tool_failures.first_failure
+                    END,
+                    repaired_at = NULL,
                     last_failure = ?4
                 "#,
             params![Uuid::new_v4().to_string(), tool_name, error_message, now],
