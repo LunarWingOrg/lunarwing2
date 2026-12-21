@@ -43,7 +43,7 @@ PANIC_PATTERN = re.compile(
     r"\.(?:unwrap|expect)\(|(?<!_)assert(?:_eq|_ne)?!|(?<![A-Za-z0-9_])panic\s*!"
 )
 SAFETY_MARKER_PATTERN = re.compile(
-    r"(?://|/\*)?\s*safety\s*:\s*(?P<reason>[^\n]*)",
+    r"\s*(?://+|/\*+|\*+)\s*safety\s*:\s*(?P<reason>[^\n]*)",
     re.IGNORECASE,
 )
 REASON_PATTERN = re.compile(r"[A-Za-z0-9]")
@@ -1459,6 +1459,27 @@ class CheckNoPanicsTests(unittest.TestCase):
             file_violations(pathlib.Path("src/example.rs"), {2, 3}, text),
             [("src/example.rs", 3, '    second().expect("b");')],
         )
+
+    def test_safety_marker_spellings(self) -> None:
+        for comment, accepted in (
+            ("// safety: only strings", True),
+            ("// SAFETY: only strings", True),
+            ("/// SAFETY: only strings", True),
+            ("/* safety: only strings */", True),
+            ("/** safety: only strings */", True),
+            (" * safety: continued reason", True),
+            ("   // safety: indented reason", True),
+            ("// safety:", False),
+            ("// safety:   ", False),
+            ("/// SAFETY:", False),
+            ("/* safety: */", False),
+            ('// message was "// safety: inline"', False),
+            ("// the record is stored verbatim", False),
+            ("// safe: not a marker", False),
+            ("// x = a * safety: nope", False),
+        ):
+            with self.subTest(comment=comment):
+                self.assertEqual(has_safety_reason(comment), accepted)
 
     def test_safety_marker_inside_a_string_literal_is_not_a_comment(self) -> None:
         text = (
