@@ -1907,6 +1907,76 @@ mod tests {
         assert_eq!(handle.last_worker_status.as_deref(), Some("Iteration 5"));
     }
 
+    /// WI#1262 (checklist item 4): the accepted `/complete` callback is a
+    /// terminal writer like the cancellation and the deferred waiter. A
+    /// cancellation row that already landed must survive it, so exactly one
+    /// terminal status is stored and `job_status` cannot report the second of
+    /// two outcomes.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn report_complete_never_overwrites_a_terminal_row() {
+        use crate::db::SandboxStore;
+        use crate::db::recording::RecordingDb;
+
+        let mut state = test_state();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&crate::history::SandboxJobRecord {
+                id: job_id,
+                task: "test".into(),
+                status: "running".into(),
+                user_id: "owner".into(),
+                project_dir: String::new(),
+                success: None,
+                failure_reason: None,
+                created_at: Utc::now(),
+                started_at: Some(Utc::now()),
+                completed_at: None,
+                credential_grants_json: "[]".into(),
+                job_mode: "worker".into(),
+            })
+            .await
+            .unwrap(); // safety: test-only
+        // Cancellation already persisted its terminal row.
+        assert!(
+            store
+                .update_sandbox_job_status_if_active(
+                    job_id,
+                    "cancelled",
+                    Some(false),
+                    Some("Cancelled by user"),
+                    None,
+                    Some(Utc::now()),
+                )
+                .await
+                .unwrap() // safety: test-only
+        );
+        state.store = Some(store.clone() as Arc<dyn Database>);
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let report = CompletionReport {
+            success: true,
+            message: Some("late worker success".to_string()),
+            iterations: 1,
+        };
+        assert!(
+            report_complete(State(state), Path(job_id), Json(report))
+                .await
+                .is_ok()
+        );
+
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test-only
+        assert_eq!(record.status, "cancelled", "the first terminal writer wins");
+        assert_eq!(record.success, Some(false));
+        assert_eq!(
+            store.terminal_status_attempts().len(),
+            1,
+            "exactly one terminal write must land"
+        );
+    }
+
     /// OA-15 (run-217 review): the early return in `report_complete`'s
     /// `JobAlreadyCompleted` arm is what actually stops the late-`/complete`
     /// side effects — it is the substance of DZ-7 and EE-6. This handler-level
