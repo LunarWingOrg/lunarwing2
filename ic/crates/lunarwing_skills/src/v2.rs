@@ -376,6 +376,10 @@ pub struct V2SkillMetadata {
     /// SHA-256 hash of the prompt content.
     #[serde(default)]
     pub content_hash: String,
+    /// Last imported v1 name, description and activation criteria. Kept
+    /// separately so V2 usage and lifecycle writes preserve the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1_declaration_hash: Option<String>,
     /// Bounded history of applied patches (newest last, capped at
     /// `MAX_PATCH_HISTORY`). B-1 auditability.
     #[serde(default)]
@@ -508,6 +512,7 @@ mod tests {
             },
             parent_version: Some(2),
             content_hash: "sha256:abc".to_string(),
+            v1_declaration_hash: None,
             patch_history: vec![SkillPatch {
                 version: 3,
                 applied_at: Utc::now(),
@@ -571,6 +576,7 @@ mod tests {
         assert_eq!(parsed.version, 1);
         assert_eq!(parsed.source, V2SkillSource::Authored);
         assert_eq!(parsed.trust, SkillTrust::Installed);
+        assert!(parsed.v1_declaration_hash.is_none());
         assert!(parsed.code_snippets.is_empty());
         assert!((parsed.metrics.confidence() - 1.0).abs() < f64::EPSILON);
         // B-1 fields default empty on old skills (forward compat).

@@ -2392,6 +2392,11 @@ fn serialize_knowledge_doc(doc: &MemoryDoc) -> String {
     frontmatter
 }
 
+#[cfg(test)]
+pub(super) fn reload_knowledge_doc(doc: &MemoryDoc) -> MemoryDoc {
+    deserialize_knowledge_doc(&serialize_knowledge_doc(doc)).expect("reload knowledge document")
+}
+
 /// Whether a doc carries the pre-ownership-persistence identity rehydrated
 /// from files written before `owner`/`project` frontmatter existed.
 ///

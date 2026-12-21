@@ -1960,6 +1960,7 @@ V2SkillMetadata {
     metrics: SkillMetrics,              // usage_count, success_count, failure_count
     parent_version: Option<u32>,        // for rollback
     content_hash: String,
+    v1_declaration_hash: Option<String>, // last imported name, description and activation
     patch_history, pending_patch,       // staged, auditable patch lifecycle
     deprecated_at, deprecation_reason, automatic_demotion,
     archived_at, archived_reason, pending_prune,
@@ -1971,6 +1972,22 @@ V2SkillMetadata {
 All lifecycle fields use serde defaults so older skill metadata remains
 readable. Demotion and archival are soft state transitions; skill documents are
 retained for audit and recovery.
+
+### Re-importing V1 skills
+
+The bridge reconciles shared skills by project and name. It compares the
+stored prompt and declarations with their last imported hashes before
+refreshing a document or archiving duplicates. A durable edit, a pending
+proposal, or a trust or registry origin mismatch leaves the entire name
+untouched. Installed registry packages with a stored slug remain under V2
+update control. Archived and demoted copies never compete for the active
+slot. If all copies are inactive, re-import leaves them inactive.
+
+Older documents lack `v1_declaration_hash`. When the stored declarations
+match `SKILL.md` and the body passes its hash check, the next import records
+the baseline once. If the declarations differ, the bridge cannot tell which
+side changed. It preserves the documents until the operator reconciles the
+declarations. Subsequent source-only edits refresh the same document ID.
 
 Confidence: `1.0` if no recorded outcomes (benefit of the doubt), else `success_count / (success_count + failure_count)`.
 
