@@ -217,6 +217,25 @@ impl OmemoKexPolicy {
     pub fn requires_post_quantum(self) -> bool {
         matches!(self, Self::HybridRequired)
     }
+
+    /// Whether a plaintext DM may be sent instead of an encrypted one.
+    ///
+    /// G4 fails closed at `OmemoManager::encrypt`, but the XMPP send path can
+    /// fall back to a plaintext DM *before* any ciphertext exists — when the
+    /// recipient device list is empty or a bundle lookup fails. `encrypt` is
+    /// never reached on that path, so the policy check there does not run. A
+    /// plaintext DM is the strongest possible downgrade: it is not even a
+    /// classical session. Under [`Self::HybridRequired`] that fallback must not
+    /// be produced either, or an operator who set `XMPP_ALLOW_PLAINTEXT_FALLBACK=1`
+    /// together with `LUNARWING_OMEMO_KEX_POLICY=hybrid-required` would still
+    /// send cleartext despite the fail-closed setting.
+    ///
+    /// `classical-only` is a migration escape hatch, so it keeps whatever the
+    /// operator chose for `allow_plaintext_fallback`; only `hybrid-required`
+    /// overrides that setting.
+    pub fn permits_plaintext_fallback(self) -> bool {
+        !self.requires_post_quantum()
+    }
 }
 
 /// Parse one policy name.
@@ -539,6 +558,34 @@ mod tests {
         assert!(!OmemoKexPolicy::ClassicalOnly.offers_post_quantum());
         assert!(OmemoKexPolicy::HybridRequired.requires_post_quantum());
         assert!(!OmemoKexPolicy::HybridFirst.requires_post_quantum());
+    }
+
+    #[test]
+    fn hybrid_required_refuses_plaintext_fallback_regardless_of_channel_setting() {
+        // G4's fail-closed guarantee is only real if the plaintext DM fallback
+        // is refused too: that path never reaches `encrypt`, so it would
+        // otherwise send cleartext under a policy that demands post-quantum.
+        assert!(!OmemoKexPolicy::HybridRequired.permits_plaintext_fallback());
+
+        // The other two leave the operator's `allow_plaintext_fallback`
+        // setting alone; `classical-only` is explicitly a migration hatch.
+        assert!(OmemoKexPolicy::HybridFirst.permits_plaintext_fallback());
+        assert!(OmemoKexPolicy::ClassicalOnly.permits_plaintext_fallback());
+    }
+
+    #[test]
+    fn plaintext_fallback_rule_agrees_with_the_requires_post_quantum_predicate() {
+        for policy in [
+            OmemoKexPolicy::HybridFirst,
+            OmemoKexPolicy::HybridRequired,
+            OmemoKexPolicy::ClassicalOnly,
+        ] {
+            assert_eq!(
+                policy.permits_plaintext_fallback(),
+                !policy.requires_post_quantum(),
+                "{policy} must keep the two predicates consistent"
+            );
+        }
     }
 
     #[test]

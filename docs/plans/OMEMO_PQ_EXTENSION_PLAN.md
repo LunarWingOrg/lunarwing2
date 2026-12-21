@@ -42,6 +42,25 @@ compatible session stack and a real client exchange, and G1 and G6 are still
 maintainer decisions. No PQ wire code was written and the shipped path remains
 classical at every layer.
 
+**Status as of 2026-12-21, sixth #1240 pass:** G4 was the only discharged gate,
+and this pass found that its guarantee did not hold across the whole send path.
+`enforce_kex_policy` runs at the top of `OmemoManager::encrypt`, but four sites
+in `ic/src/channels/xmpp/mod.rs` can emit a **plaintext DM** without ever
+calling `encrypt`: local publish failure, recipient-device lookup failure,
+own-device lookup failure, and an empty recipient list. A daemon configured
+with `LUNARWING_OMEMO_KEX_POLICY=hybrid-required` *and*
+`XMPP_ALLOW_PLAINTEXT_FALLBACK=1` therefore still sent cleartext whenever a
+bundle lookup failed or no recipient devices existed — the fail-closed setting
+was bypassable by a second setting, and a plaintext DM is a stronger downgrade
+than the classical session G4 was written to refuse. All four sites now consult
+[`OmemoKexPolicy::permits_plaintext_fallback`], which overrides the channel
+setting under `hybrid-required` only. **No gate moved and no gate was
+discharged by this pass**: it closed a defect *inside* the one gate already
+marked Discharged, rather than advancing any open one. G2 and G7 remain blocked
+on a compatible session stack and a real client exchange; G1 and G6 remain
+maintainer decisions; G3's discovery half is still unwritten. No PQ wire code
+was written and the shipped path remains classical at every layer.
+
 **Status as of 2026-12-21, fifth #1240 pass:** a review of the fourth pass
 found that its account of the routing fix overstated what the old code did.
 Corrected here and in the inventory: the old plaintext branch was **not** gated
@@ -480,9 +499,26 @@ Three properties this rule must keep, all of which the peer states independently
 
 Today `OmemoManager::encrypt` calls `enforce_kex_policy` before producing
 ciphertext. G4 can reject a classical result under `hybrid-required`; no PQ
-discovery, bundle verification or negotiation exists here yet. XMPP can also
-send a plaintext DM before reaching `encrypt` when its separate fallback
-setting allows it. G4 alone gives no channel-wide delivery guarantee.
+discovery, bundle verification or negotiation exists here yet.
+
+**The send-path half of this rule is now enforced too.** Four sites in
+`ic/src/channels/xmpp/mod.rs` can substitute a plaintext DM without calling
+`encrypt` at all — local publish failure, recipient-device lookup failure,
+own-device lookup failure, and an empty recipient list — so none of them
+reached the classification above. Until the sixth pass, an operator who set
+`LUNARWING_OMEMO_KEX_POLICY=hybrid-required` together with
+`XMPP_ALLOW_PLAINTEXT_FALLBACK=1` still sent cleartext on every one of those
+paths. A plaintext DM is a stronger downgrade than the classical session G4
+refuses, so the policy now overrides the channel setting under
+`hybrid-required` via [`OmemoKexPolicy::permits_plaintext_fallback`];
+`hybrid-first` and `classical-only` still defer to the channel setting, since
+`classical-only` is explicitly the migration escape hatch. The refusal logs at
+`error` with `target`, `phase` and `policy` — no message body.
+
+G4 still gives no channel-wide delivery guarantee: the *receive* path accepts
+an inbound plaintext message, and accepting an inbound cleartext message is not
+a negotiation this daemon performed. What changed is that this daemon no longer
+*emits* cleartext under a policy that forbids it.
 
 **Property 2 is now enforced on the shipped receive path.** The rule is code:
 [`route_encrypted_namespace`] classifies an inbound `<encrypted>` element by
@@ -836,7 +872,16 @@ the sole completed gate.
 The 2026-12-20 fourth pass made one runtime change: [`route_encrypted_namespace`]
 and the receive-path refusal above. G4 remains the sole completed gate.
 
+The 2026-12-21 sixth pass made one runtime change, inside G4 rather than
+towards an open gate: the four send-path plaintext-DM fallback sites now refuse
+under `hybrid-required` via [`OmemoKexPolicy::permits_plaintext_fallback`].
+Before it, that policy value could be bypassed by
+`XMPP_ALLOW_PLAINTEXT_FALLBACK=1` on any path that failed before `encrypt` was
+reached. **No gate moved**: G4 was already Discharged, and this pass corrected
+an overstatement of what that discharge covered.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoManager::enforce_kex_policy`]: ../../ic/src/channels/xmpp/omemo/mod.rs#L167
