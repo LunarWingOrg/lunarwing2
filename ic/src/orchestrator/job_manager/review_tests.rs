@@ -679,3 +679,64 @@ mod promotion {
         );
     }
 }
+
+/// WI#1262 (checklist item 4): whichever path claims the handle first owns the
+/// terminal outcome. A worker result recorded by `/complete` must not be
+/// re-marked as a synthetic stop by a cancellation that arrives afterwards.
+#[tokio::test]
+async fn stop_refuses_when_a_worker_result_already_owns_the_handle() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let job_id = Uuid::new_v4();
+    mgr.containers
+        .write()
+        .await
+        .insert(job_id, running_handle(job_id));
+
+    mgr.complete_job(
+        job_id,
+        CompletionResult {
+            success: true,
+            message: Some("worker output".to_string()),
+        },
+    )
+    .await
+    .unwrap(); // safety: test-only
+
+    // A live worker with a genuinely idle `Stuck` context stays cancellable —
+    // this refusal is about an owned handle, not about the context state.
+    assert!(matches!(
+        mgr.stop_job_with_outcome(job_id).await,
+        Err(OrchestratorError::JobAlreadyCompleted { .. })
+    ));
+
+    let handle = mgr.get_handle(job_id).await.unwrap(); // safety: test-only
+    let result = handle.completion_result.unwrap(); // safety: test-only
+    assert!(result.success, "the worker result must survive the stop");
+    assert_eq!(result.message.as_deref(), Some("worker output"));
+    assert!(
+        !handle.stop_claimed,
+        "a refused stop must not mark the worker result as a synthetic stop"
+    );
+}
+
+/// WI#1262 (checklist item 4): a stop this canceller already claimed is not a
+/// worker result, so a persistence retry can still stop the container.
+#[tokio::test]
+async fn stop_still_claims_a_handle_it_claimed_before() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let job_id = Uuid::new_v4();
+    let mut handle = running_handle(job_id);
+    handle.stop_claimed = true;
+    handle.completion_result = Some(CompletionResult {
+        success: false,
+        message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
+    });
+    mgr.containers.write().await.insert(job_id, handle);
+
+    // Pause at the first container-I/O await: the claim happens before it.
+    let _docker_guard = mgr.docker.write().await;
+    let stop = mgr.stop_job_with_outcome(job_id);
+    tokio::pin!(stop);
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert!(mgr.get_handle(job_id).await.unwrap().stop_claimed); // safety: test-only
+}
