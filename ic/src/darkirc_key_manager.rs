@@ -8359,9 +8359,7 @@ my_dm_chacha_secret = "{bob_private}"
         // in flight, so a variant added without a classification fails here.
         for state in ALL_STATES {
             let name = state.as_str();
-            if ledger_contact_state_permits_migration(name)
-                || IN_FLIGHT_STATES.contains(&state)
-            {
+            if ledger_contact_state_permits_migration(name) || IN_FLIGHT_STATES.contains(&state) {
                 continue;
             }
             assert!(
