@@ -37,8 +37,8 @@ use crate::orchestrator::harness::{
 };
 use crate::orchestrator::job_cancel::{CancelPolicy, JobCanceller};
 use crate::orchestrator::job_manager::{
-    CLAIMED_STOP_BEFORE_COMPLETION, ContainerHandle, ContainerJobManager, ContainerJobRequest,
-    ContainerState, HarnessJobRequest, JobMode, MAX_WORKER_MCP_SERVERS, snapshot_worker_mcp,
+    ContainerHandle, ContainerJobManager, ContainerJobRequest, ContainerState, HarnessJobRequest,
+    JobMode, MAX_WORKER_MCP_SERVERS, snapshot_worker_mcp,
 };
 use crate::secrets::SecretsStore;
 use crate::tools::tool::{ApprovalRequirement, Tool, ToolError, ToolOutput, require_str};
@@ -328,12 +328,14 @@ async fn deliver_sandbox_result(
     {
         let message = result.message.as_deref().unwrap_or_default();
         // A claimed stop is a stop in progress, not a worker-reported failure
-        // (WI#1262 BIF-1). Do not persist a terminal outcome for it: the path
-        // that requested the stop owns the terminal write, and persisting
-        // `failed` here would both misreport the outcome and make the later
-        // cancellation's guarded write a no-op. Genuine completions keep their
-        // own result and are persisted below.
-        if result.message.as_deref() == Some(CLAIMED_STOP_BEFORE_COMPLETION) {
+        // (WI#1262 BIF-1). The handle carries a distinct stop-origin flag, so a
+        // worker's own output that happens to match the synthetic text is never
+        // misread as a claimed stop (BIL-2). Do not persist a terminal outcome
+        // for it: the path that requested the stop owns the terminal write, and
+        // persisting `failed` here would both misreport the outcome and make the
+        // later cancellation's guarded write a no-op. Genuine completions keep
+        // their own result and are persisted below.
+        if handle.stop_claimed {
             reply.send(job_id, state, message);
             return;
         }
@@ -3984,6 +3986,7 @@ mod tests {
                 success: true,
                 message: Some("final build artifact: violet-73".to_string()),
             }),
+            stop_claimed: false,
             harness: None,
         }
     }
@@ -4615,7 +4618,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn claimed_stop_is_not_persisted_as_a_failure() {
         use crate::db::recording::RecordingDb;
-        use crate::orchestrator::job_manager::CompletionResult;
+        use crate::orchestrator::job_manager::{CLAIMED_STOP_BEFORE_COMPLETION, CompletionResult};
 
         let channels = ChannelManager::new();
         let tool = release_tool(&channels);
@@ -4637,6 +4640,7 @@ mod tests {
             .unwrap();
         let mut handle = completed_handle(job_id);
         handle.state = ContainerState::Stopped;
+        handle.stop_claimed = true;
         handle.completion_result = Some(CompletionResult {
             success: false,
             message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
@@ -4659,6 +4663,126 @@ mod tests {
         let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
         assert_eq!(record.status, "running");
         assert!(record.completed_at.is_none());
+    }
+
+    /// WI#1262 BIL-2: a worker's own success output that happens to equal the
+    /// claimed-stop marker is not a claimed stop. The handle's distinct origin
+    /// flag decides, not the display text, so the genuine completion is kept.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn worker_output_matching_stop_marker_is_not_a_claimed_stop() {
+        use crate::db::recording::RecordingDb;
+        use crate::orchestrator::job_manager::{CLAIMED_STOP_BEFORE_COMPLETION, CompletionResult};
+
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        let mut handle = completed_handle(job_id);
+        handle.stop_claimed = false;
+        handle.completion_result = Some(CompletionResult {
+            success: true,
+            message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
+        });
+        jm.containers.write().await.insert(job_id, handle);
+
+        deliver_sandbox_result(
+            reply,
+            job_id,
+            jm,
+            contexts,
+            Some(store.clone() as Arc<dyn Database>),
+        )
+        .await;
+
+        assert_eq!(
+            store.terminal_status_attempts(),
+            vec![(job_id, "completed".to_string(), Some(true))]
+        );
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+        assert_eq!(record.status, "completed");
+        assert_eq!(record.success, Some(true));
+    }
+
+    /// WI#1262 BIL-1: a worker-reported terminal outcome (`stuck`) is preserved.
+    /// Cancelling after the callback refuses with a stored-outcome conflict, so
+    /// the context and the deferred reply never claim cancellation.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn cancel_after_a_stuck_callback_preserves_the_worker_outcome() {
+        use crate::db::recording::RecordingDb;
+        use crate::orchestrator::job_cancel::JobCancelError;
+
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        let contexts = tool.context_manager.clone();
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        // The worker reported "requires approval": the callback persists `stuck`.
+        store
+            .update_sandbox_job_status(
+                job_id,
+                "stuck",
+                Some(false),
+                Some("requires approval"),
+                None,
+                Some(Utc::now()),
+            )
+            .await
+            .unwrap();
+        contexts
+            .update_context(job_id, |ctx| {
+                ctx.transition_to(JobState::Stuck, Some("awaiting approval".to_string()))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let canceller = JobCanceller::new(Some(contexts.clone()))
+            .with_store(store.clone() as Arc<dyn Database>);
+        let error = canceller
+            .cancel(job_id, CancelPolicy::AllowContextOnly)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, JobCancelError::StoredOutcomeConflict { .. }),
+            "unexpected error: {error}"
+        );
+
+        // The stored outcome is preserved and the context was never cancelled.
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+        assert_eq!(record.status, "stuck");
+        assert_eq!(
+            contexts.get_context(job_id).await.unwrap().state,
+            JobState::Stuck
+        );
+        assert!(
+            store.terminal_status_attempts().is_empty(),
+            "a refused cancellation must not write a terminal row"
+        );
     }
 
     /// WI#1262 BIF-2: a live observation (a `Stuck` context while the container
@@ -5661,6 +5785,7 @@ mod tests {
                 worker_iteration: 0,
                 completion_event: None,
                 completion_result: None,
+                stop_claimed: false,
                 harness: Some(HarnessJobState {
                     staging_dir: None,
                     write_back: None,
