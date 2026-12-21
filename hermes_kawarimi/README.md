@@ -255,6 +255,44 @@ tenant selected the skill.
 installed the rows are already committed; the report has to say what did not land
 rather than abort a populated tenant.
 
+### Reachability against the tenant's budget
+
+A skill can install byte-perfectly, pass every fidelity check above, and still be
+impossible to activate. Both selectors charge a skill's cost against a **total**
+budget and skip any skill that does not fit, whatever it scored
+(`prefilter_skills`, `ic/src/skills/selector.rs:87-99`; `select_skills`,
+`ic/crates/lunarwing_engine/orchestrator/default.py:966-978`). A skill costing
+more than the whole budget is therefore never selected by any prompt — silently,
+since nothing in discovery or install rejects it.
+
+The adapter now checks this explicitly. `skill_context_token_cost` ports the
+native cost rule: the declared `activation.max_context_tokens`, or the prompt's
+real estimate (~0.25 tokens/byte) when the prompt is more than twice the declared
+budget, floored at 1 so a declared `0` cannot bypass budgeting. A missing budget
+is `2000`, matching `default_max_context_tokens` (`ic/src/skills/mod.rs`), not
+zero. `effective_budget` mirrors `SkillsConfig::resolve`
+(`ic/src/config/skills.rs`) from the provisioned tenant env, so a configured
+tenant is judged by its own limits.
+
+The two selectors do not agree on the budget, and the report says so separately:
+
+| Selector | Budget | Cost |
+|---|---|---|
+| Native | `SKILLS_MAX_CONTEXT_TOKENS` (default 4000) | declared, or the prompt estimate when it exceeds 2× declared |
+| Stock Engine V2 | **fixed `max_tokens=4000`**, ignoring tenant config (#1255) | declared, floored at 1 |
+
+So raising `SKILLS_MAX_CONTEXT_TOKENS` can make a skill reachable natively while a
+V2-routed turn still skips it — the tenant's gateway route decides which applies.
+A dry run has no tenant env, so it judges the mapped skill against the stock
+defaults and prints an `UNREACHABLE` block; `--apply` re-checks against the real
+env and adds `installed but unreachable` to the report warnings. The fix is
+either a lower declared budget on the skill or a higher
+`SKILLS_MAX_CONTEXT_TOKENS` on the tenant.
+
+This is a budget calculation, not evidence of live selection: `max_active_skills`
+still caps how many of the highest-scoring skills are kept, and a skill can lose
+that race.
+
 ## Usage
 
 ```bash
@@ -323,10 +361,12 @@ even when it passes locally.
 `loader_tests` / `loader_populate_tests` cover preflight, plan->argv wiring,
 and the populate SQL with fakes; `loader_skills_tests` covers the skill-install
 path (skills-dir resolution, probe selection, source-vs-installed verification
-for a lost veto / a changed version / missing source frontmatter);
+for a lost veto / a changed version / missing source frontmatter, and the
+reachability verdict against the tenant's effective budget);
 `skills_install_tests` covers the write path against a real temp directory
 (collision rejection, idempotency, modes, path escapes) plus the
-selection-fidelity comparison; `memory_providers_tests` covers path
+selection-fidelity comparison and the `prompt_content` / cost / budget ports;
+`memory_providers_tests` covers path
 confinement, the Enfold column predicates and real pickle fixtures (including a
 differential check against `pickle.loads` across protocols 2–5, and single-
 `APPEND` round trips — one-element lists, single-tag points and a three-point
@@ -514,8 +554,9 @@ a silent skip and never an executed payload.
   with LunarWing's embedding model, so imported facts are searchable only after
   the runtime re-embeds them.
 - **The selection check is a file comparison.** `skills_install.verify_selection`
-  compares the original Hermes manifest with the installed one. It does not prove
-  a live tenant selected a skill; that still needs a tenant rehearsal.
+  compares the original Hermes manifest with the installed one, and the
+  reachability check compares a skill's cost with the tenant's budget. Neither
+  proves a live tenant selected a skill; that still needs a tenant rehearsal.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
   linear in the collection (about 8s for 7,000 points on the reference host).
 
