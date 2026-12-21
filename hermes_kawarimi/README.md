@@ -51,7 +51,7 @@ structurally cannot occur here — there is no restore and no rekey.
 | `config.yaml` (raw) | `memory_documents` `imported/hermes-config.json` (reference copy) |
 | `config.yaml` (top-level scalars) | `settings` keys `hermes.<key>` (namespaced, never clobbers LunarWing's own keys) |
 | `state.db` `sessions` / `messages` | `conversations` / `conversation_messages` (deterministic `uuid5` ids) |
-| `state.db` assistant row with `tool_calls` + the `tool` rows that follow | one `conversation_messages` row with `role="tool_calls"` (see below) |
+| `state.db` assistant row with `tool_calls` + matched `tool` rows | one `conversation_messages` row with `role="tool_calls"` (see below) |
 | `.env` + `auth.json` (credentials) | `secrets` (AES-256-GCM via `secrets_ops.insert_secret`) |
 | `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` |
@@ -75,41 +75,52 @@ LunarWing's own shape instead:
 | Source rows | Written rows |
 |---|---|
 | assistant row with `tool_calls` (with or without prose) | one `tool_calls` row, keyed by the calling row's source id |
-| the `tool` rows that follow | folded into that row's entries as `result` / `result_preview`; **not** written |
+| matched, nonempty `tool` result | folded into the call as `result` / `result_preview` |
+| unmatched or ambiguous nonempty result | retained under its source id as an inert `tool` row, excluded from chat and model context |
+| missing or empty result | `result_missing: true` on the affected call; no result row written |
 | assistant row with the final answer | unchanged `assistant` row |
 
-* **Row ids stay derived from the source message id**, so a re-import updates
-  the calling row in place. The `tool` rows a fold consumes are reported as
-  `MappedConversation.retired_message_ids`, and the loader deletes the rows an
-  earlier import wrote for them.
+* **Matching stops at the next non-tool message.** Only the consecutive
+  results immediately after a calling assistant message belong to that batch.
+  Explicit ids must match and any supplied name must agree. For older sources
+  without result ids, a unique name can identify a remaining call. With no
+  labels, the importer accepts a complete positional sequence (including
+  nameless slots) or a single remaining pair. Ambiguous results stay separate.
 * **Call arguments are not persisted.** LunarWing's own writer does not store
   them either; imported rows must not widen that. `call_id` is a port of
   `llm::generate_tool_call_id` (9 base-62 chars), because imported rows are
   replayed into provider context and some providers reject other id shapes.
-  Results follow the native truncation budgets (500-byte preview, 1000-byte
-  head+tail result).
+  Matched results follow the native truncation budgets (500-byte preview,
+  1000-byte head+tail result). Unassociated results retain their original
+  content for repair.
 * **Prose alongside a call is preserved**, in an envelope
-  `{"calls": [...], "assistant_text": "..."}`. The gateway renders it as the
-  turn's preamble and the hydration path puts it on the assistant message that
-  owns the calls — never as a second assistant answer. Native rows keep the
-  bare array.
+  `{"calls": [...], "assistant_text": "..."}`. The gateway places the first
+  batch's text on the turn and later preambles on the first call of each
+  batch. Chat and restored model context show each text before its own calls,
+  followed by one final answer. Native rows keep the bare array.
+* **Unavailable output** is labelled “result unavailable” in chat. Restored
+  context pairs the call with “Tool result unavailable in imported history.”
+  Native calls without the marker keep their existing behavior.
 * **Unsupported shapes are reported, never silently dropped**: invalid JSON, a
   non-array payload, a call entry with no usable name, a result with no
-  matching call, or an empty result row. Warnings name the session and source
-  message id only — never arguments or result values.
+  matching call, or a missing or blank result. Warnings identify the session,
+  source message and, where applicable, call position without arguments or
+  result values.
 
 ### Already imported rows
 
-An import performed **before** this fix is not repaired by itself: its rows are
-still the old shape. A re-import over the same Hermes source is the supported
-reconciliation — it overwrites the calling row in place (`ON CONFLICT (id) DO
-UPDATE`, so it becomes the native `tool_calls` row) and deletes the consumed
-`tool` rows. Note that `--force` is required to reuse a tenant name, and a
-re-import can overwrite later tenant changes to documents, conversations,
-messages, settings and same-named secrets; on a tenant that has changed since
-the original import, prefer restoring the source snapshot rather than replaying
-a stale one. Rows the fold could not import (an unsupported `tool_calls` shape)
-keep their previous content and stay visible exactly as before.
+Existing rows change only on re-import. Keep a backup and the original Hermes
+source. Reusing a tenant name requires `--force` and can overwrite later changes
+to documents, conversations, messages, settings and same-named secrets.
+
+The loader uses stable source-derived ids. In one transaction it updates a
+supported calling row in place and removes the separate result rows whose
+output was folded. For malformed or entirely nameless calls it keeps any
+assistant prose. **If there is no usable call and no prose, re-import deletes
+the previous raw assistant row** to keep call arguments out of chat. Nonempty
+unassociated results remain stored under their own ids. A blank result leaves
+any previous separate result row untouched. After correcting the source, a
+subsequent import can associate the output and retire that separate row.
 
 ## Memory providers (Mem0, Enfold)
 

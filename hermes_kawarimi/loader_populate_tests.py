@@ -472,6 +472,56 @@ class RetireFoldedRowsTest(unittest.TestCase):
         ]
         self.assertEqual(deletes, [])
 
+    def test_malformed_call_preserves_output_until_repaired(self) -> None:
+        from hermes_kawarimi.mapper import map_agent, message_row_id
+        from hermes_kawarimi.model import HermesAgentSnapshot, HermesMessage, HermesSession
+
+        session = HermesSession(id="sess-1", source="cli", started_at=1)
+        session.messages = [
+            HermesMessage(1, "user", "question", 1),
+            HermesMessage(2, "assistant", None, 2, "malformed-private-arguments"),
+            HermesMessage(3, "tool", "recoverable-output", 3, tool_call_id="A"),
+            HermesMessage(4, "assistant", "done", 4),
+        ]
+        snap = HermesAgentSnapshot(source_path="/x", sessions=[session])
+        # Reconstruct the four deterministic rows written by the old mapper.
+        ids = [message_row_id(session.id, msg.id) for msg in session.messages]
+        stored = {
+            key: (msg.role, msg.content or msg.tool_calls or "")
+            for key, msg in zip(ids, session.messages)
+        }
+
+        def reimport() -> list[str]:
+            mapped = map_agent(snap)
+            fake = _FakeConn()
+            with mock.patch("psycopg2.connect", return_value=fake):
+                _populate("dsn", "owner-1", mapped)
+            deleted = []
+            for sql, params in fake._cursor.executed:
+                if sql.startswith("INSERT INTO conversation_messages"):
+                    stored[params[0]] = (params[2], params[3])
+                if sql.startswith("DELETE FROM conversation_messages"):
+                    self.assertEqual(params[0], mapped.conversations[0].id)
+                    deleted.extend(params[1])
+                    for key in params[1]:
+                        stored.pop(key, None)
+            return deleted
+
+        for _ in range(2):
+            self.assertEqual(reimport(), [ids[1]])
+            self.assertEqual(list(stored.values()), [
+                ("user", "question"), ("tool", "recoverable-output"), ("assistant", "done"),
+            ])
+        session.messages[2].content = ""
+        self.assertEqual(reimport(), [ids[1]])
+        self.assertEqual(stored[ids[2]], ("tool", "recoverable-output"))
+        session.messages[1].tool_calls = '[{"id":"A","name":"memory"}]'
+        session.messages[2].content = "recoverable-output"
+        self.assertEqual(reimport(), [ids[2]])
+        self.assertEqual(stored[ids[1]][0], "tool_calls")
+        self.assertIn("recoverable-output", stored[ids[1]][1])
+        self.assertNotIn(ids[2], stored)
+
     def test_missing_session_id_retires_nothing(self) -> None:
         conv = self._conv_with_retired()
         conv.metadata = {"imported_from": "hermes"}

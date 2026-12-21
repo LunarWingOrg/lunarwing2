@@ -13,9 +13,8 @@ This module folds a session's rows into LunarWing's own shape instead:
 
 * a calling assistant row becomes ONE ``tool_calls`` row, keyed by the source
   message id so a re-import updates that row in place;
-* the ``tool`` rows that follow are folded into that row's call entries and are
-  not written at all — their ids are reported as retired so the loader can drop
-  rows an earlier import already wrote;
+* only associated, nonempty ``tool`` results are folded and retired. Unmatched
+  results retain their original ids as inert ``tool`` rows;
 * assistant prose that accompanied the call is preserved on the same row, in an
   envelope, never as a second assistant answer.
 
@@ -30,7 +29,8 @@ source message id and the shape that could not be imported.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 from hermes_kawarimi.model import HermesMessage
@@ -61,41 +61,6 @@ class EmittedRow:
     role: str
     content: str
     timestamp: float
-
-
-class _Row:
-    """A row under construction; a transcript row renders late."""
-
-    __slots__ = ("source_id", "role", "timestamp", "content", "entries", "text")
-
-    def __init__(
-        self,
-        source_id: int,
-        role: str,
-        timestamp: float,
-        content: str = "",
-        entries: list[dict[str, Any]] | None = None,
-        text: str | None = None,
-    ) -> None:
-        self.source_id = source_id
-        self.role = role
-        self.timestamp = timestamp
-        self.content = content
-        self.entries = entries
-        self.text = text
-
-    def render(self) -> str:
-        if self.entries is None:
-            return self.content
-        if self.text:
-            return json.dumps(
-                {"calls": self.entries, "assistant_text": self.text},
-                ensure_ascii=False,
-            )
-        return json.dumps(self.entries, ensure_ascii=False)
-
-    def emit(self) -> EmittedRow:
-        return EmittedRow(self.source_id, self.role, self.render(), self.timestamp)
 
 
 # --------------------------------------------------------------------------- #
@@ -170,37 +135,37 @@ def _call_name(entry: Any) -> str | None:
     function = entry.get("function")
     if isinstance(function, dict):
         name = function.get("name")
-        if isinstance(name, str) and name:
+        if isinstance(name, str) and name.strip():
             return name
     name = entry.get("name")
-    return name if isinstance(name, str) and name else None
+    return name if isinstance(name, str) and name.strip() else None
 
 
-def _call_source_id(entry: dict[str, Any]) -> str | None:
+def _call_source_id(entry: Any) -> str | None:
+    if not isinstance(entry, dict):
+        return None
     source_id = entry.get("id") or entry.get("tool_call_id")
     return source_id if isinstance(source_id, str) and source_id else None
 
 
-def parse_calls(raw: str) -> tuple[list[dict[str, Any]], int]:
-    """Parse the ``tool_calls`` column.
+@dataclass
+class _CallSlot:
+    """Keep even a nameless source position until results have been matched."""
 
-    Returns the usable entries and how many entries carried no usable name.
-    Raises :class:`UnsupportedToolCalls` when the column is not a JSON array.
-    """
+    name: str | None
+    source_id: str | None
+    result: HermesMessage | None = None
+
+
+def parse_calls(raw: str) -> list[_CallSlot]:
+    """Read only identities, never arguments, preserving the source positions."""
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError) as exc:
         raise UnsupportedToolCalls("tool_calls is not valid JSON") from exc
     if not isinstance(parsed, list):
         raise UnsupportedToolCalls("tool_calls is not a JSON array")
-    usable: list[dict[str, Any]] = []
-    skipped = 0
-    for entry in parsed:
-        if _call_name(entry) is None:
-            skipped += 1
-            continue
-        usable.append(entry)
-    return usable, skipped
+    return [_CallSlot(_call_name(entry), _call_source_id(entry)) for entry in parsed]
 
 
 # --------------------------------------------------------------------------- #
@@ -208,48 +173,48 @@ def parse_calls(raw: str) -> tuple[list[dict[str, Any]], int]:
 # --------------------------------------------------------------------------- #
 
 
-@dataclass
-class _PendingCall:
-    source_call_id: str | None
-    entry: dict[str, Any] = field(default_factory=dict)
+def _associate(calls: list[_CallSlot], results: list[HermesMessage]) -> None:
+    """Resolve one assistant batch, strongest evidence first, in source order.
 
+    An explicit id or name cannot fall through to weaker evidence. Require a
+    unique pair on both sides; duplicate labels are not an ordering guarantee.
+    """
+    by_id: dict[str, list[HermesMessage]] = defaultdict(list)
+    by_name: dict[str, list[HermesMessage]] = defaultdict(list)
+    unlabelled = []
+    for result in results:
+        if result.tool_call_id:
+            by_id[result.tool_call_id].append(result)
+        elif result.tool_name:
+            by_name[result.tool_name].append(result)
+        else:
+            unlabelled.append(result)
 
-def _match_pending(
-    pending: list[_PendingCall], msg: HermesMessage
-) -> _PendingCall | None:
-    if msg.tool_call_id:
-        for call in pending:
-            if call.source_call_id == msg.tool_call_id:
-                return call
-    if msg.tool_name:
-        for call in pending:
-            if call.entry.get("name") == msg.tool_name:
-                return call
-    return pending[0] if pending else None
+    for match_ids, groups in ((True, by_id), (False, by_name)):
+        candidates: dict[str, list[_CallSlot]] = defaultdict(list)
+        for call in calls:
+            key = call.source_id if match_ids else call.name
+            if call.result is None and key:
+                candidates[key].append(call)
+        for key, rows in groups.items():
+            if len(candidates[key]) != 1:
+                continue
+            call = candidates[key][0]
+            compatible = [
+                row for row in rows
+                if not call.name or not row.tool_name or row.tool_name == call.name
+            ]
+            if len(compatible) == 1:
+                call.result = compatible[0]
 
-
-def _attach_result(
-    pending: list[_PendingCall],
-    msg: HermesMessage,
-    session_id: str,
-    warnings: list[str],
-) -> None:
-    call = _match_pending(pending, msg)
-    if call is None:
-        warnings.append(
-            f"session {session_id} message {msg.id}: tool result has no "
-            "matching call and was not imported"
-        )
-        return
-    pending.remove(call)
-    if not msg.content:
-        warnings.append(
-            f"session {session_id} message {msg.id}: tool result row was "
-            "empty and could not be associated with its call"
-        )
-        return
-    call.entry["result_preview"] = truncate_preview(msg.content, PREVIEW_BYTES)
-    call.entry["result"] = truncate_middle(msg.content, RESULT_BYTES)
+    # Old Hermes versions can omit both labels. Only a complete positional
+    # sequence or a single remaining pair has a well-defined correspondence.
+    remaining = [call for call in calls if call.result is None]
+    if len(unlabelled) == len(remaining) and (
+        len(remaining) == 1 or len(unlabelled) == len(results)
+    ):
+        for call, row in zip(remaining, unlabelled):
+            call.result = row
 
 
 # --------------------------------------------------------------------------- #
@@ -259,44 +224,49 @@ def _attach_result(
 
 def _transcript_row(
     msg: HermesMessage,
+    results: list[HermesMessage],
     session_id: str,
-    pending: list[_PendingCall],
     warnings: list[str],
-) -> _Row | None:
-    """A calling assistant row, or ``None`` when nothing can be imported."""
+) -> tuple[EmittedRow | None, set[int]]:
+    """Return the safe calling row and only the ids whose output it carries."""
+    location = f"session {session_id} message {msg.id}"
     try:
-        calls, skipped = parse_calls(msg.tool_calls or "")
+        calls = parse_calls(msg.tool_calls or "")
     except UnsupportedToolCalls as exc:
-        warnings.append(
-            f"session {session_id} message {msg.id}: {exc}; the call was not "
-            "imported"
-        )
-        return _Row(msg.id, ASSISTANT_ROLE, msg.timestamp, msg.content or "") if (
-            msg.content
-        ) else None
+        warnings.append(f"{location}: {exc}; the call was not imported")
+        calls = []
+    skipped = sum(call.name is None for call in calls)
     if skipped:
         warnings.append(
-            f"session {session_id} message {msg.id}: {skipped} call entries "
-            "had no usable name and were not imported"
+            f"{location}: {skipped} call entries had no usable name and were not imported"
         )
-    if not calls:
-        return _Row(msg.id, ASSISTANT_ROLE, msg.timestamp, msg.content or "")
-
+    _associate(calls, results)
+    consumed: set[int] = set()
     entries: list[dict[str, Any]] = []
     for index, call in enumerate(calls):
-        entry = {
-            "name": _call_name(call),
+        if call.name is None:
+            continue
+        entry: dict[str, Any] = {
+            "name": call.name,
             "call_id": generate_tool_call_id(msg.id, index),
         }
+        if call.result is None or not call.result.content or not call.result.content.strip():
+            entry["result_missing"] = True
+            if call.result is None:
+                warnings.append(f"{location}: call {index + 1} has no matching result")
+        else:
+            entry["result_preview"] = truncate_preview(call.result.content)
+            entry["result"] = truncate_middle(call.result.content)
+            consumed.add(call.result.id)
         entries.append(entry)
-        pending.append(_PendingCall(_call_source_id(call), entry))
-    return _Row(
-        msg.id,
-        TOOL_CALLS_ROLE,
-        msg.timestamp,
-        entries=entries,
-        text=msg.content or None,
-    )
+    if not entries:
+        if msg.content:
+            return EmittedRow(msg.id, ASSISTANT_ROLE, msg.content, msg.timestamp), consumed
+        return None, consumed
+    payload = {"calls": entries, "assistant_text": msg.content} if msg.content else entries
+    return EmittedRow(
+        msg.id, TOOL_CALLS_ROLE, json.dumps(payload, ensure_ascii=False), msg.timestamp
+    ), consumed
 
 
 def fold_session_messages(
@@ -304,29 +274,46 @@ def fold_session_messages(
 ) -> tuple[list[EmittedRow], list[int], list[str]]:
     """Fold one session's rows into LunarWing's durable shape.
 
-    Returns the rows to write, the source ids that must no longer exist
-    (consumed ``tool`` rows), and warnings.
+    Returns rows to write, ids to retire (consumed results and obsolete raw
+    assistant call JSON without usable prose), and value-free warnings.
     """
-    rows: list[_Row] = []
+    rows: list[EmittedRow] = []
     retired: list[int] = []
     warnings: list[str] = []
-    pending: list[_PendingCall] = []
-
-    for msg in messages:
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
         role = (msg.role or USER_ROLE).lower()
-        if role == TOOL_ROLE:
-            _attach_result(pending, msg, session_id, warnings)
-            retired.append(msg.id)
+        if role != TOOL_ROLE and not (role == ASSISTANT_ROLE and msg.tool_calls):
+            rows.append(EmittedRow(msg.id, role, msg.content or "", msg.timestamp))
+            i += 1
             continue
-        if role == ASSISTANT_ROLE and msg.tool_calls:
-            row = _transcript_row(msg, session_id, pending, warnings)
+
+        # Only the contiguous tool rows after this declaration can belong to it.
+        # A new question, final answer or later declaration closes the batch.
+        start = i if role == TOOL_ROLE else i + 1
+        i = start
+        while i < len(messages) and (messages[i].role or "").lower() == TOOL_ROLE:
+            i += 1
+        results = messages[start:i]
+        consumed: set[int] = set()
+        if role == ASSISTANT_ROLE:
+            row, consumed = _transcript_row(msg, results, session_id, warnings)
             if row is None:
-                # Nothing importable survived; an earlier import may still own
-                # this id, so retire it rather than leave the old raw row.
+                # A pre-fix assistant row can expose raw arguments as an answer.
                 retired.append(msg.id)
             else:
                 rows.append(row)
-            continue
-        rows.append(_Row(msg.id, role, msg.timestamp, msg.content or ""))
-
-    return [row.emit() for row in rows], retired, warnings
+        for result in results:
+            location = f"session {session_id} message {result.id}"
+            if result.id in consumed:
+                retired.append(result.id)
+            elif not result.content or not result.content.strip():
+                warnings.append(f"{location}: empty tool result; prior output left untouched")
+            else:
+                warnings.append(
+                    f"{location}: tool result has no matching call or is ambiguous; "
+                    "kept as an unassociated tool row"
+                )
+                rows.append(EmittedRow(result.id, TOOL_ROLE, result.content, result.timestamp))
+    return rows, retired, warnings

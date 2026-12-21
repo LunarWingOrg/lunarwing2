@@ -2277,6 +2277,10 @@ fn rebuild_chat_messages_from_db(
                     for c in &calls {
                         let call_id = c["call_id"].as_str().unwrap_or("call_0").to_string();
                         let name = c["name"].as_str().unwrap_or("unknown").to_string();
+                        if c["result_missing"] == true {
+                            result.push(ChatMessage::missing_tool_result(call_id, name));
+                            continue;
+                        }
                         let content = if let Some(err) = c.get("error").and_then(|v| v.as_str()) {
                             format!("Error: {}", err)
                         } else if let Some(res) = c.get("result").and_then(|v| v.as_str()) {
@@ -2624,6 +2628,99 @@ mod tests {
         assert_eq!(result[2].tool_call_id, Some("abc123456".to_string()));
         assert_eq!(result[2].content, "stored");
         assert_eq!(result[3].content, "Done.");
+    }
+
+    /// The adapter checks the stored rows and the browser replays the turn
+    /// from this fixture. Exercise the actual restore and checkpoint paths too.
+    #[test]
+    fn imported_batches_survive_thread_restore_and_history_projection() {
+        use crate::channels::web::types::TurnInfo;
+        use crate::channels::web::util::build_turns_from_db_messages;
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kawarimi_tool_history.json"
+        ))
+        .unwrap();
+        let rows: Vec<_> = fixture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let content = row[2]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| row[2].to_string());
+                make_db_msg(row[1].as_str().unwrap(), &content)
+            })
+            .collect();
+        let durable = build_turns_from_db_messages(&rows);
+        assert_eq!(durable.len(), 1);
+        let mut thread = Thread::new(Uuid::new_v4());
+        thread.restore_from_messages(rebuild_chat_messages_from_db(&rows));
+        assert_eq!(thread.turns.len(), 1);
+        let replay = thread.messages();
+        let content: Vec<_> = replay.iter().map(|msg| msg.content.as_str()).collect();
+        assert_eq!(
+            content,
+            [
+                "Check and save.",
+                "First, check.",
+                "stored",
+                "Tool result unavailable in imported history.",
+                "Next, save.",
+                "saved",
+                "Done.",
+            ]
+        );
+        assert!(replay[3].result_missing);
+        let first = replay[1].tool_calls.as_ref().unwrap();
+        let second = replay[4].tool_calls.as_ref().unwrap();
+        assert_eq!((first.len(), second.len()), (2, 1));
+        for (call, result) in [(&first[0], 2), (&first[1], 3), (&second[0], 5)] {
+            assert_eq!(replay[result].tool_call_id.as_ref(), Some(&call.id));
+            assert_eq!(replay[result].name.as_ref(), Some(&call.name));
+        }
+        assert_ne!(first[0].id, second[0].id);
+        let restored = TurnInfo::from(&thread.turns[0]);
+        let checkpoint = serde_json::to_string(&replay).unwrap();
+        thread.restore_from_messages(serde_json::from_str(&checkpoint).unwrap());
+        let resumed = TurnInfo::from(&thread.turns[0]);
+        for turn in [&durable[0], &restored, &resumed] {
+            let value = serde_json::to_value(turn).unwrap();
+            for (key, expected) in fixture["turn"].as_object().unwrap() {
+                assert_eq!(&value[key], expected, "{key}");
+            }
+            assert!(!value.to_string().contains("unassigned"));
+        }
+    }
+
+    #[test]
+    fn native_calls_keep_their_default_result_and_literal_output() {
+        let messages = [
+            make_db_msg("user", "test"),
+            make_db_msg(
+                "tool_calls",
+                r#"[
+                {"name":"a","call_id":"one"},
+                {"name":"b","call_id":"two","result":"Tool result unavailable in imported history."}
+            ]"#,
+            ),
+            make_db_msg("assistant", "done"),
+        ];
+        let mut thread = Thread::new(Uuid::new_v4());
+        thread.restore_from_messages(rebuild_chat_messages_from_db(&messages));
+        let replay = thread.messages();
+        assert_eq!(replay[2].content, "OK");
+        assert!(!replay[3].result_missing);
+        assert_eq!(
+            replay[3].content,
+            "Tool result unavailable in imported history."
+        );
+        assert!(
+            !serde_json::to_string(&replay)
+                .unwrap()
+                .contains("result_missing")
+        );
     }
 
     /// WI#1263: an envelope with no calls array, or a row that is neither

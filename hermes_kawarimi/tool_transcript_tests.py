@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 
 from hermes_kawarimi.model import HermesMessage, HermesSession
 from hermes_kawarimi.tool_transcript import (
@@ -211,17 +212,17 @@ class ResultMatchingTest(unittest.TestCase):
         self.assertEqual(calls[1]["result"], "second")
         self.assertEqual(warnings, [])
 
-    def test_unmatched_result_is_reported_and_retired(self) -> None:
+    def test_unmatched_result_is_reported_and_retained_for_repair(self) -> None:
         rows, retired, warnings = _fold(
             [HermesMessage(id=1, role="tool", content="orphan", timestamp=1.0)]
         )
-        self.assertEqual(rows, [])
-        self.assertEqual(retired, [1])
+        self.assertEqual([(r.source_id, r.role, r.content) for r in rows], [(1, "tool", "orphan")])
+        self.assertEqual(retired, [])
         self.assertEqual(len(warnings), 1)
         self.assertIn("no matching call", warnings[0])
 
     def test_empty_result_is_reported_without_the_value(self) -> None:
-        rows, _, warnings = _fold(
+        rows, retired, warnings = _fold(
             [
                 HermesMessage(
                     id=1,
@@ -235,7 +236,117 @@ class ResultMatchingTest(unittest.TestCase):
         )
         calls = json.loads(rows[0].content)
         self.assertNotIn("result", calls[0])
+        self.assertTrue(calls[0]["result_missing"])
+        self.assertEqual(retired, [])
         self.assertEqual(len(warnings), 1)
+
+    def test_contradictory_id_or_name_cannot_take_a_later_exact_match(self) -> None:
+        for bad_id, bad_name in [
+            ("X", "search"), ("X", "memory"), ("A", "search"),
+            (None, "search"), (None, "memory"), (None, None),
+        ]:
+            with self.subTest(bad_id=bad_id, bad_name=bad_name):
+                rows, retired, warnings = _fold([
+                    HermesMessage(1, "assistant", None, 1, json.dumps([_call("A", "memory")])),
+                    HermesMessage(2, "tool", "private-wrong", 2, tool_name=bad_name, tool_call_id=bad_id),
+                    HermesMessage(3, "tool", "private-right", 3, tool_call_id="A"),
+                ])
+                self.assertEqual(json.loads(rows[0].content)[0]["result"], "private-right")
+                self.assertEqual((rows[1].role, rows[1].content), ("tool", "private-wrong"))
+                self.assertEqual(retired, [3])
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("message 2", warnings[0])
+                self.assertNotIn("private-", warnings[0])
+
+    def test_a_new_question_answer_or_call_closes_the_previous_batch(self) -> None:
+        for boundary in [
+            [], [HermesMessage(3, "assistant", "first answer", 3)],
+            [HermesMessage(3, "user", "second question", 3)],
+        ]:
+            with self.subTest(boundary=boundary):
+                rows, retired, warnings = _fold([
+                    HermesMessage(1, "user", "first question", 1),
+                    HermesMessage(2, "assistant", None, 2, json.dumps([_call("A", "memory")])),
+                    *boundary,
+                    HermesMessage(4, "assistant", None, 4, json.dumps([_call("B", "memory")])),
+                    HermesMessage(5, "tool", "second result", 5, tool_name="memory"),
+                    HermesMessage(6, "assistant", "done", 6),
+                ])
+                first, second = [json.loads(r.content)[0] for r in rows if r.role == "tool_calls"]
+                self.assertTrue(first["result_missing"])
+                self.assertNotIn("result", first)
+                self.assertEqual(second["result"], "second result")
+                self.assertEqual(retired, [5])
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("message 2", warnings[0])
+
+    def test_late_result_after_an_answer_or_question_is_unassociated(self) -> None:
+        for role in ["assistant", "user"]:
+            rows, retired, warnings = _fold([
+                HermesMessage(1, "assistant", None, 1, json.dumps([_call("A", "memory")])),
+                HermesMessage(2, role, "boundary", 2),
+                HermesMessage(3, "tool", "late", 3, tool_call_id="A"),
+            ])
+            self.assertTrue(json.loads(rows[0].content)[0]["result_missing"])
+            self.assertEqual(rows[-1].role, "tool")
+            self.assertEqual(retired, [])
+            self.assertEqual(len(warnings), 2)
+
+    def test_skipping_a_nameless_entry_never_shifts_its_result(self) -> None:
+        calls = json.dumps([{"id": "bad", "function": {}}, _call("good", "memory")])
+        for first, second in [(None, None), ("bad", "good")]:
+            rows, retired, warnings = _fold([
+                HermesMessage(1, "assistant", None, 1, calls),
+                HermesMessage(2, "tool", "unassigned", 2, tool_call_id=first),
+                HermesMessage(3, "tool", "correct", 3, tool_call_id=second),
+            ])
+            self.assertEqual(json.loads(rows[0].content)[0]["result"], "correct")
+            self.assertEqual(rows[1].source_id, 2)
+            self.assertEqual(retired, [3])
+            self.assertEqual(len(warnings), 2)
+
+    def test_ambiguous_labels_or_partial_positions_do_not_consume_results(self) -> None:
+        for identity in [{"tool_name": "memory"}, {"tool_call_id": "dup"}, {}]:
+            with self.subTest(identity=identity):
+                calls = json.dumps([_call("dup", "memory"), _call("dup", "memory")])
+                rows, retired, warnings = _fold([
+                    HermesMessage(1, "assistant", None, 1, calls),
+                    HermesMessage(2, "tool", "unassigned", 2, **identity),
+                ])
+                self.assertTrue(all(c["result_missing"] for c in json.loads(rows[0].content)))
+                self.assertEqual(rows[1].role, "tool")
+                self.assertEqual(retired, [])
+                self.assertIn("ambiguous", " ".join(warnings))
+
+    def test_duplicate_results_do_not_overwrite_one_another(self) -> None:
+        for identity in [{"tool_name": "memory"}, {"tool_call_id": "A"}, {}]:
+            rows, retired, warnings = _fold([
+                HermesMessage(1, "assistant", None, 1, json.dumps([_call("A", "memory")])),
+                HermesMessage(2, "tool", "one", 2, **identity),
+                HermesMessage(3, "tool", "two", 3, **identity),
+            ])
+            self.assertTrue(json.loads(rows[0].content)[0]["result_missing"])
+            self.assertEqual([r.content for r in rows[1:]], ["one", "two"])
+            self.assertEqual(retired, [])
+            self.assertEqual(len(warnings), 3)
+
+    def test_missing_and_blank_results_are_explicit_and_value_free(self) -> None:
+        for empty in [None, "", "  \n"]:
+            rows, retired, warnings = _fold([
+                HermesMessage(1, "assistant", None, 1, json.dumps([
+                    _call("private-id", "memory", "private-args"), _call("other", "search")
+                ])),
+                HermesMessage(2, "tool", empty, 2, tool_call_id="private-id"),
+                HermesMessage(3, "assistant", "answer", 3),
+            ])
+            self.assertEqual([r.role for r in rows], ["tool_calls", "assistant"])
+            for call in json.loads(rows[0].content):
+                self.assertTrue(call["result_missing"])
+                self.assertNotIn("result_preview", call)
+                self.assertNotIn("result", call)
+            self.assertEqual(retired, [])
+            self.assertEqual(len(warnings), 2)
+            self.assertNotIn("private-", " ".join(warnings))
 
 
 class UnsupportedShapeTest(unittest.TestCase):
@@ -338,24 +449,34 @@ class CallIdTest(unittest.TestCase):
 
 class ParseCallsTest(unittest.TestCase):
     def test_openai_shape_and_bare_shape(self) -> None:
-        usable, skipped = parse_calls(json.dumps([_call("c", "memory"), {"name": "search"}]))
-        self.assertEqual([_call_name_of(e) for e in usable], ["memory", "search"])
-        self.assertEqual(skipped, 0)
+        slots = parse_calls(json.dumps([_call("c", "memory"), {"name": "search"}]))
+        self.assertEqual([s.name for s in slots], ["memory", "search"])
+        self.assertEqual([s.source_id for s in slots], ["c", None])
 
-    def test_non_object_entries_are_counted(self) -> None:
-        usable, skipped = parse_calls(json.dumps(["nope", 3, {"name": "ok"}]))
-        self.assertEqual(len(usable), 1)
-        self.assertEqual(skipped, 2)
-
-
-def _call_name_of(entry: dict) -> str:
-    function = entry.get("function")
-    if isinstance(function, dict) and function.get("name"):
-        return function["name"]
-    return entry["name"]
+    def test_non_object_entries_keep_their_positions(self) -> None:
+        slots = parse_calls(json.dumps(["nope", 3, {"name": "ok"}]))
+        self.assertEqual([s.name for s in slots], [None, None, "ok"])
 
 
 class MapperIntegrationTest(unittest.TestCase):
+    def test_source_matches_the_durable_history_fixture(self) -> None:
+        path = Path(__file__).resolve().parents[1] / "ic/tests/fixtures/kawarimi_tool_history.json"
+        fixture = json.loads(path.read_text())
+        messages = []
+        for source in fixture["source"]:
+            if "tool_calls" in source:
+                source["tool_calls"] = json.dumps(source["tool_calls"])
+            messages.append(HermesMessage(timestamp=source["id"], **source))
+        rows, retired, warnings = _fold(messages)
+        self.assertEqual([
+            [r.source_id, r.role, json.loads(r.content) if r.role == "tool_calls" else r.content]
+            for r in rows
+        ], fixture["rows"])
+        self.assertEqual(retired, [4, 6])
+        self.assertEqual(len(warnings), 2)
+        for value in ("private-argument", "unassigned", "stored", "saved"):
+            self.assertNotIn(value, " ".join(warnings))
+
     def test_mapped_rows_carry_the_fold(self) -> None:
         snap = HermesAgentSnapshot(source_path="/x")
         snap.sessions = [

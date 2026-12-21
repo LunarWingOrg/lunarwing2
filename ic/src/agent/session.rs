@@ -505,53 +505,27 @@ impl Thread {
                 ));
             }
 
-            if !turn.tool_calls.is_empty() {
-                // Assign synthetic call IDs for this turn's tool calls, so that
-                // declarations and results can be consistently correlated.
-                let tool_calls_with_ids: Vec<(String, &_)> = turn
-                    .tool_calls
+            // A restored turn may have several assistant messages, each
+            // introducing its own calls. Keep IDs unique across those batches.
+            let mut call_idx = 0;
+            for batch in turn.tool_calls.chunk_by(|_, next| next.preamble.is_none()) {
+                let calls: Vec<ToolCall> = batch
                     .iter()
                     .enumerate()
-                    .map(|(tc_idx, tc)| {
-                        // Use provider-compatible tool call IDs derived from turn/tool indices.
-                        (generate_tool_call_id(turn_idx, tc_idx), tc)
-                    })
-                    .collect();
-
-                // Build ToolCall objects using the synthetic call IDs.
-                let tool_calls: Vec<ToolCall> = tool_calls_with_ids
-                    .iter()
-                    .map(|(call_id, tc)| ToolCall {
-                        id: call_id.clone(),
+                    .map(|(offset, tc)| ToolCall {
+                        id: generate_tool_call_id(turn_idx, call_idx + offset),
                         name: tc.name.clone(),
                         arguments: tc.parameters.clone(),
                         reasoning: None,
                     })
                     .collect();
-
-                // Assistant message declaring the tool calls (no text content)
-                messages.push(ChatMessage::assistant_with_tool_calls(None, tool_calls));
-
-                // Individual tool result messages, truncated to limit context size.
-                for (call_id, tc) in tool_calls_with_ids {
-                    let content = if let Some(ref err) = tc.error {
-                        // .error already contains the full error text;
-                        // pass through without wrapping to avoid double-prefix.
-                        truncate_preview(err, 1000)
-                    } else if let Some(ref res) = tc.result {
-                        let raw = match res {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        // Keep head AND tail: list-tool envelopes serialize
-                        // pagination metadata (next_cursor/truncated/complete)
-                        // at the very end, and a head-only cut made a later
-                        // "next page" turn improvise cursors (WI#351).
-                        truncate_preview_middle(&raw, 1000)
-                    } else {
-                        "OK".to_string()
-                    };
-                    messages.push(ChatMessage::tool_result(call_id, &tc.name, content));
+                messages.push(ChatMessage::assistant_with_tool_calls(
+                    batch[0].preamble.clone(),
+                    calls,
+                ));
+                for tc in batch {
+                    messages.push(tc.replay_result(generate_tool_call_id(turn_idx, call_idx)));
+                    call_idx += 1;
                 }
             }
             if let Some(ref response) = turn.response {
@@ -595,39 +569,29 @@ impl Thread {
                 // Consume tool call sequences (assistant_with_tool_calls + tool_results).
                 // A single turn may contain multiple rounds of tool calls, so we
                 // track the cumulative base index into turn.tool_calls.
-                while let Some(next) = iter.peek() {
-                    if next.role == crate::llm::Role::Assistant && next.tool_calls.is_some() {
-                        let call_base_idx = turn.tool_calls.len();
-
-                        if let Some(assistant_msg) = iter.next()
-                            && let Some(ref tcs) = assistant_msg.tool_calls
-                        {
-                            for tc in tcs {
-                                turn.record_tool_call(&tc.name, tc.arguments.clone());
+                while let Some(batch) = iter.next_if(|next| {
+                    next.role == crate::llm::Role::Assistant && next.tool_calls.is_some()
+                }) {
+                    let base = turn.tool_calls.len();
+                    for tc in batch.tool_calls.unwrap_or_default() {
+                        turn.record_tool_call(tc.name, tc.arguments);
+                    }
+                    if let Some(first) = turn.tool_calls.get_mut(base)
+                        && (base != 0 || !batch.content.is_empty())
+                    {
+                        first.preamble = Some(batch.content);
+                    }
+                    let mut calls = turn.tool_calls[base..].iter_mut();
+                    while let Some(result) = iter.next_if(|msg| msg.role == crate::llm::Role::Tool)
+                    {
+                        if let Some(call) = calls.next() {
+                            // Only explicit metadata identifies missing output.
+                            // Real results can contain any text, including "Error: ...".
+                            call.result_missing = result.result_missing;
+                            if !result.result_missing {
+                                call.result = Some(serde_json::Value::String(result.content));
                             }
                         }
-
-                        // Consume the corresponding tool_result messages,
-                        // indexing relative to this batch's base offset.
-                        let mut pos = 0;
-                        while let Some(tr) = iter.peek() {
-                            if tr.role != crate::llm::Role::Tool {
-                                break;
-                            }
-                            if let Some(tool_msg) = iter.next() {
-                                let idx = call_base_idx + pos;
-                                if idx < turn.tool_calls.len() {
-                                    // Store as result — the error/success distinction
-                                    // is for the live turn only; restored context just
-                                    // needs the content the LLM originally saw.
-                                    turn.tool_calls[idx].result =
-                                        Some(serde_json::Value::String(tool_msg.content.clone()));
-                                }
-                            }
-                            pos += 1;
-                        }
-                    } else {
-                        break;
                     }
                 }
 
@@ -743,6 +707,8 @@ impl Turn {
         self.tool_calls.push(TurnToolCall {
             name: name.into(),
             parameters: params,
+            preamble: None,
+            result_missing: false,
             result: None,
             error: None,
         });
@@ -770,10 +736,38 @@ pub struct TurnToolCall {
     pub name: String,
     /// Parameters passed to the tool.
     pub parameters: serde_json::Value,
+    /// First call in a restored assistant batch. An empty preamble still
+    /// separates a later batch without prose from the preceding declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble: Option<String>,
+    /// No usable result was present in the imported transcript.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_missing: bool,
     /// Result from the tool (if successful).
     pub result: Option<serde_json::Value>,
     /// Error from the tool (if failed).
     pub error: Option<String>,
+}
+
+impl TurnToolCall {
+    fn replay_result(&self, id: String) -> ChatMessage {
+        if self.result_missing {
+            return ChatMessage::missing_tool_result(id, &self.name);
+        }
+        let content = if let Some(err) = &self.error {
+            truncate_preview(err, 1000)
+        } else if let Some(res) = &self.result {
+            let raw = match res {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            // Preserve trailing list-tool pagination cursors (WI#351).
+            truncate_preview_middle(&raw, 1000)
+        } else {
+            "OK".to_string()
+        };
+        ChatMessage::tool_result(id, &self.name, content)
+    }
 }
 
 #[cfg(test)]
@@ -1583,6 +1577,12 @@ mod tests {
             Some(serde_json::Value::String("written".to_string()))
         );
         assert_eq!(turn.response, Some("Done, saved to out.txt".to_string()));
+        let replay = thread.messages();
+        assert_eq!(replay.len(), 6);
+        assert_eq!(replay[1].tool_calls.as_ref().unwrap()[0].name, "search");
+        assert_eq!(replay[2].content, "found data");
+        assert_eq!(replay[3].tool_calls.as_ref().unwrap()[0].name, "write");
+        assert_eq!(replay[4].content, "written");
     }
 
     #[test]

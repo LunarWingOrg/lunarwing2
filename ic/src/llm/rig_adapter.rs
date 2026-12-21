@@ -2015,6 +2015,7 @@ mod tests {
             content: "result text".to_string(),
             content_parts: Vec::new(),
             tool_call_id: None,
+            result_missing: false,
             name: Some("search".to_string()),
             tool_calls: None,
         }];
@@ -2419,6 +2420,7 @@ mod tests {
             content: "search results here".to_string(),
             content_parts: Vec::new(),
             tool_call_id: None,
+            result_missing: false,
             name: Some("search".to_string()),
             tool_calls: None,
         };

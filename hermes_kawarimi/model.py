@@ -166,9 +166,8 @@ class MappedConversation:
     last_activity: datetime
     metadata: dict[str, Any] = field(default_factory=dict)
     messages: list[MappedMessage] = field(default_factory=list)
-    # Source message ids consumed by a tool transcript (the Hermes ``tool``
-    # rows folded into a ``tool_calls`` row) and therefore never written as
-    # their own row. The loader deletes rows an earlier import wrote for them.
+    # Source ids to delete on re-import: folded results and obsolete raw
+    # assistant call rows without usable calls or prose. Never orphan results.
     retired_message_ids: list[int] = field(default_factory=list)
 
 

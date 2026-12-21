@@ -540,7 +540,7 @@ def _wait_for_schema(db_url: str) -> None:
 
 
 def _retired_row_ids(conv) -> list[str]:
-    """Ids of source rows the transcript fold consumed (WI#1263).
+    """Ids of consumed results and obsolete raw call rows (WI#1263).
 
     Ids are derived with the mapper's own helper, so this deletes the row an
     earlier import wrote for the same source message — and nothing else. Scoped
@@ -555,13 +555,12 @@ def _retired_row_ids(conv) -> list[str]:
 
 
 def _retire_folded_rows(cur, conv) -> None:
-    """Drop rows an earlier import wrote for messages the fold now consumes.
+    """Remove obsolete rows in the same transaction as their replacements.
 
-    A pre-fix import stored a Hermes ``tool`` row as its own message and, when
-    the calling assistant row carried prose, stored the raw call JSON as a
-    second assistant answer. Re-importing overwrites the calling row in place
-    (``ON CONFLICT (id) DO UPDATE``), so the consumed rows have to be removed
-    explicitly or they would linger next to the corrected transcript.
+    A pre-fix import stored calls without prose as raw assistant JSON. A
+    supported call replaces that row in place. If no call or prose survives,
+    retire the raw row. Only results folded into a named call are retired;
+    unmatched results keep their own ids for repair.
     """
     ids = _retired_row_ids(conv)
     if not ids:

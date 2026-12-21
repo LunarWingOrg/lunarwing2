@@ -261,7 +261,9 @@ pub async fn assert_pages(
     sizes
 }
 
-async fn history_client(db: Arc<dyn Database>) -> impl Fn(Uuid) -> reqwest::RequestBuilder {
+pub(super) async fn history_client(
+    db: Arc<dyn Database>,
+) -> impl Fn(Uuid) -> reqwest::RequestBuilder {
     let mut state = TestGatewayBuilder::new().build();
     let inner = Arc::get_mut(&mut state).unwrap();
     inner.store = Some(db);
@@ -282,7 +284,7 @@ async fn history_client(db: Arc<dyn Database>) -> impl Fn(Uuid) -> reqwest::Requ
     }
 }
 
-async fn get(request: reqwest::RequestBuilder) -> Value {
+pub(super) async fn get(request: reqwest::RequestBuilder) -> Value {
     request
         .send()
         .await

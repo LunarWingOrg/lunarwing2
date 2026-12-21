@@ -1,0 +1,45 @@
+{
+  "source": [
+    {"id": 1, "role": "user", "content": "Check and save."},
+    {"id": 2, "role": "assistant", "content": "First, check.", "tool_calls": [
+      {"id": "A", "function": {"name": "memory", "arguments": "private-argument"}},
+      {"id": "B", "function": {"name": "search"}}
+    ]},
+    {"id": 3, "role": "tool", "content": "unassigned", "tool_call_id": "X", "tool_name": "search"},
+    {"id": 4, "role": "tool", "content": "stored", "tool_call_id": "A"},
+    {"id": 5, "role": "assistant", "content": "Next, save.", "tool_calls": [
+      {"id": "C", "function": {"name": "write"}}
+    ]},
+    {"id": 6, "role": "tool", "content": "saved", "tool_name": "write"},
+    {"id": 7, "role": "assistant", "content": "Done."}
+  ],
+  "rows": [
+    [1, "user", "Check and save."],
+    [2, "tool_calls", {
+      "assistant_text": "First, check.",
+      "calls": [
+        {"name": "memory", "call_id": "fCCe2bdrk", "result": "stored", "result_preview": "stored"},
+        {"name": "search", "call_id": "fCCe2bdrl", "result_missing": true}
+      ]
+    }],
+    [3, "tool", "unassigned"],
+    [5, "tool_calls", {
+      "assistant_text": "Next, save.",
+      "calls": [
+        {"name": "write", "call_id": "WLXxZhL33", "result": "saved", "result_preview": "saved"}
+      ]
+    }],
+    [7, "assistant", "Done."]
+  ],
+  "turn": {
+    "user_input": "Check and save.",
+    "preamble": "First, check.",
+    "tool_calls": [
+      {"name": "memory", "has_result": true, "has_error": false, "result_preview": "stored"},
+      {"name": "search", "has_result": false, "has_error": false, "result_missing": true},
+      {"name": "write", "has_result": true, "has_error": false, "result_preview": "saved", "preamble": "Next, save."}
+    ],
+    "response": "Done.",
+    "state": "Completed"
+  }
+}

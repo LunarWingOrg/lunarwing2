@@ -3,8 +3,8 @@
 use crate::channels::StatusUpdate;
 use crate::channels::web::types::{ReasoningSummary, ToolCallInfo, ToolDecisionDto, TurnInfo};
 use crate::history::roles::{
-    ASSISTANT_ROLE, INTERRUPTED_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, USER_ROLE,
-    is_notice_role,
+    ASSISTANT_ROLE, INTERRUPTED_ROLE, TOOL_CALLS_ROLE, TURN_RECOVERY_ROLE, UNASSOCIATED_TOOL_ROLE,
+    USER_ROLE, is_notice_role,
 };
 
 pub fn reasoning_summary(tool_calls: &[ToolCallInfo]) -> Option<ReasoningSummary> {
@@ -96,6 +96,41 @@ struct HistoryRecovery {
     recovery: crate::channels::web::types::TurnRecoveryInfo,
 }
 
+/// Both history routes must present restored turns the same way as durable rows.
+impl From<&crate::agent::session::Turn> for TurnInfo {
+    fn from(turn: &crate::agent::session::Turn) -> Self {
+        let mut tool_calls: Vec<_> = turn
+            .tool_calls
+            .iter()
+            .map(|tc| ToolCallInfo {
+                name: tc.name.clone(),
+                preamble: tc.preamble.clone().filter(|text| !text.is_empty()),
+                result_missing: tc.result_missing,
+                has_result: tc.result.is_some(),
+                has_error: tc.error.is_some(),
+                result_preview: tc.result.as_ref().map(|result| match result {
+                    serde_json::Value::String(s) => truncate_preview(s, 500),
+                    other => truncate_preview(&other.to_string(), 500),
+                }),
+                error: tc.error.clone(),
+            })
+            .collect();
+        Self {
+            turn_number: turn.turn_number,
+            user_input: turn.user_input.clone(),
+            response: turn.response.clone(),
+            preamble: tool_calls.first_mut().and_then(|call| call.preamble.take()),
+            notice_id: None,
+            state: format!("{:?}", turn.state),
+            started_at: turn.started_at.to_rfc3339(),
+            completed_at: turn.completed_at.map(|dt| dt.to_rfc3339()),
+            reasoning: reasoning_summary(&tool_calls),
+            tool_calls,
+            recovery: None,
+        }
+    }
+}
+
 /// Pair user/tool/assistant rows and overlay recovery markers by user-message id.
 ///
 /// A mission notice (WI#1210) is an independent event: it never completes the
@@ -110,7 +145,14 @@ pub fn build_turns_from_db_messages(
     let mut turn_number = 0;
     let mut iter = messages
         .iter()
-        .filter(|msg| msg.role != TURN_RECOVERY_ROLE)
+        // Unassociated Hermes results remain inert `tool` rows for repair.
+        // They must not split a question from its transcript or final answer.
+        .filter(|msg| {
+            !matches!(
+                msg.role.as_str(),
+                TURN_RECOVERY_ROLE | UNASSOCIATED_TOOL_ROLE
+            )
+        })
         .peekable();
 
     while let Some(msg) = iter.next() {
@@ -286,13 +328,15 @@ fn fill_turn_from_rows<'a, I>(
     I: Iterator<Item = &'a crate::history::ConversationMessage>,
 {
     while let Some(tc_msg) = take_owned_row(iter, notices, TOOL_CALLS_ROLE) {
-        let row = history_tool_calls(tc_msg);
-        turn.tool_calls.extend(row.calls);
-        // Prose that accompanied the calls is kept, never surfaced as a
-        // second assistant answer. The first sequence that carries any wins.
-        if turn.preamble.is_none() {
-            turn.preamble = row.assistant_text;
+        let mut row = history_tool_calls(tc_msg);
+        if let Some(text) = row.assistant_text {
+            if turn.tool_calls.is_empty() && turn.preamble.is_none() {
+                turn.preamble = Some(text);
+            } else if let Some(first) = row.calls.first_mut() {
+                first.preamble = Some(text);
+            }
         }
+        turn.tool_calls.extend(row.calls);
     }
     if let Some(assistant_msg) = take_owned_row(iter, notices, ASSISTANT_ROLE) {
         set_response(turn, assistant_msg);
@@ -389,6 +433,8 @@ fn history_tool_calls(msg: &crate::history::ConversationMessage) -> HistoryToolC
 fn tool_call_info(call: &serde_json::Value) -> ToolCallInfo {
     ToolCallInfo {
         name: call["name"].as_str().unwrap_or("unknown").to_string(),
+        preamble: None,
+        result_missing: call["result_missing"] == true,
         has_result: call.get("result_preview").is_some(),
         has_error: call.get("error").is_some(),
         result_preview: call["result_preview"].as_str().map(String::from),

@@ -1,6 +1,7 @@
 #![cfg(all(feature = "postgres", feature = "integration"))]
 //! WI#1211: run the gateway pagination contract against migrated PostgreSQL.
 
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use lunarwing as app;
@@ -8,15 +9,19 @@ use lunarwing::config::DatabaseConfig;
 use lunarwing::db::postgres::PgBackend;
 use lunarwing::db::{ConversationStore, Database};
 use lunarwing::history::ConversationMessage;
+use serde_json::Value;
 use uuid::Uuid;
 
 #[path = "support/history_pagination.rs"]
 mod history;
 
+fn database_url() -> String {
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://localhost/lunarwing_test".to_string())
+}
+
 async fn test_backend() -> Arc<PgBackend> {
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://localhost/lunarwing_test".to_string());
-    let backend = PgBackend::new(&DatabaseConfig::from_postgres_url(&url, 4))
+    let backend = PgBackend::new(&DatabaseConfig::from_postgres_url(&database_url(), 4))
         .await
         .expect("connect to PostgreSQL test service");
     backend.run_migrations().await.expect("run migrations");
@@ -39,6 +44,98 @@ async fn seed(db: &PgBackend, rows: &[ConversationMessage]) -> Uuid {
         .unwrap();
     }
     conv
+}
+
+#[tokio::test]
+async fn kawarimi_reopens_imported_tools_after_gateway_restart() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/kawarimi_tool_history.json")).unwrap();
+    let db = test_backend().await;
+    let first = history::history_client(db.clone()).await;
+    for mode in ["fresh", "reimport"] {
+        let imported = Command::new("python3")
+            .env("DATABASE_URL", database_url())
+            .args([
+                "-B",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/kawarimi_tool_history_fixture.py"
+                ),
+            ])
+            .arg(Uuid::new_v4().to_string())
+            .arg(mode)
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(imported.status.success(), "Kawarimi {mode} fixture failed");
+        let id = Uuid::parse_str(std::str::from_utf8(&imported.stdout).unwrap().trim()).unwrap();
+        let rows = db.list_conversation_messages(id).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
+            [
+                "user",
+                "tool_calls",
+                "tool",
+                "tool_calls",
+                "assistant",
+                "user",
+                "assistant",
+                "user",
+                "tool_calls",
+                "assistant",
+                "user",
+                "tool_calls",
+                "assistant",
+                "user",
+                "tool",
+                "assistant",
+            ]
+        );
+        for (row, expected) in rows.iter().zip(fixture["rows"].as_array().unwrap()) {
+            let value = if row.role == "tool_calls" {
+                serde_json::from_str(&row.content).unwrap()
+            } else {
+                Value::String(row.content.clone())
+            };
+            assert_eq!(value, expected[2]);
+        }
+        assert_eq!(rows[14].content, "recoverable");
+        let original = history::get(first(id)).await;
+        // A new DB pool, gateway and session manager must give the same answer.
+        let restarted = history::history_client(test_backend().await).await;
+        let reopened = history::get(restarted(id)).await;
+        assert_eq!(original, reopened);
+        let turns = reopened["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 5);
+        for (key, value) in fixture["turn"].as_object().unwrap() {
+            assert_eq!(&turns[0][key], value, "{key}");
+        }
+        // A one-row page ending at the first answer still needs both batches
+        // and the question on the other side of the unassociated result.
+        let page = history::get(restarted(id).query(&[
+            ("before", rows[5].created_at.to_rfc3339()),
+            ("before_id", rows[5].id.to_string()),
+            ("limit", "1".to_string()),
+        ]))
+        .await;
+        assert_eq!(page["turns"].as_array().unwrap(), &turns[..1]);
+        assert_eq!(turns[1]["response"], "hello");
+        assert_eq!(turns[1]["tool_calls"], serde_json::json!([]));
+        assert_eq!(turns[2]["tool_calls"][0]["result_preview"], "remembered");
+        assert_eq!(turns[2]["response"], "recorded");
+        assert_eq!(turns[3]["preamble"], "Checking.");
+        assert_eq!(turns[3]["tool_calls"][0]["result_preview"], "found");
+        assert_eq!(turns[3]["response"], "checked");
+        assert_eq!(turns[4]["response"], "final");
+        for hidden in [
+            "unassigned",
+            "recoverable",
+            "private-argument",
+            "malformed-private-call",
+        ] {
+            assert!(!reopened.to_string().contains(hidden));
+        }
+    }
 }
 
 #[tokio::test]
