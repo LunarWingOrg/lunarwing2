@@ -49,6 +49,13 @@ SAFETY_MARKER_PATTERN = re.compile(
 )
 REASON_PATTERN = re.compile(r"[A-Za-z0-9]")
 DELIMITERS = re.compile(r"[;{},()\[\]]")
+# In expressions Rust uses `::<...>`. Also recognize a type path immediately
+# after a binding's type annotation. A comparison such as `a < b` is neither.
+TYPE_ARGUMENT_START = re.compile(
+    r"::\s*<"
+    r"|\b(?:let|static|const)\s+(?:mut\s+)?(?:r#)?\w+\s*:\s*[\w:]+\s*<"
+)
+TYPE_DELIMITERS = re.compile(r"->|=>|[<>;{}()\[\]]")
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUTER_ATTRIBUTE = re.compile(r"#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*")
 TEST_CANDIDATE = re.compile(rf"(?:{OUTER_ATTRIBUTE.pattern})+|\bmod\s+tests\b(?=\s*{{)")
@@ -61,12 +68,15 @@ TEST_ATTR_PATTERN = re.compile(
     r"|cfg\s*\(\s*(?:test|all\s*\((?P<terms>[^]]*)\))\s*,?\s*\)"
     r")\s*\]\s*"
 )
+VISIBILITY = r"(?:(?:pub(?:\([^)]*\))?|crate)\s+)?"
 ITEM_PATTERN = re.compile(
-    r"(?:(?:pub(?:\([^)]*\))?|crate)\s+)?"
-    r"(?:(?:async|unsafe|const)\s+)*"
+    VISIBILITY + r"(?:(?:async|unsafe|const)\s+)*"
     r"(?:fn|mod|struct|enum|trait|union|impl)\b"
 )
-ELSE_BRANCH = re.compile(r"\s*else\b")
+SEMICOLON_DECLARATION = re.compile(
+    VISIBILITY + r"(?:(?:let|static|type|use)\b|const\s+(?:r#)?\w+\s*:)"
+)
+BLOCK_CONTINUATION = re.compile(r"\s*(?:else\b|\.(?!\.)|\?)")
 MODULE_DECL_PATTERN = re.compile(
     r"(?P<attrs>(?:#\s*\[[^][\n]*\]\s*)*)"
     r"(?:\bpub(?:\s*\([^)]*\))?\s+)?"
@@ -266,6 +276,53 @@ Position = tuple[int, int]  # one-based line, zero-based column
 Token = tuple[int, int, str]
 
 
+def type_argument_close(code: str, start: int) -> int | None:
+    """Find the matching `>` after a known type-argument opener."""
+    angles = 1
+    depth = 0
+    for token in TYPE_DELIMITERS.finditer(code, start):
+        char = token[0]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if not depth:
+                break
+            depth -= 1
+        elif depth or char == "->":
+            continue  # grouped types, const expressions and function return arrows
+        elif char in (";", "=>"):
+            break
+        elif char == "<":
+            angles += 1
+        elif char == ">":
+            angles -= 1
+            if not angles:
+                return token.start()
+    return None
+
+
+def group_type_arguments(codes: list[str]) -> list[str]:
+    """Give balanced type arguments the same boundaries as a parenthesized group.
+
+    Keep line and column offsets intact for the scope and safety scans. An
+    ambiguous or unfinished group must not hide a real argument or arm comma.
+    """
+    code = "\n".join(codes)
+    pieces = []
+    cursor = 0
+    for opener in TYPE_ARGUMENT_START.finditer(code):
+        if opener.start() < cursor:
+            continue
+        close = type_argument_close(code, opener.end())
+        if close is not None:
+            pieces.extend((code[cursor:opener.end() - 1], "(", code[opener.end():close], ")"))
+            cursor = close + 1
+    if not pieces:
+        return codes
+    pieces.append(code[cursor:])
+    return "".join(pieces).split("\n")
+
+
 def nearby_call(tokens: list[Token], index: int, step: int) -> Position | None:
     """Find the nearest covered call in this expression, in either direction.
 
@@ -386,8 +443,9 @@ def is_test_attribute(attribute: str) -> bool:
 
 def test_item_end(code: str, start: int) -> int:
     """Balance the attributed body from its first token, even on one line."""
-    # A comma can end a field, but not a generic parameter or where clause
-    # in an item header. An enclosing closer always ends a bodyless field.
+    # Bindings and static initializers can contain commas and multiple
+    # top-level blocks. Only their own semicolon terminates the declaration.
+    declaration = SEMICOLON_DECLARATION.match(code, start)
     item = ITEM_PATTERN.match(code, start)
     depth = 0
     for token in DELIMITERS.finditer(code, start):
@@ -398,9 +456,15 @@ def test_item_end(code: str, start: int) -> int:
             if not depth:
                 return token.start()
             depth -= 1
-            if not depth and char == "}" and not ELSE_BRANCH.match(code, token.end()):
-                return token.end()
-        elif not depth and (char == ";" or (char == "," and not item)):
+        if depth:
+            continue
+        if char == ";":
+            return token.end()
+        if declaration:
+            continue
+        if char == "," and not item:  # field, not a generic parameter or where clause
+            return token.end()
+        if char == "}" and not BLOCK_CONTINUATION.match(code, token.end()):
             return token.end()
     return start  # no proven end: keep checking
 
@@ -699,8 +763,9 @@ def file_violations(
     }
     if not calls:
         return []
-    documented = documented_calls(lines, sanitized, calls, reasons)
-    uncovered = production_call_lines(sanitized, calls - documented)
+    structure = group_type_arguments(sanitized)
+    documented = documented_calls(lines, structure, calls, reasons)
+    uncovered = production_call_lines(structure, calls - documented)
     return [
         (str(path), line_no, lines[line_no - 1].rstrip())
         for line_no in sorted(added_lines & uncovered)
@@ -842,7 +907,7 @@ class CheckNoPanicsTests(unittest.TestCase):
         """Probe the first token of each fixture line using the call classifier."""
         _, codes, _ = lex_file("".join(lines))
         probes = {(i, len(code) - len(code.lstrip())) for i, code in enumerate(codes, 1)}
-        return {i for i, _ in probes} - production_call_lines(codes, probes)
+        return {i for i, _ in probes} - production_call_lines(group_type_arguments(codes), probes)
 
     def test_cfg_test_module_marks_inner_lines(self) -> None:
         lines = [
@@ -988,6 +1053,49 @@ class CheckNoPanicsTests(unittest.TestCase):
             file_violations(pathlib.Path("src/f.rs"), {3, 4, 5}, text),
             [("src/f.rs", 5, "    d.unwrap();")],
         )
+
+    def test_cfg_static_includes_generic_type_and_initializer(self) -> None:
+        path = pathlib.Path("src/fixture.rs")
+        fixture = (
+            "use std::{collections::HashMap, sync::LazyLock};\n"
+            "#[cfg(test)]\n"
+            "static FIXTURE: LazyLock<HashMap<u8, u8>> = LazyLock::new(|| {\n"
+            "    let value = Some(7).unwrap();\n"
+            "    HashMap::from([(1, value)])\n"
+            "});\n"
+            'fn production() { panic!("prod"); }\n'
+        )
+        for visibility in ("", "pub(crate) "):
+            with self.subTest(visibility=visibility):
+                text = fixture.replace("static FIXTURE", visibility + "static FIXTURE")
+                self.assertEqual(
+                    file_violations(path, {4, 7}, text),
+                    [(str(path), 7, 'fn production() { panic!("prod"); }')],
+                )
+                self.assertEqual(
+                    file_violations(path, {4}, text.replace("#[cfg(test)]", "")),
+                    [(str(path), 4, "    let value = Some(7).unwrap();")],
+                )
+
+    def test_cfg_includes_expression_continuations_until_the_statement_ends(self) -> None:
+        path = pathlib.Path("src/fixture.rs")
+        for statement in (
+            "let _ = if true { Some(1) } else { None }.unwrap();",
+            "let _ = match flag { true => Some(1), false => None }.unwrap();",
+            "let _ = { let n = 1; Some(n) }\n    .unwrap();",
+            "let _n: Result<u8, u8> = Some(Ok(1)).unwrap();",
+            "if true { Some(1) } else { None }.unwrap();",
+        ):
+            with self.subTest(statement=statement):
+                text = f"fn f(flag: bool) {{\n    #[cfg(test)] {statement}\n    other.unwrap();\n}}"
+                last = len(text.splitlines()) - 1
+                self.assertEqual(
+                    file_violations(path, {last - 1, last}, text),
+                    [(str(path), last, "    other.unwrap();")],
+                )
+                self.assertEqual(
+                    len(file_violations(path, {last - 1}, text.replace("#[cfg(test)]", ""))), 1
+                )
 
     def test_lifetime_before_test_module_does_not_mask_it(self) -> None:
         # A lifetime in production code (e.g. a struct with `'a`) must not be
@@ -1738,6 +1846,56 @@ class CheckNoPanicsTests(unittest.TestCase):
         self.assertEqual(file_violations(path, {2}, text), [])
         text = "// safety: four entries\nlet a = [1; 4];\nother.unwrap();\n"
         self.assertEqual(file_violations(path, {3}, text), [(str(path), 3, "other.unwrap();")])
+
+    def test_leading_reason_crosses_nested_type_arguments(self) -> None:
+        path = pathlib.Path("src/f.rs")
+        for result in (
+            "Result<Vec<_>, _>",
+            "Result<\n            Vec<_>,\n            _,\n        >",
+        ):
+            with self.subTest(result=result):
+                text = (
+                    "fn parse() -> Vec<u8> {\n"
+                    "    // safety: all entries are single decimal digits\n"
+                    '    ["1", "2"]\n'
+                    "        .into_iter()\n"
+                    "        .map(str::parse::<u8>)\n"
+                    f"        .collect::<{result}>()\n"
+                    "        .unwrap()\n"
+                    "}\n"
+                )
+                line = len(text.splitlines()) - 1
+                self.assertEqual(file_violations(path, {line}, text), [])
+                self.assertEqual(
+                    file_violations(path, {line}, text.replace("safety:", "note:")),
+                    [(str(path), line, "        .unwrap()")],
+                )
+
+    def test_type_groups_preserve_offsets_and_internal_delimiters(self) -> None:
+        path = pathlib.Path("src/f.rs")
+        for expression in (
+            "let n: Result<u8, u8> = Some(Ok(1)).unwrap();",
+            "convert::<fn(u8) -> Result<u8, E>, _>(n).unwrap();",
+            "convert::<{ 1 << 2 }, Result<u8, E>>(n).unwrap();",
+        ):
+            with self.subTest(expression=expression):
+                text = f"// safety: conversion is infallible\n{expression}\nother.unwrap();"
+                self.assertEqual(
+                    file_violations(path, {2, 3}, text), [(str(path), 3, "other.unwrap();")]
+                )
+                grouped = group_type_arguments([expression])[0]
+                self.assertEqual(grouped.index(".unwrap"), expression.index(".unwrap"))
+
+    def test_type_arguments_do_not_join_neighboring_expressions(self) -> None:
+        path = pathlib.Path("src/f.rs")
+        for first, second in (
+            ("convert::<u8, u16>(n),", "other.unwrap(),"),
+            ("a < b,", "other.unwrap() > c,"),
+            ("true => convert::<u8, u16>(n).unwrap(),", 'false => panic!("prod"),'),
+        ):
+            with self.subTest(first=first):
+                text = f"// safety: first expression only\n{first}\n{second}\n"
+                self.assertEqual(file_violations(path, {2, 3}, text), [(str(path), 3, second)])
 
     def test_safety_marker_spellings(self) -> None:
         for comment, accepted in (
