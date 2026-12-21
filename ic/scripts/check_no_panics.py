@@ -12,6 +12,8 @@ slice indexing, arithmetic overflow, and every form on a line the diff did
 not add. Test items (`#[test]`, `#[tokio::test]`, `#[rstest]`,
 `#[test_case]`, `#[cfg(test)]`, a `mod tests` body), `tests.rs` files and
 cargo-fuzz targets stay excluded.
+An inline `cfg` must require `test` (directly or as a term of `all`).
+The exemption ends with the attributed item, field or statement.
 
 A covered call is exempt only when a `safety:` comment documents it: the
 marker must open a comment (line, doc or block, any capitalisation) that is
@@ -48,22 +50,23 @@ SAFETY_MARKER_PATTERN = re.compile(
 REASON_PATTERN = re.compile(r"[A-Za-z0-9]")
 DELIMITERS = re.compile(r"[;{},()\[\]]")
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
+OUTER_ATTRIBUTE = re.compile(r"#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*")
+TEST_CANDIDATE = re.compile(rf"(?:{OUTER_ATTRIBUTE.pattern})+|\bmod\s+tests\b(?=\s*{{)")
 TEST_ATTR_PATTERN = re.compile(
-    r"^\s*#\s*\[\s*(?:"
+    r"#\s*\[\s*(?:"
     r"test"
     r"|tokio::test(?:\s*\([^]]*\))?"
     r"|rstest(?:\s*\([^]]*\))?"
     r"|test_case(?:\s*\([^]]*\))?"
-    r"|cfg\s*\([^]]*\btest\b[^]]*\)"
-    r")\s*\]"
+    r"|cfg\s*\(\s*(?:test|all\s*\((?P<terms>[^]]*)\))\s*,?\s*\)"
+    r")\s*\]\s*"
 )
 ITEM_PATTERN = re.compile(
-    r"^\s*"
     r"(?:(?:pub(?:\([^)]*\))?|crate)\s+)?"
     r"(?:(?:async|unsafe|const)\s+)*"
-    r"(fn|mod|struct|enum|trait|union|impl)\b"
-    r"(?:\s+([A-Za-z_][A-Za-z0-9_]*))?"
+    r"(?:fn|mod|struct|enum|trait|union|impl)\b"
 )
+ELSE_BRANCH = re.compile(r"\s*else\b")
 MODULE_DECL_PATTERN = re.compile(
     r"(?P<attrs>(?:#\s*\[[^][\n]*\]\s*)*)"
     r"(?:\bpub(?:\s*\([^)]*\))?\s+)?"
@@ -244,11 +247,6 @@ def lex_line(line: str, state: LexerState) -> tuple[str, list[tuple[int, str]]]:
     return "".join(out), comments
 
 
-def sanitize_line(line: str, state: LexerState) -> str:
-    """The code-only view of `line` (comments, strings and char literals blanked)."""
-    return lex_line(line, state)[0]
-
-
 def has_safety_reason(comment: str) -> bool:
     """True when one comment segment opens with a `safety:` marker that
     carries a nonempty reason.
@@ -299,13 +297,14 @@ def nearby_call(tokens: list[Token], index: int, step: int) -> Position | None:
     return None
 
 
-def reason_target(tokens: list[Token], index: int, code: str) -> Position | None:
+def reason_target(tokens: list[Token], index: int, codes: list[str]) -> Position | None:
     """Attach a trailing comment to the left and a leading one to the right."""
-    _, column, _ = tokens[index]
+    line, column, _ = tokens[index]
+    code = codes[line - 1]
     before = code[:column].rstrip()
     if not before:
         return nearby_call(tokens, index + 1, 1)
-    if before.endswith((";", ",", "{", "}")):
+    if before.endswith((";", ",", "{", "}")) and tokens[index - 1][2] != "repeat":
         after = code[column:].lstrip()
         if after and after[0] not in "})],;":
             # A block comment introducing another expression on the same line.
@@ -340,121 +339,107 @@ def documented_calls(
         tokens.extend((line, m.start(), m[0]) for m in DELIMITERS.finditer(code))
     tokens.sort()
 
-    documented = set()
-    # A standalone reason between arguments or before the closing delimiter
-    # can also document the enclosing call. Never cross an intervening block.
-    owners: list[Position | None] = []
-    for i, (line, _, kind) in enumerate(tokens):
+    # Resolve nesting before searching in either direction. The semicolon
+    # in [value; length] belongs to the array, even for a reason inside it.
+    groups: list[tuple[str, Position | None]] = []
+    markers: list[tuple[int, Position | None]] = []
+    for i, (line, column, kind) in enumerate(tokens):
         if kind in ("(", "[", "{"):
-            owners.append(tokens[i - 1][:2] if i and tokens[i - 1][2] == "call" else None)
-        elif kind in (")", "]", "}") and owners:
-            owners.pop()
+            owner = tokens[i - 1][:2] if i and tokens[i - 1][2] == "call" else None
+            groups.append((kind, owner))
+        elif kind in (")", "]", "}") and groups:
+            groups.pop()
+        elif kind == ";" and groups and groups[-1][0] == "[":
+            tokens[i] = (line, column, "repeat")
         elif kind == "reason":
-            call = reason_target(tokens, i, codes[line - 1])
-            if call is None and owners:
-                call = owners[-1]
-            if call is not None:
-                documented.add(call)
+            markers.append((i, groups[-1][1] if groups else None))
+
+    documented = set()
+    for i, owner in markers:
+        # A standalone reason between arguments may document the enclosing call.
+        call = reason_target(tokens, i, codes) or owner
+        if call is not None:
+            documented.add(call)
     return documented
 
 
-def is_test_item(line: str, pending_test_attr: bool) -> tuple[bool, bool]:
-    match = ITEM_PATTERN.match(line)
+def is_test_attribute(attribute: str) -> bool:
+    """Only a direct `test` term makes a cfg(all(...)) test-only."""
+    match = TEST_ATTR_PATTERN.fullmatch(attribute)
     if not match:
-        return False, False
+        return False
+    terms = match["terms"]
+    if terms is None:
+        return True  # test attributes and cfg(test)
+    start = depth = 0
+    for index, char in enumerate(terms + ","):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and not depth:
+            if terms[start:index].strip() == "test":
+                return True
+            start = index + 1
+    return False
 
-    kind, name = match.groups()
-    named_tests_module = kind == "mod" and name == "tests"
-    return True, pending_test_attr or named_tests_module
 
-
-def brace_based_panic_scan(lines: list[str]) -> set[int]:
-    """Fallback line ranges for parse-sensitive guards that cannot classify
-    source structure reliably. Returns line numbers (1-based) inside the body
-    of a test attribute (`#[test]`, `#[cfg(test)]`, `#[tokio::test]`, …) —
-    matching the production/test boundary the checker enforces.
-
-    Whenever a test attribute is seen, the first following line containing
-    `{` opens the body; the body extends until its closing `}` balances the
-    brace count. A bare `mod tests {` counts as a body opener even without a
-    test attribute, so wrapped test modules stay unmarked for panics.
-    """
-    marked_lines: set[int] = set()
-    lexer = LexerState()
+def test_item_end(code: str, start: int) -> int:
+    """Balance the attributed body from its first token, even on one line."""
+    # A comma can end a field, but not a generic parameter or where clause
+    # in an item header. An enclosing closer always ends a bodyless field.
+    item = ITEM_PATTERN.match(code, start)
     depth = 0
-    pending_attr = False
+    for token in DELIMITERS.finditer(code, start):
+        char = token[0]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if not depth:
+                return token.start()
+            depth -= 1
+            if not depth and char == "}" and not ELSE_BRANCH.match(code, token.end()):
+                return token.end()
+        elif not depth and (char == ";" or (char == "," and not item)):
+            return token.end()
+    return start  # no proven end: keep checking
 
-    for line_no, raw in enumerate(lines, start=1):
-        code = sanitize_line(raw, lexer)
-        stripped = code.strip()
 
-        if depth > 0:
-            marked_lines.add(line_no)
-            depth += code.count("{") - code.count("}")
-            if depth <= 0:
-                depth = 0
-            continue
-
-        if TEST_ATTR_PATTERN.match(stripped):
-            pending_attr = True
-            continue
-
-        if pending_attr:
-            pending_attr = False
-            if "{" in code:
-                depth = 1
-                marked_lines.add(line_no)
+def test_item_spans(code: str) -> list[tuple[int, int]]:
+    """Find disjoint test-only spans in already sanitized Rust source."""
+    spans = []
+    cursor = 0
+    while marker := TEST_CANDIDATE.search(code, cursor):
+        cursor = marker.end()
+        if marker[0].startswith("#"):
+            attributes = OUTER_ATTRIBUTE.finditer(marker[0])
+            if not any(is_test_attribute(attr[0]) for attr in attributes):
                 continue
-            if stripped and stripped.endswith(";"):
-                continue
-            pending_attr = True
-            continue
-
-        if "{" in code and re.match(r"^\s*mod\s+tests\b", stripped):
-            depth = 1
-            marked_lines.add(line_no)
-
-    return marked_lines
+            start = cursor
+        else:
+            start = marker.start()  # bare mod tests
+        end = test_item_end(code, start)
+        if end > start:
+            spans.append((start, end))
+            cursor = end
+    return spans
 
 
-def line_test_contexts(lines: list[str]) -> list[bool]:
-    contexts = [False] * len(lines)
-    lexer = LexerState()
-    block_stack: list[bool] = []
-    pending_test_attr = False
-    pending_block_context: bool | None = None
-
-    for idx, raw in enumerate(lines):
-        code = sanitize_line(raw, lexer)
-        stripped = code.strip()
-        current_context = block_stack[-1] if block_stack else False
-
-        if TEST_ATTR_PATTERN.match(stripped):
-            pending_test_attr = True
-
-        item_found, item_is_test = is_test_item(code, pending_test_attr)
-        if item_found:
-            pending_block_context = item_is_test or current_context
-            pending_test_attr = False
-        elif stripped and not stripped.startswith("#[") and pending_test_attr:
-            pending_test_attr = False
-
-        contexts[idx] = current_context or bool(pending_block_context)
-
-        for ch in code:
-            if ch == "{":
-                if pending_block_context is not None:
-                    block_stack.append(pending_block_context)
-                    pending_block_context = None
-                else:
-                    block_stack.append(block_stack[-1] if block_stack else False)
-            elif ch == "}" and block_stack:
-                block_stack.pop()
-
-        if stripped.endswith(";"):
-            pending_block_context = None
-
-    return contexts
+def production_call_lines(codes: list[str], calls: set[Position]) -> set[int]:
+    """Compare call columns with test spans before collapsing to line numbers."""
+    offsets = [0]
+    for code in codes:
+        offsets.append(offsets[-1] + len(code) + 1)
+    spans = iter(test_item_spans("\n".join(codes)))
+    span = next(spans, None)
+    production = set()
+    for line, column in sorted(calls):
+        position = offsets[line - 1] + column
+        while span and position >= span[1]:
+            span = next(spans, None)
+        if not span or position < span[0]:
+            production.add(line)
+    return production
 
 
 def changed_rust_files(base: str, head: str) -> list[pathlib.Path]:
@@ -715,13 +700,10 @@ def file_violations(
     if not calls:
         return []
     documented = documented_calls(lines, sanitized, calls, reasons)
-    uncovered = {line for line, _ in calls - documented}
-    contexts = line_test_contexts(lines)
-    test_context_lines = brace_based_panic_scan(lines)
+    uncovered = production_call_lines(sanitized, calls - documented)
     return [
         (str(path), line_no, lines[line_no - 1].rstrip())
         for line_no in sorted(added_lines & uncovered)
-        if not contexts[line_no - 1] and line_no not in test_context_lines
     ]
 
 
@@ -856,6 +838,12 @@ class CheckNoPanicsTests(unittest.TestCase):
             "crates",
         )
 
+    def _test_lines(self, lines: list[str]) -> set[int]:
+        """Probe the first token of each fixture line using the call classifier."""
+        _, codes, _ = lex_file("".join(lines))
+        probes = {(i, len(code) - len(code.lstrip())) for i, code in enumerate(codes, 1)}
+        return {i for i, _ in probes} - production_call_lines(codes, probes)
+
     def test_cfg_test_module_marks_inner_lines(self) -> None:
         lines = [
             "#[cfg(test)]\n",
@@ -867,12 +855,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        contexts = line_test_contexts(lines)
-
-        self.assertTrue(contexts[1])
-        self.assertTrue(contexts[2])
-        self.assertFalse(contexts[4])
-        self.assertFalse(contexts[5])
+        self.assertEqual(self._test_lines(lines), {2, 3, 4})
 
     def test_test_function_marks_body_only(self) -> None:
         lines = [
@@ -886,13 +869,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        contexts = line_test_contexts(lines)
-
-        self.assertTrue(contexts[1])
-        self.assertTrue(contexts[2])
-        self.assertTrue(contexts[3])
-        self.assertFalse(contexts[5])
-        self.assertFalse(contexts[6])
+        self.assertEqual(self._test_lines(lines), {2, 3, 4, 5})
 
     def test_proc_macro_test_attrs_mark_body_only(self) -> None:
         attrs = [
@@ -915,12 +892,7 @@ class CheckNoPanicsTests(unittest.TestCase):
                     "}\n",
                 ]
 
-                contexts = line_test_contexts(lines)
-
-                self.assertTrue(contexts[1])
-                self.assertTrue(contexts[2])
-                self.assertFalse(contexts[4])
-                self.assertFalse(contexts[5])
+                self.assertEqual(self._test_lines(lines), {2, 3, 4})
 
     def test_named_tests_module_marks_context(self) -> None:
         lines = [
@@ -931,9 +903,91 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        contexts = line_test_contexts(lines)
+        self.assertEqual(self._test_lines(lines), {1, 2, 3, 4, 5})
 
-        self.assertTrue(all(contexts))
+    def test_test_body_ends_at_its_closing_brace(self) -> None:
+        prod = 'fn production() { panic!("fixture"); }'
+        for test in (
+            "#[test]\nfn smoke() {}",
+            "#[test]\nfn smoke() { assert!(true); }",
+            "#[test] fn smoke() { assert!(true); }",
+            "#[tokio::test]\nasync fn smoke() { if true { assert!(true); } }",
+            "#[cfg(test)]\n#[allow(dead_code)]\nfn helper() { panic!(); }",
+            "mod tests {}",
+            "mod tests { fn helper() { panic!(); } }",
+            "#[cfg(test)]\nmod helper;",
+            "#[cfg(test)]\nuse crate::{a, b};",
+        ):
+            for separator in ("\n", " "):
+                with self.subTest(test=test, separator=separator):
+                    text = test + separator + prod
+                    lines = text.splitlines()
+                    added = set(range(1, len(lines) + 1))
+                    self.assertEqual(
+                        file_violations(pathlib.Path("src/f.rs"), added, text),
+                        [("src/f.rs", len(lines), lines[-1])],
+                    )
+
+    def test_test_attribute_stays_on_its_field(self) -> None:
+        for field in (
+            "#[cfg(test)]\n    hook: bool,",
+            "#[cfg(test)] pub(crate) hook: bool",
+            "#[cfg(test)]\n    #[allow(dead_code)]\n    hook: bool,\n    value: u8,",
+        ):
+            with self.subTest(field=field):
+                text = f"struct State {{\n    {field}\n}}\nfn production() {{\n    panic!();\n}}"
+                count = len(text.splitlines())
+                self.assertEqual(
+                    file_violations(pathlib.Path("src/f.rs"), set(range(1, count + 1)), text),
+                    [("src/f.rs", count - 1, "    panic!();")],
+                )
+
+        text = (
+            "fn create() -> State {\n"
+            "    State {\n"
+            "        #[cfg(test)]\n"
+            "        hook: Some(true).unwrap(),\n"
+            "        value: value.unwrap(),\n"
+            "    }\n"
+            "}\n"
+        )
+        self.assertEqual(
+            file_violations(pathlib.Path("src/f.rs"), {4, 5}, text),
+            [("src/f.rs", 5, "        value: value.unwrap(),")],
+        )
+
+    def test_cfg_must_require_test_for_an_inline_exemption(self) -> None:
+        for condition, test_only in (
+            ("test", True),
+            ("all(test, unix)", True),
+            ("all(unix, test)", True),
+            ('all(test, not(target_env = "msvc"))', True),
+            ("not(test)", False),
+            ("any(test, unix)", False),
+            ("all(not(test), unix)", False),
+            ("all(unix, any(test, windows))", False),
+            ('feature = "test"', False),
+        ):
+            with self.subTest(condition=condition):
+                text = f"#[cfg({condition})]\nfn f() {{\n    panic!();\n}}\n"
+                self.assertEqual(
+                    file_violations(pathlib.Path("src/f.rs"), {3}, text),
+                    [] if test_only else [("src/f.rs", 3, "    panic!();")],
+                )
+
+    def test_cfg_applies_to_one_complete_statement(self) -> None:
+        text = (
+            "fn f() {\n"
+            "    #[cfg(test)]\n"
+            "    if enabled { a.unwrap(); } else { b.unwrap(); }\n"
+            "    #[cfg(test)] let _ = c.unwrap();\n"
+            "    d.unwrap();\n"
+            "}\n"
+        )
+        self.assertEqual(
+            file_violations(pathlib.Path("src/f.rs"), {3, 4, 5}, text),
+            [("src/f.rs", 5, "    d.unwrap();")],
+        )
 
     def test_lifetime_before_test_module_does_not_mask_it(self) -> None:
         # A lifetime in production code (e.g. a struct with `'a`) must not be
@@ -953,10 +1007,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        contexts = line_test_contexts(lines)
-
-        self.assertFalse(any(contexts[:4]))
-        self.assertTrue(all(contexts[4:]))
+        self.assertEqual(self._test_lines(lines), {5, 6, 7, 8, 9, 10})
 
     def test_stray_quote_does_not_swallow_following_code(self) -> None:
         # A quote the lexer cannot classify (e.g. a stray apostrophe in a
@@ -972,10 +1023,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        contexts = line_test_contexts(lines)
-
-        self.assertTrue(contexts[3])
-        self.assertTrue(contexts[4])
+        self.assertEqual(self._test_lines(lines), {4, 5, 6})
 
     def test_escaped_backslash_char_does_not_desync_lexer(self) -> None:
         # A char literal whose escaped content is itself a backslash ('\\')
@@ -996,10 +1044,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        contexts = line_test_contexts(lines)
-
-        self.assertFalse(any(contexts[:4]))
-        self.assertTrue(all(contexts[4:]))
+        self.assertEqual(self._test_lines(lines), {5, 6, 7, 8, 9, 10})
 
     def test_escaped_quote_char_does_not_desync_lexer(self) -> None:
         # '\'' likewise resumes on the escaped quote with the escape pending;
@@ -1014,10 +1059,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        contexts = line_test_contexts(lines)
-
-        self.assertFalse(any(contexts[:4]))
-        self.assertTrue(all(contexts[4:]))
+        self.assertEqual(self._test_lines(lines), {5, 6})
 
     def test_brace_scan_marks_test_attribute_bodies(self) -> None:
         lines = [
@@ -1030,9 +1072,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        marked = brace_based_panic_scan(lines)
-
-        self.assertEqual(marked, {2, 3, 4})
+        self.assertEqual(self._test_lines(lines), {2, 3, 4})
 
     def test_brace_scan_marks_nested_test_bodies(self) -> None:
         lines = [
@@ -1048,9 +1088,7 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        marked = brace_based_panic_scan(lines)
-
-        self.assertEqual(marked, {2, 3, 4, 5, 6, 7})
+        self.assertEqual(self._test_lines(lines), {2, 3, 4, 5, 6, 7})
 
     def test_brace_scan_marks_bare_tests_module(self) -> None:
         lines = [
@@ -1064,11 +1102,9 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n",
         ]
 
-        marked = brace_based_panic_scan(lines)
+        self.assertEqual(self._test_lines(lines), {1, 2, 3, 4, 5})
 
-        self.assertEqual(marked, {1, 2, 3, 4, 5})
-
-    def test_collect_violations_uses_brace_scan_fallback(self) -> None:
+    def test_collect_violations_balances_test_body_after_stray_quote(self) -> None:
         source_text = (
             "macro_rules! odd { ($x:expr) => { $x } }\n"
             "odd!(');\n"
@@ -1677,6 +1713,31 @@ class CheckNoPanicsTests(unittest.TestCase):
             "}\n"
         )
         self.assertEqual(file_violations(pathlib.Path("src/f.rs"), {6}, text), [])
+
+    def test_array_repeat_is_not_a_statement_boundary(self) -> None:
+        path = pathlib.Path("src/f.rs")
+        for array in ("[1; 4]", "[1, 1, 1, 1]", "[[1; 2]; 4]"):
+            with self.subTest(array=array):
+                text = (
+                    "fn f() {\n"
+                    "    // safety: the literal contains four entries\n"
+                    f"    let _n = {array}.first().unwrap();\n"
+                    "    other.unwrap();\n"
+                    "}\n"
+                )
+                self.assertEqual(
+                    file_violations(path, {3, 4}, text),
+                    [(str(path), 4, "    other.unwrap();")],
+                )
+
+        text = "assert_eq!(a, [1; 4]); // safety: fixed array\n"
+        self.assertEqual(file_violations(path, {1}, text), [])
+        text = "let _n = [\n    // safety: four entries\n    1; 4\n].first().unwrap();\n"
+        self.assertEqual(file_violations(path, {4}, text), [])
+        text = "let _n = [1; // safety: four entries\n    4].first().unwrap();\n"
+        self.assertEqual(file_violations(path, {2}, text), [])
+        text = "// safety: four entries\nlet a = [1; 4];\nother.unwrap();\n"
+        self.assertEqual(file_violations(path, {3}, text), [(str(path), 3, "other.unwrap();")])
 
     def test_safety_marker_spellings(self) -> None:
         for comment, accepted in (
