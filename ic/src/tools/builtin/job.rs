@@ -4191,6 +4191,276 @@ mod tests {
         );
     }
 
+    /// WI#1262: a deferred job must leave a terminal row behind, not one frozen
+    /// at `running` that `job_status` reports forever once the context is gone.
+    #[cfg(feature = "libsql")]
+    fn running_sandbox_record(job_id: Uuid) -> SandboxJobRecord {
+        SandboxJobRecord {
+            id: job_id,
+            task: "test".into(),
+            status: "running".into(),
+            user_id: "user-1".into(),
+            project_dir: String::new(),
+            success: None,
+            failure_reason: None,
+            created_at: Utc::now(),
+            started_at: Some(Utc::now()),
+            completed_at: None,
+            credential_grants_json: "[]".into(),
+            job_mode: "worker".into(),
+        }
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn deferred_sandbox_persists_a_terminal_status() {
+        use crate::db::recording::RecordingDb;
+
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        jm.containers
+            .write()
+            .await
+            .insert(job_id, completed_handle(job_id));
+
+        deliver_sandbox_result(
+            reply,
+            job_id,
+            jm,
+            contexts,
+            Some(store.clone() as Arc<dyn Database>),
+        )
+        .await;
+
+        assert_eq!(
+            store.terminal_status_attempts(),
+            vec![(job_id, "completed".to_string(), Some(true))]
+        );
+        let record = store
+            .get_sandbox_job(job_id)
+            .await
+            .unwrap()
+            .expect("row survives");
+        assert_eq!(record.status, "completed");
+        assert_eq!(record.success, Some(true));
+        assert!(record.completed_at.is_some());
+    }
+
+    /// An unreported exit reaches the deferred path as a failed handle, and a
+    /// cancellation as a cancelled context. Both must leave a terminal row.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn deferred_sandbox_persists_failure_and_cancellation() {
+        use crate::db::recording::RecordingDb;
+
+        for cancelled in [false, true] {
+            let channels = ChannelManager::new();
+            let tool = release_tool(&channels);
+            let reply = tool
+                .reserve_reply(&routed_job_context(), true, None)
+                .unwrap();
+            let (inner, _dir) = crate::testing::test_db().await;
+            let store = Arc::new(RecordingDb::new(inner));
+            let job_id = Uuid::new_v4();
+            store
+                .save_sandbox_job(&running_sandbox_record(job_id))
+                .await
+                .unwrap();
+            let jm = tool.job_manager.unwrap();
+            let contexts = tool.context_manager;
+            contexts
+                .register_sandbox_job(job_id, "user-1", "test", "test")
+                .await
+                .unwrap();
+            let mut handle = completed_handle(job_id);
+            let result = handle.completion_result.as_mut().unwrap();
+            result.success = false;
+            result.message = Some("Container exited without reporting completion".into());
+            jm.containers.write().await.insert(job_id, handle);
+            if cancelled {
+                contexts
+                    .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            deliver_sandbox_result(
+                reply,
+                job_id,
+                jm,
+                contexts,
+                Some(store.clone() as Arc<dyn Database>),
+            )
+            .await;
+
+            let expected = if cancelled { "cancelled" } else { "failed" };
+            assert_eq!(
+                store.terminal_status_attempts(),
+                vec![(job_id, expected.to_string(), Some(false))],
+                "unexpected terminal write for cancelled={cancelled}"
+            );
+            let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+            assert_eq!(record.status, expected);
+            assert_eq!(record.success, Some(false));
+            assert!(record.completed_at.is_some());
+        }
+    }
+
+    /// The guard: a terminal row written by `/complete` or cancellation is
+    /// never overwritten by the deferred path, so the first writer wins.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn deferred_sandbox_never_overwrites_a_persisted_outcome() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let (store, _dir) = crate::testing::test_db().await;
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        // The cancel path already persisted its terminal row.
+        store
+            .update_sandbox_job_status(
+                job_id,
+                "cancelled",
+                Some(false),
+                Some("Cancelled by user"),
+                None,
+                Some(Utc::now()),
+            )
+            .await
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+            .await
+            .unwrap()
+            .unwrap();
+        jm.containers
+            .write()
+            .await
+            .insert(job_id, completed_handle(job_id));
+
+        deliver_sandbox_result(reply, job_id, jm, contexts, Some(store.clone())).await;
+
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+        assert_eq!(record.status, "cancelled");
+        assert_eq!(record.failure_reason.as_deref(), Some("Cancelled by user"));
+    }
+
+    /// An observation timeout is not an outcome: the row must stay `running`.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn deferred_sandbox_deadline_does_not_persist_an_outcome() {
+        use crate::db::recording::RecordingDb;
+
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        let mut running = completed_handle(job_id);
+        running.state = ContainerState::Running;
+        running.completion_result = None;
+        jm.containers.write().await.insert(job_id, running);
+
+        deliver_sandbox_result(
+            reply,
+            job_id,
+            jm,
+            contexts,
+            Some(store.clone() as Arc<dyn Database>),
+        )
+        .await;
+
+        assert!(store.terminal_status_attempts().is_empty());
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+        assert_eq!(record.status, "running");
+        assert_eq!(record.success, None);
+        assert!(record.completed_at.is_none());
+    }
+
+    /// WI#1262 ordering: the `running` mark runs in its own task, so a job
+    /// already persisted as terminal must not be resurrected as `running`.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn late_running_mark_cannot_resurrect_a_finished_row() {
+        let (store, _dir) = crate::testing::test_db().await;
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        store
+            .update_sandbox_job_status(
+                job_id,
+                "completed",
+                Some(true),
+                Some("done"),
+                None,
+                Some(Utc::now()),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !store
+                .update_sandbox_job_status_if_active(
+                    job_id,
+                    "running",
+                    None,
+                    None,
+                    Some(Utc::now()),
+                    None,
+                )
+                .await
+                .unwrap()
+        );
+
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+        assert_eq!(record.status, "completed");
+        assert_eq!(record.success, Some(true));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn harness_wait_keeps_finalizing_handle_until_promotion_and_rejection_are_ready() {
         use crate::orchestrator::job_manager::HarnessJobState;
