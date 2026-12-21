@@ -4253,8 +4253,8 @@ mod tests {
                 "alice@example.com",
                 policy,
             )
-            .expect("channel fallback is kept")
-            .expect("{policy} keeps the channel fallback");
+            .unwrap_or_else(|err| panic!("{policy} must keep the channel fallback: {err}"))
+            .expect("a plaintext DM stanza");
 
             assert_eq!(extract_body_from_message(&stanza).as_deref(), Some("hello"));
         }
