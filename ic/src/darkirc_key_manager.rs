@@ -8180,6 +8180,151 @@ my_dm_chacha_secret = "{bob_private}"
         ));
     }
 
+    // WI#1111: one fixture table drives both layers. Every state a Stage B-D
+    // transition can write into a ledger contact is pinned here so the Rust
+    // validator and the export shell preflight (which reads the same names via
+    // test-darkirc-migration-safeguards.sh) cannot drift apart again.
+    const SETTLED_LEDGER_STATES: [&str; 3] = ["legacy-active", "legacy-noncompliant", "Installed"];
+
+    // States a later stage may write that no implemented path can produce yet.
+    // They must stay unreadable by every consumer until their stage lands.
+    const DEFERRED_LEDGER_STATES: [&str; 7] = [
+        "LocallyActivated",
+        "PeerVerified",
+        "VerificationOverdue",
+        "RolledBack",
+        "Expired",
+        "Cancelled",
+        "Revoked",
+    ];
+
+    fn deferred_stage_contact(index: usize, state: &str) -> LedgerContact {
+        let mut contact = build_install_ledger_contact(
+            &public_fingerprint(&valid_public(60 + index as u8)).expect("peer fingerprint"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            1,
+            &public_fingerprint(&valid_public(70 + index as u8)).expect("local fingerprint"),
+        );
+        contact.state = state.to_owned();
+        contact
+    }
+
+    // The allowlist itself must stay closed: the shell preflight copies these
+    // names out of this arm, so adding a state here without a stage behind it
+    // would silently widen what a migration bundle may carry.
+    #[test]
+    fn settled_ledger_states_are_exactly_the_implemented_vocabulary() {
+        assert_eq!(
+            SETTLED_LEDGER_STATES,
+            [
+                "legacy-active",
+                "legacy-noncompliant",
+                ExchangeState::Installed.as_str()
+            ]
+        );
+        for state in SETTLED_LEDGER_STATES {
+            let mut ledger = empty_ledger(SCOPE);
+            if state.starts_with("legacy-") {
+                ledger.contacts.insert(
+                    "alice".to_owned(),
+                    LedgerContact {
+                        state: state.to_owned(),
+                        peer_fingerprint: public_fingerprint(&valid_public(61))
+                            .expect("legacy peer fingerprint"),
+                        generation: 0,
+                        contact_id: String::new(),
+                        local_fingerprint: String::new(),
+                        activation_deadline: 0,
+                        rollback_tx_id: String::new(),
+                        rollback_contact_toml_hash: String::new(),
+                        pending_offer_id: String::new(),
+                        compromised: false,
+                        revocation_generation: 0,
+                    },
+                );
+            } else {
+                ledger.contacts.insert(
+                    "alice".to_owned(),
+                    build_install_ledger_contact(
+                        &public_fingerprint(&valid_public(61)).expect("peer fingerprint"),
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        1,
+                        &public_fingerprint(&valid_public(62)).expect("local fingerprint"),
+                    ),
+                );
+            }
+            validate_ledger(&ledger).expect("settled state validates");
+        }
+    }
+
+    // Every deferred Stage B-D state must fail closed through the validator,
+    // which is what keeps export from carrying an unfinished activation,
+    // verification, rollback, or revocation decision.
+    #[test]
+    fn deferred_stage_states_fail_closed_through_the_validator() {
+        for (index, state) in DEFERRED_LEDGER_STATES.iter().enumerate() {
+            let mut ledger = empty_ledger(SCOPE);
+            ledger
+                .contacts
+                .insert("alice".to_owned(), deferred_stage_contact(index, state));
+            assert!(
+                matches!(validate_ledger(&ledger), Err(KeyManagerError::InvalidLedger)),
+                "{state} must stay unreadable until its stage lands"
+            );
+        }
+    }
+
+    // A settled state is only settled while its stage-owned columns are empty.
+    // These columns exist for Stages B-D, so a ledger that populates any of them
+    // is claiming a transition no implemented path can make.
+    #[test]
+    fn settled_state_with_stage_b_to_d_columns_is_refused() {
+        let peer_fingerprint = public_fingerprint(&valid_public(80)).expect("peer fingerprint");
+        let local_fingerprint = public_fingerprint(&valid_public(81)).expect("local fingerprint");
+        let mutations: [(&str, fn(&mut LedgerContact)); 5] = [
+            ("activation_deadline", |contact| contact.activation_deadline = 1),
+            ("rollback_tx_id", |contact| {
+                contact.rollback_tx_id = "b".repeat(32);
+            }),
+            ("rollback_contact_toml_hash", |contact| {
+                contact.rollback_contact_toml_hash = format!("sha256:{}", "c".repeat(64));
+            }),
+            ("pending_offer_id", |contact| {
+                contact.pending_offer_id = "d".repeat(32);
+            }),
+            ("compromised", |contact| contact.compromised = true),
+        ];
+        for (column, mutate) in mutations {
+            let mut ledger = empty_ledger(SCOPE);
+            let mut contact = build_install_ledger_contact(
+                &peer_fingerprint,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                1,
+                &local_fingerprint,
+            );
+            mutate(&mut contact);
+            ledger.contacts.insert("alice".to_owned(), contact);
+            assert!(
+                matches!(validate_ledger(&ledger), Err(KeyManagerError::InvalidLedger)),
+                "settled Installed contact with {column} set must fail closed"
+            );
+        }
+
+        let mut ledger = empty_ledger(SCOPE);
+        let mut contact = build_install_ledger_contact(
+            &peer_fingerprint,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            1,
+            &local_fingerprint,
+        );
+        contact.revocation_generation = 1;
+        ledger.contacts.insert("alice".to_owned(), contact);
+        assert!(matches!(
+            validate_ledger(&ledger),
+            Err(KeyManagerError::InvalidLedger)
+        ));
+    }
+
     #[test]
     fn completed_stage_a_is_settled_for_migration_until_installed_state_is_promoted() {
         let pair = prepared_pair();
