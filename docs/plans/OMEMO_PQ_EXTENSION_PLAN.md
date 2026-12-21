@@ -518,7 +518,16 @@ refuses, so the policy now overrides the channel setting under
 G4 still gives no channel-wide delivery guarantee: the *receive* path accepts
 an inbound plaintext message, and accepting an inbound cleartext message is not
 a negotiation this daemon performed. What changed is that this daemon no longer
-*emits* cleartext under a policy that forbids it.
+*emits* cleartext **on the outbound OMEMO DM path** under a policy that forbids
+it. That scope is deliberately narrow: the four sites above are all in
+`build_outbound_dm_stanza`, and **plaintext rooms are not covered by them**.
+A groupchat stanza is built by `build_outbound_groupchat_stanza` only for rooms
+in `encrypted_rooms`; that builder has no plaintext substitute at all — it
+returns an error when the room has no OMEMO recipient devices
+(`ic/src/channels/xmpp/mod.rs:2508–2515`) — and a room that is *not* in
+`encrypted_rooms` is sent as a plaintext groupchat by design, whatever the KEX
+policy says (`ic/src/channels/xmpp/mod.rs:1623–1625`). That is a separate
+channel setting with separate handling, not a fallback the OMEMO policy governs.
 
 **Property 2 is now enforced on the shipped receive path.** The rule is code:
 [`route_encrypted_namespace`] classifies an inbound `<encrypted>` element by
