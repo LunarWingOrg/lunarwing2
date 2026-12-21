@@ -476,20 +476,45 @@ as [`EncryptedRoute::Unsupported`] before parsing, decrypting or falling back.
 can no longer reach the legacy session cipher.
 
 This closed a gap the earlier passes did not test for, and it is worth stating
-plainly because it was a *silent* failure rather than a refused one: before this
-change, an `<encrypted xmlns='urn:monocles:omemo-pq:1'>` stanza was not matched
-by `find_omemo_payload` at all, so it fell through to the `else` branch and the
-message was handled as **plaintext**. With `allow_plaintext_fallback` enabled —
-which is the default in `test_config` and a supported operator setting — a peer
-speaking the PQ namespace had its ciphertext body delivered to the model as if
-it were cleartext, with no diagnostic. That is precisely the "never silently
-reinterprets" property G4 is named for, on the receive side rather than the
-send side.
+plainly because it was a *silent* failure rather than a refused one. Before this
+change, `find_omemo_payload` matched only
+`eu.siacs.conversations.axolotl`, so an
+`<encrypted xmlns='urn:monocles:omemo-pq:1'>` stanza was not matched at all and
+fell through to the `else` branch of the payload lookup, which handled the
+message as **plaintext**.
+
+Two properties of that old branch matter, and the first is the one an earlier
+draft of this section got wrong:
+
+- **The fall-through was not gated by `allow_plaintext_fallback`.** The old
+  `else` branch called `extract_body_from_message` unconditionally. Only the
+  decrypt-failure and parse-failure paths inside the matched branch consulted
+  that setting. So a stanza with no *recognized* payload had its separate
+  `<body>` accepted for a DM and for an unencrypted groupchat alike, whether or
+  not the operator had enabled plaintext fallback. The exposure was wider than
+  "when `allow_plaintext_fallback` is enabled".
+- **No ciphertext was ever extracted from the foreign element.** The old
+  handler delivered the stanza's own `<body>`, not anything decoded out of the
+  unrecognized `<encrypted>` child. The body is attacker-supplied plaintext
+  either way, which is what makes the silent reinterpretation the defect.
+
+A peer speaking the PQ namespace therefore had its stanza's `<body>` delivered
+to the model as if it were a cleartext message, with no diagnostic. That is
+precisely the "never silently reinterprets" property G4 is named for, on the
+receive side rather than the send side. The refusal now runs before any of the
+three branches, so it holds for every message type and independently of
+`allow_plaintext_fallback`; the test plan covers both settings.
 
 What this is not: there is still no PQ stack. `route_encrypted_namespace`
 returns `Unsupported` for **every** foreign namespace, because this path speaks
 exactly one. A future PQ stack routes by namespace to *itself*, not to the
 legacy cipher. Discovery, bundle verification and negotiation remain unwritten.
+
+So the routing half of G3 is code, and the discovery half is not: there is no
+disco feature published, no PEP node, and nothing that could tell a peer whether
+this daemon supports an extension. Refusing a namespace is the opposite of
+advertising one, and a refusal test is not evidence that any post-quantum
+session was ever negotiated — none was, and none can be on this stack.
 
 [`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
@@ -828,7 +853,7 @@ and the receive-path refusal above. G4 remains the sole completed gate.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L242)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L274)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.
