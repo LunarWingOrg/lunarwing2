@@ -6256,6 +6256,63 @@ mod tests {
         assert!(error.contains("unsupported namespace urn:monocles:omemo-pq:1"));
     }
 
+    #[tokio::test]
+    async fn foreign_namespace_payload_is_refused_with_plaintext_fallback_disabled() {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        // The refusal must not be an artefact of the plaintext fallback
+        // setting: it precedes every branch, so it holds with the fallback
+        // off too. Before the routing rule this stanza was not matched by the
+        // payload finder at all and took the `else` branch, which was not
+        // gated by `allow_plaintext_fallback` either.
+        let mut config = test_config();
+        config.allow_plaintext_fallback = false;
+
+        let channel = XmppChannel::new(config.clone())
+            .await
+            .expect("channel initializes");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        let mut msg =
+            xmpp_parsers::message::Message::chat(Some("bot@example.com".parse::<Jid>().unwrap()));
+        msg.from = Some("alice@example.com/phone".parse::<Jid>().expect("valid jid"));
+        msg.bodies.insert(
+            Lang::from(""),
+            "this body must never be delivered".to_string(),
+        );
+        msg.payloads.push(
+            "<encrypted xmlns='urn:monocles:omemo-pq:1'><header sid='7'/></encrypted>"
+                .parse::<Element>()
+                .expect("valid xml"),
+        );
+
+        handle_message_stanza(
+            msg,
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("message handled");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "the refusal must not depend on allow_plaintext_fallback"
+        );
+        let diagnostics = channel.omemo.diagnostics().await;
+        let error = diagnostics
+            .last_omemo_error
+            .expect("last_omemo_error should be set");
+        assert!(error.contains("unsupported namespace urn:monocles:omemo-pq:1"));
+    }
+
     #[test]
     fn payload_finders_separate_legacy_from_foreign_namespaces() {
         let legacy: Element = "<encrypted xmlns='eu.siacs.conversations.axolotl'/>"
