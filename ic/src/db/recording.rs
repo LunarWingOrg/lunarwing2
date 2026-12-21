@@ -76,9 +76,9 @@ impl RecordingDb {
     }
 
     /// Every `update_sandbox_job_status_if_active(job_id, status, success, ..)`
-    /// call seen so far, in order. Attempts are recorded before delegating, so
-    /// a test can assert that a path tried to persist a terminal outcome even
-    /// when the guarded write found the row already terminal (WI#1262).
+    /// call that actually changed the row, in order. A skipped attempt (the
+    /// guarded write found the row already terminal) is not recorded, so a test
+    /// counts real terminal writes rather than attempts (WI#1262 BIF-4).
     pub fn terminal_status_attempts(&self) -> Vec<(Uuid, String, Option<bool>)> {
         self.terminal_status_attempts
             .lock()

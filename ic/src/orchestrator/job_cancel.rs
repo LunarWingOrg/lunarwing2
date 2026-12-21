@@ -268,8 +268,8 @@ impl JobCanceller {
             report.persisted = true;
             return;
         };
-        // WI#1262 BIA-2: use the same guarded write as the deferred waiter so
-        // the two cancellation paths cannot both land. Whichever writes first
+        // WI#1262 BIA-2/BIF-1: use the same guarded write as the deferred waiter
+        // so the two cancellation paths cannot both land. Whichever writes first
         // keeps the reason; the other is skipped instead of overwriting it.
         match store
             .update_sandbox_job_status_if_active(
@@ -282,9 +282,19 @@ impl JobCanceller {
             )
             .await
         {
-            // Ok(false) means the row is already terminal (a prior cancel or the
-            // deferred backfill won); the cancellation is still durable.
-            Ok(_) => report.persisted = true,
+            Ok(true) => report.persisted = true,
+            // Skipped: the row is already terminal. The cancellation is durable
+            // only when the stored outcome agrees (BIF-1) — a genuine
+            // completion or a claimed stop must not be reported as a persisted
+            // cancellation.
+            Ok(false) => {
+                report.persisted = store
+                    .get_sandbox_job(job_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|record| record.status == "cancelled");
+            }
             Err(error) => {
                 tracing::warn!(job_id = %job_id, %error, "Failed to persist job cancellation");
                 report.persistence_error = Some(error.to_string());

@@ -448,6 +448,12 @@ pub struct CompletionResult {
     pub message: Option<String>,
 }
 
+/// Marker `stop_job` writes when it claims a container before the worker
+/// reported a completion. The deferred waiter must not mistake this synthetic
+/// "stopped" result for a worker-reported failure (WI#1262 BIF-1): the path
+/// that requested the stop owns the terminal write.
+pub const CLAIMED_STOP_BEFORE_COMPLETION: &str = "Job stopped before reporting completion";
+
 /// Terminal-claim result for a container cancellation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContainerStopOutcome {
@@ -1327,7 +1333,7 @@ impl ContainerJobManager {
             handle.state = ContainerState::Stopped;
             handle.completion_result.get_or_insert(CompletionResult {
                 success: false,
-                message: Some("Job stopped before reporting completion".to_string()),
+                message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
             });
             handle.container_id.clone()
         };
