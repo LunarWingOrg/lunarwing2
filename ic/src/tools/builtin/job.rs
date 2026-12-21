@@ -329,6 +329,19 @@ async fn deliver_sandbox_result(
     {
         reply.send(job_id, outcome, &output);
     } else {
+        // No handle result and no stored row: a context another writer already
+        // moved to a terminal state (an unreported exit, a cancel whose store
+        // write failed) still leaves the row at `running`. Backfill it. A
+        // still-running context writes nothing — an observation timeout is not
+        // an outcome.
+        persist_deferred_outcome(
+            store.as_deref(),
+            job_id,
+            state,
+            false,
+            "No worker output was available at the last check.",
+        )
+        .await;
         reply.send(
             job_id,
             state,
@@ -4418,6 +4431,55 @@ mod tests {
         assert_eq!(record.status, "running");
         assert_eq!(record.success, None);
         assert!(record.completed_at.is_none());
+    }
+
+    /// A context another writer already moved to a terminal state, with no
+    /// handle result and no stored row (an unreported exit whose `/complete`
+    /// never arrived), must still leave a terminal row behind.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn deferred_sandbox_backfills_a_terminal_context_without_a_result() {
+        use crate::db::recording::RecordingDb;
+
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Failed, None))
+            .await
+            .unwrap()
+            .unwrap();
+
+        deliver_sandbox_result(
+            reply,
+            job_id,
+            tool.job_manager.unwrap(),
+            contexts,
+            Some(store.clone() as Arc<dyn Database>),
+        )
+        .await;
+
+        assert_eq!(
+            store.terminal_status_attempts(),
+            vec![(job_id, "failed".to_string(), Some(false))]
+        );
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
+        assert_eq!(record.status, "failed");
+        assert!(record.completed_at.is_some());
     }
 
     /// WI#1262 ordering: the `running` mark runs in its own task, so a job
