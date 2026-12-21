@@ -155,6 +155,9 @@ class _FakeCursor:
     def fetchone(self) -> tuple[object,] | None:
         return None
 
+    def fetchall(self) -> list[tuple[str, datetime, int]]:
+        return []
+
 
 class _FakeConn:
     def __init__(
@@ -411,6 +414,255 @@ class PopulateTest(unittest.TestCase):
         # This is the input to the boot follow-up: it must drain every pending
         # row in bounded 100-row batches, without enabling the heartbeat.
         self.assertEqual(sum(row["indexed_at"] is None for row in rows), 151)
+
+
+class RetireFoldedRowsTest(unittest.TestCase):
+    """WI#1263: rows an earlier import wrote for folded source messages go."""
+
+    def _conv_with_retired(self) -> MappedConversation:
+        conv = MappedConversation(
+            id="c1",
+            channel="cli",
+            thread_id="t1",
+            started_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            last_activity=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            metadata={"imported_from": "hermes", "hermes_session_id": "sess-1"},
+        )
+        conv.messages = [
+            MappedMessage(
+                id="m1", conversation_id="c1", role="user", content="hi", created_at=datetime(2024, 1, 1, tzinfo=timezone.utc)
+            )
+        ]
+        conv.retired_message_ids = [3, 4]
+        return conv
+
+    def _mapped_with_retired(self) -> MappedAgent:
+        mapped = _mapped()
+        mapped.conversations = [self._conv_with_retired()]
+        return mapped
+
+    def test_retired_rows_are_deleted_for_this_conversation_only(self) -> None:
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", self._mapped_with_retired())
+
+        deletes = [
+            (sql, params)
+            for sql, params in fake._cursor.executed
+            if sql.lstrip().upper().startswith("DELETE FROM CONVERSATION_MESSAGES")
+        ]
+        self.assertEqual(len(deletes), 1)
+        sql, params = deletes[0]
+        self.assertIn("conversation_id", sql.lower())
+        self.assertEqual(params[0], "c1")
+        # Ids are derived by the mapper, so an earlier import's rows are hit.
+        from hermes_kawarimi.mapper import message_row_id
+
+        self.assertEqual(
+            params[1],
+            [message_row_id("sess-1", 3), message_row_id("sess-1", 4)],
+        )
+
+    def test_conversation_without_folded_rows_deletes_nothing(self) -> None:
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", _mapped())
+
+        deletes = [
+            sql
+            for sql, _ in fake._cursor.executed
+            if sql.lstrip().upper().startswith("DELETE FROM CONVERSATION_MESSAGES")
+        ]
+        self.assertEqual(deletes, [])
+
+    def test_malformed_call_preserves_output_until_repaired(self) -> None:
+        from hermes_kawarimi.mapper import map_agent, message_row_id
+        from hermes_kawarimi.model import HermesAgentSnapshot, HermesMessage, HermesSession
+
+        session = HermesSession(id="sess-1", source="cli", started_at=1)
+        session.messages = [
+            HermesMessage(1, "user", "question", 1),
+            HermesMessage(2, "assistant", None, 2, "malformed-private-arguments"),
+            HermesMessage(3, "tool", "recoverable-output", 3, tool_call_id="A"),
+            HermesMessage(4, "assistant", "done", 4),
+        ]
+        snap = HermesAgentSnapshot(source_path="/x", sessions=[session])
+        # Reconstruct the four deterministic rows written by the old mapper.
+        ids = [message_row_id(session.id, msg.id) for msg in session.messages]
+        stored = {
+            key: (msg.role, msg.content or msg.tool_calls or "")
+            for key, msg in zip(ids, session.messages)
+        }
+
+        def reimport() -> list[str]:
+            mapped = map_agent(snap)
+            fake = _FakeConn()
+            with mock.patch("psycopg2.connect", return_value=fake):
+                _populate("dsn", "owner-1", mapped)
+            deleted = []
+            for sql, params in fake._cursor.executed:
+                if sql.startswith("INSERT INTO conversation_messages"):
+                    stored[params[0]] = (params[2], params[3])
+                if sql.startswith("DELETE FROM conversation_messages"):
+                    self.assertEqual(params[0], mapped.conversations[0].id)
+                    deleted.extend(params[1])
+                    for key in params[1]:
+                        stored.pop(key, None)
+            return deleted
+
+        for _ in range(2):
+            self.assertEqual(reimport(), [ids[1]])
+            self.assertEqual(list(stored.values()), [
+                ("user", "question"), ("tool", "recoverable-output"), ("assistant", "done"),
+            ])
+        session.messages[2].content = ""
+        self.assertEqual(reimport(), [ids[1]])
+        self.assertEqual(stored[ids[2]], ("tool", "recoverable-output"))
+        session.messages[1].tool_calls = '[{"id":"A","name":"memory"}]'
+        session.messages[2].content = "recoverable-output"
+        self.assertEqual(reimport(), [ids[2]])
+        self.assertEqual(stored[ids[1]][0], "tool_calls")
+        self.assertIn("recoverable-output", stored[ids[1]][1])
+        self.assertNotIn(ids[2], stored)
+
+    def test_missing_session_id_retires_nothing(self) -> None:
+        conv = self._conv_with_retired()
+        conv.metadata = {"imported_from": "hermes"}
+        mapped = _mapped()
+        mapped.conversations = [conv]
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", mapped)
+
+        deletes = [
+            sql
+            for sql, _ in fake._cursor.executed
+            if sql.lstrip().upper().startswith("DELETE FROM CONVERSATION_MESSAGES")
+        ]
+        self.assertEqual(deletes, [])
+
+    def _tied_exchange(self) -> MappedConversation:
+        conv = self._conv_with_retired()
+        conv.messages.extend([
+            MappedMessage("call", conv.id, "tool_calls", "[]", conv.started_at),
+            MappedMessage("answer", conv.id, "assistant", "final", conv.started_at),
+        ])
+        conv.retired_message_ids = []
+        return conv
+
+    def _write_tied(
+        self, fake: _FakeConn, conv: MappedConversation, stored: dict[str, int]
+    ) -> dict[str, int]:
+        existing = [(key, conv.started_at, order) for key, order in stored.items()]
+        # Simulate the identity allocated by INSERT and preserved on conflict.
+        last = max(stored.values(), default=0)
+        assigned = [(stored.get(msg.id, last + i),) for i, msg in enumerate(conv.messages, 1)]
+        with (
+            mock.patch("psycopg2.connect", return_value=fake),
+            mock.patch.object(fake._cursor, "fetchall", return_value=existing),
+            mock.patch.object(fake._cursor, "fetchone", side_effect=assigned),
+        ):
+            _populate("dsn", "owner-1", MappedAgent(conversations=[conv]))
+        statements = fake._cursor.executed
+        sql, params = next((s, p) for s, p in statements if s.startswith("SELECT id::text"))
+        self.assertIn("WHERE conversation_id = %s AND created_at = ANY", sql)
+        self.assertIn("FOR UPDATE", sql)
+        self.assertEqual(params, (conv.id, [conv.started_at]))
+        first_write = next(
+            i for i, (s, _) in enumerate(statements)
+            if s.startswith("INSERT INTO conversation_messages")
+        )
+        self.assertLess(statements.index((sql, params)), first_write)
+        return {p[0]: p[-1] for s, p in statements if "OVERRIDING SYSTEM VALUE" in s}
+
+    def test_repair_reuses_only_displaced_imported_slots_at_the_same_time(self) -> None:
+        from hermes_kawarimi.mapper import message_row_id
+
+        conv = self._tied_exchange()
+        conv.retired_message_ids = [3]
+        result = message_row_id("sess-1", 3)
+        cases = [
+            # A previously omitted call takes the slot of its result.
+            (["m1", result, "answer", "native"], {"call": 2}),
+            # An earlier repair already consumed the result but inverted the rows.
+            (["m1", "answer", "call"], {"call": 2, "answer": 3}),
+            # A repeated import leaves existing tie-breakers alone.
+            (["m1", "call", "answer"], {}),
+        ]
+        for stored, moves in cases:
+            with self.subTest(stored=stored):
+                fake = _FakeConn()
+                prior = {key: n for n, key in enumerate(stored, 1)}
+                self.assertEqual(self._write_tied(fake, conv, prior), moves)
+                self.assertEqual([
+                    p for s, p in fake._cursor.executed if s.startswith("DELETE FROM conversation_messages")
+                ], [(conv.id, [result, *moves])])
+
+    def test_growing_exchange_uses_only_space_between_native_messages(self) -> None:
+        cases = [
+            ({"m1": 1, "answer": 2, "next": 3}, {"m1": 0, "call": 1}),
+            ({"m1": 10, "answer": 30, "next": 40}, {"call": 11}),
+            ({"prev": 1, "m1": 2, "answer": 3, "next": 5}, {"call": 3, "answer": 4}),
+            ({"m1": 0, "call": 1, "answer": 2, "next": 3}, {}),
+            # The previous loader already put the imported answer on the native question.
+            ({"m1": 1, "call": 2, "next": 3, "answer": 5}, {"m1": 0, "call": 1, "answer": 2}),
+        ]
+        for stored, moves in cases:
+            with self.subTest(stored=stored):
+                fake = _FakeConn()
+                self.assertEqual(self._write_tied(fake, self._tied_exchange(), stored), moves)
+                self.assertTrue(fake.committed)
+                for sql, params in fake._cursor.executed:
+                    if sql.startswith("DELETE FROM conversation_messages"):
+                        self.assertEqual(set(params[1]), set(moves))
+
+    def test_two_exchanges_grow_on_opposite_sides_of_a_native_message(self) -> None:
+        conv = self._tied_exchange()
+        conv.messages.extend([
+            MappedMessage("m2", conv.id, "user", "second", conv.started_at),
+            MappedMessage("call2", conv.id, "tool_calls", "[]", conv.started_at),
+            MappedMessage("answer2", conv.id, "assistant", "done", conv.started_at),
+        ])
+        stored = {"m1": 10, "answer": 11, "native": 12, "m2": 14, "answer2": 18, "next": 21}
+        moves = self._write_tied(_FakeConn(), conv, stored)
+        self.assertEqual(moves, {"m1": 9, "call": 10, "call2": 15})
+
+    def test_no_space_between_native_messages_rolls_back_repair(self) -> None:
+        fake = _FakeConn()
+        stored = {"prev": 9, "m1": 10, "answer": 11, "next": 12}
+        with self.assertRaisesRegex(RuntimeError, "no room without crossing a native message"):
+            self._write_tied(fake, self._tied_exchange(), stored)
+        self.assertTrue(fake.rolled_back)
+        self.assertFalse(fake.committed)
+        self.assertFalse(any(sql.startswith("DELETE") for sql, _ in fake._cursor.executed))
+
+    def test_reversing_existing_rows_across_a_native_message_fails_closed(self) -> None:
+        fake = _FakeConn()
+        stored = {"answer": 1, "native": 2, "m1": 3}
+        with self.assertRaisesRegex(RuntimeError, "across a native message"):
+            self._write_tied(fake, self._tied_exchange(), stored)
+        self.assertTrue(fake.rolled_back)
+        self.assertFalse(fake.committed)
+
+    def test_incomplete_tied_rows_roll_back_before_retiring_results(self) -> None:
+        conv = self._conv_with_retired()
+        conv.messages.append(MappedMessage("call", conv.id, "tool_calls", "[]", conv.started_at))
+        fake = _FakeConn()  # The upsert failed to return a write_order.
+        with mock.patch("psycopg2.connect", return_value=fake):
+            with self.assertRaisesRegex(RuntimeError, "incomplete imported message ordering"):
+                _populate("dsn", "owner-1", MappedAgent(conversations=[conv]))
+        self.assertTrue(fake.rolled_back)
+        self.assertFalse(fake.committed)
+        self.assertFalse(any(sql.startswith("DELETE") for sql, _ in fake._cursor.executed))
+
+    def test_plain_tied_messages_keep_their_existing_order(self) -> None:
+        conv = self._conv_with_retired()
+        conv.retired_message_ids = []
+        conv.messages.append(MappedMessage("answer", conv.id, "assistant", "final", conv.started_at))
+        fake = _FakeConn()
+        with mock.patch("psycopg2.connect", return_value=fake):
+            _populate("dsn", "owner-1", MappedAgent(conversations=[conv]))
+        self.assertFalse(any("write_order" in sql for sql, _ in fake._cursor.executed))
 
 
 class InsertSecretsTest(unittest.TestCase):

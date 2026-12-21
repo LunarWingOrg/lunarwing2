@@ -81,7 +81,8 @@ start. No owner-scope rekey, no silent amnesia.
 | `config.yaml` (raw) | `memory_documents` `imported/hermes-config.json` | non-destructive reference copy |
 | `config.yaml` (top-level scalars) | `settings` `hermes.<key>` | namespaced so it never clobbers LunarWing keys (`agent.*`, `sandbox.*`) |
 | `state.db` `sessions` | `conversations` | `id=uuid5(session)`; `channel←source`; `user_id←owner`; `thread_id←thread_id/chat_id`; `metadata` stashes source/title/model/profile/original id |
-| `state.db` `messages` | `conversation_messages` | `id=uuid5(session,msg)`; NULL/tool-call content coalesced (`content` is NOT NULL) |
+| `state.db` `messages` | `conversation_messages` | `id=uuid5(session,msg)`; NULL content coalesced (`content` is NOT NULL) |
+| `state.db` assistant row with `tool_calls` + following `tool` rows | one `conversation_messages` row with `role="tool_calls"` | folded into LunarWing's native shape (WI#1263): calls keep call/result association, prose kept in an envelope, arguments never persisted, `tool` rows retired |
 | `.env` + `auth.json` | `secrets` (AES-256-GCM) | via `secrets_ops.insert_secret`; `auth.json` carried whole as `hermes_auth_json` |
 | `skills/**/SKILL.md` + sidecars | `skills/<name>/` | flattened, frontmatter translated, installed on `--apply` (Phase 2 — done) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` | one row per fact; vectors dropped (Phase 2 — done) |

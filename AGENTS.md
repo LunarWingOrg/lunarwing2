@@ -147,7 +147,7 @@ cargo bench --all-features --no-run
 - **Edition**: Rust 2024, MSRV 1.96.1
 - **Formatting**: Standard `rustfmt`. Run `cargo fmt --all` before committing.
 - **Imports**: Prefer `crate::` for cross-module references. Group std, external, then internal crates.
-- **Error handling**: Use `thiserror` for structured errors and `anyhow` for propagation. Avoid `.unwrap()` and `.expect()` in production; they are allowed only in tests or for truly infallible invariants (e.g., literals/regexes) with a safety comment.
+- **Error handling**: Use `thiserror` for structured errors and `anyhow` for propagation. Avoid `.unwrap()` and `.expect()` in production; they are allowed only in tests or for truly infallible invariants (e.g., literals/regexes) with a safety comment. The required `panic-policy` job (`ic/scripts/check_no_panics.py`) also flags added `panic!`, `assert!`, `assert_eq!` and `assert_ne!` lines; the exempting comment must open with `safety:` and give a nonempty reason, on the call line, on another line of the same statement, or in the comment block directly above it. See `docs/guides/CODE-CONTRIBUTION-POLICY.md`.
 - **Types**: Use strong types and enums over stringly-typed control flow when the shape is known.
 - **Naming**: Follow standard Rust conventions (`snake_case` for functions/variables, `PascalCase` for types/traits, `SCREAMING_SNAKE_CASE` for constants).
 - **Complexity**: Keep functions under 100 lines, cognitive complexity under 15, and arguments under 7 (see `ic/clippy.toml`).

@@ -40,11 +40,13 @@ from __future__ import annotations
 
 import os
 import time
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from hermes_kawarimi.config import ImportPlan
-from hermes_kawarimi.model import MappedAgent
+from hermes_kawarimi.model import MappedAgent, MappedConversation, MappedMessage
 from hermes_kawarimi.skills_install import (
     SkillInstallError,
     compare_fields,
@@ -56,6 +58,7 @@ from hermes_kawarimi.skills_install import (
     unreachable_reason,
     verify_selection,
 )
+from hermes_kawarimi.tool_transcript import ASSISTANT_ROLE, TOOL_CALLS_ROLE, TOOL_ROLE, USER_ROLE
 from lunarwing_mt_onboard import secrets_ops
 from lunarwing_mt_onboard.provisioner import (
     PhaseResult,
@@ -539,6 +542,188 @@ def _wait_for_schema(db_url: str) -> None:
     )
 
 
+def _retired_row_ids(conv: MappedConversation) -> list[str]:
+    """Ids of consumed results and obsolete raw call rows (WI#1263).
+
+    Use the mapper's own ids to identify rows from earlier imports of the
+    same source messages. The delete also checks the conversation id.
+    """
+    from hermes_kawarimi.mapper import message_row_id
+
+    session_id = conv.metadata.get("hermes_session_id")
+    if not session_id:
+        return []
+    return [message_row_id(session_id, mid) for mid in conv.retired_message_ids]
+
+
+def _prior_message_orders(cur, conv: MappedConversation) -> dict[datetime, dict[str, int]]:
+    """Lock the whole timestamp before upserts obscure which rows are new."""
+    if not conv.metadata.get("hermes_session_id"):
+        return {}
+    # Only a call or its separately retained result can reappear on repair.
+    tool_times = {
+        msg.created_at for msg in conv.messages if msg.role in (TOOL_CALLS_ROLE, TOOL_ROLE)
+    }
+    counts = Counter(msg.created_at for msg in conv.messages if msg.created_at in tool_times)
+    ties: dict[datetime, dict[str, int]] = {
+        ts: {} for ts, count in counts.items() if count > 1
+    }
+    if not ties:
+        return {}
+    cur.execute(
+        "SELECT id::text, created_at, write_order FROM conversation_messages "
+        "WHERE conversation_id = %s AND created_at = ANY(%s::timestamptz[]) "
+        "ORDER BY created_at, write_order FOR UPDATE",
+        (conv.id, list(ties)),
+    )
+    for row_id, timestamp, order in cur.fetchall():
+        ties[timestamp][row_id] = order
+    return ties
+
+
+def _fit_message_orders(
+    current: list[int], freed: list[int], lower: int, upper: int
+) -> list[int]:
+    """Keep source order within [lower, upper), reusing consumed result slots."""
+    if lower <= current[0] and current[-1] < upper and current == sorted(current):
+        return current
+    if upper - lower < len(current):
+        raise RuntimeError(
+            "Cannot repair tied Hermes messages: no room without crossing a native "
+            "message. Check the source timestamps before retrying the import."
+        )
+    slots = sorted(freed + [order for order in current if lower <= order < upper])
+    if len(slots) >= len(current):
+        return slots[:len(current)]
+
+    # Without a result slot, use gaps near the existing rows. Cap each
+    # position to leave space for all remaining rows before the next native
+    # message. The leading interval may extend below the first identity.
+    if slots:
+        lower = max(lower, slots[0] - (len(current) - len(slots)))
+    orders = []
+    for index, order in enumerate(current):
+        latest = upper - (len(current) - index)
+        preferred = order if order < upper else lower
+        target = max(lower, min(preferred, latest))
+        orders.append(target)
+        lower = target + 1
+    return orders
+
+
+def _messages_by_interval(
+    group: list[tuple[MappedMessage, int]], anchors: dict[str, int], last_interval: int
+) -> dict[int, list[tuple[MappedMessage, int]]]:
+    """Keep each imported tool exchange in the interval containing its question."""
+    # A newly restored call belongs with the preceding source row. A leading
+    # omission has only the following row to anchor it. A fresh import appends.
+    interval = next((anchors[msg.id] for msg, _ in group if msg.id in anchors), last_interval)
+    intervals: dict[int, list[tuple[MappedMessage, int]]] = defaultdict(list)
+    tool_exchange = False
+    for index, (msg, order) in enumerate(group):
+        position = anchors.get(msg.id, interval)
+        if position < interval:
+            raise RuntimeError("Cannot reorder tied Hermes messages across a native message")
+        # A prior repair may already have displaced the source answer past a
+        # native question. The original user → calls → answer sequence tells
+        # us where it belongs. Stop at the first answer or unrelated row.
+        if msg.role == USER_ROLE:
+            tool_exchange = (
+                msg.id in anchors
+                and index + 1 < len(group)
+                and group[index + 1][0].role == TOOL_CALLS_ROLE
+            )
+        elif tool_exchange and msg.role in (TOOL_CALLS_ROLE, TOOL_ROLE, ASSISTANT_ROLE):
+            position = interval
+            tool_exchange = msg.role != ASSISTANT_ROLE
+        else:
+            tool_exchange = False
+        interval = position
+        intervals[interval].append((msg, order))
+    return intervals
+
+
+def _misordered_messages(
+    group: list[tuple[MappedMessage, int]], prior: dict[str, int], retired: set[str]
+) -> list[tuple[MappedMessage, int]]:
+    """Plan moves only for imported rows, using the pre-import native boundaries."""
+    imported = {msg.id for msg, _ in group}
+    if len(imported) != len(group) or not imported.isdisjoint(retired):
+        raise RuntimeError("Cannot reconcile duplicate Hermes message ids at a tied timestamp")
+    # The snapshot is in write_order. Native rows partition it into intervals;
+    # a consumed result frees a slot only in its own interval.
+    boundaries = []
+    anchors = {}
+    freed: dict[int, list[int]] = defaultdict(list)
+    for key, order in prior.items():
+        if key in imported:
+            anchors[key] = len(boundaries)
+        elif key in retired:
+            freed[len(boundaries)].append(order)
+        else:
+            boundaries.append(order)
+
+    moves = []
+    intervals = _messages_by_interval(group, anchors, len(boundaries))
+    for interval, rows in intervals.items():
+        # V29 write_order is a signed BIGINT. Both native endpoints are excluded.
+        lower = boundaries[interval - 1] + 1 if interval else -(1 << 63)
+        upper = boundaries[interval] if interval < len(boundaries) else 1 << 63
+        orders = _fit_message_orders([order for _, order in rows], freed[interval], lower, upper)
+        for (msg, old), new in zip(rows, orders):
+            if old != new:
+                moves.append((msg, new))
+    return moves
+
+
+def _write_messages(cur, conv: MappedConversation) -> None:
+    """Upsert, retire consumed rows and restore source order in one transaction."""
+    prior = _prior_message_orders(cur, conv)
+    written: dict[datetime, list[tuple[MappedMessage, int]]] = defaultdict(list)
+    for msg in conv.messages:
+        tied = msg.created_at in prior
+        cur.execute(
+            "INSERT INTO conversation_messages (id, conversation_id, role, "
+            "content, created_at) VALUES (%s, %s, %s, %s, %s) "
+            "ON CONFLICT (id) DO UPDATE SET role = EXCLUDED.role, "
+            "content = EXCLUDED.content, created_at = EXCLUDED.created_at, "
+            "conversation_id = EXCLUDED.conversation_id"
+            + (" RETURNING write_order" if tied else ""),
+            (msg.id, msg.conversation_id, msg.role, msg.content, msg.created_at),
+        )
+        if tied:
+            row = cur.fetchone()
+            if row is None:
+                raise RuntimeError("Cannot reconcile incomplete imported message ordering")
+            written[msg.created_at].append((msg, row[0]))
+
+    ids = _retired_row_ids(conv)
+    retired = set(ids)
+    moves = []
+    for timestamp, group in written.items():
+        try:
+            moves.extend(_misordered_messages(group, prior[timestamp], retired))
+        except RuntimeError as exc:
+            raise RuntimeError(f"Conversation {conv.id} at {timestamp.isoformat()}: {exc}") from exc
+    ids.extend(msg.id for msg, _ in moves)
+    if not ids:
+        return
+    cur.execute(
+        "DELETE FROM conversation_messages "
+        "WHERE conversation_id = %s AND id = ANY(%s::uuid[])",
+        (conv.id, ids),
+    )
+    # write_order is GENERATED ALWAYS. Reinsert only displaced imported
+    # messages, preserving their UUIDs and timestamps.
+    for msg, order in moves:
+        cur.execute(
+            "INSERT INTO conversation_messages "
+            "(id, conversation_id, role, content, created_at, write_order) "
+            "OVERRIDING SYSTEM VALUE VALUES (%s, %s, %s, %s, %s, %s)",
+            (msg.id, conv.id, msg.role, msg.content, msg.created_at, order),
+        )
+
+
 def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]:
     """Write memory docs, conversations, and settings in one transaction."""
     import psycopg2
@@ -617,15 +802,7 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
                     Json(conv.metadata),
                 ),
             )
-            for msg in conv.messages:
-                cur.execute(
-                    "INSERT INTO conversation_messages (id, conversation_id, role, "
-                    "content, created_at) VALUES (%s, %s, %s, %s, %s) "
-                    "ON CONFLICT (id) DO UPDATE SET role = EXCLUDED.role, "
-                    "content = EXCLUDED.content, created_at = EXCLUDED.created_at, "
-                    "conversation_id = EXCLUDED.conversation_id",
-                    (msg.id, msg.conversation_id, msg.role, msg.content, msg.created_at),
-                )
+            _write_messages(cur, conv)
 
         for setting in mapped.settings:
             cur.execute(

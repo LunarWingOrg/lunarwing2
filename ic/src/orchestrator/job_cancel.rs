@@ -54,6 +54,10 @@ pub enum JobCancelError {
         "job {job_id} finished in state '{state}' before cancellation could be synchronized; the terminal result was preserved"
     )]
     ContextConflict { job_id: Uuid, state: JobState },
+    #[error(
+        "job {job_id} already reached stored terminal status '{status}'; the terminal result was preserved and the job was not cancelled"
+    )]
+    StoredOutcomeConflict { job_id: Uuid, status: String },
 }
 
 /// The independent effects achieved by one cancellation attempt.
@@ -88,6 +92,12 @@ pub struct JobCanceller {
     job_manager: Option<Arc<ContainerJobManager>>,
     external_worker_manager: Option<Arc<ExternalWorkerManager>>,
     store: Option<Arc<dyn Database>>,
+}
+
+/// Whether a stored `agent_jobs.status` still accepts a terminal write. Mirrors
+/// the `update_sandbox_job_status_if_active` predicate on both backends.
+fn stored_status_is_active(status: &str) -> bool {
+    matches!(status, "pending" | "creating" | "running" | "in_progress")
 }
 
 impl JobCanceller {
@@ -127,6 +137,23 @@ impl JobCanceller {
         policy: CancelPolicy,
     ) -> Result<CancelReport, JobCancelError> {
         let persistence_retry = self.context_is_cancelled(job_id).await;
+        // WI#1262 BIL-1: refuse before stopping anything when the stored row
+        // already holds a terminal outcome that is not a cancellation and the
+        // context is not itself terminal. The worker's result (e.g. `stuck` from
+        // an approval request) is preserved and the conflict reaches the caller
+        // before the context or the deferred reply can claim cancellation. A
+        // terminal context keeps its own `ContextConflict` signal below.
+        if let Some(store) = &self.store
+            && let Some(record) = store.get_sandbox_job(job_id).await.ok().flatten()
+            && !stored_status_is_active(&record.status)
+            && record.status != "cancelled"
+            && !self.context_would_conflict(job_id).await
+        {
+            return Err(JobCancelError::StoredOutcomeConflict {
+                job_id,
+                status: record.status,
+            });
+        }
         let delivery = self.deliver(job_id).await?;
         let any_runtime_configured = self.external_worker_manager.is_some()
             || self.job_manager.is_some()
@@ -167,6 +194,16 @@ impl JobCanceller {
                 .get_context(job_id)
                 .await
                 .is_ok_and(|context| context.state == JobState::Cancelled),
+            None => false,
+        }
+    }
+
+    async fn context_would_conflict(&self, job_id: Uuid) -> bool {
+        match &self.context_manager {
+            Some(manager) => manager.get_context(job_id).await.is_ok_and(|context| {
+                context.state != JobState::Cancelled
+                    && !context.state.can_transition_to(JobState::Cancelled)
+            }),
             None => false,
         }
     }
@@ -268,8 +305,11 @@ impl JobCanceller {
             report.persisted = true;
             return;
         };
+        // WI#1262 BIA-2/BIF-1: use the same guarded write as the deferred waiter
+        // so the two cancellation paths cannot both land. Whichever writes first
+        // keeps the reason; the other is skipped instead of overwriting it.
         match store
-            .update_sandbox_job_status(
+            .update_sandbox_job_status_if_active(
                 job_id,
                 "cancelled",
                 Some(false),
@@ -279,7 +319,19 @@ impl JobCanceller {
             )
             .await
         {
-            Ok(()) => report.persisted = true,
+            Ok(true) => report.persisted = true,
+            // Skipped: the row is already terminal. The cancellation is durable
+            // only when the stored outcome agrees (BIF-1) — a genuine
+            // completion or a claimed stop must not be reported as a persisted
+            // cancellation.
+            Ok(false) => {
+                report.persisted = store
+                    .get_sandbox_job(job_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|record| record.status == "cancelled");
+            }
             Err(error) => {
                 tracing::warn!(job_id = %job_id, %error, "Failed to persist job cancellation");
                 report.persistence_error = Some(error.to_string());

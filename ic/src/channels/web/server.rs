@@ -66,9 +66,7 @@ use crate::channels::web::handlers::skills::{
 use crate::channels::web::log_layer::LogBroadcaster;
 use crate::channels::web::sse::SseManager;
 use crate::channels::web::types::*;
-use crate::channels::web::util::{
-    build_turns_from_db_messages, reasoning_summary, truncate_preview,
-};
+use crate::channels::web::util::build_turns_from_db_messages;
 use crate::channels::web::voice::{
     AUDIO_FORMATS, MAX_AUDIO_B64_LEN, VOICE_PROVIDER, voice_status_handler,
     voice_synthesize_handler, voice_transcribe_handler,
@@ -2264,42 +2262,7 @@ async fn chat_history_handler(
         && !prefer_durable_history
         && (!thread.turns.is_empty() || thread.pending_approval.is_some())
     {
-        let turns: Vec<TurnInfo> = thread
-            .turns
-            .iter()
-            .map(|t| {
-                let tool_calls = t
-                    .tool_calls
-                    .iter()
-                    .map(|tc| ToolCallInfo {
-                        name: tc.name.clone(),
-                        has_result: tc.result.is_some(),
-                        has_error: tc.error.is_some(),
-                        result_preview: tc.result.as_ref().map(|r| {
-                            let s = match r {
-                                serde_json::Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            };
-                            truncate_preview(&s, 500)
-                        }),
-                        error: tc.error.clone(),
-                    })
-                    .collect::<Vec<_>>();
-                let reasoning = reasoning_summary(&tool_calls);
-                TurnInfo {
-                    turn_number: t.turn_number,
-                    user_input: t.user_input.clone(),
-                    response: t.response.clone(),
-                    notice_id: None,
-                    state: format!("{:?}", t.state),
-                    started_at: t.started_at.to_rfc3339(),
-                    completed_at: t.completed_at.map(|dt| dt.to_rfc3339()),
-                    tool_calls,
-                    reasoning,
-                    recovery: None,
-                }
-            })
-            .collect();
+        let turns = thread.turns.iter().map(TurnInfo::from).collect();
 
         let pending_approval = thread
             .pending_approval
