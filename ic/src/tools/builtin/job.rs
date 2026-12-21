@@ -1553,15 +1553,22 @@ impl CreateJobTool {
             }
             // Promotion may have claimed the handle between the last poll
             // and the stop attempt. The finalizer still owns its staging dir.
+            // WI#1262 (checklist item 4): a worker result that claimed the
+            // handle first also owns the outcome — a timeout must never
+            // overwrite it with a synthetic failure, so read the genuine
+            // result on the next poll instead.
             if matches!(
                 jm.stop_job(job_id).await,
-                Err(OrchestratorError::JobFinalizing { .. })
+                Err(
+                    OrchestratorError::JobFinalizing { .. }
+                        | OrchestratorError::JobAlreadyCompleted { .. }
+                )
             ) {
                 continue;
             }
             jm.cleanup_job(job_id).await;
             let reason = Some("Timed out (10 minutes)".to_string());
-            self.update_status(
+            self.update_status_if_active(
                 job_id,
                 "failed",
                 Some(false),
@@ -1598,7 +1605,11 @@ impl CreateJobTool {
         };
         let status = state.to_string();
         let reason = (!success).then(|| message.to_owned());
-        self.update_status(
+        // WI#1262 (checklist item 4): the inline waiter is one of several
+        // terminal writers. Guard it like the callback, the cancellation and
+        // the deferred waiter so a cancellation that already landed keeps the
+        // row, instead of this waiter writing a second terminal status.
+        self.update_status_if_active(
             job_id,
             &status,
             Some(success),

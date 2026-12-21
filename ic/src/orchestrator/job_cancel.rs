@@ -58,6 +58,14 @@ pub enum JobCancelError {
         "job {job_id} already reached stored terminal status '{status}'; the terminal result was preserved and the job was not cancelled"
     )]
     StoredOutcomeConflict { job_id: Uuid, status: String },
+    /// WI#1262 (checklist item 4): a worker result already claimed the
+    /// container handle — `/complete` or the unreported-exit watcher recorded
+    /// it. Cancellation must not claim a synthetic stop over it, move the
+    /// context, or write a second terminal status.
+    #[error(
+        "job {job_id} already reported a worker result; the terminal outcome was preserved and the job was not cancelled"
+    )]
+    CompletionConflict { job_id: Uuid },
 }
 
 /// The independent effects achieved by one cancellation attempt.
@@ -136,6 +144,17 @@ impl JobCanceller {
         job_id: Uuid,
         policy: CancelPolicy,
     ) -> Result<CancelReport, JobCancelError> {
+        // WI#1262 (checklist item 4 / WI#1268 BIM-1): whichever path claims
+        // the handle first owns the terminal outcome. A worker result already
+        // recorded by `/complete` or the exit watcher — including one whose
+        // database write has not landed yet — must win: refuse before any
+        // runtime call, so the context, the stored row, the tool response and
+        // the deferred reply cannot all say `cancelled` while the row holds
+        // the worker's outcome. A handle this canceller already claimed for a
+        // stop (persistence retry) is still cancellable.
+        if self.handle_has_worker_result(job_id).await {
+            return Err(JobCancelError::CompletionConflict { job_id });
+        }
         let persistence_retry = self.context_is_cancelled(job_id).await;
         // WI#1262 BIL-1: refuse before stopping anything when the stored row
         // already holds a terminal outcome that is not a cancellation and the
@@ -188,6 +207,19 @@ impl JobCanceller {
         Ok(report)
     }
 
+    /// Whether a worker result already owns the container handle. A handle
+    /// this canceller claimed for a stop (`stop_claimed`) is not a worker
+    /// result, so a persistence retry stays possible.
+    async fn handle_has_worker_result(&self, job_id: Uuid) -> bool {
+        let Some(manager) = &self.job_manager else {
+            return false;
+        };
+        manager
+            .get_handle(job_id)
+            .await
+            .is_some_and(|handle| handle.completion_result.is_some() && !handle.stop_claimed)
+    }
+
     async fn context_is_cancelled(&self, job_id: Uuid) -> bool {
         match &self.context_manager {
             Some(manager) => manager
@@ -238,6 +270,12 @@ impl JobCanceller {
                 ) => {}
                 Err(OrchestratorError::JobFinalizing { .. }) => {
                     return Err(JobCancelError::Finalizing { job_id });
+                }
+                // WI#1262 (checklist item 4): a worker result claimed the
+                // handle between the preflight read and this stop. The stop
+                // claimed nothing, so the outcome stays with the worker.
+                Err(OrchestratorError::JobAlreadyCompleted { .. }) => {
+                    return Err(JobCancelError::CompletionConflict { job_id });
                 }
                 Err(OrchestratorError::Docker { reason }) => {
                     // stop_job claims the terminal handle and revokes all job

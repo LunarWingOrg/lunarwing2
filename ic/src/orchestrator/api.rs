@@ -298,9 +298,15 @@ async fn report_complete(
         }
     }
     let status = completion_report_status(&report);
-    if let Some(ref store) = state.store
-        && let Err(e) = store
-            .update_sandbox_job_status(
+    // WI#1262 (checklist item 4 / WI#1268): the accepted callback used to write
+    // unconditionally, so a cancellation or deferred write that landed first
+    // was overwritten and the row ended up holding the second of two terminal
+    // statuses. Guard it like every other terminal writer: the first one to
+    // land owns the outcome, and a callback whose write is skipped or fails
+    // can still be recovered by the deferred waiter from the handle result.
+    if let Some(ref store) = state.store {
+        match store
+            .update_sandbox_job_status_if_active(
                 job_id,
                 status,
                 Some(report.success),
@@ -309,13 +315,22 @@ async fn report_complete(
                 Some(Utc::now()),
             )
             .await
-    {
-        tracing::warn!(
-            job_id = %job_id,
-            status = status,
-            "Failed to persist sandbox job completion status: {}",
-            e
-        );
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!(
+                job_id = %job_id,
+                status = status,
+                "Sandbox job completion status skipped: row already terminal"
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    status = status,
+                    "Failed to persist sandbox job completion status: {}",
+                    e
+                );
+            }
+        }
     }
 
     // Broadcast an SSE JobResult so the job monitor can transition the
