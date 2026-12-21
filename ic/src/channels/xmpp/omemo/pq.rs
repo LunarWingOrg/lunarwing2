@@ -204,8 +204,8 @@ pub const fn advertises_post_quantum_omemo() -> bool {
 /// The `disco#info` features this path advertises for OMEMO.
 ///
 /// Algorithm and namespace names only — no key material, no session state.
-/// Returned as a `Vec<String>` because that is the shape `DiscoInfoResult`
-/// takes; the caller owns the ordering it publishes.
+/// Returned as a `Vec<String>`; the caller collects it into whatever feature
+/// set its `disco#info` result uses, so the published ordering is the caller's.
 pub fn advertised_omemo_features() -> Vec<String> {
     let mut features: Vec<String> = ADVERTISED_NAMESPACES
         .iter()
