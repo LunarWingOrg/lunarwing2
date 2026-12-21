@@ -35,8 +35,8 @@ def standard_rows():
     return rows
 
 
-def repair_rows(corrected: bool):
-    return [
+def repair_rows(corrected: bool, result: str = ""):
+    rows = [
         {"id": 1, "timestamp": 1, "role": "user", "content": "question"},
         {"id": 2, "timestamp": 1, "role": "assistant",
          "tool_calls": [{"name": "memory"}] if corrected else "malformed-private-call"},
@@ -47,6 +47,19 @@ def repair_rows(corrected: bool):
         {"id": 7, "role": "tool", "content": "unassociated-private-result"},
         {"id": 8, "role": "assistant", "content": "final"},
     ]
+    if not result:
+        return rows
+    # Only the first exchange, with no result slot freed by the repair.
+    rows = rows[:4]
+    if result == "absent":
+        del rows[2]
+    elif result == "blank":
+        rows[2]["content"] = " "
+    elif result == "unmatched":
+        rows[2]["tool_call_id"] = "unrelated"
+    else:
+        raise ValueError("unknown result fixture")
+    return rows
 
 
 def snapshot(home: Path, session: str, rows):
@@ -71,8 +84,11 @@ def snapshot(home: Path, session: str, rows):
 
 def main():
     url = os.environ["DATABASE_URL"]
-    mode = sys.argv[2]
-    rows = repair_rows(mode == "corrected") if mode in ("malformed", "corrected") else standard_rows()
+    mode, _, result = sys.argv[2].partition(":")
+    if mode in ("malformed", "corrected"):
+        rows = repair_rows(mode == "corrected", result)
+    else:
+        rows = standard_rows()
     with tempfile.TemporaryDirectory() as home:
         source = snapshot(Path(home), sys.argv[1], rows)
     mapped = map_agent(source)

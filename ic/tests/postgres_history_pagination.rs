@@ -143,6 +143,60 @@ async fn kawarimi_repairs_tied_calls_without_moving_native_messages() {
 }
 
 #[tokio::test]
+async fn kawarimi_growing_tied_exchange_keeps_the_answer_before_a_native_question() {
+    let db = test_backend().await;
+    let conn = db.pool().get().await.unwrap();
+    for result in ["absent", "blank", "unmatched"] {
+        let session = Uuid::new_v4();
+        let id = import_kawarimi(session, &format!("malformed:{result}"));
+        let initial = db.list_conversation_messages(id).await.unwrap();
+        let answer = initial.last().unwrap();
+        assert_eq!(answer.content, "answer");
+        let native = Uuid::new_v4();
+        let order: i64 = conn
+            .query_one(
+                "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at)
+                 VALUES ($1, $2, 'user', 'native request', $3) RETURNING write_order",
+                &[&native, &id, &answer.created_at],
+            )
+            .await
+            .unwrap()
+            .get(0);
+
+        for _ in 0..2 {
+            assert_eq!(import_kawarimi(session, &format!("corrected:{result}")), id);
+            let rows = db.list_conversation_messages(id).await.unwrap();
+            assert_eq!(rows.len(), initial.len() + 2);
+            assert_eq!(rows[0].id, initial[0].id);
+            assert_eq!(rows[1].role, "tool_calls");
+            assert_eq!(rows[rows.len() - 2].id, answer.id);
+            assert_eq!(rows.last().unwrap().id, native);
+            assert!(rows.iter().all(|r| r.created_at == answer.created_at));
+            let current: i64 = conn
+                .query_one(
+                    "SELECT write_order FROM conversation_messages WHERE id = $1",
+                    &[&native],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(current, order);
+
+            let reopened = history::history_client(test_backend().await).await;
+            let body = history::get(reopened(id)).await;
+            let turns = body["turns"].as_array().unwrap();
+            assert_eq!(turns.len(), 2);
+            assert_eq!(turns[0]["user_input"], "question");
+            assert_eq!(turns[0]["tool_calls"][0]["result_missing"], true);
+            assert_eq!(turns[0]["response"], "answer");
+            assert_eq!(turns[1]["user_input"], "native request");
+            assert!(turns[1]["tool_calls"].as_array().unwrap().is_empty());
+            assert!(turns[1]["response"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
 async fn kawarimi_reopens_imported_tools_after_gateway_restart() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/kawarimi_tool_history.json")).unwrap();

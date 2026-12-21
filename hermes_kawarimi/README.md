@@ -127,12 +127,16 @@ any previous separate result row untouched. After correcting the source, a
 subsequent import can associate the output and retire that separate row.
 
 When timestamps tie, Hermes orders messages by source id. PostgreSQL uses
-`write_order` (migration V29). A repaired call may be inserted after an
-answer that already exists. The loader checks ties involving imported calls
-or results. If their order differs, it reinserts displaced rows using existing
-`write_order` values, including those freed by consumed results. UUIDs and
-timestamps stay unchanged. Native messages keep their positions. The whole
-repair rolls back if any write fails.
+`write_order` (migration V29). Before writing tied calls or results, the
+loader records the existing order, including native messages. A repaired
+call stays with its exchange, even when a later native question has the
+same timestamp. If an earlier repair already displaced the answer, re-import
+uses the source question and call sequence to bring it back. The loader
+reuses slots freed by consumed results or shifts imported rows to make room
+on the original question's side of the native message. UUIDs,
+timestamps and native `write_order` values stay unchanged. If there is no
+room between those neighbors, the import reports the conflict and rolls
+back the database transaction. Check the source timestamps before retrying.
 
 ## Memory providers (Mem0, Enfold)
 
