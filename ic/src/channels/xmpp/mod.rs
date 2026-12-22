@@ -2059,11 +2059,16 @@ async fn handle_message_stanza(
                             if encrypted_room {
                                 return Ok(());
                             }
-                            if config.allow_plaintext_fallback {
-                                extract_body_from_message(&msg).unwrap_or_default()
-                            } else {
+                            let Some(body) = receive_plaintext_fallback_body(
+                                config,
+                                &msg,
+                                &sender_bare,
+                                "decrypt_failure",
+                                omemo.kex_policy(),
+                            ) else {
                                 return Ok(());
-                            }
+                            };
+                            body
                         }
                     }
                 }
@@ -2078,11 +2083,16 @@ async fn handle_message_stanza(
                     if encrypted_room {
                         return Ok(());
                     }
-                    if config.allow_plaintext_fallback {
-                        extract_body_from_message(&msg).unwrap_or_default()
-                    } else {
+                    let Some(body) = receive_plaintext_fallback_body(
+                        config,
+                        &msg,
+                        &from_jid,
+                        "parse_failure",
+                        omemo.kex_policy(),
+                    ) else {
                         return Ok(());
-                    }
+                    };
+                    body
                 }
             }
         } else {
