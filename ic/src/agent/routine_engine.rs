@@ -4201,10 +4201,9 @@ mod tests {
         ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
-                return Err(crate::tools::ToolError::ExecutionFailed {
-                    name: "counting_routine".to_string(),
-                    reason: "fixture failure".to_string(),
-                });
+                return Err(crate::tools::ToolError::ExecutionFailed(
+                    "fixture failure".to_string(),
+                ));
             }
             Ok(crate::tools::ToolOutput::success(
                 serde_json::json!({"ok": true}),
