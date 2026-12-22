@@ -53,6 +53,16 @@ struct TerminalToolState {
     sweeps: u32,
 }
 
+/// Label a recorded tool-failure message for the terminal warnings, so an
+/// operator can tell "repair me" from "don't bother" (WI#1266).
+fn classify_last_error(last_error: Option<&str>) -> &'static str {
+    match last_error {
+        None => "unknown",
+        Some(message) if crate::tools::is_autonomous_refusal_message(message) => "policy_refusal",
+        Some(_) => "execution_error",
+    }
+}
+
 /// Outcome of splitting a broken-tool sweep into terminal and repairable sets.
 struct TerminalSplit {
     /// Tools that still need a repair attempt.
@@ -325,6 +335,7 @@ impl DefaultSelfRepair {
                 max_repair_attempts = self.max_repair_attempts,
                 failure_count = tool.failure_count,
                 terminal_for_secs = now.signed_duration_since(first_seen).num_seconds(),
+                last_error_class = classify_last_error(tool.last_error.as_deref()),
                 last_error = tool.last_error.as_deref().unwrap_or("unknown"),
                 "Tool repair is terminal; manual intervention required \
                  (suppressing repair until operator action or restart)"
@@ -346,6 +357,7 @@ impl DefaultSelfRepair {
                 failure_count = tool.failure_count,
                 suppressed_sweeps = TERMINAL_REMINDER_SWEEPS,
                 terminal_for_secs = now.signed_duration_since(first_seen).num_seconds(),
+                last_error_class = classify_last_error(tool.last_error.as_deref()),
                 last_error = tool.last_error.as_deref().unwrap_or("unknown"),
                 "Tool repair is still terminal after {TERMINAL_REMINDER_SWEEPS} \
                  suppressed sweeps; manual intervention required"
@@ -398,6 +410,47 @@ impl DefaultSelfRepair {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         alerts.insert(job_id)
+    }
+
+    /// Drop rows whose recorded failures are policy refusals (WI#1266).
+    ///
+    /// A refusal is raised before the tool runs, so the row is not evidence
+    /// that the tool is broken. Refusals are no longer recorded, but rows
+    /// written before that fix (or by another caller) would otherwise stay
+    /// eligible for a WASM rebuild that can never succeed.
+    ///
+    /// Only rows whose *latest* failure is a refusal are dropped: a row
+    /// holding genuine execution errors keeps them, and a refusal never
+    /// clears an earlier real failure.
+    async fn drop_policy_refusal_rows(&self, tools: Vec<BrokenTool>) -> Vec<BrokenTool> {
+        let mut kept = Vec::with_capacity(tools.len());
+        for tool in tools {
+            let refusal = tool
+                .last_error
+                .as_deref()
+                .is_some_and(crate::tools::is_autonomous_refusal_message);
+            if !refusal {
+                kept.push(tool);
+                continue;
+            }
+            let Some(ref store) = self.store else {
+                kept.push(tool);
+                continue;
+            };
+            match store.record_tool_success(&tool.name).await {
+                Ok(()) => tracing::info!(
+                    tool = %tool.name,
+                    failure_count = tool.failure_count,
+                    "Cleared tool-failure row recorded from policy refusals; \
+                     the tool was never executed"
+                ),
+                Err(e) => {
+                    tracing::warn!(tool = %tool.name, "Failed to clear refusal-only row: {}", e);
+                    kept.push(tool);
+                }
+            }
+        }
+        kept
     }
 }
 
@@ -603,6 +656,7 @@ impl SelfRepair for DefaultSelfRepair {
         // Threshold: 5 failures before considering a tool broken
         match store.get_broken_tools(5).await {
             Ok(tools) => {
+                let tools = self.drop_policy_refusal_rows(tools).await;
                 // Count only tools actually about to be repaired; a terminal
                 // tool is reported separately instead of inflating the
                 // "needing repair" count every sweep (WI#1043).
@@ -647,6 +701,7 @@ impl SelfRepair for DefaultSelfRepair {
             }
         }
     }
+
 
     async fn repair_broken_tool(&self, tool: &BrokenTool) -> Result<RepairResult, RepairError> {
         let Some(ref builder) = self.builder else {
@@ -1957,5 +2012,72 @@ mod tests {
         // Idempotent: nothing left to reset.
         let again = db.reset_tool_repair_attempts().await.unwrap();
         assert_eq!(again, 0);
+    }
+
+    /// WI#1266: a row whose latest recorded failure is a policy refusal must
+    /// not reach the repair loop — the tool was never executed, so a WASM
+    /// rebuild could never have "fixed" it.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn refusal_only_rows_are_dropped_before_repair() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let refusal = crate::tools::autonomous_unavailable_error("gotify", "room@conf.example")
+            .to_string();
+
+        for _ in 0..9 {
+            db.record_tool_failure("gotify", &refusal).await.unwrap();
+        }
+        db.increment_repair_attempts("gotify").await.unwrap();
+        assert_eq!(db.get_broken_tools(5).await.unwrap().len(), 1);
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 1)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        assert!(
+            repair.detect_broken_tools().await.is_empty(),
+            "a refusal-only row must not be handed to the repair loop"
+        );
+        assert!(
+            db.get_broken_tools(5).await.unwrap().is_empty(),
+            "the polluted row must be cleared, not just skipped"
+        );
+    }
+
+    /// WI#1266: dropping a refusal-only row must not discard genuine failures
+    /// recorded before it — the row stays eligible for repair.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn refusal_after_real_failures_keeps_the_incident() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let refusal = crate::tools::autonomous_unavailable_error("gotify", "room@conf.example")
+            .to_string();
+
+        for _ in 0..5 {
+            db.record_tool_failure("gotify", "connection refused")
+                .await
+                .unwrap();
+        }
+        db.record_tool_failure("gotify", &refusal).await.unwrap();
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(detected.len(), 1, "genuine failures must still be repaired");
+        assert_eq!(detected[0].failure_count, 6);
+    }
+
+    /// WI#1266: the terminal warnings must name the class of the last error so
+    /// an operator can tell a real wedge from a policy refusal.
+    #[test]
+    fn last_error_class_distinguishes_refusals() {
+        let refusal = crate::tools::autonomous_unavailable_error("gotify", "room@conf.example")
+            .to_string();
+
+        assert_eq!(classify_last_error(Some(&refusal)), "policy_refusal");
+        assert_eq!(classify_last_error(Some("boom")), "execution_error");
+        assert_eq!(classify_last_error(None), "unknown");
     }
 }
