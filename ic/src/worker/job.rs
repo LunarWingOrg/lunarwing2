@@ -207,6 +207,39 @@ impl Worker {
         &self.deps.tools
     }
 
+    /// The model-facing tool list for this job: every tool visible to the
+    /// job's `user_id`, narrowed to what this job's autonomous permissions
+    /// actually permit (WI#1266).
+    ///
+    /// `execute_tool_inner` blocks on `deps.approval_context`, so advertising
+    /// anything outside it shows the model a tool the execution gate will
+    /// refuse — burning a round and, before this fix, booking a refusal as a
+    /// tool failure. Server instructions are re-attached after the filter.
+    async fn autonomous_tool_definitions(&self) -> Vec<crate::llm::ToolDefinition> {
+        let Ok(context) = self.context_manager().get_context(self.job_id).await else {
+            return Vec::new();
+        };
+        let allowed: std::collections::HashSet<String> = match &self.deps.approval_context {
+            Some(crate::tools::ApprovalContext::Autonomous { allowed_tools }) => {
+                allowed_tools.clone()
+            }
+            // No explicit context: the gate falls back to the approval tier
+            // plus the static denylist, so advertise exactly that.
+            None => self
+                .tools()
+                .all()
+                .await
+                .into_iter()
+                .filter(|tool| {
+                    !crate::tools::is_autonomous_tool_denylisted(tool.name())
+                        && !tool.requires_approval(&serde_json::json!({})).is_required()
+                })
+                .map(|tool| tool.name().to_string())
+                .collect(),
+        };
+        crate::tools::autonomous_tool_definitions(self.tools(), &allowed, &context.user_id).await
+    }
+
     fn store(&self) -> Option<&Arc<dyn Database>> {
         self.deps.store.as_ref()
     }
@@ -428,20 +461,7 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         let max_iterations = worker_iteration_limit(job_context.as_ref());
 
         // Initial tool definitions for planning (will be refreshed in loop).
-        // Advertise exactly what this job's autonomous permissions permit, so
-        // the model is never shown a tool the execution gate would refuse
-        // (WI#1266).
-        reason_ctx.available_tools = match job_context.as_ref() {
-            Some(context) => {
-                crate::tools::autonomous_tool_definitions(
-                    self.tools(),
-                    self.deps.extension_manager.as_ref(),
-                    &context.user_id,
-                )
-                .await
-            }
-            None => Vec::new(),
-        };
+        reason_ctx.available_tools = self.autonomous_tool_definitions().await;
 
         // Generate plan if planning is enabled
         let plan = if self.use_planning() {
@@ -1482,26 +1502,8 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
         reason_ctx: &mut ReasoningContext,
         _iteration: usize,
     ) -> Option<LoopOutcome> {
-        // Refresh tool definitions so newly built tools become visible. The
-        // list stays intersected with the job's autonomous permissions, so a
-        // tool that becomes permitted mid-job is advertised and one that is
-        // refused is not (WI#1266).
-        reason_ctx.available_tools = match self
-            .worker
-            .context_manager()
-            .get_context(self.worker.job_id)
-            .await
-        {
-            Ok(context) => {
-                crate::tools::autonomous_tool_definitions(
-                    self.worker.tools(),
-                    self.worker.deps.extension_manager.as_ref(),
-                    &context.user_id,
-                )
-                .await
-            }
-            Err(_) => Vec::new(),
-        };
+        // Refresh tool definitions so newly built tools become visible.
+        reason_ctx.available_tools = self.worker.autonomous_tool_definitions().await;
         None
     }
 

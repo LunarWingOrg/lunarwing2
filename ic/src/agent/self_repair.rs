@@ -412,44 +412,39 @@ impl DefaultSelfRepair {
         alerts.insert(job_id)
     }
 
-    /// Drop rows whose recorded failures are policy refusals (WI#1266).
+    /// Keep rows whose latest recorded failure is a policy refusal out of the
+    /// repair sweep (WI#1266).
     ///
     /// A refusal is raised before the tool runs, so the row is not evidence
     /// that the tool is broken. Refusals are no longer recorded, but rows
-    /// written before that fix (or by another caller) would otherwise stay
-    /// eligible for a WASM rebuild that can never succeed.
+    /// written before that fix would otherwise stay eligible for a WASM
+    /// rebuild that can never succeed — and keep the hourly terminal warning
+    /// naming a healthy tool.
     ///
-    /// Only rows whose *latest* failure is a refusal are dropped: a row
-    /// holding genuine execution errors keeps them, and a refusal never
-    /// clears an earlier real failure.
-    async fn drop_policy_refusal_rows(&self, tools: Vec<BrokenTool>) -> Vec<BrokenTool> {
-        let mut kept = Vec::with_capacity(tools.len());
-        for tool in tools {
-            let refusal = tool
-                .last_error
-                .as_deref()
-                .is_some_and(crate::tools::is_autonomous_refusal_message);
-            if !refusal {
-                kept.push(tool);
-                continue;
-            }
-            let Some(ref store) = self.store else {
-                kept.push(tool);
-                continue;
-            };
-            match store.record_tool_success(&tool.name).await {
-                Ok(()) => tracing::info!(
-                    tool = %tool.name,
-                    failure_count = tool.failure_count,
-                    "Cleared tool-failure row recorded from policy refusals; \
-                     the tool was never executed"
-                ),
-                Err(e) => {
-                    tracing::warn!(tool = %tool.name, "Failed to clear refusal-only row: {}", e);
-                    kept.push(tool);
+    /// The row itself is left untouched: `tool_failures` keeps only the last
+    /// error and a count, so a refusal recorded last cannot be told apart from
+    /// genuine failures recorded before it, and clearing the row would discard
+    /// those. Skipping is therefore the only option that never destroys a real
+    /// incident; the next genuine failure makes the row eligible again.
+    fn skip_policy_refusal_rows(&self, tools: Vec<BrokenTool>) -> Vec<BrokenTool> {
+        let kept: Vec<BrokenTool> = tools
+            .into_iter()
+            .filter(|tool| {
+                let refusal = tool
+                    .last_error
+                    .as_deref()
+                    .is_some_and(crate::tools::is_autonomous_refusal_message);
+                if refusal {
+                    tracing::info!(
+                        tool = %tool.name,
+                        failure_count = tool.failure_count,
+                        "Skipping repair: last recorded failure is a policy refusal, \
+                         not an execution fault"
+                    );
                 }
-            }
-        }
+                !refusal
+            })
+            .collect();
         kept
     }
 }
@@ -656,7 +651,7 @@ impl SelfRepair for DefaultSelfRepair {
         // Threshold: 5 failures before considering a tool broken
         match store.get_broken_tools(5).await {
             Ok(tools) => {
-                let tools = self.drop_policy_refusal_rows(tools).await;
+                let tools = self.skip_policy_refusal_rows(tools);
                 // Count only tools actually about to be repaired; a terminal
                 // tool is reported separately instead of inflating the
                 // "needing repair" count every sweep (WI#1043).
@@ -2015,10 +2010,10 @@ mod tests {
 
     /// WI#1266: a row whose latest recorded failure is a policy refusal must
     /// not reach the repair loop — the tool was never executed, so a WASM
-    /// rebuild could never have "fixed" it.
+    /// rebuild could never have "fixed" it. The row itself is preserved.
     #[cfg(feature = "libsql")]
     #[tokio::test]
-    async fn refusal_only_rows_are_dropped_before_repair() {
+    async fn refusal_only_rows_are_skipped_before_repair() {
         let cm = Arc::new(ContextManager::new(10));
         let (db, _tmp_dir) = crate::testing::test_db().await;
         let refusal =
@@ -2037,34 +2032,42 @@ mod tests {
             repair.detect_broken_tools().await.is_empty(),
             "a refusal-only row must not be handed to the repair loop"
         );
-        assert!(
-            db.get_broken_tools(5).await.unwrap().is_empty(),
-            "the polluted row must be cleared, not just skipped"
+        assert_eq!(
+            db.get_broken_tools(5).await.unwrap().len(),
+            1,
+            "the row must be preserved, not cleared"
         );
     }
 
-    /// WI#1266: dropping a refusal-only row must not discard genuine failures
-    /// recorded before it — the row stays eligible for repair.
+    /// WI#1266: a genuine failure recorded after a refusal makes the row
+    /// eligible again — skipping must never swallow a real incident.
     #[cfg(feature = "libsql")]
     #[tokio::test]
-    async fn refusal_after_real_failures_keeps_the_incident() {
+    async fn real_failure_after_refusal_restores_the_incident() {
         let cm = Arc::new(ContextManager::new(10));
         let (db, _tmp_dir) = crate::testing::test_db().await;
         let refusal =
             crate::tools::autonomous_unavailable_error("gotify", "room@conf.example").to_string();
 
         for _ in 0..5 {
-            db.record_tool_failure("gotify", "connection refused")
-                .await
-                .unwrap();
+            db.record_tool_failure("gotify", &refusal).await.unwrap();
         }
-        db.record_tool_failure("gotify", &refusal).await.unwrap();
 
         let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
             .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
 
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        db.record_tool_failure("gotify", "connection refused")
+            .await
+            .unwrap();
+
         let detected = repair.detect_broken_tools().await;
-        assert_eq!(detected.len(), 1, "genuine failures must still be repaired");
+        assert_eq!(
+            detected.len(),
+            1,
+            "a real failure must reach the repair loop"
+        );
         assert_eq!(detected[0].failure_count, 6);
     }
 

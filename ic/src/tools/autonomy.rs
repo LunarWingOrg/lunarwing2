@@ -43,21 +43,20 @@ pub fn autonomous_unavailable_error(tool_name: &str, owner_id: &str) -> crate::e
     }
 }
 
-/// The model-facing tool list for an autonomous run: every tool this run's
-/// permissions actually permit, re-annotated with each MCP server's
-/// instructions.
+/// The model-facing tool list for an autonomous run: the tools visible to
+/// `user_id`, narrowed to what `allowed` permits, re-annotated with each MCP
+/// server's instructions.
 ///
-/// `user_id` is the run's identity for visibility only. The execution gate
-/// (`autonomous_allowed_tool_names`) is the authority on what may run, so a
-/// run whose `user_id` is not the tenant owner — a room JID, say — is never
-/// advertised a tool the gate would refuse (WI#1266). Callers must not filter
-/// this list again.
+/// The autonomous filter can drop exactly the tool that carried its server's
+/// instructions at discovery time (WI#986), so they are re-attached to the
+/// first surviving tool of each server. Sharing this helper keeps the worker
+/// and the lightweight routine path filtering identically, so a tool is never
+/// advertised and then refused by the execution gate (WI#1266).
 pub async fn autonomous_tool_definitions(
     tools: &ToolRegistry,
-    extension_manager: Option<&Arc<ExtensionManager>>,
+    allowed: &HashSet<String>,
     user_id: &str,
 ) -> Vec<ToolDefinition> {
-    let allowed = autonomous_allowed_tool_names(tools, extension_manager, user_id).await;
     let mut defs: Vec<ToolDefinition> = tools
         .tool_definitions_for_user(user_id)
         .await
@@ -322,18 +321,16 @@ mod tests {
         assert!(allowed.contains("owner_gate"));
     }
 
+    /// `register_sync` is what marks a name builtin, so these fixtures start
+    /// from the builtin set the allow-list is built from.
     #[tokio::test]
     async fn autonomous_scope_excludes_owner_scoped_tools_for_other_owner() {
         let tools = Arc::new(ToolRegistry::new());
-        tools
-            .register(Arc::new(OwnerScopedTool {
-                name: "mcp_scoped",
-                owner: "tenant-owner",
-            }))
-            .await;
-        tools
-            .register(Arc::new(FakeTool { name: "unscoped" }))
-            .await;
+        tools.register_sync(Arc::new(OwnerScopedTool {
+            name: "mcp_scoped",
+            owner: "tenant-owner",
+        }));
+        tools.register_sync(Arc::new(FakeTool { name: "unscoped" }));
 
         let allowed = autonomous_allowed_tool_names(&tools, None, "room@conference.example").await;
 
@@ -344,17 +341,15 @@ mod tests {
     #[tokio::test]
     async fn autonomous_tool_definitions_hide_tools_the_gate_refuses() {
         let tools = Arc::new(ToolRegistry::new());
-        tools
-            .register(Arc::new(OwnerScopedTool {
-                name: "mcp_scoped",
-                owner: "tenant-owner",
-            }))
-            .await;
-        tools
-            .register(Arc::new(FakeTool { name: "unscoped" }))
-            .await;
+        tools.register_sync(Arc::new(OwnerScopedTool {
+            name: "mcp_scoped",
+            owner: "tenant-owner",
+        }));
+        tools.register_sync(Arc::new(FakeTool { name: "unscoped" }));
 
-        let defs = autonomous_tool_definitions(&tools, None, "room@conference.example").await;
+        // `unscoped` is the only name the gate permits for a room-scoped run.
+        let allowed = autonomous_allowed_tool_names(&tools, None, "room@conference.example").await;
+        let defs = autonomous_tool_definitions(&tools, &allowed, "room@conference.example").await;
         let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
 
         assert_eq!(names, vec!["unscoped"]);
