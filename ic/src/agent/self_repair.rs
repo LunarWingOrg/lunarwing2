@@ -702,7 +702,6 @@ impl SelfRepair for DefaultSelfRepair {
         }
     }
 
-
     async fn repair_broken_tool(&self, tool: &BrokenTool) -> Result<RepairResult, RepairError> {
         let Some(ref builder) = self.builder else {
             self.note_manual_required(&tool.name);
@@ -2022,8 +2021,8 @@ mod tests {
     async fn refusal_only_rows_are_dropped_before_repair() {
         let cm = Arc::new(ContextManager::new(10));
         let (db, _tmp_dir) = crate::testing::test_db().await;
-        let refusal = crate::tools::autonomous_unavailable_error("gotify", "room@conf.example")
-            .to_string();
+        let refusal =
+            crate::tools::autonomous_unavailable_error("gotify", "room@conf.example").to_string();
 
         for _ in 0..9 {
             db.record_tool_failure("gotify", &refusal).await.unwrap();
@@ -2051,8 +2050,8 @@ mod tests {
     async fn refusal_after_real_failures_keeps_the_incident() {
         let cm = Arc::new(ContextManager::new(10));
         let (db, _tmp_dir) = crate::testing::test_db().await;
-        let refusal = crate::tools::autonomous_unavailable_error("gotify", "room@conf.example")
-            .to_string();
+        let refusal =
+            crate::tools::autonomous_unavailable_error("gotify", "room@conf.example").to_string();
 
         for _ in 0..5 {
             db.record_tool_failure("gotify", "connection refused")
@@ -2073,8 +2072,8 @@ mod tests {
     /// an operator can tell a real wedge from a policy refusal.
     #[test]
     fn last_error_class_distinguishes_refusals() {
-        let refusal = crate::tools::autonomous_unavailable_error("gotify", "room@conf.example")
-            .to_string();
+        let refusal =
+            crate::tools::autonomous_unavailable_error("gotify", "room@conf.example").to_string();
 
         assert_eq!(classify_last_error(Some(&refusal)), "policy_refusal");
         assert_eq!(classify_last_error(Some("boom")), "execution_error");

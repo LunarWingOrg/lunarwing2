@@ -970,9 +970,7 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 // never executed the tool, so it is not evidence that the tool
                 // is broken: recording it would drive a healthy extension to
                 // "terminal repair required" (WI#1266).
-                if !refusal
-                    && let Some(store) = self.store()
-                {
+                if !refusal && let Some(store) = self.store() {
                     let store = store.clone();
                     let tool_name = selection.tool_name.clone();
                     let error_msg = e.to_string();
@@ -2506,10 +2504,7 @@ mod tests {
 
     /// Build a worker wired to a real migrated test database.
     #[cfg(feature = "libsql")]
-    async fn make_worker_with_store(
-        tools: Vec<Arc<dyn Tool>>,
-        db: Arc<dyn Database>,
-    ) -> Worker {
+    async fn make_worker_with_store(tools: Vec<Arc<dyn Tool>>, db: Arc<dyn Database>) -> Worker {
         let registry = ToolRegistry::new();
         for t in tools {
             registry.register(t).await;

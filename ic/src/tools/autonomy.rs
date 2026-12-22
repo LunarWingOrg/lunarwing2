@@ -317,8 +317,7 @@ mod tests {
         // A routine created in a shared conversation carries the room JID as
         // its user_id; the active extension tool must still be reachable.
         let allowed =
-            autonomous_allowed_tool_names(&tools, Some(&manager), "room@conference.example")
-                .await;
+            autonomous_allowed_tool_names(&tools, Some(&manager), "room@conference.example").await;
 
         assert!(allowed.contains("owner_gate"));
     }
@@ -336,8 +335,7 @@ mod tests {
             .register(Arc::new(FakeTool { name: "unscoped" }))
             .await;
 
-        let allowed =
-            autonomous_allowed_tool_names(&tools, None, "room@conference.example").await;
+        let allowed = autonomous_allowed_tool_names(&tools, None, "room@conference.example").await;
 
         assert!(allowed.contains("unscoped"));
         assert!(!allowed.contains("mcp_scoped"));

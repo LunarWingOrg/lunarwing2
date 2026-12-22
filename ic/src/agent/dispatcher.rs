@@ -395,9 +395,14 @@ impl Agent {
         params: &serde_json::Value,
         job_ctx: &JobContext,
     ) -> (Result<String, Error>, Vec<crate::tools::ToolImage>) {
-        let (result, images) =
-            execute_chat_tool_standalone_rich(self.tools(), self.safety(), tool_name, params, job_ctx)
-                .await;
+        let (result, images) = execute_chat_tool_standalone_rich(
+            self.tools(),
+            self.safety(),
+            tool_name,
+            params,
+            job_ctx,
+        )
+        .await;
         if result.is_ok() {
             self.note_tool_success(tool_name);
         }
