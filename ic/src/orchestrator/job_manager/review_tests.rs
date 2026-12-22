@@ -719,7 +719,12 @@ async fn stop_refuses_a_handle_a_worker_result_already_owns() {
         "the worker's result must not be reclassified as a claimed stop"
     );
     assert_eq!(
-        handle.completion_result.as_ref().unwrap().message.as_deref(), // safety: test-only
+        handle
+            .completion_result
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref(), // safety: test-only
         Some("Awaiting approval"),
         "the genuine worker result must be preserved"
     );
