@@ -334,6 +334,26 @@ impl OmemoKexPolicy {
     pub fn permits_plaintext_fallback(self) -> bool {
         !self.requires_post_quantum()
     }
+
+    /// Whether an inbound stanza that *claimed* OMEMO but failed may be
+    /// reinterpreted as a plaintext message.
+    ///
+    /// This is the **receive rule**, and it is deliberately not the same
+    /// decision as [`Self::permits_plaintext_fallback`]. That predicate
+    /// governs what this daemon *emits*: refusing to produce cleartext. This
+    /// one governs what it *accepts*. A stanza carrying an `<encrypted>`
+    /// payload whose decryption or parse fails is not a plaintext message that
+    /// happened to arrive in the clear — it is a negotiation this daemon
+    /// attempted and lost. G4's own rule says a failed negotiation must never
+    /// be silently reinterpreted as success, so under [`Self::HybridRequired`]
+    /// the delivery must stop rather than fall through to the stanza body.
+    ///
+    /// Inbound stanzas that never claimed OMEMO at all are untouched by this
+    /// rule: they are not a negotiation this daemon performed, and they keep
+    /// whatever `allow_plaintext_fallback` decides.
+    pub fn permits_failed_negotiation_fallback(self) -> bool {
+        !self.requires_post_quantum()
+    }
 }
 
 /// Parse one policy name.
@@ -751,6 +771,34 @@ mod tests {
                 policy.permits_plaintext_fallback(),
                 !policy.requires_post_quantum(),
                 "{policy} must keep the two predicates consistent"
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_required_refuses_reinterpreting_a_failed_inbound_negotiation() {
+        // The receive rule: a stanza that claimed OMEMO and failed is a
+        // negotiation this daemon lost, not a plaintext message. Under
+        // `hybrid-required` it must not be delivered from the stanza body.
+        assert!(!OmemoKexPolicy::HybridRequired.permits_failed_negotiation_fallback());
+
+        // `classical-only` is the documented migration hatch and `hybrid-first`
+        // is the default, so both still defer to `allow_plaintext_fallback`.
+        assert!(OmemoKexPolicy::HybridFirst.permits_failed_negotiation_fallback());
+        assert!(OmemoKexPolicy::ClassicalOnly.permits_failed_negotiation_fallback());
+    }
+
+    #[test]
+    fn receive_rule_agrees_with_the_requires_post_quantum_predicate() {
+        for policy in [
+            OmemoKexPolicy::HybridFirst,
+            OmemoKexPolicy::HybridRequired,
+            OmemoKexPolicy::ClassicalOnly,
+        ] {
+            assert_eq!(
+                policy.permits_failed_negotiation_fallback(),
+                !policy.requires_post_quantum(),
+                "{policy} must keep the receive rule consistent with G4"
             );
         }
     }
