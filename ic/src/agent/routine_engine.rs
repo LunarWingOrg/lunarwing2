@@ -2187,14 +2187,7 @@ async fn autonomous_tool_definitions(
     allowed: &std::collections::HashSet<String>,
     user_id: &str,
 ) -> Vec<ToolDefinition> {
-    let mut tool_defs: Vec<ToolDefinition> = tools
-        .tool_definitions_for_user(user_id)
-        .await
-        .into_iter()
-        .filter(|tool| allowed.contains(&tool.name))
-        .collect();
-    tools.attach_server_instructions(&mut tool_defs).await;
-    tool_defs
+    crate::tools::autonomous_tool_definitions(tools, allowed, user_id).await
 }
 
 /// Execute a lightweight routine with tool execution support (agentic loop).
