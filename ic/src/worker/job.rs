@@ -2504,6 +2504,109 @@ mod tests {
         );
     }
 
+    /// Build a worker wired to a real migrated test database.
+    #[cfg(feature = "libsql")]
+    async fn make_worker_with_store(
+        tools: Vec<Arc<dyn Tool>>,
+        db: Arc<dyn Database>,
+    ) -> Worker {
+        let registry = ToolRegistry::new();
+        for t in tools {
+            registry.register(t).await;
+        }
+
+        let cm = Arc::new(crate::context::ContextManager::new(5));
+        let job_id = cm.create_job("test", "test job").await.unwrap(); // safety: test
+
+        let deps = WorkerDeps {
+            context_manager: cm,
+            llm: Arc::new(StubLlm),
+            safety: Arc::new(SafetyLayer::new(&SafetyConfig {
+                max_output_length: 100_000,
+                injection_check_enabled: false,
+            })),
+            tools: Arc::new(registry),
+            store: Some(db),
+            hooks: Arc::new(crate::hooks::HookRegistry::new()),
+            timeout: Duration::from_secs(30),
+            use_planning: false,
+            sse_tx: None,
+            approval_context: None,
+            http_interceptor: None,
+            extension_manager: None,
+        };
+
+        Worker::new(job_id, deps)
+    }
+
+    /// WI#1266: a policy refusal must leave the tool's health counters alone,
+    /// and must not clear failures recorded before it. Four real failures,
+    /// one refusal and a fifth real failure must reach the broken threshold
+    /// only on the last call.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn policy_refusal_neither_counts_nor_clears_tool_failures() {
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let db = db as Arc<dyn Database>;
+        let worker = make_worker_with_store(vec![], Arc::clone(&db)).await;
+        let mut reason_ctx = ReasoningContext::new();
+        let selection = ToolSelection {
+            tool_name: "wi1266_refused_tool".to_string(),
+            parameters: serde_json::json!({}),
+            reasoning: String::new(),
+            alternatives: vec![],
+            tool_call_id: "call-wi1266".to_string(),
+        };
+
+        let refusal = || {
+            Error::Tool(crate::error::ToolError::AutonomousUnavailable {
+                name: selection.tool_name.clone(),
+                reason: "not permitted for this run".to_string(),
+            })
+        };
+        let real_failure = || {
+            Error::Tool(crate::error::ToolError::ExecutionFailed {
+                name: selection.tool_name.clone(),
+                reason: "connection refused".to_string(),
+            })
+        };
+
+        for _ in 0..4 {
+            worker
+                .process_tool_result_job(&mut reason_ctx, &selection, Err(real_failure()))
+                .await
+                .expect("process result"); // safety: test
+        }
+        // The refusal must still reach the model so it can pick an alternative.
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection, Err(refusal()))
+            .await
+            .expect("process result"); // safety: test
+        assert_eq!(
+            reason_ctx.messages.len(),
+            5,
+            "the refusal must stay visible to the model"
+        );
+
+        // Let the spawned failure writes land before reading the row back.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let rows = db.get_broken_tools(5).await.expect("broken tools"); // safety: test
+        assert!(
+            rows.is_empty(),
+            "four real failures plus one refusal stay below the threshold"
+        );
+
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection, Err(real_failure()))
+            .await
+            .expect("process result"); // safety: test
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let rows = db.get_broken_tools(5).await.expect("broken tools"); // safety: test
+        assert_eq!(rows.len(), 1, "only the fifth real failure breaks the tool");
+        assert_eq!(rows[0].failure_count, 5, "the refusal was never counted");
+    }
+
     #[tokio::test]
     async fn test_token_budget_exceeded_fails_job() {
         let worker = make_worker(vec![]).await;
