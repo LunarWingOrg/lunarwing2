@@ -130,6 +130,104 @@ pub fn route_encrypted_namespace(namespace: &str) -> EncryptedRoute {
     }
 }
 
+/// Namespaces this path may advertise over `disco#info`, in published order.
+///
+/// The single entry is [`WIRE_NAMESPACE`]: this path speaks exactly one
+/// namespace, so it advertises exactly that one. A post-quantum namespace
+/// belongs here only once a stack can receive one, which is what the G2/G7
+/// block in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` prevents today.
+pub const ADVERTISED_NAMESPACES: [&str; 1] = [WIRE_NAMESPACE];
+
+/// Namespaces that must never appear in this path's advertised feature set.
+///
+/// Both are checked at compile time against [`advertises_namespace`], so
+/// publishing a post-quantum capability this daemon cannot receive fails the
+/// build instead of misleading a peer at runtime.
+const NEVER_ADVERTISED: [&str; 2] = ["urn:xmpp:omemo:2", "urn:monocles:omemo-pq:1"];
+
+const fn namespaces_equal(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether this path advertises `namespace` as a supported OMEMO namespace.
+///
+/// `const` so the checks below run at compile time. Discovery advertises only
+/// what [`route_encrypted_namespace`] can actually process: the two agree by
+/// construction, and both are pinned by tests against the same list.
+pub const fn advertises_namespace(namespace: &str) -> bool {
+    let mut index = 0;
+    while index < ADVERTISED_NAMESPACES.len() {
+        if namespaces_equal(ADVERTISED_NAMESPACES[index], namespace) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < NEVER_ADVERTISED.len() {
+        // safety: compile-time only, no runtime panic
+        assert!(!advertises_namespace(NEVER_ADVERTISED[index]));
+        index += 1;
+    }
+};
+
+const _: () = {
+    // safety: compile-time only, no runtime panic
+    assert!(advertises_namespace(WIRE_NAMESPACE));
+};
+
+/// Whether this path may answer a peer's discovery query by claiming
+/// post-quantum OMEMO support.
+///
+/// Always `false`: [`OFFERS_POST_QUANTUM`] is `false` and no namespace this
+/// path can receive carries PQ material. Kept as a named predicate so the
+/// advertised feature set is derived from the same fact the routing rule and
+/// the profile use, rather than from a second hand-maintained list.
+pub const fn advertises_post_quantum_omemo() -> bool {
+    OFFERS_POST_QUANTUM
+}
+
+/// The `disco#info` features this path advertises for OMEMO.
+///
+/// Algorithm and namespace names only — no key material, no session state.
+/// Returned as a `Vec<String>`; the caller collects it into whatever feature
+/// set its `disco#info` result uses, so the published ordering is the caller's.
+pub fn advertised_omemo_features() -> Vec<String> {
+    let mut features: Vec<String> = ADVERTISED_NAMESPACES
+        .iter()
+        .map(|namespace| (*namespace).to_string())
+        .collect();
+    if advertises_post_quantum_omemo() {
+        // Unreachable while `OFFERS_POST_QUANTUM` is false, and the const
+        // assertion beside `PROFILE` fails the build before it can be true
+        // without the plan's gates being cleared.
+        features.push(PQ_CAPABILITY_FEATURE.to_string());
+    }
+    features
+}
+
+/// The feature name a post-quantum OMEMO stack would advertise.
+///
+/// Not published today: [`advertises_post_quantum_omemo`] is `false`, so this
+/// name is never in [`advertised_omemo_features`]. It exists so the discovery
+/// half of G3 has a single name to graduate to, rather than a peer-side
+/// convention invented at the point of use.
+pub const PQ_CAPABILITY_FEATURE: &str = "urn:lunarwing:omemo-pq:1";
+
 /// Static description of the legacy OMEMO algorithms, not session telemetry.
 ///
 /// This is the only data the module carries; there is no session state, no key
@@ -234,6 +332,26 @@ impl OmemoKexPolicy {
     /// operator chose for `allow_plaintext_fallback`; only `hybrid-required`
     /// overrides that setting.
     pub fn permits_plaintext_fallback(self) -> bool {
+        !self.requires_post_quantum()
+    }
+
+    /// Whether an inbound stanza that *claimed* OMEMO but failed may be
+    /// reinterpreted as a plaintext message.
+    ///
+    /// This is the **receive rule**, and it is deliberately not the same
+    /// decision as [`Self::permits_plaintext_fallback`]. That predicate
+    /// governs what this daemon *emits*: refusing to produce cleartext. This
+    /// one governs what it *accepts*. A stanza carrying an `<encrypted>`
+    /// payload whose decryption or parse fails is not a plaintext message that
+    /// happened to arrive in the clear — it is a negotiation this daemon
+    /// attempted and lost. G4's own rule says a failed negotiation must never
+    /// be silently reinterpreted as success, so under [`Self::HybridRequired`]
+    /// the delivery must stop rather than fall through to the stanza body.
+    ///
+    /// Inbound stanzas that never claimed OMEMO at all are untouched by this
+    /// rule: they are not a negotiation this daemon performed, and they keep
+    /// whatever `allow_plaintext_fallback` decides.
+    pub fn permits_failed_negotiation_fallback(self) -> bool {
         !self.requires_post_quantum()
     }
 }
@@ -520,6 +638,75 @@ mod tests {
     }
 
     #[test]
+    fn discovery_advertises_exactly_the_namespace_the_router_accepts() {
+        // The discovery half of G3 must not advertise a namespace the receive
+        // path would refuse: a peer reading disco#info would otherwise start a
+        // session this daemon cannot complete.
+        for namespace in ADVERTISED_NAMESPACES {
+            assert_eq!(
+                route_encrypted_namespace(namespace),
+                EncryptedRoute::Legacy,
+                "advertised namespace {namespace:?} must route to the legacy stack"
+            );
+        }
+
+        assert_eq!(ADVERTISED_NAMESPACES, [WIRE_NAMESPACE]);
+    }
+
+    #[test]
+    fn discovery_refuses_every_foreign_omemo_namespace() {
+        // Every namespace the routing test refuses must also be absent from
+        // the advertised set, including the empty string and near-misses.
+        for namespace in [
+            "urn:xmpp:omemo:2",
+            "urn:monocles:omemo-pq:1",
+            "urn:xmpp:omemo:1",
+            "eu.siacs.conversations.axolotl.devicelist",
+            "eu.siacs.conversations.axolotl.bundles",
+            "urn:lunarwing:omemo-pq:1",
+            "eu.siacs.conversations.axolotl ",
+            "x.eu.siacs.conversations.axolotl",
+            "EU.SIACS.CONVERSATIONS.AXOLOTL",
+            "",
+        ] {
+            assert!(
+                !advertises_namespace(namespace),
+                "namespace {namespace:?} must not be advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_never_advertises_post_quantum_omemo() {
+        // Nothing here can negotiate a post-quantum session, so advertising a
+        // PQ feature would be a claim the receive path cannot honour.
+        assert!(!advertises_post_quantum_omemo());
+        assert!(!advertises_post_quantum_omemo() && !OFFERS_POST_QUANTUM);
+
+        let features = advertised_omemo_features();
+        assert_eq!(features, vec![WIRE_NAMESPACE.to_string()]);
+        assert!(!features.iter().any(|f| f == PQ_CAPABILITY_FEATURE));
+    }
+
+    #[test]
+    fn advertised_features_carry_names_and_never_key_material() {
+        let features = advertised_omemo_features();
+        assert!(!features.is_empty());
+
+        // Every advertised feature is a namespace name; none can hold key
+        // material because the set is built from `&'static str` constants.
+        for feature in &features {
+            assert!(feature.starts_with("eu.siacs.") || feature == PQ_CAPABILITY_FEATURE);
+            assert!(!feature.contains("BEGIN"));
+            assert!(!feature.contains("PRIVATE"));
+        }
+
+        // The advertised set is derived from the same list the router uses,
+        // so the two cannot drift into disagreeing.
+        assert_eq!(features.len(), ADVERTISED_NAMESPACES.len());
+    }
+
+    #[test]
     fn profile_distinguishes_the_message_cipher_from_the_payload_cipher() {
         assert_ne!(PROFILE.message_cipher, PROFILE.payload_cipher);
     }
@@ -584,6 +771,34 @@ mod tests {
                 policy.permits_plaintext_fallback(),
                 !policy.requires_post_quantum(),
                 "{policy} must keep the two predicates consistent"
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_required_refuses_reinterpreting_a_failed_inbound_negotiation() {
+        // The receive rule: a stanza that claimed OMEMO and failed is a
+        // negotiation this daemon lost, not a plaintext message. Under
+        // `hybrid-required` it must not be delivered from the stanza body.
+        assert!(!OmemoKexPolicy::HybridRequired.permits_failed_negotiation_fallback());
+
+        // `classical-only` is the documented migration hatch and `hybrid-first`
+        // is the default, so both still defer to `allow_plaintext_fallback`.
+        assert!(OmemoKexPolicy::HybridFirst.permits_failed_negotiation_fallback());
+        assert!(OmemoKexPolicy::ClassicalOnly.permits_failed_negotiation_fallback());
+    }
+
+    #[test]
+    fn receive_rule_agrees_with_the_requires_post_quantum_predicate() {
+        for policy in [
+            OmemoKexPolicy::HybridFirst,
+            OmemoKexPolicy::HybridRequired,
+            OmemoKexPolicy::ClassicalOnly,
+        ] {
+            assert_eq!(
+                policy.permits_failed_negotiation_fallback(),
+                !policy.requires_post_quantum(),
+                "{policy} must keep the receive rule consistent with G4"
             );
         }
     }

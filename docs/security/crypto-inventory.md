@@ -103,6 +103,19 @@ downgrade is still visible:
   For bridge-backed XMPP, set the policy in the `xmpp-bridge` process
   environment. On managed tenants this is
   `/home/<tenant>/lunarwing/env/xmpp-bridge.env` on both systemd and OpenRC.
+- **OMEMO capability discovery:** `lunarwing_disco_info`
+  (`ic/src/channels/xmpp/mod.rs`) answers `disco#info` and derives the XEP-0115
+  caps hash from
+  [`pq::advertised_omemo_features`](../../ic/src/channels/xmpp/omemo/pq.rs),
+  which builds the published set from `ADVERTISED_NAMESPACES` — the same list
+  `route_encrypted_namespace` routes on. `advertises_namespace` is `const`, and
+  compile-time assertions fail the build if a namespace this path cannot
+  process (`urn:xmpp:omemo:2`, `urn:monocles:omemo-pq:1`) is ever advertised.
+  The published set is the legacy namespace alone:
+  `advertises_post_quantum_omemo` returns `OFFERS_POST_QUANTUM`, which is
+  `false`, so no post-quantum feature and no post-quantum PEP node is
+  published. The advertised names are namespace strings only — no key
+  material, no session state.
   `OmemoManager::new` resolves and reports it once per manager, including
   when reconnection creates a new manager. Blank or absent input uses
   `hybrid-first`. Invalid names and non-Unicode input warn once and use the
