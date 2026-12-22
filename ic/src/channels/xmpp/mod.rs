@@ -6329,9 +6329,10 @@ mod tests {
     }
 
     /// A legacy-namespace payload whose `<header>` parses but whose `<key>` is
-    /// addressed to no device this daemon owns, so `decrypt` fails.
+    /// addressed to no device this daemon owns, so `decrypt` fails. `rid` is
+    /// `u32::MAX` because the local device id is a random non-zero `u32`.
     fn undecryptable_omemo_payload() -> Element {
-        "<encrypted xmlns='eu.siacs.conversations.axolotl'>\
+        let payload = "<encrypted xmlns='eu.siacs.conversations.axolotl'>\
              <header sid='7'>\
                  <key rid='4294967295'>AAAA</key>\
                  <iv>AAAAAAAAAAAAAAAAAAAAAA==</iv>\
@@ -6339,7 +6340,15 @@ mod tests {
              <payload>AAAA</payload>\
          </encrypted>"
             .parse::<Element>()
-            .expect("valid xml")
+            .expect("valid xml");
+
+        // Guard against this fixture silently drifting into the parse-failure
+        // branch, which would leave the decrypt-failure site untested.
+        assert!(
+            Encrypted::try_from(payload.clone()).is_ok(),
+            "the decrypt fixture must parse; only decryption may fail"
+        );
+        payload
     }
 
     /// A legacy-namespace payload with no `<header>`, so `Encrypted::try_from`
@@ -6395,6 +6404,38 @@ mod tests {
             rx.try_recv().is_err(),
             "an undecryptable OMEMO DM must not fall back to plaintext under hybrid-required"
         );
+    }
+
+    /// The decrypt-failure refusal must be driven by the policy, not by the
+    /// payload: the very same stanza still falls back under `hybrid-first`.
+    /// Without this control, a fixture that failed to parse at all would make
+    /// the refusal test above pass for the wrong reason.
+    #[tokio::test]
+    async fn failed_decrypt_still_falls_back_when_the_policy_permits_it() {
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+        let channel = test_channel_with_policy(&config, pq::OmemoKexPolicy::HybridFirst).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        handle_message_stanza(
+            inbound_dm(undecryptable_omemo_payload(), "fallback body"),
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("message handled");
+
+        let incoming = rx
+            .try_recv()
+            .expect("hybrid-first must keep the channel fallback for a failed decrypt");
+        assert_eq!(incoming.content, "fallback body");
     }
 
     /// Same defect, second site: an unparseable `<encrypted>` payload.
