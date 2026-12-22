@@ -13,43 +13,47 @@ pub fn is_autonomous_tool_denylisted(tool_name: &str) -> bool {
     AUTONOMOUS_TOOL_DENYLIST.contains(&tool_name)
 }
 
+/// `ToolError::AutonomousUnavailable`'s `Display` template, up to the reason.
+const AUTONOMOUS_UNAVAILABLE_CLASS: &str = " is not available for autonomous execution: ";
+
 /// Whether `error_message` is a `ToolError::AutonomousUnavailable` rendered for
 /// `tool_name` (WI#1266).
 ///
-/// Matching is anchored on the outer failure class and its tool name, not on a
-/// loose substring: an `ExecutionFailed` whose detail merely quotes another
-/// tool's refusal is a real execution fault and must stay detectable. This
-/// mirrors `ToolError`'s `Display`, so it only recognizes the outer error.
+/// Matching is anchored on the outer failure class *and* its tool name, not on
+/// a loose substring: an `ExecutionFailed` whose detail merely quotes another
+/// tool's refusal is a real execution fault and must stay detectable. The
+/// reason is never inspected, so a refusal that quotes anything stays a
+/// refusal, while an execution error stays an execution error.
 pub fn is_autonomous_refusal_message(error_message: &str, tool_name: &str) -> bool {
-    const OUTER_CLASS: &str = "Tool error: Tool ";
-    const INNER_CLASS: &str = " is not available for autonomous execution: ";
-
-    let Some(rest) = error_message.strip_prefix(OUTER_CLASS) else {
-        return false;
-    };
-    let Some(after_name) = rest.strip_prefix(tool_name) else {
-        return false;
-    };
-    after_name.starts_with(INNER_CLASS)
+    refusal_subject(error_message).is_some_and(|subject| subject == tool_name)
 }
 
-/// Whether a recorded tool-failure message is a policy refusal rather than an
-/// execution fault, when the stored tool name is unknown.
+/// The tool a rendered refusal names, when `error_message` is one.
 ///
-/// Only safe for rows written by the current code, which never stores a
-/// refusal; use [`is_autonomous_refusal_message`] when the tool name is at
-/// hand.
-pub fn is_autonomous_refusal_text(error_message: &str) -> bool {
-    const OUTER_CLASS: &str = "Tool error: Tool ";
-    const INNER_CLASS: &str = " is not available for autonomous execution: ";
+/// `ToolError`'s own `Display` renders `Tool {name} is not available for
+/// autonomous execution: {reason}`; `Error::Tool`'s wrapper prefixes it with
+/// `Tool error: `. Only the outer class is parsed, so the reason — which may
+/// quote another tool's refusal — cannot change the classification.
+fn refusal_subject(error_message: &str) -> Option<&str> {
+    let body = error_message
+        .strip_prefix("Tool error: Tool ")
+        .unwrap_or(error_message);
+    let body = body.strip_prefix("Tool ").unwrap_or(body);
+    let (subject, _reason) = body.split_once(AUTONOMOUS_UNAVAILABLE_CLASS)?;
+    // The outer class names a tool, never a sentence: a quoted refusal keeps
+    // its `Tool error: Tool ` / `Tool ` prefix on the inner copy, which this
+    // single split leaves inside `_reason`.
+    if subject.is_empty() || subject.contains(' ') {
+        return None;
+    }
+    Some(subject)
+}
 
-    let Some(rest) = error_message.strip_prefix(OUTER_CLASS) else {
-        return false;
-    };
-    let Some((name, after_name)) = rest.split_once(INNER_CLASS) else {
-        return false;
-    };
-    !name.is_empty() && after_name.starts_with('"') && !name.contains(' ')
+/// Whether a rendered message is a policy refusal, when the stored tool name is
+/// unknown. Prefer [`is_autonomous_refusal_message`] whenever the row's tool
+/// name is at hand.
+pub fn is_autonomous_refusal_text(error_message: &str) -> bool {
+    refusal_subject(error_message).is_some()
 }
 
 pub fn autonomous_unavailable_message(tool_name: &str, owner_id: &str) -> String {
@@ -394,9 +398,15 @@ mod tests {
             "another tool's refusal is not this tool's refusal"
         );
         assert!(is_autonomous_refusal_text(&refusal));
-        assert!(!is_autonomous_refusal_text(&quoting));
+        assert!(
+            !is_autonomous_refusal_text(&quoting),
+            "an execution error is classified by its outer class, not its detail"
+        );
         assert!(!is_autonomous_refusal_text(
             "Tool gotify failed: connection refused"
         ));
+        // The wrapper form the worker stores via `Error::to_string`.
+        let wrapped = format!("Tool error: {refusal}");
+        assert!(is_autonomous_refusal_message(&wrapped, "gotify"));
     }
 }
