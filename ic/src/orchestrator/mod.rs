@@ -203,6 +203,11 @@ pub async fn setup_orchestrator(
         // is available.
         if let Some(resolver) = workspace_resolver {
             jm_inner = jm_inner.with_write_back_deps(resolver, db.cloned());
+        } else {
+            // WI#1270: the exit watcher persists an unreported failure to the
+            // job row. That is not a harness-promotion feature, so it must not
+            // be gated on a workspace resolver being configured.
+            jm_inner = jm_inner.with_status_store(db.cloned());
         }
         let jm = Arc::new(jm_inner);
 

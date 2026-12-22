@@ -53,6 +53,18 @@ struct TerminalToolState {
     sweeps: u32,
 }
 
+/// Label a recorded tool-failure message for the terminal warnings, so an
+/// operator can tell "repair me" from "don't bother" (WI#1266).
+fn classify_last_error(tool_name: &str, last_error: Option<&str>) -> &'static str {
+    match last_error {
+        None => "unknown",
+        Some(message) if crate::tools::is_autonomous_refusal_message(message, tool_name) => {
+            "policy_refusal"
+        }
+        Some(_) => "execution_error",
+    }
+}
+
 /// Outcome of splitting a broken-tool sweep into terminal and repairable sets.
 struct TerminalSplit {
     /// Tools that still need a repair attempt.
@@ -325,6 +337,7 @@ impl DefaultSelfRepair {
                 max_repair_attempts = self.max_repair_attempts,
                 failure_count = tool.failure_count,
                 terminal_for_secs = now.signed_duration_since(first_seen).num_seconds(),
+                last_error_class = classify_last_error(&tool.name, tool.last_error.as_deref()),
                 last_error = tool.last_error.as_deref().unwrap_or("unknown"),
                 "Tool repair is terminal; manual intervention required \
                  (suppressing repair until operator action or restart)"
@@ -346,11 +359,48 @@ impl DefaultSelfRepair {
                 failure_count = tool.failure_count,
                 suppressed_sweeps = TERMINAL_REMINDER_SWEEPS,
                 terminal_for_secs = now.signed_duration_since(first_seen).num_seconds(),
+                last_error_class = classify_last_error(&tool.name, tool.last_error.as_deref()),
                 last_error = tool.last_error.as_deref().unwrap_or("unknown"),
                 "Tool repair is still terminal after {TERMINAL_REMINDER_SWEEPS} \
                  suppressed sweeps; manual intervention required"
             );
         }
+    }
+
+    /// Keep rows whose latest recorded failure is a policy refusal for that
+    /// same tool out of the repair sweep (WI#1266).
+    ///
+    /// A refusal is raised before the tool runs, so the row is not evidence
+    /// that the tool is broken. Refusals are no longer recorded, but rows
+    /// written before that fix would otherwise stay eligible for a WASM
+    /// rebuild that can never succeed — and keep the hourly terminal warning
+    /// naming a healthy tool.
+    ///
+    /// Recognition is anchored on the outer failure class *and* the tool name,
+    /// so an execution error that merely quotes another tool's refusal is never
+    /// skipped. The row itself is left untouched: `tool_failures` keeps only
+    /// the last error and a count, so a refusal recorded last cannot be told
+    /// apart from genuine failures recorded before it, and clearing the row
+    /// would discard those. Skipping preserves every real incident; the next
+    /// genuine failure makes the row eligible again.
+    fn skip_policy_refusal_rows(&self, tools: Vec<BrokenTool>) -> Vec<BrokenTool> {
+        tools
+            .into_iter()
+            .filter(|tool| {
+                let refusal = tool.last_error.as_deref().is_some_and(|message| {
+                    crate::tools::is_autonomous_refusal_message(message, &tool.name)
+                });
+                if refusal {
+                    tracing::info!(
+                        tool = %tool.name,
+                        failure_count = tool.failure_count,
+                        "Skipping repair: last recorded failure is a policy refusal, \
+                         not an execution fault"
+                    );
+                }
+                !refusal
+            })
+            .collect()
     }
 
     /// Record a terminal `ManualRequired` outcome for a tool this boot
@@ -603,6 +653,7 @@ impl SelfRepair for DefaultSelfRepair {
         // Threshold: 5 failures before considering a tool broken
         match store.get_broken_tools(5).await {
             Ok(tools) => {
+                let tools = self.skip_policy_refusal_rows(tools);
                 // Count only tools actually about to be repaired; a terminal
                 // tool is reported separately instead of inflating the
                 // "needing repair" count every sweep (WI#1043).
@@ -1957,5 +2008,385 @@ mod tests {
         // Idempotent: nothing left to reset.
         let again = db.reset_tool_repair_attempts().await.unwrap();
         assert_eq!(again, 0);
+    }
+
+    /// WI#1266: a row whose latest recorded failure is a refusal for that same
+    /// tool must not reach the repair loop — the tool was never executed, so a
+    /// WASM rebuild could never have "fixed" it. The row itself is preserved.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn refusal_only_rows_are_skipped_before_repair() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let refusal =
+            crate::tools::autonomous_unavailable_error("gotify", "room@conf.example").to_string();
+
+        for _ in 0..9 {
+            db.record_tool_failure("gotify", &refusal).await.unwrap();
+        }
+        db.increment_repair_attempts("gotify").await.unwrap();
+        assert_eq!(db.get_broken_tools(5).await.unwrap().len(), 1);
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 1)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        assert!(
+            repair.detect_broken_tools().await.is_empty(),
+            "a refusal-only row must not be handed to the repair loop"
+        );
+        assert_eq!(
+            db.get_broken_tools(5).await.unwrap().len(),
+            1,
+            "the row must be preserved, not cleared"
+        );
+    }
+
+    /// WI#1266: skipping must never swallow a real incident. An execution
+    /// failure recorded after a refusal makes the row eligible again.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn real_failure_after_refusal_restores_the_incident() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let refusal =
+            crate::tools::autonomous_unavailable_error("gotify", "room@conf.example").to_string();
+
+        for _ in 0..5 {
+            db.record_tool_failure("gotify", &refusal).await.unwrap();
+        }
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        db.record_tool_failure("gotify", "connection refused")
+            .await
+            .unwrap();
+
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(
+            detected.len(),
+            1,
+            "a real failure must reach the repair loop"
+        );
+        assert_eq!(detected[0].failure_count, 6);
+    }
+
+    /// WI#1266: an execution error whose detail merely quotes another tool's
+    /// refusal is a genuine incident and must stay detectable — only the outer
+    /// failure class, for the row's own tool, is recognized as a refusal.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn rows_quoting_another_tools_refusal_stay_detectable() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let quoted = crate::tools::autonomous_unavailable_error("other_tool", "room@conf.example")
+            .to_string();
+        let execution_error = crate::error::ToolError::ExecutionFailed {
+            name: "gotify".to_string(),
+            reason: format!("upstream said: {quoted}"),
+        }
+        .to_string();
+
+        for _ in 0..5 {
+            db.record_tool_failure("gotify", &execution_error)
+                .await
+                .unwrap();
+        }
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(
+            detected.len(),
+            1,
+            "a real execution failure must reach the repair loop"
+        );
+    }
+
+    /// WI#1266: the terminal warnings must name the class of the last error so
+    /// an operator can tell a real wedge from a policy refusal.
+    #[test]
+    fn last_error_class_distinguishes_refusals() {
+        let refusal =
+            crate::tools::autonomous_unavailable_error("gotify", "room@conf.example").to_string();
+        let quoting = crate::error::ToolError::ExecutionFailed {
+            name: "gotify".to_string(),
+            reason: format!("upstream said: {refusal}"),
+        }
+        .to_string();
+
+        assert_eq!(
+            classify_last_error("gotify", Some(&refusal)),
+            "policy_refusal"
+        );
+        assert_eq!(
+            classify_last_error("gotify", Some(&quoting)),
+            "execution_error"
+        );
+        assert_eq!(
+            classify_last_error("gotify", Some("connection refused")),
+            "execution_error"
+        );
+        assert_eq!(classify_last_error("gotify", None), "unknown");
+    }
+
+    // ==================== WI#1267 ====================
+    //
+    // A successful repair must END the old incident. Before the fix
+    // `get_broken_tools` also required `repaired_at IS NULL`, while
+    // `record_tool_failure` kept incrementing a row that still carried the
+    // marker — so every later incident for that tool stayed invisible to the
+    // detector forever, including rows already marked repaired at restart.
+
+    /// WI#1267: after a successful rebuild, four new failures stay below the
+    /// threshold and the fifth opens a new incident the detector can see,
+    /// with its own repair budget.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn repaired_tool_accumulates_a_new_incident() {
+        let cm = Arc::new(ContextManager::new(10));
+        let builder = Arc::new(MockBuilder::new());
+        let tools = Arc::new(ToolRegistry::new());
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        for _ in 0..5 {
+            db.record_tool_failure("wasm-tool", "boom").await.unwrap();
+        }
+        assert_eq!(db.get_broken_tools(5).await.unwrap().len(), 1);
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db))
+            .with_builder(
+                Arc::clone(&builder) as Arc<dyn crate::tools::SoftwareBuilder>,
+                tools,
+            );
+
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(detected.len(), 1);
+        let result = repair.repair_broken_tool(&detected[0]).await.unwrap();
+        assert!(
+            matches!(result, RepairResult::Success { .. }),
+            "rebuild should succeed, got: {result:?}"
+        );
+        assert_eq!(builder.builds(), 1, "the rebuild path invokes the builder");
+
+        // The repair ended the old incident: nothing left to detect.
+        assert!(
+            db.get_broken_tools(5).await.unwrap().is_empty(),
+            "a repaired tool is not broken"
+        );
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        for _ in 0..4 {
+            db.record_tool_failure("wasm-tool", "boom again")
+                .await
+                .unwrap();
+        }
+        assert!(
+            db.get_broken_tools(5).await.unwrap().is_empty(),
+            "four new failures must stay below the threshold"
+        );
+
+        db.record_tool_failure("wasm-tool", "boom again")
+            .await
+            .unwrap();
+        let rows = db.get_broken_tools(5).await.unwrap();
+        assert_eq!(rows.len(), 1, "the fifth failure must be visible");
+        assert_eq!(
+            rows[0].repair_attempts, 0,
+            "the new incident starts with its own repair budget"
+        );
+        assert_eq!(
+            repair.detect_broken_tools().await.len(),
+            1,
+            "the detector must see the new incident"
+        );
+    }
+
+    /// WI#1267: a repair followed by an execution success and the startup
+    /// reset must still leave the tool detectable by a later incident.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn repaired_tool_rearms_after_success_and_startup_reset() {
+        let cm = Arc::new(ContextManager::new(10));
+        let builder = Arc::new(MockBuilder::new());
+        let tools = Arc::new(ToolRegistry::new());
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        for _ in 0..5 {
+            db.record_tool_failure("wasm-tool", "boom").await.unwrap();
+        }
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db))
+            .with_builder(
+                Arc::clone(&builder) as Arc<dyn crate::tools::SoftwareBuilder>,
+                tools,
+            );
+
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(detected.len(), 1);
+        assert!(matches!(
+            repair.repair_broken_tool(&detected[0]).await.unwrap(),
+            RepairResult::Success { .. }
+        ));
+        assert_eq!(builder.builds(), 1);
+
+        // A later successful execution and a daemon restart both run.
+        db.record_tool_success("wasm-tool").await.unwrap();
+        db.reset_tool_repair_attempts().await.unwrap();
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        for _ in 0..5 {
+            db.record_tool_failure("wasm-tool", "boom again")
+                .await
+                .unwrap();
+        }
+        let rows = db.get_broken_tools(5).await.unwrap();
+        assert_eq!(rows.len(), 1, "a later incident must be visible");
+        assert_eq!(rows[0].repair_attempts, 0);
+        assert_eq!(repair.detect_broken_tools().await.len(), 1);
+    }
+
+    /// WI#1267: the builtin self-verification path must also end the incident
+    /// without rebuilding. The next incident must be detectable again.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn builtin_verified_tool_accumulates_a_new_incident() {
+        let cm = Arc::new(ContextManager::new(10));
+        let builder = Arc::new(MockBuilder::new());
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register(Arc::new(MockBuiltinTool)).await;
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        for _ in 0..5 {
+            db.record_tool_failure("memory_read", "transient error")
+                .await
+                .unwrap();
+        }
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db))
+            .with_builder(
+                Arc::clone(&builder) as Arc<dyn crate::tools::SoftwareBuilder>,
+                tools,
+            );
+
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(detected.len(), 1);
+        let result = repair.repair_broken_tool(&detected[0]).await.unwrap();
+        assert!(
+            matches!(result, RepairResult::Success { .. }),
+            "builtin self-verify should report Success, got: {result:?}"
+        );
+        assert_eq!(
+            builder.builds(),
+            0,
+            "builtin self-check must stay free of rebuilds"
+        );
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        for _ in 0..5 {
+            db.record_tool_failure("memory_read", "transient error")
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.get_broken_tools(5).await.unwrap().len(),
+            1,
+            "a later builtin incident must be visible"
+        );
+        assert_eq!(repair.detect_broken_tools().await.len(), 1);
+    }
+
+    /// WI#1267: an UNRESOLVED incident must keep its attempt cap and its
+    /// duplicate-notification suppression. Ending an incident on repair must
+    /// not re-arm a tool that is still wedged (#73, #1043, #1063).
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn unresolved_incident_keeps_its_attempt_cap() {
+        let cm = Arc::new(ContextManager::new(10));
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        for _ in 0..5 {
+            db.record_tool_failure("wedged-tool", "boom").await.unwrap();
+        }
+        for _ in 0..3 {
+            db.increment_repair_attempts("wedged-tool").await.unwrap();
+        }
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 3)
+            .with_store(Arc::clone(&db) as Arc<dyn crate::db::Database>);
+
+        // Announced once, then suppressed on every later sweep.
+        assert_eq!(repair.detect_broken_tools().await.len(), 1);
+        assert!(repair.detect_broken_tools().await.is_empty());
+
+        // More failures on the same unresolved incident must NOT reset the
+        // budget — no repair has ended it.
+        for _ in 0..5 {
+            db.record_tool_failure("wedged-tool", "boom").await.unwrap();
+        }
+        assert_eq!(
+            db.get_broken_tools(5).await.unwrap()[0].repair_attempts,
+            3,
+            "an unresolved incident keeps its attempt cap"
+        );
+        assert!(
+            repair.detect_broken_tools().await.is_empty(),
+            "duplicate notifications stay suppressed"
+        );
+    }
+
+    /// WI#1267: the new incident must get its own repair budget even when the
+    /// limit is one. Before the fix the spent budget survived the repair, so
+    /// a single-attempt tool went terminal immediately after one repair.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn repaired_tool_with_attempt_limit_of_one_gets_a_fresh_budget() {
+        let cm = Arc::new(ContextManager::new(10));
+        let builder = Arc::new(MockBuilder::new());
+        let tools = Arc::new(ToolRegistry::new());
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+
+        for _ in 0..5 {
+            db.record_tool_failure("one-shot-tool", "boom")
+                .await
+                .unwrap();
+        }
+        // The first incident already spent its only attempt.
+        db.increment_repair_attempts("one-shot-tool").await.unwrap();
+        db.mark_tool_repaired("one-shot-tool").await.unwrap();
+
+        let repair = DefaultSelfRepair::new(cm, Duration::from_secs(0), 1)
+            .with_store(Arc::clone(&db))
+            .with_builder(
+                Arc::clone(&builder) as Arc<dyn crate::tools::SoftwareBuilder>,
+                tools,
+            );
+
+        for _ in 0..5 {
+            db.record_tool_failure("one-shot-tool", "boom again")
+                .await
+                .unwrap();
+        }
+        let detected = repair.detect_broken_tools().await;
+        assert_eq!(
+            detected.len(),
+            1,
+            "the new incident must reach the repair loop"
+        );
+        assert_eq!(
+            detected[0].repair_attempts, 0,
+            "the new incident must start with its own budget, not the spent one"
+        );
+        assert!(
+            matches!(
+                repair.repair_broken_tool(&detected[0]).await.unwrap(),
+                RepairResult::Success { .. }
+            ),
+            "a fresh incident must still be repairable at a limit of one"
+        );
     }
 }

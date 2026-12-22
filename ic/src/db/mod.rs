@@ -729,12 +729,27 @@ pub trait RoutineStore: Send + Sync {
 
 #[async_trait]
 pub trait ToolFailureStore: Send + Sync {
+    /// Record one failure for a tool, incrementing its accumulated count.
+    /// A row is never retired here: the count keeps accumulating until a
+    /// recovery action (`mark_tool_repaired`, `record_tool_success`) ends
+    /// the incident.
     async fn record_tool_failure(
         &self,
         tool_name: &str,
         error_message: &str,
     ) -> Result<(), DatabaseError>;
+    /// Every tool whose accumulated `error_count` is at least `threshold`.
+    ///
+    /// The failure count alone decides eligibility (work item #1267).
+    /// `repaired_at` is repair *history*, not a filter: a repaired row has
+    /// `error_count = 0` and drops out on its own, while post-repair
+    /// failures stay visible — including on the first sweep after a restart
+    /// with an already-accumulated row.
     async fn get_broken_tools(&self, threshold: i32) -> Result<Vec<BrokenTool>, DatabaseError>;
+    /// End the current incident: stamp `repaired_at`, zero `error_count` so
+    /// the row leaves selection, and zero `repair_attempts` so the incident
+    /// that opens next gets its own repair budget. The old marker is kept as
+    /// history.
     async fn mark_tool_repaired(&self, tool_name: &str) -> Result<(), DatabaseError>;
     async fn increment_repair_attempts(&self, tool_name: &str) -> Result<(), DatabaseError>;
     /// Clear a tool's accumulated failure state after a successful execution

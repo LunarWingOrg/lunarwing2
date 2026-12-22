@@ -41,6 +41,32 @@ exposes the caller's learned models; registry-wide counts are available only
 to the owner at `GET /api/estimates/counters`. Details and staged scope:
 [runtime estimation](../estimation/README.md).
 
+### Sandbox cancellation and deferred results (WI#1262, WI#1268)
+
+`cancel_job`, `/cancel`, and the web cancel route share `JobCanceller` for
+sandbox outcomes. Whichever path claims the container handle first owns the
+terminal result: a worker completion is preserved with a conflict; a claimed
+stop wins over a later callback. The sequencer performs one runtime stop,
+synchronizes the owner context, and attempts one guarded terminal write with
+status, success, and completion time. A failed preflight read, context
+conflict, or persistence failure is not a successful-cancellation response.
+
+Deferred and inline waiters honor a claimed stop even at their deadlines: they
+report the cancellation rather than stale `InProgress`/`Stuck` state or a new
+timeout failure. The deferred waiter may backfill the same guarded cancelled
+row; an ordinary observation timeout without a claimed stop never writes a
+terminal row. A callback whose handle disappeared after its owner lookup is
+refused, so it cannot add a late status, event, or context transition. These
+rules preserve owner checks and finalization refusal and do not change
+unrelated scheduler or external-worker cancellation behavior.
+
+When a worker or harness exits without `/complete`, the exit watcher allows
+five seconds for an in-flight report. If the watcher claims the job, it saves
+`failed`, `success=false`, the completion time and a short reason, including
+the exit code when available. This also applies to `wait=false` jobs without
+an event subscriber or workspace resolver. A late dispatch or restart update
+cannot change that row back to `running` (WI#1270).
+
 ### Workload process isolation (WI#671, WI#679)
 
 Direct tool and sandbox workloads use process groups on every Unix host and

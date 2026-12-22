@@ -151,6 +151,35 @@ at every layer.
 No PQ wire code was written and no gate moved to Discharged. The shipped path is
 unchanged and remains classical at every layer.
 
+**Status as of 2026-12-22, ninth #1240 pass:** this pass closed the three open
+items from the [eighth-pass review](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36087),
+which was written against the final merged line numbers and so differed from
+both MR heads. It changed no behaviour, added no test and **moved no gate**;
+G4 remains the only discharged gate.
+
+1. **The missing link definition was added.**
+   [`OmemoKexPolicy::permits_failed_negotiation_fallback`] was referenced in
+   prose with no definition, so it rendered as literal bracket text. It now
+   resolves to `pq.rs:354`.
+2. **`OmemoKexStartup::resolve` pointed at a stale anchor.** `#L293` predated
+   the receive predicate; the function is declared at `pq.rs:411`.
+3. **The two receive-gate comments now separate the inbound shapes.** Both said
+   an inbound stanza that never claimed OMEMO "keeps whatever
+   `allow_plaintext_fallback` decides". No such stanza reaches the gate: the
+   no-payload branches read the `<body>` directly, and only the
+   `decrypt_failure` and `parse_failure` branches call
+   `receive_plaintext_fallback_body`, where the channel setting and the KEX
+   policy both apply. Both comments now name the two shapes and say which one
+   the gate governs. Delivery behaviour is deliberately unchanged.
+
+The `disco#info` IQ node omission the eighth-pass review found is tracked
+separately as [#1271](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1271)
+and is not part of this plan's wire-format scope. G3 remains **partial**:
+discovery advertises the classical namespace only. G2 and G7 remain blocked on
+a compatible session stack and a real client exchange; G1 and G6 remain
+deferred maintainer decisions. No PQ wire code was written and the shipped path
+remains classical at every layer.
+
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
 remaining post-quantum directions after the SSH, outbound-TLS and PostgreSQL
@@ -1000,6 +1029,7 @@ OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
 
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L354
 [`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
@@ -1033,7 +1063,7 @@ OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L293)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L411)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.

@@ -264,7 +264,7 @@ async fn persist_deferred_outcome(
     }
 }
 
-async fn deliver_sandbox_result(
+pub(crate) async fn deliver_sandbox_result(
     reply: DeferredReply,
     job_id: Uuid,
     manager: Arc<ContainerJobManager>,
@@ -283,6 +283,11 @@ async fn deliver_sandbox_result(
     let live = handle
         .as_ref()
         .is_some_and(|h| h.state == ContainerState::Running);
+    // WI#1262 (checklist item 4): a cancellation claims the handle before its
+    // context and store writes land. A waiter that reads the context inside
+    // that window would announce an outcome the cancellation is about to
+    // replace, so wait for an in-flight cancellation to settle first.
+    let stop_pending = handle.as_ref().is_some_and(|h| h.stop_claimed);
     let finished =
         handle.filter(|h| matches!(h.state, ContainerState::Stopped | ContainerState::Failed));
     // The stop path claims the handle before Docker I/O. It can still be
@@ -296,10 +301,10 @@ async fn deliver_sandbox_result(
             tracing::warn!(%job_id, "Withholding mismatched sandbox context");
             return;
         }
-        if finished.is_none()
-            || context.state != JobState::InProgress
-            || tokio::time::Instant::now() >= deadline
-        {
+        let past_deadline = tokio::time::Instant::now() >= deadline;
+        let settling = stop_pending && context.state != JobState::Cancelled && !past_deadline;
+        let resolved = finished.is_none() || context.state != JobState::InProgress;
+        if (resolved && !settling) || past_deadline {
             break context.state;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -307,7 +312,9 @@ async fn deliver_sandbox_result(
     if finished.is_some() {
         manager.cleanup_job(job_id).await;
     }
-    if state == JobState::Cancelled {
+    // At the deadline the stop claim is authoritative even if the context
+    // still says InProgress or Stuck. Worker output alone is never a claim.
+    if state == JobState::Cancelled || stop_pending {
         // The cancel path owns the terminal row; this only backfills a
         // cancellation that never reached the store. Carry the same reason the
         // cancel path writes so whichever guarded write lands first keeps it
@@ -327,18 +334,6 @@ async fn deliver_sandbox_result(
         && let Some(result) = handle.completion_result
     {
         let message = result.message.as_deref().unwrap_or_default();
-        // A claimed stop is a stop in progress, not a worker-reported failure
-        // (WI#1262 BIF-1). The handle carries a distinct stop-origin flag, so a
-        // worker's own output that happens to match the synthetic text is never
-        // misread as a claimed stop (BIL-2). Do not persist a terminal outcome
-        // for it: the path that requested the stop owns the terminal write, and
-        // persisting `failed` here would both misreport the outcome and make the
-        // later cancellation's guarded write a no-op. Genuine completions keep
-        // their own result and are persisted below.
-        if handle.stop_claimed {
-            reply.send(job_id, state, message);
-            return;
-        }
         let outcome = if handle.state == ContainerState::Failed {
             JobState::Failed
         } else {
@@ -1551,17 +1546,18 @@ impl CreateJobTool {
             }) {
                 break handle;
             }
-            // Promotion may have claimed the handle between the last poll
-            // and the stop attempt. The finalizer still owns its staging dir.
+            // A callback, cancellation, promotion or exit watcher can win
+            // between the final poll and the timeout's stop. Read its result.
             if matches!(
-                jm.stop_job(job_id).await,
-                Err(OrchestratorError::JobFinalizing { .. })
+                jm.stop_job_for_timeout(job_id).await,
+                Err(OrchestratorError::JobFinalizing { .. }
+                    | OrchestratorError::JobAlreadyCompleted { .. })
             ) {
                 continue;
             }
             jm.cleanup_job(job_id).await;
-            let reason = Some("Timed out (10 minutes)".to_string());
-            self.update_status(
+            let reason = Some(crate::orchestrator::job_manager::INLINE_TIMEOUT_REASON.to_string());
+            self.update_status_if_active(
                 job_id,
                 "failed",
                 Some(false),
@@ -1579,6 +1575,11 @@ impl CreateJobTool {
         let failed = handle
             .as_ref()
             .is_some_and(|h| h.state == ContainerState::Failed);
+        // WI#1262 BIQ-2: a claimed stop is a cancellation placeholder, not a
+        // worker-reported failure. The canceller owns the terminal row, so this
+        // waiter must not decide `failed` from it — its guarded write would
+        // land first and the cancellation would then lose the race.
+        let claimed_stop = handle.as_ref().is_some_and(|h| h.stop_claimed);
         let completion = handle.as_ref().and_then(|h| h.completion_result.as_ref());
         let success = !failed && completion.is_none_or(|r| r.success);
         let message = completion
@@ -1588,8 +1589,17 @@ impl CreateJobTool {
             } else {
                 "Container job completed"
             });
-        if handle.is_some() {
+        if handle.is_some() && !claimed_stop {
             jm.cleanup_job(job_id).await;
+        }
+        if claimed_stop {
+            // Preserve whatever outcome the canceller settles on; this waiter
+            // writes nothing and only reports that the job was stopped.
+            return Ok(serde_json::json!({
+                "job_id": job_id.to_string(),
+                "status": JobState::Cancelled.to_string(),
+                "output": "Job was stopped before reporting completion.",
+            }));
         }
         let state = if failed {
             JobState::Failed
@@ -1598,7 +1608,11 @@ impl CreateJobTool {
         };
         let status = state.to_string();
         let reason = (!success).then(|| message.to_owned());
-        self.update_status(
+        // WI#1262 (checklist item 4): the inline waiter is one of several
+        // terminal writers. Guard it like the callback, the cancellation and
+        // the deferred waiter so a cancellation that already landed keeps the
+        // row, instead of this waiter writing a second terminal status.
+        self.update_status_if_active(
             job_id,
             &status,
             Some(success),
@@ -4143,6 +4157,180 @@ mod tests {
         assert!(jm.get_handle(job_id).await.is_none());
     }
 
+    /// BIU-2: the exact deadline still announces the claimed cancellation and
+    /// backfills its terminal row, even when the context is stale.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn deferred_deadline_preserves_claimed_cancellation() {
+        use crate::db::recording::RecordingDb;
+
+        for state in [JobState::InProgress, JobState::Stuck] {
+            let channels = ChannelManager::new();
+            let tool = release_tool(&channels);
+            let reply = tool
+                .reserve_reply(&routed_job_context(), true, None)
+                .unwrap();
+            let (inner, _dir) = crate::testing::test_db().await;
+            let store = Arc::new(RecordingDb::new(inner));
+            let job_id = Uuid::new_v4();
+            store
+                .save_sandbox_job(&running_sandbox_record(job_id))
+                .await
+                .unwrap();
+            let contexts = tool.context_manager.clone();
+            contexts
+                .register_sandbox_job(job_id, "user-1", "test", "test")
+                .await
+                .unwrap();
+            if state == JobState::Stuck {
+                contexts
+                    .update_context(job_id, |ctx| ctx.transition_to(state, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let mut handle = completed_handle(job_id);
+            handle.stop_claimed = true;
+            handle.completion_result = Some(crate::orchestrator::job_manager::CompletionResult {
+                success: false,
+                message: Some(
+                    crate::orchestrator::job_manager::CLAIMED_STOP_BEFORE_COMPLETION.into(),
+                ),
+            });
+            let jm = tool.job_manager.clone().unwrap();
+            jm.containers.write().await.insert(job_id, handle);
+
+            // Paused time advances through the real wait: with stale context
+            // and a claimed stop, the only exit is the 630-second deadline.
+            let start = tokio::time::Instant::now();
+            deliver_sandbox_result(reply, job_id, jm, contexts, Some(store.clone())).await;
+            assert!(start.elapsed() >= SANDBOX_MONITOR_TIMEOUT);
+            assert!(
+                channels
+                    .recv_job_result()
+                    .await
+                    .unwrap()
+                    .content
+                    .contains("cancelled")
+            );
+            assert_eq!(
+                store.terminal_status_attempts(),
+                vec![(job_id, "cancelled".to_string(), Some(false))]
+            );
+        }
+    }
+
+    /// BIU-3: cancellation claims the stop between the final running poll and
+    /// the timeout's stop. The inline waiter must report cancellation, not a
+    /// contradictory ten-minute timeout or a second terminal row.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn inline_deadline_preserves_an_existing_cancellation_claim() {
+        use crate::db::recording::RecordingDb;
+
+        let tool = release_tool(&ChannelManager::new());
+        let jm = tool.job_manager.clone().unwrap();
+        let contexts = tool.context_manager.clone();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let tool = tool.with_sandbox(jm.clone(), Some(store.clone() as Arc<dyn Database>));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        let mut handle = completed_handle(job_id);
+        handle.state = ContainerState::Running;
+        handle.completion_result = None;
+        handle.container_id = format!("test-{job_id}");
+        jm.containers.write().await.insert(job_id, handle);
+
+        // The last poll saw a live container. Cancellation claims it before
+        // the timeout acquires the write lock. No second teardown may start.
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        jm.use_docker_for_test(docker).await;
+        jm.stop_job(job_id).await.unwrap();
+        assert!(matches!(
+            jm.stop_job_for_timeout(job_id).await,
+            Err(OrchestratorError::JobAlreadyCompleted { .. })
+        ));
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let result = tool.finish_sandbox_wait(&jm, job_id, 10).await.unwrap();
+
+        assert_eq!(result["status"], "cancelled");
+        assert!(store.terminal_status_attempts().is_empty());
+    }
+
+    /// WI#1262 BIQ-3: an idle `Stuck` context with a claimed stop is a
+    /// cancellation in flight, not a worker that needs attention. The waiter
+    /// must wait for the cancellation to settle and then announce it, instead
+    /// of sending the synthetic stop text and contradicting the row the
+    /// canceller writes.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_sandbox_announces_the_cancellation_behind_a_claimed_stop() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let job_id = Uuid::new_v4();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Stuck, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut handle = completed_handle(job_id);
+        handle.stop_claimed = true;
+        handle.completion_result = Some(crate::orchestrator::job_manager::CompletionResult {
+            success: false,
+            message: Some(
+                crate::orchestrator::job_manager::CLAIMED_STOP_BEFORE_COMPLETION.to_string(),
+            ),
+        });
+        jm.containers.write().await.insert(job_id, handle);
+
+        let wait = deliver_sandbox_result(reply, job_id, jm.clone(), contexts.clone(), None);
+        tokio::pin!(wait);
+        // The cancellation has not settled yet: no notice may be announced.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), &mut wait)
+                .await
+                .is_err()
+        );
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+            .await
+            .unwrap()
+            .unwrap();
+        wait.await;
+
+        let notice = channels.recv_job_result().await.unwrap();
+        assert_eq!(
+            notice.content,
+            format!("[Job {}] cancelled", &job_id.to_string()[..8]),
+            "a claimed stop must announce the cancellation, not a failure"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deferred_sandbox_deadline_does_not_fail_or_remove_a_running_job() {
         let channels = ChannelManager::new();
@@ -4613,7 +4801,7 @@ mod tests {
 
     /// WI#1262 BIF-1: a claimed stop (the cancel path claimed the container
     /// before the worker reported) is not a worker failure. The waiter must not
-    /// persist `failed` for it; the cancellation owns the terminal write.
+    /// persist `failed` for it; it may backfill only the claimed cancellation.
     #[cfg(feature = "libsql")]
     #[tokio::test(start_paused = true)]
     async fn claimed_stop_is_not_persisted_as_a_failure() {
@@ -4656,13 +4844,13 @@ mod tests {
         )
         .await;
 
-        assert!(
-            store.terminal_status_attempts().is_empty(),
-            "a claimed stop is not a worker outcome"
+        assert_eq!(
+            store.terminal_status_attempts(),
+            vec![(job_id, "cancelled".to_string(), Some(false))]
         );
         let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
-        assert_eq!(record.status, "running");
-        assert!(record.completed_at.is_none());
+        assert_eq!(record.status, "cancelled");
+        assert!(record.completed_at.is_some());
     }
 
     /// WI#1262 BIL-2: a worker's own success output that happens to equal the

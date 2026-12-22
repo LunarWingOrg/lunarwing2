@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::extensions::ExtensionManager;
+use crate::llm::ToolDefinition;
 
 use super::ToolRegistry;
 
@@ -10,6 +11,49 @@ pub use lunarwing_engine::gate::tool_tier::AUTONOMOUS_TOOL_DENYLIST;
 
 pub fn is_autonomous_tool_denylisted(tool_name: &str) -> bool {
     AUTONOMOUS_TOOL_DENYLIST.contains(&tool_name)
+}
+
+/// `ToolError::AutonomousUnavailable`'s `Display` template, up to the reason.
+const AUTONOMOUS_UNAVAILABLE_CLASS: &str = " is not available for autonomous execution: ";
+
+/// Whether `error_message` is a `ToolError::AutonomousUnavailable` rendered for
+/// `tool_name` (WI#1266).
+///
+/// Matching is anchored on the outer failure class *and* its tool name, not on
+/// a loose substring: an `ExecutionFailed` whose detail merely quotes another
+/// tool's refusal is a real execution fault and must stay detectable. The
+/// reason is never inspected, so a refusal that quotes anything stays a
+/// refusal, while an execution error stays an execution error.
+pub fn is_autonomous_refusal_message(error_message: &str, tool_name: &str) -> bool {
+    refusal_subject(error_message).is_some_and(|subject| subject == tool_name)
+}
+
+/// The tool a rendered refusal names, when `error_message` is one.
+///
+/// `ToolError`'s own `Display` renders `Tool {name} is not available for
+/// autonomous execution: {reason}`; `Error::Tool`'s wrapper prefixes it with
+/// `Tool error: `. Only the outer class is parsed, so the reason — which may
+/// quote another tool's refusal — cannot change the classification.
+fn refusal_subject(error_message: &str) -> Option<&str> {
+    let body = error_message
+        .strip_prefix("Tool error: Tool ")
+        .unwrap_or(error_message);
+    let body = body.strip_prefix("Tool ").unwrap_or(body);
+    let (subject, _reason) = body.split_once(AUTONOMOUS_UNAVAILABLE_CLASS)?;
+    // The outer class names a tool, never a sentence: a quoted refusal keeps
+    // its `Tool error: Tool ` / `Tool ` prefix on the inner copy, which this
+    // single split leaves inside `_reason`.
+    if subject.is_empty() || subject.contains(' ') {
+        return None;
+    }
+    Some(subject)
+}
+
+/// Whether a rendered message is a policy refusal, when the stored tool name is
+/// unknown. Prefer [`is_autonomous_refusal_message`] whenever the row's tool
+/// name is at hand.
+pub fn is_autonomous_refusal_text(error_message: &str) -> bool {
+    refusal_subject(error_message).is_some()
 }
 
 pub fn autonomous_unavailable_message(tool_name: &str, owner_id: &str) -> String {
@@ -29,6 +73,30 @@ pub fn autonomous_unavailable_error(tool_name: &str, owner_id: &str) -> crate::e
         name: tool_name.to_string(),
         reason: autonomous_unavailable_message(tool_name, owner_id),
     }
+}
+
+/// The model-facing tool list for an autonomous run: the tools visible to
+/// `user_id`, narrowed to what `allowed` permits, re-annotated with each MCP
+/// server's instructions.
+///
+/// The autonomous filter can drop exactly the tool that carried its server's
+/// instructions at discovery time (WI#986), so they are re-attached to the
+/// first surviving tool of each server. Sharing this helper keeps the worker
+/// and the lightweight routine path filtering identically, so a tool is never
+/// advertised and then refused by the execution gate (WI#1266).
+pub async fn autonomous_tool_definitions(
+    tools: &ToolRegistry,
+    allowed: &HashSet<String>,
+    user_id: &str,
+) -> Vec<ToolDefinition> {
+    let mut defs: Vec<ToolDefinition> = tools
+        .tool_definitions_for_user(user_id)
+        .await
+        .into_iter()
+        .filter(|definition| allowed.contains(&definition.name))
+        .collect();
+    tools.attach_server_instructions(&mut defs).await;
+    defs
 }
 
 pub async fn autonomous_allowed_tool_names(
@@ -79,6 +147,42 @@ mod tests {
     use crate::secrets::{InMemorySecretsStore, SecretsCrypto, SecretsStore};
     use crate::tools::mcp::{McpProcessManager, McpSessionManager};
     use crate::tools::{Tool, ToolError, ToolOutput};
+
+    /// Owner-bound tool, as MCP registrations are (`Tool::owner_user_id`).
+    struct OwnerScopedTool {
+        name: &'static str,
+        owner: &'static str,
+    }
+
+    #[async_trait]
+    impl Tool for OwnerScopedTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "owner-scoped test tool"
+        }
+
+        fn owner_user_id(&self) -> Option<&str> {
+            Some(self.owner)
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+            })
+        }
+
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &JobContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text("ok", Duration::from_millis(1)))
+        }
+    }
 
     struct FakeTool {
         name: &'static str,
@@ -236,5 +340,73 @@ mod tests {
         let allowed = autonomous_allowed_tool_names(&tools, Some(&manager), "default").await;
 
         assert!(!allowed.contains("owner_gate"));
+    }
+
+    /// WI#1266: the per-tool owner gate must still drop an owner-scoped (MCP)
+    /// tool for a run whose identity is not its owner.
+    #[tokio::test]
+    async fn autonomous_scope_excludes_owner_scoped_tools_for_other_owner() {
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register_sync(Arc::new(OwnerScopedTool {
+            name: "mcp_scoped",
+            owner: "tenant-owner",
+        }));
+        tools.register_sync(Arc::new(FakeTool { name: "unscoped" }));
+
+        let allowed = autonomous_allowed_tool_names(&tools, None, "room@conference.example").await;
+
+        assert!(allowed.contains("unscoped"));
+        assert!(!allowed.contains("mcp_scoped"));
+    }
+
+    /// WI#1266: the advertised catalog must never contain a tool the
+    /// execution gate would refuse.
+    #[tokio::test]
+    async fn autonomous_tool_definitions_hide_tools_the_gate_refuses() {
+        let tools = Arc::new(ToolRegistry::new());
+        tools.register_sync(Arc::new(OwnerScopedTool {
+            name: "mcp_scoped",
+            owner: "tenant-owner",
+        }));
+        tools.register_sync(Arc::new(FakeTool { name: "unscoped" }));
+
+        let allowed = autonomous_allowed_tool_names(&tools, None, "room@conference.example").await;
+        let defs = autonomous_tool_definitions(&tools, &allowed, "room@conference.example").await;
+        let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
+
+        assert_eq!(names, vec!["unscoped"]);
+    }
+
+    /// WI#1266: a refusal must be recognized by its outer class and tool
+    /// name; an execution error quoting another tool's refusal must not be.
+    #[test]
+    fn refusal_classification_is_anchored_on_the_outer_class() {
+        let refusal = autonomous_unavailable_error("gotify", "room@conf.example").to_string();
+        let quoting = crate::error::ToolError::ExecutionFailed {
+            name: "gotify".to_string(),
+            reason: format!("upstream said: {refusal}"),
+        }
+        .to_string();
+
+        assert!(is_autonomous_refusal_message(&refusal, "gotify"));
+        assert!(
+            !is_autonomous_refusal_message(&quoting, "gotify"),
+            "a real execution failure quoting a refusal must stay detectable"
+        );
+        assert!(
+            !is_autonomous_refusal_message(&refusal, "other_tool"),
+            "another tool's refusal is not this tool's refusal"
+        );
+        assert!(is_autonomous_refusal_text(&refusal));
+        assert!(
+            !is_autonomous_refusal_text(&quoting),
+            "an execution error is classified by its outer class, not its detail"
+        );
+        assert!(!is_autonomous_refusal_text(
+            "Tool gotify failed: connection refused"
+        ));
+        // The wrapper form the worker stores via `Error::to_string`.
+        let wrapped = format!("Tool error: {refusal}");
+        assert!(is_autonomous_refusal_message(&wrapped, "gotify"));
     }
 }

@@ -379,7 +379,11 @@ impl Agent {
         params: &serde_json::Value,
         job_ctx: &JobContext,
     ) -> Result<String, Error> {
-        execute_chat_tool_standalone(self.tools(), self.safety(), tool_name, params, job_ctx).await
+        let result =
+            execute_chat_tool_standalone(self.tools(), self.safety(), tool_name, params, job_ctx)
+                .await;
+        note_tool_success(self.store().cloned(), tool_name, result.is_ok());
+        result
     }
 
     /// [`Self::execute_chat_tool`] that also returns tool-result images.
@@ -389,9 +393,38 @@ impl Agent {
         params: &serde_json::Value,
         job_ctx: &JobContext,
     ) -> (Result<String, Error>, Vec<crate::tools::ToolImage>) {
-        execute_chat_tool_standalone_rich(self.tools(), self.safety(), tool_name, params, job_ctx)
-            .await
+        let (result, images) = execute_chat_tool_standalone_rich(
+            self.tools(),
+            self.safety(),
+            tool_name,
+            params,
+            job_ctx,
+        )
+        .await;
+        note_tool_success(self.store().cloned(), tool_name, result.is_ok());
+        (result, images)
     }
+}
+
+/// Last-known-good gate for self-repair on the interactive path (WI#1266).
+///
+/// A tool that just succeeded is demonstrably not broken, so its accumulated
+/// failure state is cleared. Without this only worker-path successes cleared
+/// the row, so a healthy tool stayed "terminal" until the next restart. Only
+/// successes count: an error or a refusal must never clear a prior incident.
+pub(super) fn note_tool_success(store: Option<Arc<dyn crate::db::Database>>, name: &str, ok: bool) {
+    let Some(store) = store else {
+        return;
+    };
+    if !ok {
+        return;
+    }
+    let tool_name = name.to_string();
+    tokio::spawn(async move {
+        if let Err(db_err) = store.record_tool_success(&tool_name).await {
+            tracing::warn!("Failed to record tool success: {}", db_err);
+        }
+    });
 }
 
 /// Delegate for the chat (dispatcher) context.
@@ -872,6 +905,7 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 let tc = tc.clone();
                 let channel = self.message.channel.clone();
                 let metadata = self.message.metadata.clone();
+                let store = self.agent.store().cloned();
 
                 join_set.spawn(async move {
                     let _ = channels
@@ -892,6 +926,7 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                         &job_ctx,
                     )
                     .await;
+                    note_tool_success(store, &tc.name, result.is_ok());
 
                     let par_tool = tools.get(&tc.name).await;
                     let _ = channels

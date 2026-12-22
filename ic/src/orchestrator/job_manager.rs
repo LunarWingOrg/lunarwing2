@@ -465,6 +465,13 @@ pub struct ContainerStopOutcome {
     pub runtime_stop_deferred: bool,
 }
 
+enum StopReason {
+    Cancellation,
+    Timeout,
+}
+
+pub(crate) const INLINE_TIMEOUT_REASON: &str = "Timed out (10 minutes)";
+
 /// Validate that a project directory is under `~/.lunarwing/projects/`.
 ///
 /// Returns the canonicalized path if valid. Creates the base directory if
@@ -745,6 +752,13 @@ impl ContainerJobManager {
         *self.docker.write().await = Some(docker);
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_docker_for_test(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, Option<bollard::Docker>> {
+        self.docker.write().await
+    }
+
     pub fn with_completion_deps(
         mut self,
         event_tx: tokio::sync::broadcast::Sender<(
@@ -767,6 +781,18 @@ impl ContainerJobManager {
         store: Option<Arc<dyn Database>>,
     ) -> Self {
         self.write_back_workspace = Some(resolver);
+        self.store = store;
+        self
+    }
+
+    /// Inject the job-status store on its own (WI#1270).
+    ///
+    /// The exit watcher persists the failure it claims, and that write must not
+    /// depend on a workspace resolver being configured: harness promotion is
+    /// optional, the stored job outcome is not. Independent of
+    /// [`Self::with_write_back_deps`] so a deployment with no resolver still
+    /// gets a terminal row.
+    pub fn with_status_store(mut self, store: Option<Arc<dyn Database>>) -> Self {
         self.store = store;
         self
     }
@@ -1219,6 +1245,10 @@ impl ContainerJobManager {
         let watcher_token_store = self.token_store.clone();
         let watcher_event_tx = self.job_event_tx.clone();
         let watcher_context_manager = self.context_manager.clone();
+        // WI#1270: a `wait=false` job has no waiter and no `/complete`, so the
+        // watcher is the only writer that can close the stored row. It must not
+        // depend on `job_event_tx` (no subscriber) or on the workspace resolver.
+        let watcher_store = self.store.clone();
         tokio::spawn(async move {
             let docker = {
                 let guard = watcher_docker.read().await;
@@ -1236,21 +1266,17 @@ impl ContainerJobManager {
             // Grace period: let /complete finish processing if it's in flight.
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
-            let exit_info = match wait_result {
-                Some(Ok(resp)) => format!("exit code {}", resp.status_code),
-                Some(Err(e)) => format!("docker wait error: {}", e),
-                None => "container vanished".to_string(),
-            };
-
-            if !claim_unreported_exit(&watcher_containers, job_id, &exit_info).await {
+            let exit_info = unreported_exit_info(wait_result);
+            if !record_unreported_exit(
+                &watcher_containers,
+                watcher_store.as_ref(),
+                job_id,
+                &exit_info,
+            )
+            .await
+            {
                 return;
             }
-
-            tracing::warn!(
-                job_id = %job_id,
-                info = %exit_info,
-                "Container exited without calling /complete — force-completing job"
-            );
 
             // Clean up container and revoke token
             let _ = docker
@@ -1275,10 +1301,7 @@ impl ContainerJobManager {
                     .update_context(job_id, |ctx| {
                         let _ = ctx.transition_to(
                             crate::context::JobState::Failed,
-                            Some(format!(
-                                "Container exited without reporting completion ({})",
-                                exit_info
-                            )),
+                            Some(unreported_exit_failure_reason(&exit_info)),
                         );
                     })
                     .await;
@@ -1315,6 +1338,22 @@ impl ContainerJobManager {
         &self,
         job_id: Uuid,
     ) -> Result<ContainerStopOutcome, OrchestratorError> {
+        self.stop_job_inner(job_id, StopReason::Cancellation).await
+    }
+
+    /// The inline waiter's final poll is not a reservation. Inspect and claim
+    /// the result under the same lock as cancellation and `/complete`.
+    pub(crate) async fn stop_job_for_timeout(&self, job_id: Uuid) -> Result<(), OrchestratorError> {
+        self.stop_job_inner(job_id, StopReason::Timeout)
+            .await
+            .map(|_| ())
+    }
+
+    async fn stop_job_inner(
+        &self,
+        job_id: Uuid,
+        reason: StopReason,
+    ) -> Result<ContainerStopOutcome, OrchestratorError> {
         let container_id = {
             let mut containers = self.containers.write().await;
             let handle = containers
@@ -1328,6 +1367,20 @@ impl ContainerJobManager {
             if handle.state == ContainerState::Finalizing {
                 return Err(OrchestratorError::JobFinalizing { job_id });
             }
+            // WI#1262 (checklist item 4): whichever path claims the handle
+            // first owns the terminal outcome. A worker result recorded by
+            // `/complete` or the exit watcher is a genuine outcome — stop must
+            // refuse BEFORE claiming anything, so the caller reports a conflict
+            // while the context, the stored row and the deferred reply still
+            // agree with that result. Claiming over it would mark the result as
+            // a synthetic stop (`stop_claimed`) and let a waiter persist a
+            // second terminal status.
+            let timeout = matches!(reason, StopReason::Timeout);
+            if (handle.completion_result.is_some() && !handle.stop_claimed)
+                || (timeout && handle.stop_claimed)
+            {
+                return Err(OrchestratorError::JobAlreadyCompleted { job_id });
+            }
             if handle.container_id.is_empty() {
                 return Err(OrchestratorError::InvalidContainerState {
                     job_id,
@@ -1337,10 +1390,17 @@ impl ContainerJobManager {
             // Claim the terminal path before container I/O: /complete and the
             // watcher must not start promotion while stop is awaiting SIGTERM.
             handle.state = ContainerState::Stopped;
-            handle.stop_claimed = true;
+            // Only cancellation is retriable as a stop. A timeout that won
+            // the claim owns a failure, even while teardown is still pending.
+            handle.stop_claimed = !timeout;
+            let message = if timeout {
+                INLINE_TIMEOUT_REASON
+            } else {
+                CLAIMED_STOP_BEFORE_COMPLETION
+            };
             handle.completion_result.get_or_insert(CompletionResult {
                 success: false,
-                message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
+                message: Some(message.to_string()),
             });
             handle.container_id.clone()
         };
@@ -1440,7 +1500,12 @@ impl ContainerJobManager {
                     };
                     promote
                 }
-                None => false,
+                // A handle can disappear after report_complete's owner lookup
+                // (for example, the deferred deadline cleans a claimed stop).
+                // That is not an accepted completion: its result, SSE event
+                // and context transition must all be suppressed just like a
+                // duplicate completion that lost the terminal claim.
+                None => return Err(OrchestratorError::ContainerNotFound { job_id }),
             }
         };
 
@@ -1600,6 +1665,88 @@ impl ContainerJobManager {
     }
 }
 
+/// Classify an unreported wait result without embedding the runtime's full
+/// error display in user-visible job state. In particular, bollard's positive
+/// exit error displays as "Docker container wait error" without its exit code.
+fn unreported_exit_info(
+    wait_result: Option<Result<bollard::models::ContainerWaitResponse, bollard::errors::Error>>,
+) -> String {
+    match wait_result {
+        Some(Ok(response)) => format!("exit code {}", response.status_code),
+        Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => {
+            format!("exit code {code}")
+        }
+        Some(Err(_)) => "container wait failed".to_string(),
+        None => "container vanished".to_string(),
+    }
+}
+
+fn unreported_exit_failure_reason(exit_info: &str) -> String {
+    format!("Container exited without reporting completion ({exit_info})")
+}
+
+/// WI#1270: claim and persist the failure the exit watcher detected.
+///
+/// A `wait=false` dispatch has no waiter and no `/complete`, so without this
+/// write the `agent_jobs` row stays `running` while the daemon reports the
+/// failure live — the gateway's list, summary and restart gate then disagree
+/// with the result, and the startup sweep later rewrites the real failure as
+/// `interrupted`. The write goes through the guarded terminal-only UPDATE, so
+/// it is first-writer-wins: a completion, cancellation or finalization that
+/// already landed keeps its row, and a late `running` mark or callback cannot
+/// reverse the failure.
+async fn record_unreported_exit(
+    containers: &RwLock<HashMap<Uuid, ContainerHandle>>,
+    store: Option<&Arc<dyn Database>>,
+    job_id: Uuid,
+    exit_info: &str,
+) -> bool {
+    if !claim_unreported_exit(containers, job_id, exit_info).await {
+        return false;
+    }
+
+    tracing::warn!(
+        job_id = %job_id,
+        info = %exit_info,
+        "Container exited without calling /complete — force-completing job"
+    );
+    persist_unreported_exit(store, job_id, exit_info).await;
+    true
+}
+
+/// Persist the claimed watcher failure independently of event delivery and
+/// workspace resolution.
+async fn persist_unreported_exit(store: Option<&Arc<dyn Database>>, job_id: Uuid, exit_info: &str) {
+    let Some(store) = store else {
+        return;
+    };
+    let reason = unreported_exit_failure_reason(exit_info);
+    match store
+        .update_sandbox_job_status_if_active(
+            job_id,
+            "failed",
+            Some(false),
+            Some(&reason),
+            None,
+            Some(Utc::now()),
+        )
+        .await
+    {
+        Ok(true) => tracing::info!(
+            %job_id,
+            "Persisted watcher-detected sandbox failure to the job store"
+        ),
+        Ok(false) => tracing::debug!(
+            %job_id,
+            "Watcher sandbox failure already terminal in the store; keeping the first writer"
+        ),
+        Err(error) => tracing::warn!(
+            %job_id,
+            "Failed to persist watcher-detected sandbox failure: {error}"
+        ),
+    }
+}
+
 /// Atomically claim a crashed job before teardown. A concurrent /complete or
 /// stop owns finalization once it has recorded its result (EA-3).
 async fn claim_unreported_exit(
@@ -1621,9 +1768,7 @@ async fn claim_unreported_exit(
     }
     handle.completion_result = Some(CompletionResult {
         success: false,
-        message: Some(format!(
-            "Container exited without reporting completion ({exit_info})"
-        )),
+        message: Some(unreported_exit_failure_reason(exit_info)),
     });
     handle.state = ContainerState::Stopped;
     true

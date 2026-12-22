@@ -42,7 +42,8 @@ Most clients (Conversations, Gajim, Dino) send the file URL as both the message 
 
 The XMPP client (compiled into the bridge) answers incoming IQ stanzas rather than dropping them — required by RFC 6120 §8.2.3, and the reason clients will offer to send files at all:
 
-- `disco#info` get → `<iq type='result'>` with identity `client/bot "LunarWing"` and features `http://jabber.org/protocol/disco#info`, `jabber:x:oob`, `urn:xmpp:ping`. `lunarwing_disco_info()` is the single source of truth.
+- `disco#info` get → `<iq type='result'>` with identity `client/bot "LunarWing"` and features `http://jabber.org/protocol/disco#info`, `jabber:x:oob`, `urn:xmpp:ping`, `eu.siacs.conversations.axolotl`. `lunarwing_disco_info()` is the single source of truth.
+- The `node` attribute of the request is honoured (XEP-0030 §3.2, XEP-0115 §6.2): a query for the node we advertise in presence (`https://lunarwing.chat#<base64 ver>`) is answered with that exact node mirrored back, a node-less query with a node-less result, and a query for any other node with `<error type='cancel'><item-not-found/></error>` — a request for one node never gets a successful result for a different one.
 - `urn:xmpp:ping` get → empty result.
 - Any other get/set → `<error type='cancel'><service-unavailable/></error>` (no silent drops).
 - Presence carries a XEP-0115 `<c/>` caps element whose `ver` is computed (`caps::compute_disco` + `caps::hash_caps`) from the same `disco#info`, so the advertised hash always matches the response.

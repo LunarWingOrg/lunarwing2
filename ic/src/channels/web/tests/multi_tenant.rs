@@ -764,6 +764,106 @@ mod jobs_isolation {
         assert_eq!(body["total"], 1, "bob should see only his own jobs");
     }
 
+    /// BIW-1: the new job can exit while restart is still dispatching. The
+    /// delayed final `running` mark must not resurrect the watcher's failure.
+    #[tokio::test]
+    async fn test_jobs_restart_preserves_watcher_failure_after_dispatch() -> anyhow::Result<()> {
+        use crate::db::SandboxStore;
+        use crate::db::recording::RecordingDb;
+        use crate::orchestrator::job_manager::ContainerJobManager;
+
+        let db = crate::testing::FaultInjectingTestDb::new().await;
+        db.execute_batch(
+            "CREATE TABLE writes (status TEXT);
+             CREATE TRIGGER count_updates AFTER UPDATE OF status ON agent_jobs
+             BEGIN INSERT INTO writes VALUES(NEW.status); END;",
+        )
+        .await;
+        let store = Arc::new(RecordingDb::new(db.database()).delay_running_until_failed());
+        let project = crate::bootstrap::lunarwing_base_dir().join("projects");
+        std::fs::create_dir_all(&project)?;
+        let dir = tempfile::tempdir_in(project)?;
+        let mut old_job = make_sandbox_job("alice", "restart after controlled exit");
+        old_job.status = "failed".to_string();
+        old_job.success = Some(false);
+        old_job.failure_reason = Some("previous exit".to_string());
+        old_job.project_dir = dir.path().to_string_lossy().into_owned();
+        store.save_sandbox_job(&old_job).await?;
+
+        let runtime = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = runtime.local_addr()?;
+        let docker_api = Router::new().fallback(|uri: axum::http::Uri| async move {
+            match uri.path().rsplit('/').next() {
+                Some("create") => r#"{"Id":"controlled-exit","Warnings":[]}"#,
+                Some("wait") => r#"{"StatusCode":9}"#,
+                _ => "",
+            }
+        });
+        let docker = tokio::spawn(async move { axum::serve(runtime, docker_api).await });
+        let manager = Arc::new(
+            ContainerJobManager::new(
+                crate::orchestrator::ContainerJobConfig::default(),
+                crate::orchestrator::TokenStore::new(),
+            )
+            .with_status_store(Some(store.clone())),
+        );
+        manager
+            .use_docker_for_test(bollard::Docker::connect_with_http(
+                &format!("http://{address}"),
+                30,
+                bollard::API_DEFAULT_VERSION,
+            )?)
+            .await;
+        let state = build_state_full(Some(store.clone()), None, None, None, Some(manager));
+        let app = jobs_router(state, two_user_auth());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/jobs/{}/restart", old_job.id))
+            .header("Authorization", "Bearer tok-alice")
+            .body(Body::empty())?;
+        // The spawned watcher waits through its normal five-second grace.
+        let response =
+            tokio::time::timeout(Duration::from_secs(30), app.clone().oneshot(request)).await??;
+        docker.abort();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 16384).await?;
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        let id: Uuid = serde_json::from_value(json["new_job_id"].clone())?;
+        let failed = store.get_sandbox_job(id).await?.expect("replacement job");
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.success, Some(false));
+        assert!(failed.completed_at.is_some());
+        assert!(
+            failed
+                .failure_reason
+                .as_deref()
+                .unwrap()
+                .contains("exit code 9")
+        ); // safety: test-only
+        assert_eq!(
+            db.query_scalar_string("SELECT group_concat(status) FROM writes")
+                .await,
+            "failed"
+        );
+        let detail = get_job_endpoint(app.clone(), &format!("/api/jobs/{id}")).await;
+        assert_eq!(detail["state"], "failed");
+        assert_eq!(detail["can_restart"], true);
+        let listed = get_job_endpoint(app.clone(), "/api/jobs").await;
+        assert!(
+            listed["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|job| job["id"] == json["new_job_id"] && job["state"] == "failed")
+        ); // safety: test-only
+        let summary = get_job_endpoint(app, "/api/jobs/summary").await;
+        assert_eq!(summary["total"], 2);
+        assert_eq!(summary["failed"], 2);
+        assert_eq!(summary["in_progress"], 0);
+        assert_eq!(store.cleanup_stale_sandbox_jobs().await?, 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_jobs_restart_rejects_other_user() {
         let (db, _dir) = test_db().await;
