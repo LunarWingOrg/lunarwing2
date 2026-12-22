@@ -151,6 +151,35 @@ at every layer.
 No PQ wire code was written and no gate moved to Discharged. The shipped path is
 unchanged and remains classical at every layer.
 
+**Status as of 2026-12-22, ninth #1240 pass:** this pass closed the three open
+items from the [eighth-pass review](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36087),
+which was written against the final merged line numbers and so differed from
+both MR heads. It changed no behaviour, added no test and **moved no gate**;
+G4 remains the only discharged gate.
+
+1. **The missing link definition was added.**
+   [`OmemoKexPolicy::permits_failed_negotiation_fallback`] was referenced in
+   prose with no definition, so it rendered as literal bracket text. It now
+   resolves to `pq.rs:354`.
+2. **`OmemoKexStartup::resolve` pointed at a stale anchor.** `#L293` predated
+   the receive predicate; the function is declared at `pq.rs:411`.
+3. **The two receive-gate comments now separate the inbound shapes.** Both said
+   an inbound stanza that never claimed OMEMO "keeps whatever
+   `allow_plaintext_fallback` decides". No such stanza reaches the gate: the
+   no-payload branches read the `<body>` directly, and only the
+   `decrypt_failure` and `parse_failure` branches call
+   `receive_plaintext_fallback_body`, where the channel setting and the KEX
+   policy both apply. Both comments now name the two shapes and say which one
+   the gate governs. Delivery behaviour is deliberately unchanged.
+
+The `disco#info` IQ node omission the eighth-pass review found is tracked
+separately as [#1271](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1271)
+and is not part of this plan's wire-format scope. G3 remains **partial**:
+discovery advertises the classical namespace only. G2 and G7 remain blocked on
+a compatible session stack and a real client exchange; G1 and G6 remain
+deferred maintainer decisions. No PQ wire code was written and the shipped path
+remains classical at every layer.
+
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
 remaining post-quantum directions after the SSH, outbound-TLS and PostgreSQL
