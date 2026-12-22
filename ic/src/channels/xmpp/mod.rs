@@ -897,6 +897,67 @@ fn kex_policy_refuses_plaintext_fallback(
     true
 }
 
+/// Whether the OMEMO KEX policy forbids accepting an inbound stanza that
+/// claimed encryption but failed to decrypt or parse.
+///
+/// This is the receive-side counterpart to
+/// [`kex_policy_refuses_plaintext_fallback`], and it is a separate decision.
+/// The send-path gate governs what this daemon *emits*; this one governs what
+/// it *accepts*. A stanza carrying an `<encrypted>` payload that cannot be
+/// decrypted is not a plaintext message that happened to arrive in the clear —
+/// it is a negotiation this daemon attempted and lost, and G4's own rule says a
+/// failed negotiation must never be silently reinterpreted as success.
+/// Delivering the stanza body under `hybrid-required` would let a MITM or a
+/// compromised peer device choose the content the agent acts on, which is the
+/// downgrade the send-path gate already refuses to produce.
+///
+/// Inbound stanzas that never claimed OMEMO are unaffected: they are not a
+/// negotiation this daemon performed, so `allow_plaintext_fallback` still
+/// decides for them.
+fn kex_policy_refuses_failed_negotiation_fallback(
+    policy: pq::OmemoKexPolicy,
+    sender_bare: &str,
+    phase: &str,
+) -> bool {
+    if policy.permits_failed_negotiation_fallback() {
+        return false;
+    }
+
+    tracing::error!(
+        from = %sender_bare,
+        phase,
+        policy = %policy,
+        "XMPP inbound OMEMO failure fallback refused by the OMEMO KEX policy"
+    );
+    true
+}
+
+/// The plaintext body to deliver when an inbound `<encrypted>` payload failed.
+///
+/// Returns `None` when the fallback is refused, so the caller drops the stanza.
+/// Two independent settings can refuse it: the channel's
+/// `allow_plaintext_fallback`, and the OMEMO key-establishment policy via
+/// [`kex_policy_refuses_failed_negotiation_fallback`]. The `encrypted_room`
+/// refusal is deliberately not repeated here — that branch already returns
+/// before any fallback is considered.
+fn receive_plaintext_fallback_body(
+    config: &XmppConfig,
+    msg: &xmpp_parsers::message::Message,
+    sender_bare: &str,
+    phase: &str,
+    policy: pq::OmemoKexPolicy,
+) -> Option<String> {
+    if !config.allow_plaintext_fallback {
+        return None;
+    }
+
+    if kex_policy_refuses_failed_negotiation_fallback(policy, sender_bare, phase) {
+        return None;
+    }
+
+    Some(extract_body_from_message(msg).unwrap_or_default())
+}
+
 /// Build the plaintext DM stanza that stands in for a failed OMEMO lookup.
 ///
 /// Returns `None` when the fallback is refused, so the caller keeps the
