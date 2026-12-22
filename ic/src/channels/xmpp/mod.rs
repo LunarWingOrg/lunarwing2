@@ -4585,6 +4585,128 @@ mod tests {
         }
     }
 
+    /// The caps node a peer would read off our presence: `node#base64(ver)`,
+    /// built from the real presence payload rather than from the production
+    /// helper it is checked against.
+    fn advertised_node_from_presence() -> String {
+        let presence = build_initial_presence();
+        let caps = Caps::try_from(presence.payloads[0].clone()).expect("caps payload");
+        let ver = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &caps.ver);
+        format!("{}#{ver}", caps.node)
+    }
+
+    /// The `ver` our presence advertises, for recomputing from a result.
+    fn advertised_ver_from_presence() -> Vec<u8> {
+        let presence = build_initial_presence();
+        Caps::try_from(presence.payloads[0].clone())
+            .expect("caps payload")
+            .ver
+    }
+
+    fn disco_info_get(node: Option<&str>) -> Iq {
+        Iq::Get {
+            from: Some("alice@example.com/dino".parse().expect("valid jid")),
+            to: Some("summer@example.com".parse().expect("valid jid")),
+            id: "disco-node".to_string(),
+            payload: DiscoInfoQuery {
+                node: node.map(str::to_string),
+            }
+            .into(),
+        }
+    }
+
+    fn requester_jid() -> xmpp_parsers::jid::Jid {
+        "alice@example.com/dino".parse().expect("valid jid")
+    }
+
+    /// A peer that asks for the exact `node#ver` it saw in presence must get
+    /// that exact node back (XEP-0030 §3.2 / XEP-0115 §6.2), with the same
+    /// identity and features presence advertised and a `ver` that still
+    /// recomputes from the actual result.
+    #[test]
+    fn disco_info_result_mirrors_the_requested_advertised_node() {
+        let node = advertised_node_from_presence();
+        let reply = build_iq_reply(&disco_info_get(Some(&node))).expect("disco#info gets a reply");
+
+        match reply {
+            Iq::Result {
+                id, to, payload, ..
+            } => {
+                assert_eq!(id, "disco-node");
+                assert_eq!(to, Some(requester_jid()));
+                let result = DiscoInfoResult::try_from(payload.expect("payload"))
+                    .expect("valid disco#info result");
+                assert_eq!(result.node.as_deref(), Some(node.as_str()));
+
+                let advertised = lunarwing_disco_info();
+                assert_eq!(result.identities, advertised.identities);
+                assert_eq!(result.features, advertised.features);
+
+                let recomputed =
+                    caps::hash_caps(&caps::compute_disco(&result), Algo::Sha_1).expect("caps hash");
+                assert_eq!(recomputed.hash, advertised_ver_from_presence());
+            }
+            _ => panic!("expected an iq result mirroring the requested node"),
+        }
+    }
+
+    /// The node-less control: a request without a node still gets a node-less
+    /// result carrying the same identity and feature set.
+    #[test]
+    fn disco_info_result_stays_node_less_for_a_node_less_request() {
+        let reply = build_iq_reply(&disco_info_get(None)).expect("disco#info gets a reply");
+
+        match reply {
+            Iq::Result {
+                id, to, payload, ..
+            } => {
+                assert_eq!(id, "disco-node");
+                assert_eq!(to, Some(requester_jid()));
+                let result = DiscoInfoResult::try_from(payload.expect("payload"))
+                    .expect("valid disco#info result");
+                assert!(result.node.is_none());
+
+                let advertised = lunarwing_disco_info();
+                assert_eq!(result.identities, advertised.identities);
+                assert_eq!(result.features, advertised.features);
+
+                let recomputed =
+                    caps::hash_caps(&caps::compute_disco(&result), Algo::Sha_1).expect("caps hash");
+                assert_eq!(recomputed.hash, advertised_ver_from_presence());
+            }
+            _ => panic!("expected a node-less iq result"),
+        }
+    }
+
+    /// A node we do not advertise is a different item: it must never be
+    /// answered with a successful result for this entity's node.
+    #[test]
+    fn disco_info_refuses_a_node_we_do_not_advertise() {
+        let advertised = advertised_node_from_presence();
+        let wrong_ver = advertised
+            .split_once('#')
+            .map(|(node, _)| format!("{node}#AAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+            .expect("advertised node carries a ver");
+        let foreign = "https://example.com/other#deadbeef".to_string();
+
+        for unknown in [CAPS_NODE.to_string(), wrong_ver, foreign] {
+            let reply = build_iq_reply(&disco_info_get(Some(unknown.as_str())))
+                .expect("unknown node gets a reply");
+            match reply {
+                Iq::Error { id, to, error, .. } => {
+                    assert_eq!(id, "disco-node");
+                    assert_eq!(to, Some(requester_jid()));
+                    assert!(matches!(error.type_, ErrorType::Cancel));
+                    assert!(matches!(
+                        error.defined_condition,
+                        DefinedCondition::ItemNotFound
+                    ));
+                }
+                _ => panic!("unknown node {unknown} must not get a successful result"),
+            }
+        }
+    }
+
     /// The discovery half of G3: `disco#info` must advertise the OMEMO
     /// namespace this daemon can actually receive, and must not advertise any
     /// post-quantum capability it cannot honour.
