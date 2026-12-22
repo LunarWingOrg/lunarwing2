@@ -211,9 +211,9 @@ fn neutralize_tool_call_arguments(arguments: &serde_json::Value) -> serde_json::
         serde_json::Value::String(s) if s.contains("<|") => {
             serde_json::Value::String(lunarwing_safety::neutralize_role_token_openers(s))
         }
-        serde_json::Value::Array(items) => serde_json::Value::Array(
-            items.iter().map(neutralize_tool_call_arguments).collect(),
-        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(neutralize_tool_call_arguments).collect())
+        }
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.iter()
                 .map(|(k, v)| (k.clone(), neutralize_tool_call_arguments(v)))
