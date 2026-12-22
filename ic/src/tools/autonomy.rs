@@ -2,14 +2,26 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::extensions::ExtensionManager;
+use crate::llm::ToolDefinition;
 
 use super::ToolRegistry;
 
 // Share the planner's list so discovery and lease classification cannot drift.
 pub use lunarwing_engine::gate::tool_tier::AUTONOMOUS_TOOL_DENYLIST;
 
+/// Marker rendered by `ToolError::AutonomousUnavailable`. A recorded tool
+/// failure carrying it is a policy refusal — the tool was never executed, so
+/// the row is not evidence that the tool is broken (WI#1266).
+const AUTONOMOUS_UNAVAILABLE_MARKER: &str = "is not available for autonomous execution:";
+
 pub fn is_autonomous_tool_denylisted(tool_name: &str) -> bool {
     AUTONOMOUS_TOOL_DENYLIST.contains(&tool_name)
+}
+
+/// Whether a recorded tool-failure message is a policy refusal rather than an
+/// execution fault.
+pub fn is_autonomous_refusal_message(error_message: &str) -> bool {
+    error_message.contains(AUTONOMOUS_UNAVAILABLE_MARKER)
 }
 
 pub fn autonomous_unavailable_message(tool_name: &str, owner_id: &str) -> String {
@@ -31,6 +43,41 @@ pub fn autonomous_unavailable_error(tool_name: &str, owner_id: &str) -> crate::e
     }
 }
 
+/// The model-facing tool list for an autonomous run: every tool this run's
+/// permissions actually permit, re-annotated with each MCP server's
+/// instructions.
+///
+/// `user_id` is the run's identity for visibility only. The execution gate
+/// (`autonomous_allowed_tool_names`) is the authority on what may run, so a
+/// run whose `user_id` is not the tenant owner — a room JID, say — is never
+/// advertised a tool the gate would refuse (WI#1266). Callers must not filter
+/// this list again.
+pub async fn autonomous_tool_definitions(
+    tools: &Arc<ToolRegistry>,
+    extension_manager: Option<&Arc<ExtensionManager>>,
+    user_id: &str,
+) -> Vec<ToolDefinition> {
+    let allowed = autonomous_allowed_tool_names(tools, extension_manager, user_id).await;
+    let mut defs: Vec<ToolDefinition> = tools
+        .tool_definitions_for_user(user_id)
+        .await
+        .into_iter()
+        .filter(|definition| allowed.contains(&definition.name))
+        .collect();
+    tools.attach_server_instructions(&mut defs).await;
+    defs
+}
+
+/// The autonomous execution allow-list for a job or routine.
+///
+/// `owner_id` is the run's identity, not necessarily the tenant owner: a
+/// routine created from a shared conversation carries that conversation's
+/// JID. Owner equality is therefore enforced per tool through
+/// `get_resolved_for_user` — an owner-scoped tool (MCP) is only admitted for
+/// its own owner — instead of dropping every active extension when the run's
+/// identity differs from `ExtensionManager::owner_id()` (WI#1266). WASM
+/// extension tools are unscoped (`owner_user_id() == None`), so they stay
+/// subject to the same per-tool owner check as builtins.
 pub async fn autonomous_allowed_tool_names(
     tools: &Arc<ToolRegistry>,
     extension_manager: Option<&Arc<ExtensionManager>>,
@@ -39,9 +86,7 @@ pub async fn autonomous_allowed_tool_names(
     let mut allowed = tools.builtin_tool_names().await;
     allowed.retain(|name| !is_autonomous_tool_denylisted(name));
 
-    if let Some(extension_manager) = extension_manager
-        && extension_manager.owner_id() == owner_id
-    {
+    if let Some(extension_manager) = extension_manager {
         allowed.extend(
             extension_manager
                 .active_tool_names()
@@ -82,6 +127,42 @@ mod tests {
 
     struct FakeTool {
         name: &'static str,
+    }
+
+    /// Owner-bound tool, as MCP registrations are (`Tool::owner_user_id`).
+    struct OwnerScopedTool {
+        name: &'static str,
+        owner: &'static str,
+    }
+
+    #[async_trait]
+    impl Tool for OwnerScopedTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "owner-scoped test tool"
+        }
+
+        fn owner_user_id(&self) -> Option<&str> {
+            Some(self.owner)
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+            })
+        }
+
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &JobContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text("ok", Duration::from_millis(1)))
+        }
     }
 
     #[async_trait]
@@ -223,7 +304,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autonomous_scope_excludes_active_extension_tools_for_other_owner() {
+    async fn autonomous_scope_keeps_active_extension_tools_for_room_scoped_run() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let tools_dir = temp_dir.path().join("wasm-tools");
         let tools = Arc::new(ToolRegistry::new());
@@ -231,10 +312,63 @@ mod tests {
             .register(Arc::new(FakeTool { name: "owner_gate" }))
             .await;
         write_test_extension_wasm(&tools_dir, "owner_gate").await;
-        let manager = make_extension_manager(tools.clone(), &tools_dir, "someone-else");
+        let manager = make_extension_manager(tools.clone(), &tools_dir, "tenant-owner");
 
-        let allowed = autonomous_allowed_tool_names(&tools, Some(&manager), "default").await;
+        // A routine created in a shared conversation carries the room JID as
+        // its user_id; the active extension tool must still be reachable.
+        let allowed =
+            autonomous_allowed_tool_names(&tools, Some(&manager), "room@conference.example")
+                .await;
 
-        assert!(!allowed.contains("owner_gate"));
+        assert!(allowed.contains("owner_gate"));
+    }
+
+    #[tokio::test]
+    async fn autonomous_scope_excludes_owner_scoped_tools_for_other_owner() {
+        let tools = Arc::new(ToolRegistry::new());
+        tools
+            .register(Arc::new(OwnerScopedTool {
+                name: "mcp_scoped",
+                owner: "tenant-owner",
+            }))
+            .await;
+        tools
+            .register(Arc::new(FakeTool { name: "unscoped" }))
+            .await;
+
+        let allowed =
+            autonomous_allowed_tool_names(&tools, None, "room@conference.example").await;
+
+        assert!(allowed.contains("unscoped"));
+        assert!(!allowed.contains("mcp_scoped"));
+    }
+
+    #[tokio::test]
+    async fn autonomous_tool_definitions_hide_tools_the_gate_refuses() {
+        let tools = Arc::new(ToolRegistry::new());
+        tools
+            .register(Arc::new(OwnerScopedTool {
+                name: "mcp_scoped",
+                owner: "tenant-owner",
+            }))
+            .await;
+        tools
+            .register(Arc::new(FakeTool { name: "unscoped" }))
+            .await;
+
+        let defs = autonomous_tool_definitions(&tools, None, "room@conference.example").await;
+        let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
+
+        assert_eq!(names, vec!["unscoped"]);
+    }
+
+    #[test]
+    fn refusal_messages_are_distinguishable_from_execution_failures() {
+        let refusal = autonomous_unavailable_error("gotify", "room@conference.example").to_string();
+
+        assert!(is_autonomous_refusal_message(&refusal));
+        assert!(!is_autonomous_refusal_message(
+            "Tool gotify failed: connection refused"
+        ));
     }
 }
