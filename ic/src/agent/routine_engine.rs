@@ -2290,7 +2290,7 @@ async fn execute_lightweight_with_tools(
             // Tool-enabled iteration. `tool_defs` is resolved once above from
             // the same scope as `allowed_tools`, so the two cannot drift.
             let request_messages = snapshot_messages_for_tool_iteration(&messages);
-            let request = ToolCompletionRequest::new(request_messages, tool_defs)
+            let request = ToolCompletionRequest::new(request_messages, tool_defs.clone())
                 .with_max_tokens(effective_max_tokens)
                 .with_temperature(0.3);
 
