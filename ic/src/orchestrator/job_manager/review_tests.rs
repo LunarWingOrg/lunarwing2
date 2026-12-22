@@ -2,6 +2,11 @@
 
 use super::*;
 
+// WI#1270: the watcher store tests read and write the sandbox job row through
+// the trait rather than the concrete backend.
+#[cfg(feature = "libsql")]
+use crate::db::SandboxStore;
+
 #[test]
 fn staging_rejects_unsupported_uid_mappings() {
     let docker = RuntimeFlavor {
@@ -728,7 +733,12 @@ async fn watcher_persists_unreported_exit_and_survives_startup_cleanup() {
             .await
             .insert(job_id, running_handle(job_id));
         assert!(claim_unreported_exit(&containers, job_id, "exit code 1").await);
-        persist_unreported_exit(Some(&(store.clone() as Arc<dyn Database>)), job_id, "exit code 1").await;
+        persist_unreported_exit(
+            Some(&(store.clone() as Arc<dyn Database>)),
+            job_id,
+            "exit code 1",
+        )
+        .await;
 
         let record = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
         assert_eq!(record.status, "failed", "mode {mode:?}");
@@ -742,10 +752,7 @@ async fn watcher_persists_unreported_exit_and_survives_startup_cleanup() {
         let listed = store.list_sandbox_jobs_for_user("owner").await.unwrap(); // safety: test
         assert_eq!(listed.len(), 1, "mode {mode:?}");
         assert_eq!(listed[0].status, "failed", "mode {mode:?}");
-        let summary = store
-            .sandbox_job_summary_for_user("owner")
-            .await
-            .unwrap(); // safety: test
+        let summary = store.sandbox_job_summary_for_user("owner").await.unwrap(); // safety: test
         assert_eq!(summary.failed, 1, "mode {mode:?}");
         assert_eq!(summary.running, 0, "mode {mode:?}");
         assert_eq!(summary.interrupted, 0, "mode {mode:?}");
@@ -829,10 +836,19 @@ async fn late_terminal_writers_cannot_replace_the_watcher_failure() {
         .await
         .unwrap(); // safety: test
 
-    persist_unreported_exit(Some(&(store.clone() as Arc<dyn Database>)), job_id, "exit code 1").await;
+    persist_unreported_exit(
+        Some(&(store.clone() as Arc<dyn Database>)),
+        job_id,
+        "exit code 1",
+    )
+    .await;
 
     // A late /complete, cancel and deferred waiter all lose the guard.
-    for (status, success) in [("completed", true), ("cancelled", false), ("completed", true)] {
+    for (status, success) in [
+        ("completed", true),
+        ("cancelled", false),
+        ("completed", true),
+    ] {
         assert!(
             !store
                 .update_sandbox_job_status_if_active(
@@ -919,7 +935,11 @@ async fn watcher_closes_the_row_for_a_real_unreported_exit() {
             }),
             bollard::container::Config {
                 image: Some(image),
-                cmd: Some(vec!["sh".to_string(), "-c".to_string(), "exit 1".to_string()]),
+                cmd: Some(vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "exit 1".to_string(),
+                ]),
                 user: Some("1000:1000".to_string()),
                 ..Default::default()
             },
@@ -978,10 +998,7 @@ async fn watcher_closes_the_row_for_a_real_unreported_exit() {
             .unwrap() // safety: test
             .contains("Container exited without reporting completion")
     );
-    let summary = store
-        .sandbox_job_summary_for_user("owner")
-        .await
-        .unwrap(); // safety: test
+    let summary = store.sandbox_job_summary_for_user("owner").await.unwrap(); // safety: test
     assert_eq!(summary.failed, 1);
     assert_eq!(summary.running, 0);
 }

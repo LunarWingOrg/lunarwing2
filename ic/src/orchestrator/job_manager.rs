@@ -1687,11 +1687,7 @@ impl ContainerJobManager {
 /// it is first-writer-wins: a completion, cancellation or finalization that
 /// already landed keeps its row, and a late `running` mark or callback cannot
 /// reverse the failure.
-async fn persist_unreported_exit(
-    store: Option<&Arc<dyn Database>>,
-    job_id: Uuid,
-    exit_info: &str,
-) {
+async fn persist_unreported_exit(store: Option<&Arc<dyn Database>>, job_id: Uuid, exit_info: &str) {
     let Some(store) = store else {
         return;
     };
