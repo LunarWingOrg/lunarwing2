@@ -252,6 +252,20 @@ impl XmppChannel {
                 reason: format!("OMEMO init failed: {e}"),
             })?;
 
+        Self::with_omemo_manager(config, omemo).await
+    }
+
+    /// Build a channel around an already-constructed [`OmemoManager`].
+    ///
+    /// [`Self::new`] resolves the KEX policy from `LUNARWING_OMEMO_KEX_POLICY`.
+    /// Tests need to exercise a specific policy without mutating the process
+    /// environment, which several of them share, so they build the manager with
+    /// [`OmemoManager::with_kex_policy`] and pass it here.
+    #[cfg(test)]
+    async fn with_omemo_manager(
+        config: XmppConfig,
+        omemo: OmemoManager,
+    ) -> Result<Self, ChannelError> {
         let cap =
             NonZeroUsize::new(MAX_REPLY_TARGETS).ok_or_else(|| ChannelError::StartupFailed {
                 name: "xmpp".into(),
@@ -6306,6 +6320,192 @@ mod tests {
             is_sender_allowed_with_pairing(&config, "eve@example.com", &pairing_store),
             "an approved sender must be authorized"
         );
+    }
+
+    /// Build a channel whose OMEMO manager carries an explicit KEX policy.
+    ///
+    /// `XmppChannel::new` resolves the policy from `LUNARWING_OMEMO_KEX_POLICY`,
+    /// which cannot be set per test without racing the others.
+    async fn test_channel_with_policy(
+        config: &XmppConfig,
+        policy: pq::OmemoKexPolicy,
+    ) -> XmppChannel {
+        let omemo = OmemoManager::with_kex_policy(config, policy)
+            .await
+            .expect("OMEMO manager initializes");
+        XmppChannel::with_omemo_manager(config.clone(), omemo)
+            .await
+            .expect("channel initializes")
+    }
+
+    /// A legacy-namespace payload whose `<header>` parses but whose `<key>` is
+    /// addressed to no device this daemon owns, so `decrypt` fails.
+    fn undecryptable_omemo_payload() -> Element {
+        "<encrypted xmlns='eu.siacs.conversations.axolotl'>\
+             <header sid='7'>\
+                 <key rid='4294967295'>AAAA</key>\
+                 <iv>AAAAAAAAAAAAAAAAAAAAAA==</iv>\
+             </header>\
+             <payload>AAAA</payload>\
+         </encrypted>"
+            .parse::<Element>()
+            .expect("valid xml")
+    }
+
+    /// A legacy-namespace payload with no `<header>`, so `Encrypted::try_from`
+    /// fails and the parse-failure branch runs.
+    fn unparseable_omemo_payload() -> Element {
+        "<encrypted xmlns='eu.siacs.conversations.axolotl'><broken/></encrypted>"
+            .parse::<Element>()
+            .expect("valid xml")
+    }
+
+    fn inbound_dm(payload: Element, body: &str) -> xmpp_parsers::message::Message {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        let mut msg =
+            xmpp_parsers::message::Message::chat(Some("bot@example.com".parse::<Jid>().unwrap()));
+        msg.from = Some("alice@example.com/phone".parse::<Jid>().expect("valid jid"));
+        msg.bodies.insert(Lang::from(""), body.to_string());
+        msg.payloads.push(payload);
+        msg
+    }
+
+    /// WI#1265: the receive-path sites consulted only `allow_plaintext_fallback`.
+    /// Under `hybrid-required` a stanza that claimed OMEMO and failed is a
+    /// negotiation this daemon lost, so it must not be delivered from the body
+    /// even when the channel would otherwise accept cleartext.
+    #[tokio::test]
+    async fn hybrid_required_refuses_receive_fallback_after_a_failed_decrypt() {
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+        let channel = test_channel_with_policy(&config, pq::OmemoKexPolicy::HybridRequired).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        handle_message_stanza(
+            inbound_dm(
+                undecryptable_omemo_payload(),
+                "attacker-chosen body must not be delivered",
+            ),
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("message handled");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "an undecryptable OMEMO DM must not fall back to plaintext under hybrid-required"
+        );
+    }
+
+    /// Same defect, second site: an unparseable `<encrypted>` payload.
+    #[tokio::test]
+    async fn hybrid_required_refuses_receive_fallback_after_a_parse_failure() {
+        let mut config = test_config();
+        config.allow_plaintext_fallback = true;
+        let channel = test_channel_with_policy(&config, pq::OmemoKexPolicy::HybridRequired).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+        handle_message_stanza(
+            inbound_dm(
+                unparseable_omemo_payload(),
+                "attacker-chosen body must not be delivered",
+            ),
+            &tx,
+            &config,
+            &channel.reply_targets,
+            &channel.omemo,
+            &channel.muc_participants,
+            &channel.encrypted_room_states,
+            &pairing_store,
+            &channel.outbound_tx,
+        )
+        .await
+        .expect("message handled");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "an unparseable OMEMO DM must not fall back to plaintext under hybrid-required"
+        );
+    }
+
+    /// The gate must not over-refuse: under the default and the `classical-only`
+    /// migration hatch, an inbound stanza that never claimed OMEMO keeps being
+    /// delivered, and a failed OMEMO negotiation still falls back exactly as
+    /// `allow_plaintext_fallback` allows.
+    #[tokio::test]
+    async fn receive_fallback_still_honours_the_channel_setting_under_permitting_policies() {
+        use xmpp_parsers::jid::Jid;
+        use xmpp_parsers::message::Lang;
+
+        for policy in [
+            pq::OmemoKexPolicy::HybridFirst,
+            pq::OmemoKexPolicy::ClassicalOnly,
+        ] {
+            let mut config = test_config();
+            config.allow_plaintext_fallback = true;
+            let channel = test_channel_with_policy(&config, policy).await;
+            let (tx, mut rx) = mpsc::channel(4);
+            let (_pairing_dir, pairing_store) = temp_pairing_store();
+
+            // Control 1: a failed negotiation still falls back.
+            handle_message_stanza(
+                inbound_dm(unparseable_omemo_payload(), "fallback body"),
+                &tx,
+                &config,
+                &channel.reply_targets,
+                &channel.omemo,
+                &channel.muc_participants,
+                &channel.encrypted_room_states,
+                &pairing_store,
+                &channel.outbound_tx,
+            )
+            .await
+            .expect("message handled");
+
+            let incoming = rx.try_recv().unwrap_or_else(|err| {
+                panic!("{policy} must keep the channel fallback for a failed negotiation: {err}")
+            });
+            assert_eq!(incoming.content, "fallback body");
+
+            // Control 2: an ordinary plaintext DM is untouched by the rule.
+            let mut plain = xmpp_parsers::message::Message::chat(Some(
+                "bot@example.com".parse::<Jid>().unwrap(),
+            ));
+            plain.from = Some("alice@example.com/phone".parse::<Jid>().expect("valid jid"));
+            plain
+                .bodies
+                .insert(Lang::from(""), "ordinary plaintext".to_string());
+
+            handle_message_stanza(
+                plain,
+                &tx,
+                &config,
+                &channel.reply_targets,
+                &channel.omemo,
+                &channel.muc_participants,
+                &channel.encrypted_room_states,
+                &pairing_store,
+                &channel.outbound_tx,
+            )
+            .await
+            .expect("message handled");
+
+            let incoming = rx.try_recv().unwrap_or_else(|err| {
+                panic!("{policy} must keep delivering ordinary plaintext DMs: {err}")
+            });
+            assert_eq!(incoming.content, "ordinary plaintext");
+        }
     }
 
     #[tokio::test]
