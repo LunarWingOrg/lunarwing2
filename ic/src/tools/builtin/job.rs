@@ -301,13 +301,10 @@ async fn deliver_sandbox_result(
             tracing::warn!(%job_id, "Withholding mismatched sandbox context");
             return;
         }
-        let settling = stop_pending
-            && context.state != JobState::Cancelled
-            && tokio::time::Instant::now() < deadline;
-        if (finished.is_none() || context.state != JobState::InProgress)
-            && !settling
-            || tokio::time::Instant::now() >= deadline
-        {
+        let past_deadline = tokio::time::Instant::now() >= deadline;
+        let settling = stop_pending && context.state != JobState::Cancelled && !past_deadline;
+        let resolved = finished.is_none() || context.state != JobState::InProgress;
+        if (resolved && !settling) || past_deadline {
             break context.state;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
