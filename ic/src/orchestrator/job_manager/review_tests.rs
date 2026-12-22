@@ -688,10 +688,12 @@ mod promotion {
 async fn stop_refuses_a_handle_a_worker_result_already_owns() {
     let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
     let job_id = Uuid::new_v4();
-    mgr.containers
-        .write()
-        .await
-        .insert(job_id, running_handle(job_id));
+    // A plain worker handle: no harness write-back, so `/complete` settles
+    // straight to `Stopped` instead of parking in `Finalizing` behind a
+    // detached promotion.
+    let mut handle = running_handle(job_id);
+    handle.harness = None;
+    mgr.containers.write().await.insert(job_id, handle);
     // The worker reported a genuine approval requirement through `/complete`.
     mgr.complete_job(
         job_id,
@@ -703,10 +705,13 @@ async fn stop_refuses_a_handle_a_worker_result_already_owns() {
     .await
     .unwrap(); // safety: test-only
 
-    assert!(matches!(
-        mgr.stop_job(job_id).await,
-        Err(OrchestratorError::JobAlreadyCompleted { .. })
-    ));
+    assert!(
+        matches!(
+            mgr.stop_job(job_id).await,
+            Err(OrchestratorError::JobAlreadyCompleted { .. })
+        ),
+        "stop must refuse a handle a worker result already owns"
+    );
 
     let handle = mgr.get_handle(job_id).await.unwrap(); // safety: test-only
     assert!(
