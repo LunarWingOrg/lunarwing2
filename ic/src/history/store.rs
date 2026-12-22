@@ -2371,7 +2371,7 @@ impl Store {
         Ok(())
     }
 
-    /// Get tools that have failed more than `threshold` times and haven't been repaired.
+    /// Get tools that have failed at least `threshold` times.
     pub async fn get_broken_tools(&self, threshold: i32) -> Result<Vec<BrokenTool>, DatabaseError> {
         let conn = self.conn().await?;
 
@@ -2381,7 +2381,7 @@ impl Store {
                 SELECT tool_name, error_message, error_count, first_failure, last_failure,
                        last_build_result, repair_attempts
                 FROM tool_failures
-                WHERE error_count >= $1 AND repaired_at IS NULL
+                WHERE error_count >= $1
                 ORDER BY error_count DESC
                 "#,
                 &[&threshold],
@@ -2402,12 +2402,15 @@ impl Store {
             .collect())
     }
 
-    /// Mark a tool as repaired.
+    /// Mark a tool as repaired. Zeroes the failure count so the row drops out
+    /// of selection, and returns the repair budget for the next incident.
     pub async fn mark_tool_repaired(&self, tool_name: &str) -> Result<(), DatabaseError> {
         let conn = self.conn().await?;
 
         conn.execute(
-            "UPDATE tool_failures SET repaired_at = NOW(), error_count = 0 WHERE tool_name = $1",
+            "UPDATE tool_failures \
+             SET repaired_at = NOW(), error_count = 0, repair_attempts = 0 \
+             WHERE tool_name = $1",
             &[&tool_name],
         )
         .await?;
