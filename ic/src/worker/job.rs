@@ -204,6 +204,48 @@ impl Worker {
         &self.deps.tools
     }
 
+    /// The tool names this job may actually execute autonomously (WI#1266).
+    ///
+    /// Mirrors the execution gate in `execute_tool_inner`: a tool is refused
+    /// when it opts out of autonomous execution, when the static denylist
+    /// names it, or when this job's approval context does not allow it. The
+    /// approval context already carries the owner-scoped allow-list resolved by
+    /// `autonomous_allowed_tool_names` at schedule time.
+    async fn permitted_tool_names(&self) -> std::collections::HashSet<String> {
+        let mut permitted = std::collections::HashSet::new();
+        for tool in self.tools().all().await {
+            let name = tool.name();
+            if !tool.allows_autonomous_execution() {
+                continue;
+            }
+            let requirement = tool.requires_approval(&serde_json::json!({}));
+            if ApprovalContext::is_blocked_or_default(
+                &self.deps.approval_context,
+                name,
+                requirement,
+            ) {
+                continue;
+            }
+            permitted.insert(name.to_string());
+        }
+        permitted
+    }
+
+    /// The model-facing tool list for this job: the tools visible to the job's
+    /// `user_id`, narrowed to what its autonomous permissions permit
+    /// (WI#1266).
+    ///
+    /// Advertising anything outside the gate shows the model a tool that will
+    /// be refused — burning a round and, before this fix, booking the refusal
+    /// as a tool failure. Server instructions are re-attached after filtering.
+    async fn autonomous_tool_definitions(&self) -> Vec<crate::llm::ToolDefinition> {
+        let Ok(context) = self.context_manager().get_context(self.job_id).await else {
+            return Vec::new();
+        };
+        let permitted = self.permitted_tool_names().await;
+        crate::tools::autonomous_tool_definitions(self.tools(), &permitted, &context.user_id).await
+    }
+
     fn store(&self) -> Option<&Arc<dyn Database>> {
         self.deps.store.as_ref()
     }
@@ -424,17 +466,8 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         let job_context = self.context_manager().get_context(self.job_id).await.ok();
         let max_iterations = worker_iteration_limit(job_context.as_ref());
 
-        // Initial tool definitions for planning (will be refreshed in loop)
-        reason_ctx.available_tools = if let Some(context) = job_context.as_ref() {
-            self.tools()
-                .tool_definitions_for_user(&context.user_id)
-                .await
-        } else {
-            Vec::new()
-        };
-        self.tools()
-            .attach_server_instructions(&mut reason_ctx.available_tools)
-            .await;
+        // Initial tool definitions for planning (will be refreshed in loop).
+        reason_ctx.available_tools = self.autonomous_tool_definitions().await;
 
         // Generate plan if planning is enabled
         let plan = if self.use_planning() {
@@ -954,8 +987,18 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                     "Job tool call failed"
                 );
 
+                // A policy refusal is raised before the tool runs, so it is not
+                // evidence that the tool is broken: recording it drives a
+                // healthy extension to "terminal repair required" (WI#1266).
+                // Only the outer failure class counts — an execution error that
+                // merely quotes a refusal is a real fault.
+                let refusal = matches!(
+                    &e,
+                    Error::Tool(crate::error::ToolError::AutonomousUnavailable { .. })
+                );
+
                 // Record failure for self-repair tracking
-                if let Some(store) = self.store() {
+                if !refusal && let Some(store) = self.store() {
                     let store = store.clone();
                     let tool_name = selection.tool_name.clone();
                     let error_msg = e.to_string();
@@ -978,10 +1021,7 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 )
                 .await;
 
-                if matches!(
-                    &e,
-                    Error::Tool(crate::error::ToolError::AutonomousUnavailable { .. })
-                ) {
+                if refusal {
                     self.log_event(
                         "status",
                         serde_json::json!({
@@ -1470,25 +1510,9 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
         reason_ctx: &mut ReasoningContext,
         _iteration: usize,
     ) -> Option<LoopOutcome> {
-        // Refresh tool definitions so newly built tools become visible
-        reason_ctx.available_tools = match self
-            .worker
-            .context_manager()
-            .get_context(self.worker.job_id)
-            .await
-        {
-            Ok(context) => {
-                self.worker
-                    .tools()
-                    .tool_definitions_for_user(&context.user_id)
-                    .await
-            }
-            Err(_) => Vec::new(),
-        };
-        self.worker
-            .tools()
-            .attach_server_instructions(&mut reason_ctx.available_tools)
-            .await;
+        // Refresh tool definitions so newly built tools become visible, still
+        // narrowed to what this job's autonomous permissions permit.
+        reason_ctx.available_tools = self.worker.autonomous_tool_definitions().await;
         None
     }
 
@@ -1960,6 +1984,145 @@ mod tests {
         };
 
         Worker::new(job_id, deps)
+    }
+
+    /// Build a worker wired to a real migrated test database (WI#1266).
+    #[cfg(feature = "libsql")]
+    async fn make_worker_with_store(tools: Vec<Arc<dyn Tool>>, db: Arc<dyn Database>) -> Worker {
+        let registry = ToolRegistry::new();
+        for t in tools {
+            registry.register(t).await;
+        }
+
+        let cm = Arc::new(crate::context::ContextManager::new(5));
+        let job_id = cm.create_job("test", "test job").await.unwrap(); // safety: test
+
+        let deps = WorkerDeps {
+            context_manager: cm,
+            llm: Arc::new(StubLlm),
+            safety: Arc::new(SafetyLayer::new(&SafetyConfig {
+                max_output_length: 100_000,
+                injection_check_enabled: false,
+            })),
+            tools: Arc::new(registry),
+            store: Some(db),
+            hooks: Arc::new(crate::hooks::HookRegistry::new()),
+            timeout: Duration::from_secs(30),
+            use_planning: false,
+            sse_tx: None,
+            approval_context: None,
+            http_interceptor: None,
+        };
+
+        Worker::new(job_id, deps)
+    }
+
+    /// WI#1266: a policy refusal must neither count towards nor clear a tool's
+    /// failure history, and must stay visible to the model. Four real
+    /// failures, one refusal, then a fifth real failure must reach the broken
+    /// threshold only on the last call.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn policy_refusal_neither_counts_nor_clears_tool_failures() {
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let db = db as Arc<dyn Database>;
+        let worker = make_worker_with_store(vec![], Arc::clone(&db)).await;
+        let mut reason_ctx = ReasoningContext::new();
+        let selection = ToolSelection {
+            tool_name: "wi1266_refused_tool".to_string(),
+            parameters: serde_json::json!({}),
+            reasoning: String::new(),
+            alternatives: vec![],
+            tool_call_id: "call-wi1266".to_string(),
+        };
+
+        let refusal = || {
+            Error::Tool(crate::error::ToolError::AutonomousUnavailable {
+                name: selection.tool_name.clone(),
+                reason: "not permitted for this run".to_string(),
+            })
+        };
+        let real_failure = || {
+            Error::Tool(crate::error::ToolError::ExecutionFailed {
+                name: selection.tool_name.clone(),
+                reason: "connection refused".to_string(),
+            })
+        };
+
+        for _ in 0..4 {
+            worker
+                .process_tool_result_job(&mut reason_ctx, &selection, Err(real_failure()))
+                .await
+                .expect("process result"); // safety: test
+        }
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection, Err(refusal()))
+            .await
+            .expect("process result"); // safety: test
+        assert_eq!(
+            reason_ctx.messages.len(),
+            5,
+            "the refusal must stay visible to the model"
+        );
+
+        // Let the spawned failure writes land before reading the row back.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let rows = db.get_broken_tools(5).await.expect("broken tools"); // safety: test
+        assert!(
+            rows.is_empty(),
+            "four real failures plus one refusal stay below the threshold"
+        );
+
+        worker
+            .process_tool_result_job(&mut reason_ctx, &selection, Err(real_failure()))
+            .await
+            .expect("process result"); // safety: test
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let rows = db.get_broken_tools(5).await.expect("broken tools"); // safety: test
+        assert_eq!(rows.len(), 1, "only the fifth real failure breaks the tool");
+        assert_eq!(rows[0].failure_count, 5, "the refusal was never counted");
+    }
+
+    /// WI#1266: an execution error whose detail quotes another tool's refusal
+    /// is a real fault and must be recorded — only the outer refusal class is
+    /// excluded.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn execution_error_quoting_a_refusal_is_still_recorded() {
+        let (db, _tmp_dir) = crate::testing::test_db().await;
+        let db = db as Arc<dyn Database>;
+        let worker = make_worker_with_store(vec![], Arc::clone(&db)).await;
+        let mut reason_ctx = ReasoningContext::new();
+        let selection = ToolSelection {
+            tool_name: "wi1266_quoting_tool".to_string(),
+            parameters: serde_json::json!({}),
+            reasoning: String::new(),
+            alternatives: vec![],
+            tool_call_id: "call-wi1266-quote".to_string(),
+        };
+
+        let quoted_refusal =
+            crate::tools::autonomous_unavailable_error("other_tool", "room@conf.example")
+                .to_string();
+        let failure = || {
+            Error::Tool(crate::error::ToolError::ExecutionFailed {
+                name: selection.tool_name.clone(),
+                reason: format!("upstream said: {quoted_refusal}"),
+            })
+        };
+
+        for _ in 0..5 {
+            worker
+                .process_tool_result_job(&mut reason_ctx, &selection, Err(failure()))
+                .await
+                .expect("process result"); // safety: test
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let rows = db.get_broken_tools(5).await.expect("broken tools"); // safety: test
+        assert_eq!(rows.len(), 1, "five real failures must break the tool");
+        assert_eq!(rows[0].failure_count, 5);
     }
 
     async fn make_worker_with_message_tool()
