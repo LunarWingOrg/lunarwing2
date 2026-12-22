@@ -101,25 +101,31 @@ echo "=== export settled-ledger vocabulary matches the Rust validator ==="
 # PeerVerified/Revoked/Expired/Cancelled cleared the friendly preflight and then
 # failed inside the helper. Keep them in step.
 RUST_SRC="$IC_DIR/src/darkirc_key_manager.rs"
-# Only the contact-state allowlist: the first `matches!(...)` arm inside
-# validate_ledger. The tombstone arm further down has its own vocabulary.
-rust_settled="$(sed -n '/^fn validate_ledger/,/^}/p' "$RUST_SRC" \
-  | sed -n '/contact\.state\.as_str()/,/activation_deadline/p' \
+# The settled contact vocabulary now lives in one named production const that
+# validate_ledger reads through ledger_contact_state_permits_migration. Read
+# the const, not the validator body: the validator no longer spells the names
+# out, so scanning it for literals would find nothing and silently pass.
+rust_settled="$(sed -n '/^const SETTLED_LEDGER_CONTACT_STATES/,/\];[[:space:]]*$/p' "$RUST_SRC" \
   | grep -oE '"[A-Za-z-]+"' \
   | tr -d '"' | sort -u | tr '\n' ' ' || true)"
+# A refactor that moved or renamed the const must fail loudly rather than let
+# the parity check compare two empty strings.
+if [[ -z "$rust_settled" ]]; then
+  fail "settled vocabulary const was not found in $RUST_SRC"
+fi
 shell_settled="$(sed -n '/^darkirc_ledger_unresolved()/,/^}/p' "$EXPORT_SRC" \
   | sed -n '/^\s*| \[/,/index(\$state)/p' \
   | grep -oE '"[A-Za-z-]+"' \
   | tr -d '"' | sort -u | tr '\n' ' ' || true)"
-if [[ -n "$rust_settled" && "$rust_settled" == "$shell_settled" ]]; then
-  pass "export ledger allowlist matches validate_ledger ($shell_settled)"
+if [[ -n "$rust_settled" && -n "$shell_settled" && "$rust_settled" == "$shell_settled" ]]; then
+  pass "export ledger allowlist matches the Rust settled vocabulary ($shell_settled)"
 else
-  fail "export ledger allowlist matches validate_ledger"
+  fail "export ledger allowlist matches the Rust settled vocabulary"
   printf '        rust:  %s\n        shell: %s\n' "$rust_settled" "$shell_settled"
 fi
 assert_file_not_matches \
   "export does not accept ledger states the Rust validator rejects" \
-  "$EXPORT_SRC" 'PeerVerified|Revoked|Expired|Cancelled'
+  "$EXPORT_SRC" 'PeerVerified|Revoked|Expired|Cancelled|LocallyActivated|VerificationOverdue|RolledBack'
 
 echo "=== unsafe archive rejection happens before mt-admin mutation ==="
 tmp="$(mktemp -d)"
@@ -721,33 +727,14 @@ else
   fail "ledger rejection occurs before lifecycle mutation"
 fi
 
-# WI#1148: `Installed` is Stage A's terminal ledger state and validate_ledger
-# accepts it, so the preflight must not refuse it either.
-cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<'LEDGER'
-{
-  "schema": "lunarwing.darkirc-ledger/v1",
-  "scope_id": "00112233445566778899aabbccddeeff",
-  "contacts": {"alice": {"state": "Installed"}}
-}
-LEDGER
-rm -f "$export_tmp/mt.log"
-PATH="$export_tmp/bin:$PATH" \
-  LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
-  LUNARWING_CONTAINER_RUNTIME=podman \
-  LUNARWING_MIGRATE_DIR="$export_out" \
-  bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
-    >"$export_tmp/export-installed.out" 2>&1 || true
-if grep -Fq 'unresolved or invalid state' "$export_tmp/export-installed.out"; then
-  fail "settled Installed ledger clears the unresolved-ledger preflight"
-  cat "$export_tmp/export-installed.out"
-else
-  pass "settled Installed ledger clears the unresolved-ledger preflight"
-fi
-rm -f "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json"
-
-# WI#1148: the states validate_ledger rejects must still be refused here, so a
-# ledger cannot clear the friendly preflight and then fail inside the helper.
-for rejected_state in PeerVerified Revoked Expired Cancelled; do
+# WI#1111 note 30812: the shell layer used to exercise only four of the seven
+# deferred states. LocallyActivated, VerificationOverdue and RolledBack are
+# refused by validate_ledger but were never checked here, so a shell-only drift
+# that admitted one of them would have gone unnoticed until a bundle carried an
+# unfinished activation, verification, or rollback decision. Exercise the full
+# deferred set, and assert the rejection happens before any lifecycle mutation.
+for rejected_state in LocallyActivated PeerVerified VerificationOverdue \
+                     RolledBack Expired Cancelled Revoked; do
   cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<LEDGER
 {
   "schema": "lunarwing.darkirc-ledger/v1",
@@ -755,6 +742,7 @@ for rejected_state in PeerVerified Revoked Expired Cancelled; do
   "contacts": {"alice": {"state": "$rejected_state"}}
 }
 LEDGER
+  rm -f "$export_tmp/mt.log"
   if PATH="$export_tmp/bin:$PATH" \
      LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
      LUNARWING_CONTAINER_RUNTIME=podman \
@@ -764,6 +752,36 @@ LEDGER
     fail "export rejects $rejected_state ledger state the helper would reject"
   else
     pass "export rejects $rejected_state ledger state the helper would reject"
+  fi
+  if [[ -e "$export_tmp/mt.log" ]]; then
+    fail "$rejected_state rejection occurs before lifecycle mutation"
+  else
+    pass "$rejected_state rejection occurs before lifecycle mutation"
+  fi
+  rm -f "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json"
+done
+
+# The converse of the loop above: every state the Rust vocabulary declares
+# settled must clear this preflight. A shell that refused a settled state would
+# wedge completed tenants while every deferred check above still passed.
+for settled_state in legacy-active legacy-noncompliant Installed; do
+  cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<LEDGER
+{
+  "schema": "lunarwing.darkirc-ledger/v1",
+  "scope_id": "00112233445566778899aabbccddeeff",
+  "contacts": {"alice": {"state": "$settled_state"}}
+}
+LEDGER
+  PATH="$export_tmp/bin:$PATH" \
+    LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
+    LUNARWING_CONTAINER_RUNTIME=podman \
+    LUNARWING_MIGRATE_DIR="$export_out" \
+    bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
+      >"$export_tmp/export-settled.out" 2>&1 || true
+  if grep -Fq 'unresolved or invalid state' "$export_tmp/export-settled.out"; then
+    fail "settled $settled_state ledger clears the unresolved-ledger preflight"
+  else
+    pass "settled $settled_state ledger clears the unresolved-ledger preflight"
   fi
   rm -f "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json"
 done

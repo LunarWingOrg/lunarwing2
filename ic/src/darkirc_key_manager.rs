@@ -62,6 +62,29 @@ pub const DEFAULT_OFFER_TTL_SECONDS: i64 = 30 * 60;
 pub const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 const INITIAL_EXCHANGE_GENERATION: u64 = 1;
 
+/// Ledger contact states an implemented path can write today, and therefore the
+/// only states that permit migration (export, upgrade, baseline rewrite, and
+/// adoption all gate on this).
+///
+/// `validate_ledger` accepts exactly these names and the export preflight in
+/// `ic/scripts/export-tenant.sh` carries the same list. The two were
+/// hand-maintained copies that drifted in both directions — the shell refused
+/// `Installed` while Rust accepted it, and the shell admitted four Stage B–D
+/// states Rust rejects. Keep one source and let the shell test read it.
+const SETTLED_LEDGER_CONTACT_STATES: [&str; 3] =
+    ["legacy-active", "legacy-noncompliant", "Installed"];
+
+/// Whether a ledger contact state permits migration.
+///
+/// A state is migration-permitting only when an implemented path can write it
+/// and the record it describes carries no unfinished Stage B–D decision. Every
+/// state reserved for a later stage fails closed here, which is what keeps an
+/// export bundle from carrying an unconfirmed activation, verification,
+/// rollback, or revocation.
+fn ledger_contact_state_permits_migration(state: &str) -> bool {
+    SETTLED_LEDGER_CONTACT_STATES.contains(&state)
+}
+
 pub const EXCHANGE_V1_DOMAIN_SEPARATOR: &str = "lunarwing.darkirc.exchange.v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1542,10 +1565,8 @@ fn validate_ledger(ledger: &Ledger) -> Result<()> {
     let mut peer_fingerprints = HashSet::new();
     for (name, contact) in &ledger.contacts {
         validate_contact_name(name).map_err(|_| KeyManagerError::InvalidLedger)?;
-        if !matches!(
-            contact.state.as_str(),
-            "legacy-active" | "legacy-noncompliant" | "Installed"
-        ) || !valid_hash(&contact.peer_fingerprint)
+        if !ledger_contact_state_permits_migration(contact.state.as_str())
+            || !valid_hash(&contact.peer_fingerprint)
             || contact.activation_deadline != 0
             || !contact.rollback_tx_id.is_empty()
             || !contact.rollback_contact_toml_hash.is_empty()
@@ -8184,18 +8205,24 @@ my_dm_chacha_secret = "{bob_private}"
     // transition can write into a ledger contact is pinned here so the Rust
     // validator and the export shell preflight (which reads the same names via
     // test-darkirc-migration-safeguards.sh) cannot drift apart again.
-    const SETTLED_LEDGER_STATES: [&str; 3] = ["legacy-active", "legacy-noncompliant", "Installed"];
+    //
+    // The settled half is the production vocabulary, not a copy of it: a test
+    // that restates the list can only prove the copy matches itself.
+    const SETTLED_LEDGER_STATES: [&str; SETTLED_LEDGER_CONTACT_STATES.len()] =
+        SETTLED_LEDGER_CONTACT_STATES;
 
     // States a later stage may write that no implemented path can produce yet.
     // They must stay unreadable by every consumer until their stage lands.
-    const DEFERRED_LEDGER_STATES: [&str; 7] = [
-        "LocallyActivated",
-        "PeerVerified",
-        "VerificationOverdue",
-        "RolledBack",
-        "Expired",
-        "Cancelled",
-        "Revoked",
+    // Derived from ExchangeState so a new variant cannot be added to the enum
+    // without also being pinned as deferred here.
+    const DEFERRED_LEDGER_STATES: [ExchangeState; 7] = [
+        ExchangeState::LocallyActivated,
+        ExchangeState::PeerVerified,
+        ExchangeState::VerificationOverdue,
+        ExchangeState::RolledBack,
+        ExchangeState::Expired,
+        ExchangeState::Cancelled,
+        ExchangeState::Revoked,
     ];
 
     fn deferred_stage_contact(index: usize, state: &str) -> LedgerContact {
@@ -8211,7 +8238,10 @@ my_dm_chacha_secret = "{bob_private}"
 
     // The allowlist itself must stay closed: the shell preflight copies these
     // names out of this arm, so adding a state here without a stage behind it
-    // would silently widen what a migration bundle may carry.
+    // would silently widen what a migration bundle may carry. The expected
+    // vocabulary is pinned here as an independent literal on purpose — the
+    // fixture alias above is only a convenience, and a test that asserted the
+    // const against itself would pass no matter what the const said.
     #[test]
     fn settled_ledger_states_are_exactly_the_implemented_vocabulary() {
         assert_eq!(
@@ -8221,6 +8251,11 @@ my_dm_chacha_secret = "{bob_private}"
                 "legacy-noncompliant",
                 ExchangeState::Installed.as_str()
             ]
+        );
+        assert_eq!(
+            SETTLED_LEDGER_STATES.len(),
+            SETTLED_LEDGER_CONTACT_STATES.len(),
+            "fixture alias must cover the whole production vocabulary"
         );
         for state in SETTLED_LEDGER_STATES {
             let mut ledger = empty_ledger(SCOPE);
@@ -8264,16 +8299,115 @@ my_dm_chacha_secret = "{bob_private}"
     fn deferred_stage_states_fail_closed_through_the_validator() {
         for (index, state) in DEFERRED_LEDGER_STATES.iter().enumerate() {
             let mut ledger = empty_ledger(SCOPE);
-            ledger
-                .contacts
-                .insert("alice".to_owned(), deferred_stage_contact(index, state));
+            ledger.contacts.insert(
+                "alice".to_owned(),
+                deferred_stage_contact(index, state.as_str()),
+            );
             assert!(
                 matches!(
                     validate_ledger(&ledger),
                     Err(KeyManagerError::InvalidLedger)
                 ),
-                "{state} must stay unreadable until its stage lands"
+                "{} must stay unreadable until its stage lands",
+                state.as_str()
             );
+        }
+    }
+
+    // WI#1111 note 30812 asked for the classification to be pinned rather than
+    // implied by two allowlists. Every state the ExchangeState enum can render
+    // must land in exactly one bucket — settled, deferred, or in-flight — so a
+    // new variant cannot arrive unclassified and quietly decide on its own
+    // whether a migration bundle may carry it.
+    #[test]
+    fn every_exchange_state_is_classified_for_migration() {
+        // An exchange that has not reached a terminal state never writes a
+        // ledger contact, so it is neither migration-permitting nor deferred.
+        const IN_FLIGHT_STATES: [ExchangeState; 3] = [
+            ExchangeState::Prepared,
+            ExchangeState::PeerReceived,
+            ExchangeState::Confirmed,
+        ];
+        const ALL_STATES: [ExchangeState; 11] = [
+            ExchangeState::Prepared,
+            ExchangeState::PeerReceived,
+            ExchangeState::Confirmed,
+            ExchangeState::Installed,
+            ExchangeState::LocallyActivated,
+            ExchangeState::PeerVerified,
+            ExchangeState::VerificationOverdue,
+            ExchangeState::RolledBack,
+            ExchangeState::Expired,
+            ExchangeState::Cancelled,
+            ExchangeState::Revoked,
+        ];
+        for state in ALL_STATES {
+            let name = state.as_str();
+            let settled = ledger_contact_state_permits_migration(name);
+            let deferred = DEFERRED_LEDGER_STATES.contains(&state);
+            let in_flight = IN_FLIGHT_STATES.contains(&state);
+            let classified = [settled, deferred, in_flight]
+                .iter()
+                .filter(|member| **member)
+                .count();
+            assert_eq!(
+                classified, 1,
+                "{name} must be exactly one of settled, deferred, or in-flight"
+            );
+        }
+        // The deferred set must cover every variant that is neither settled nor
+        // in flight, so a variant added without a classification fails here.
+        for state in ALL_STATES {
+            let name = state.as_str();
+            if ledger_contact_state_permits_migration(name) || IN_FLIGHT_STATES.contains(&state) {
+                continue;
+            }
+            assert!(
+                DEFERRED_LEDGER_STATES.contains(&state),
+                "{name} is neither settled nor in-flight and must be pinned deferred"
+            );
+        }
+    }
+
+    // The converse of the deferred check: a state the production vocabulary
+    // declares settled must not be rejected by the validator. Without this, a
+    // tightening that broke `Installed` would still leave every deferred test
+    // green while wedging every completed tenant.
+    #[test]
+    fn settled_states_are_never_refused_by_the_validator() {
+        for state in SETTLED_LEDGER_STATES {
+            let mut ledger = empty_ledger(SCOPE);
+            let contact = if state.starts_with("legacy-") {
+                LedgerContact {
+                    state: state.to_owned(),
+                    peer_fingerprint: public_fingerprint(&valid_public(91))
+                        .expect("legacy peer fingerprint"),
+                    generation: 0,
+                    contact_id: String::new(),
+                    local_fingerprint: String::new(),
+                    activation_deadline: 0,
+                    rollback_tx_id: String::new(),
+                    rollback_contact_toml_hash: String::new(),
+                    pending_offer_id: String::new(),
+                    compromised: false,
+                    revocation_generation: 0,
+                }
+            } else {
+                build_install_ledger_contact(
+                    &public_fingerprint(&valid_public(91)).expect("peer fingerprint"),
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    1,
+                    &public_fingerprint(&valid_public(92)).expect("local fingerprint"),
+                )
+            };
+            ledger.contacts.insert("alice".to_owned(), contact);
+            assert!(
+                ledger_contact_state_permits_migration(state),
+                "{state} is declared migration-permitting"
+            );
+            validate_ledger(&ledger).unwrap_or_else(|error| {
+                panic!("{state} must validate: {error}");
+            });
         }
     }
 

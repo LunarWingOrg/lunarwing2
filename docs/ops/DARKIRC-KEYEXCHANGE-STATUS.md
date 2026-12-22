@@ -25,6 +25,40 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
 | Stages B-D and delivery | Out of current scope | Keep disabled and close under separate review and acceptance gates. |
+| Stage B-D migration contract | Pinned | Every ledger state is classified settled or deferred by one production vocabulary, checked from both layers in both directions. Stage B-D themselves remain unimplemented. |
+
+## Which Transitions Permit Migration
+
+`export-tenant`, `upgrade-tenant`, baseline rewrite, and `darkirc-contact adopt`
+all gate on one question: does this ledger contact state permit migration?
+
+A state permits migration only when an implemented path can write it **and** the
+record it describes carries no unfinished Stage B–D decision. The vocabulary has
+exactly two halves:
+
+| Half | States | Behaviour |
+|---|---|---|
+| Settled | `legacy-active`, `legacy-noncompliant`, `Installed` | Permits migration. `validate_ledger` accepts them and the export preflight carries the same list. |
+| Deferred | `LocallyActivated`, `PeerVerified`, `VerificationOverdue`, `RolledBack`, `Expired`, `Cancelled`, `Revoked` | Fails closed everywhere. No implemented path writes them, so a ledger claiming one is unreadable rather than merely unexportable. |
+
+The remaining `ExchangeState` variants — `Prepared`, `PeerReceived`,
+`Confirmed` — describe an exchange still in flight and never reach a ledger
+contact at all.
+
+This classification is owned by one production constant
+(`SETTLED_LEDGER_CONTACT_STATES` in `ic/src/darkirc_key_manager.rs`), which
+`validate_ledger` reads through `ledger_contact_state_permits_migration`. The
+export preflight carries its own copy, and
+`ic/scripts/tests/test-darkirc-migration-safeguards.sh` asserts the two agree —
+in both directions, over all seven deferred states and all three settled ones.
+The two lists were previously independent hand-maintained copies that drifted in
+both directions at once: the shell refused `Installed` while Rust accepted it,
+and the shell admitted four Stage B–D states Rust rejects.
+
+Widening the settled half is a stage decision, not a preflight fix. A state may
+move to settled only when its stage lands with the transitions, recovery, and
+rollback that make the state truthful; until then a bundle must not carry an
+unconfirmed activation, verification, rollback, or revocation.
 
 ## Boundary
 
