@@ -4329,21 +4329,12 @@ mod tests {
         ctx: &super::EngineContext,
         rounds: u32,
     ) -> (RunStatus, Option<String>) {
-        let routine = make_routine(
-            "wi1273-owner",
-            Trigger::Manual,
-        );
+        let routine = make_routine("wi1273-owner", Trigger::Manual);
         let budget = super::ToolRoundBudget::new(rounds, rounds);
-        let (status, summary, _tokens) = super::execute_lightweight_with_tools(
-            ctx,
-            &routine,
-            "system",
-            "prompt",
-            256,
-            budget,
-        )
-        .await
-        .expect("lightweight routine run");
+        let (status, summary, _tokens) =
+            super::execute_lightweight_with_tools(ctx, &routine, "system", "prompt", 256, budget)
+                .await
+                .expect("lightweight routine run");
         (status, summary)
     }
 
@@ -4371,11 +4362,10 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let tools = Arc::new(crate::tools::ToolRegistry::new());
-        tools
-            .register_sync(Arc::new(CountingRoutineTool {
-                calls: Arc::clone(&calls),
-                fail: false,
-            }));
+        tools.register_sync(Arc::new(CountingRoutineTool {
+            calls: Arc::clone(&calls),
+            fail: false,
+        }));
 
         let served = Arc::new(AtomicUsize::new(0));
         let llm: Arc<dyn crate::llm::LlmProvider> = Arc::new(RoutineScriptLlm {
