@@ -536,17 +536,27 @@ const CAPS_NODE: &str = "https://lunarwing.chat";
 /// Used both to answer incoming `disco#info` queries and to derive the XEP-0115
 /// caps hash sent in presence, so the advertised hash always matches the
 /// response (an XEP-0115 requirement).
+///
+/// The OMEMO features come from [`pq::advertised_omemo_features`], which is
+/// derived from the same namespace list the receive path routes on. That is
+/// the discovery half of G3 in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`: a peer
+/// can now read what this daemon supports, and the answer is only ever a
+/// namespace this daemon can actually process. No post-quantum capability is
+/// published, because none exists.
 fn lunarwing_disco_info() -> DiscoInfoResult {
+    let mut features: Vec<String> = [
+        ns::DISCO_INFO.to_string(),
+        ns::OOB.to_string(),
+        ns::PING.to_string(),
+    ]
+    .into_iter()
+    .collect();
+    features.extend(pq::advertised_omemo_features());
+
     DiscoInfoResult {
         node: None,
         identities: vec![Identity::new("client", "bot", "", "LunarWing")],
-        features: [
-            ns::DISCO_INFO.to_string(),
-            ns::OOB.to_string(),
-            ns::PING.to_string(),
-        ]
-        .into_iter()
-        .collect(),
+        features: features.into_iter().collect(),
         extensions: vec![],
     }
 }
@@ -4429,6 +4439,39 @@ mod tests {
                 assert!(vars.contains(&ns::OOB));
             }
             _ => panic!("expected an iq result for disco#info"),
+        }
+    }
+
+    /// The discovery half of G3: `disco#info` must advertise the OMEMO
+    /// namespace this daemon can actually receive, and must not advertise any
+    /// post-quantum capability it cannot honour.
+    #[test]
+    fn disco_info_advertises_the_routable_omemo_namespace_and_no_post_quantum_claim() {
+        let result = lunarwing_disco_info();
+        let features: Vec<&str> = result.features.iter().map(String::as_str).collect();
+
+        assert!(features.contains(&ns::LEGACY_OMEMO));
+        assert!(features.contains(&pq::WIRE_NAMESPACE));
+
+        // The advertised OMEMO namespace must be one the receive path routes
+        // to the legacy stack rather than refusing.
+        assert_eq!(
+            pq::route_encrypted_namespace(pq::WIRE_NAMESPACE),
+            pq::EncryptedRoute::Legacy
+        );
+
+        // No post-quantum namespace is advertised, and none can be while
+        // `OFFERS_POST_QUANTUM` is false.
+        assert!(!pq::advertises_post_quantum_omemo());
+        for forbidden in [
+            "urn:monocles:omemo-pq:1",
+            "urn:lunarwing:omemo-pq:1",
+            "urn:xmpp:omemo:2",
+        ] {
+            assert!(
+                !features.contains(&forbidden),
+                "disco#info must not advertise {forbidden}"
+            );
         }
     }
 

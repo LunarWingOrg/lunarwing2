@@ -102,6 +102,26 @@ exchange; G1 and G6 remain deferred maintainer decisions
 G3's discovery half is still unwritten. No PQ wire code was written and the
 shipped path remains classical at every layer.
 
+**Status as of 2026-12-21, eighth #1240 pass:** this pass implemented the
+**discovery half of G3 as code**, which every earlier pass had recorded as
+unimplemented. `disco#info` and the XEP-0115 caps hash derived from it now
+advertise the OMEMO namespace this daemon can actually receive:
+[`advertised_omemo_features`] builds the published set from
+[`ADVERTISED_NAMESPACES`], the same list [`route_encrypted_namespace`] routes
+on, so the advertisement and the receive path cannot drift apart.
+[`advertises_namespace`] is `const`, and two compile-time assertions fail the
+build if a namespace this path cannot process is ever advertised.
+
+**No gate moved to Discharged.** G4 remains the only discharged gate. What G3
+gained is a *classical* signal: [`advertises_post_quantum_omemo`] returns
+[`OFFERS_POST_QUANTUM`], which is `false`, so no post-quantum feature and no
+post-quantum PEP node is published. That is deliberate — publishing a PQ node
+this daemon cannot receive would tell a peer to begin a session that cannot
+complete. G3 stays **partial**, and G2 and G7 remain blocked on a compatible
+session stack and a real client exchange; G1 and G6 remain deferred maintainer
+decisions. No PQ wire code was written and the shipped path remains classical
+at every layer.
+
 - **Checked design inputs** against [revision 0.0.16][monocles-spec]
   (`f2bfba88d`) and the peer's fork. The §1.2 legacy-v0.3 incompatibility,
   §4.9.4 mandatory hybrid identity,
@@ -228,7 +248,7 @@ Two possible peers have been identified:
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
-| G3 | Capability discovery with the downgrade rule written down | **Design written; routing half enforced, discovery half open** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4) and the namespace-routing half is now code too: [`route_encrypted_namespace`] refuses every foreign namespace on the receive path. The **discovery** half — the explicit disco/PEP signal the gate's row asks for — is not implemented and cannot be while there is no stack to discover; no feature is published. |
+| G3 | Capability discovery with the downgrade rule written down | **Partial: routing and discovery both enforced, classical only** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code too: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
@@ -240,6 +260,8 @@ discharged: G1 and G6 also need a maintainer decision, and none of G1, G3, G5 or
 G6 can be *tested* while G2 and G7 are blocked. No gate moved to Discharged in
 this pass, and no PQ wire code exists. The 2026-12-21 pass moved no gate either;
 it corrected the record of what the routing fix closed and added one test.
+The later 2026-12-21 pass moved no gate to Discharged either: it implemented the
+discovery half of G3 as code, in classical form only.
 
 **Evidence reviewed on 2026-12-20** against revision 0.0.16 and the fork's
 source:
@@ -597,14 +619,44 @@ returns `Unsupported` for **every** foreign namespace, because this path speaks
 exactly one. A future PQ stack routes by namespace to *itself*, not to the
 legacy cipher. Discovery, bundle verification and negotiation remain unwritten.
 
-So the routing half of G3 is code, and the discovery half is not: there is no
-disco feature published, no PEP node, and nothing that could tell a peer whether
-this daemon supports an extension. Refusing a namespace is the opposite of
-advertising one, and a refusal test is not evidence that any post-quantum
-session was ever negotiated — none was, and none can be on this stack.
+**The discovery half is now code, in its classical form.** `disco#info` and
+the XEP-0115 caps hash derived from it now advertise the OMEMO namespace this
+daemon can actually receive. `lunarwing_disco_info` extends its feature set
+with [`advertised_omemo_features`], which is built from [`ADVERTISED_NAMESPACES`]
+— the same list the routing rule uses — so the advertisement and the receive
+path cannot drift into disagreeing. [`advertises_namespace`] is `const`, and
+two compile-time assertions fail the build if any namespace this path cannot
+process (`urn:xmpp:omemo:2`, `urn:monocles:omemo-pq:1`) is ever added to the
+advertised set.
+
+What this does and does not discharge. The gate's row asks for "an explicit
+disco/PEP signal, with the downgrade rule written down". The downgrade rule was
+already written down and implemented; the signal now exists and is truthful.
+But the signal it publishes is **classical only**:
+[`advertises_post_quantum_omemo`] returns [`OFFERS_POST_QUANTUM`], which is
+`false`, so [`PQ_CAPABILITY_FEATURE`] is never in the published set. A peer can
+now read this daemon's OMEMO support, and what it reads is "legacy XEP-0384
+0.3.0, no post-quantum". That is the honest answer on this stack, and it is a
+genuine advance over the previous state, where a peer asking `disco#info` got
+no OMEMO answer at all.
+
+This is **not** a post-quantum capability and does not make G3 "Discharged" in
+the sense the plan's seven gates mean. The peer's §11 features are unauthenticated
+diagnostics, and the authenticated decision requires a valid bundle with a
+hybrid identity — which needs G2 and G6. The PEP node the peer uses
+(`urn:monocles:omemo-pq:1:bundles`) is deliberately absent: publishing an empty
+node under a namespace this daemon cannot receive would tell a peer to start a
+session that cannot complete. G3 therefore stays **partial**: routing half and
+discovery half are both code, and what discovery advertises is classical.
 
 [`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`advertised_omemo_features`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`advertises_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`advertises_post_quantum_omemo`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`ADVERTISED_NAMESPACES`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`PQ_CAPABILITY_FEATURE`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`OFFERS_POST_QUANTUM`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 
 ### G5: migration of existing sessions and persisted state
 
