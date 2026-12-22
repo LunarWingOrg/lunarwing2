@@ -134,7 +134,10 @@ mod tests {
         backend.run_migrations().await.unwrap();
 
         for _ in 0..5 {
-            backend.record_tool_failure("wasm-tool", "boom").await.unwrap();
+            backend
+                .record_tool_failure("wasm-tool", "boom")
+                .await
+                .unwrap();
         }
         assert_eq!(backend.get_broken_tools(5).await.unwrap().len(), 1);
 
@@ -222,7 +225,10 @@ mod tests {
         let conn = backend.connect().await.unwrap();
 
         for _ in 0..5 {
-            backend.record_tool_failure("wasm-tool", "boom").await.unwrap();
+            backend
+                .record_tool_failure("wasm-tool", "boom")
+                .await
+                .unwrap();
         }
         backend.mark_tool_repaired("wasm-tool").await.unwrap();
 
@@ -234,7 +240,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            rows.next().await.unwrap().unwrap().get::<String>(0).unwrap()
+            rows.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap()
         };
         let repaired_at = read_repaired_at(conn).await;
         assert!(!repaired_at.is_empty(), "the repair must be timestamped");
