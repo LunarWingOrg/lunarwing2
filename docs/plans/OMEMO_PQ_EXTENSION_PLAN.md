@@ -160,9 +160,9 @@ G4 remains the only discharged gate.
 1. **The missing link definition was added.**
    [`OmemoKexPolicy::permits_failed_negotiation_fallback`] was referenced in
    prose with no definition, so it rendered as literal bracket text. It now
-   resolves to `pq.rs:354`.
+   resolves to `pq.rs:358`.
 2. **`OmemoKexStartup::resolve` pointed at a stale anchor.** `#L293` predated
-   the receive predicate; the function is declared at `pq.rs:411`.
+   the receive predicate; the function is declared at `pq.rs:415`.
 3. **The two receive-gate comments now separate the inbound shapes.** Both said
    an inbound stanza that never claimed OMEMO "keeps whatever
    `allow_plaintext_fallback` decides". No such stanza reaches the gate: the
@@ -1029,7 +1029,7 @@ OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
 
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
-[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L354
+[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L358
 [`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
@@ -1063,7 +1063,7 @@ OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L411)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L415)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.
