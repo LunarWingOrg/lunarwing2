@@ -679,3 +679,130 @@ mod promotion {
         );
     }
 }
+
+/// WI#1262 (checklist item 4): a worker result that already owns the handle
+/// must survive a stop. `stop_job` must refuse before claiming the terminal
+/// path, so the caller's cancellation cannot mark the genuine result as a
+/// synthetic stop and no second terminal status is written.
+#[tokio::test]
+async fn stop_refuses_a_handle_a_worker_result_already_owns() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let job_id = Uuid::new_v4();
+    // A plain worker handle: no harness write-back, so `/complete` settles
+    // straight to `Stopped` instead of parking in `Finalizing` behind a
+    // detached promotion.
+    let mut handle = running_handle(job_id);
+    handle.harness = None;
+    mgr.containers.write().await.insert(job_id, handle);
+    // The worker reported a genuine approval requirement through `/complete`.
+    mgr.complete_job(
+        job_id,
+        CompletionResult {
+            success: false,
+            message: Some("Awaiting approval".to_string()),
+        },
+    )
+    .await
+    .unwrap(); // safety: test-only
+
+    assert!(
+        matches!(
+            mgr.stop_job(job_id).await,
+            Err(OrchestratorError::JobAlreadyCompleted { .. })
+        ),
+        "stop must refuse a handle a worker result already owns"
+    );
+
+    let handle = mgr.get_handle(job_id).await.unwrap(); // safety: test-only
+    assert!(
+        !handle.stop_claimed,
+        "the worker's result must not be reclassified as a claimed stop"
+    );
+    assert_eq!(
+        handle
+            .completion_result
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref(), // safety: test-only
+        Some("Awaiting approval"),
+        "the genuine worker result must be preserved"
+    );
+}
+
+/// WI#1262 (checklist item 4): the live-worker control. A running handle with
+/// no worker result is still stoppable, and stop still claims the terminal
+/// path before any container I/O.
+#[tokio::test]
+async fn stop_still_claims_a_running_handle_without_a_worker_result() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let job_id = Uuid::new_v4();
+    mgr.containers
+        .write()
+        .await
+        .insert(job_id, running_handle(job_id));
+    // Pause stop at its first container-I/O await, without a Docker runtime.
+    let _docker_guard = mgr.docker.write().await;
+    let stop = mgr.stop_job(job_id);
+    tokio::pin!(stop);
+    assert!(futures::poll!(&mut stop).is_pending());
+
+    let handle = mgr.get_handle(job_id).await.unwrap(); // safety: test-only
+    assert_eq!(handle.state, ContainerState::Stopped);
+    assert!(handle.stop_claimed);
+}
+
+/// WI#1262 BIU: after report_complete's owner lookup, the deferred deadline
+/// can remove a claimed handle. complete_job must refuse the now-missing
+/// handle instead of accepting a late result and its side effects.
+#[tokio::test]
+async fn completion_after_handle_removal_is_not_accepted() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let job_id = Uuid::new_v4();
+    let mut handle = running_handle(job_id);
+    handle.harness = None;
+    handle.container_id = String::new();
+    handle.state = ContainerState::Stopped;
+    handle.stop_claimed = true;
+    handle.completion_result = Some(CompletionResult {
+        success: false,
+        message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
+    });
+    mgr.containers.write().await.insert(job_id, handle);
+    mgr.cleanup_job(job_id).await;
+
+    assert!(matches!(
+        mgr.complete_job(
+            job_id,
+            CompletionResult {
+                success: true,
+                message: Some("late success".to_string()),
+            },
+        )
+        .await,
+        Err(OrchestratorError::ContainerNotFound { .. })
+    ));
+    assert!(mgr.get_handle(job_id).await.is_none());
+}
+
+#[tokio::test]
+async fn inline_timeout_claim_refuses_a_later_cancellation() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let id = Uuid::new_v4();
+    let mut handle = running_handle(id);
+    handle.harness = None;
+    mgr.containers.write().await.insert(id, handle);
+    let _guard = mgr.docker.write().await;
+    let timeout = mgr.stop_job_for_timeout(id);
+    tokio::pin!(timeout);
+    assert!(futures::poll!(&mut timeout).is_pending());
+    assert!(matches!(
+        mgr.stop_job(id).await,
+        Err(OrchestratorError::JobAlreadyCompleted { .. })
+    ));
+    let handle = mgr.get_handle(id).await.unwrap();
+    assert!(!handle.stop_claimed);
+    let result = handle.completion_result.unwrap();
+    assert!(!result.success);
+    assert_eq!(result.message.as_deref(), Some(INLINE_TIMEOUT_REASON));
+}

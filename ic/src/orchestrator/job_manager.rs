@@ -465,6 +465,13 @@ pub struct ContainerStopOutcome {
     pub runtime_stop_deferred: bool,
 }
 
+enum StopReason {
+    Cancellation,
+    Timeout,
+}
+
+pub(crate) const INLINE_TIMEOUT_REASON: &str = "Timed out (10 minutes)";
+
 /// Validate that a project directory is under `~/.lunarwing/projects/`.
 ///
 /// Returns the canonicalized path if valid. Creates the base directory if
@@ -743,6 +750,13 @@ impl ContainerJobManager {
     #[cfg(test)]
     pub(crate) async fn use_docker_for_test(&self, docker: bollard::Docker) {
         *self.docker.write().await = Some(docker);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_docker_for_test(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, Option<bollard::Docker>> {
+        self.docker.write().await
     }
 
     pub fn with_completion_deps(
@@ -1315,6 +1329,22 @@ impl ContainerJobManager {
         &self,
         job_id: Uuid,
     ) -> Result<ContainerStopOutcome, OrchestratorError> {
+        self.stop_job_inner(job_id, StopReason::Cancellation).await
+    }
+
+    /// The inline waiter's final poll is not a reservation. Inspect and claim
+    /// the result under the same lock as cancellation and `/complete`.
+    pub(crate) async fn stop_job_for_timeout(&self, job_id: Uuid) -> Result<(), OrchestratorError> {
+        self.stop_job_inner(job_id, StopReason::Timeout)
+            .await
+            .map(|_| ())
+    }
+
+    async fn stop_job_inner(
+        &self,
+        job_id: Uuid,
+        reason: StopReason,
+    ) -> Result<ContainerStopOutcome, OrchestratorError> {
         let container_id = {
             let mut containers = self.containers.write().await;
             let handle = containers
@@ -1328,6 +1358,20 @@ impl ContainerJobManager {
             if handle.state == ContainerState::Finalizing {
                 return Err(OrchestratorError::JobFinalizing { job_id });
             }
+            // WI#1262 (checklist item 4): whichever path claims the handle
+            // first owns the terminal outcome. A worker result recorded by
+            // `/complete` or the exit watcher is a genuine outcome — stop must
+            // refuse BEFORE claiming anything, so the caller reports a conflict
+            // while the context, the stored row and the deferred reply still
+            // agree with that result. Claiming over it would mark the result as
+            // a synthetic stop (`stop_claimed`) and let a waiter persist a
+            // second terminal status.
+            let timeout = matches!(reason, StopReason::Timeout);
+            if (handle.completion_result.is_some() && !handle.stop_claimed)
+                || (timeout && handle.stop_claimed)
+            {
+                return Err(OrchestratorError::JobAlreadyCompleted { job_id });
+            }
             if handle.container_id.is_empty() {
                 return Err(OrchestratorError::InvalidContainerState {
                     job_id,
@@ -1337,10 +1381,17 @@ impl ContainerJobManager {
             // Claim the terminal path before container I/O: /complete and the
             // watcher must not start promotion while stop is awaiting SIGTERM.
             handle.state = ContainerState::Stopped;
-            handle.stop_claimed = true;
+            // Only cancellation is retriable as a stop. A timeout that won
+            // the claim owns a failure, even while teardown is still pending.
+            handle.stop_claimed = !timeout;
+            let message = if timeout {
+                INLINE_TIMEOUT_REASON
+            } else {
+                CLAIMED_STOP_BEFORE_COMPLETION
+            };
             handle.completion_result.get_or_insert(CompletionResult {
                 success: false,
-                message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
+                message: Some(message.to_string()),
             });
             handle.container_id.clone()
         };
@@ -1440,7 +1491,12 @@ impl ContainerJobManager {
                     };
                     promote
                 }
-                None => false,
+                // A handle can disappear after report_complete's owner lookup
+                // (for example, the deferred deadline cleans a claimed stop).
+                // That is not an accepted completion: its result, SSE event
+                // and context transition must all be suppressed just like a
+                // duplicate completion that lost the terminal claim.
+                None => return Err(OrchestratorError::ContainerNotFound { job_id }),
             }
         };
 

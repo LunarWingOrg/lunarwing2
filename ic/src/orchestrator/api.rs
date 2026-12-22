@@ -293,14 +293,26 @@ async fn report_complete(
         Err(crate::error::OrchestratorError::JobAlreadyCompleted { .. }) => {
             return Ok(Json(serde_json::json!({"status": "ok"})));
         }
+        // WI#1262 BIU: the owner lookup above does not reserve the handle.
+        // If a waiter removed it after a claimed stop, this callback lost the
+        // race and is no longer a completion to write, broadcast or apply.
+        Err(crate::error::OrchestratorError::ContainerNotFound { .. }) => {
+            return Err(StatusCode::NOT_FOUND);
+        }
         Err(e) => {
             tracing::error!(job_id = %job_id, "Failed to complete job cleanup: {}", e);
         }
     }
     let status = completion_report_status(&report);
-    if let Some(ref store) = state.store
-        && let Err(e) = store
-            .update_sandbox_job_status(
+    // WI#1262 (checklist item 4): the accepted callback used to write
+    // unconditionally, so a cancellation or deferred write that landed first
+    // was overwritten and the row ended up holding the second of two terminal
+    // statuses. Guard it like every other terminal writer: the first one to
+    // land owns the outcome, and a callback whose write is skipped or fails
+    // can still be recovered by the deferred waiter from the handle result.
+    if let Some(ref store) = state.store {
+        match store
+            .update_sandbox_job_status_if_active(
                 job_id,
                 status,
                 Some(report.success),
@@ -309,13 +321,22 @@ async fn report_complete(
                 Some(Utc::now()),
             )
             .await
-    {
-        tracing::warn!(
-            job_id = %job_id,
-            status = status,
-            "Failed to persist sandbox job completion status: {}",
-            e
-        );
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!(
+                job_id = %job_id,
+                status = status,
+                "Sandbox job completion status skipped: row already terminal"
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    status = status,
+                    "Failed to persist sandbox job completion status: {}",
+                    e
+                );
+            }
+        }
     }
 
     // Broadcast an SSE JobResult so the job monitor can transition the
@@ -1892,6 +1913,80 @@ mod tests {
         assert_eq!(handle.last_worker_status.as_deref(), Some("Iteration 5"));
     }
 
+    /// WI#1262 (checklist item 4): the accepted `/complete` callback is a
+    /// terminal writer like the cancellation and the deferred waiter. A
+    /// cancellation row that already landed must survive it, so exactly one
+    /// terminal status is stored and `job_status` cannot report the second of
+    /// two outcomes.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn report_complete_never_overwrites_a_terminal_row() {
+        use crate::db::SandboxStore;
+        use crate::db::recording::RecordingDb;
+
+        let mut state = test_state();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&crate::history::SandboxJobRecord {
+                id: job_id,
+                task: "test".into(),
+                status: "running".into(),
+                user_id: "owner".into(),
+                project_dir: String::new(),
+                success: None,
+                failure_reason: None,
+                created_at: Utc::now(),
+                started_at: Some(Utc::now()),
+                completed_at: None,
+                credential_grants_json: "[]".into(),
+                job_mode: "worker".into(),
+            })
+            .await
+            .unwrap(); // safety: test-only
+        // Cancellation already persisted its terminal row.
+        assert!(
+            store
+                .update_sandbox_job_status_if_active(
+                    job_id,
+                    "cancelled",
+                    Some(false),
+                    Some("Cancelled by user"),
+                    None,
+                    Some(Utc::now()),
+                )
+                .await
+                .unwrap() // safety: test-only
+        );
+        state.store = Some(store.clone() as Arc<dyn Database>);
+        insert_test_handle(&state, job_id, "owner").await;
+
+        let report = CompletionReport {
+            success: true,
+            message: Some("late worker success".to_string()),
+            iterations: 1,
+        };
+        assert!(
+            report_complete(State(state), Path(job_id), Json(report))
+                .await
+                .is_ok()
+        );
+
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test-only
+        assert_eq!(record.status, "cancelled", "the first terminal writer wins");
+        assert_eq!(record.success, Some(false));
+        assert!(
+            record.completed_at.is_some(),
+            "the winning terminal write keeps its completion time"
+        );
+        assert_eq!(
+            store.terminal_status_attempts().len(),
+            1,
+            "exactly one terminal write must land"
+        );
+    }
+
     /// OA-15 (run-217 review): the early return in `report_complete`'s
     /// `JobAlreadyCompleted` arm is what actually stops the late-`/complete`
     /// side effects — it is the substance of DZ-7 and EE-6. This handler-level
@@ -2210,5 +2305,175 @@ mod tests {
         };
         assert_eq!(status, "unknown");
         assert_eq!(success, None, "an absent outcome must stay unknown");
+    }
+
+    #[cfg(feature = "libsql")]
+    async fn competing_writers(
+        job_id: Uuid,
+    ) -> (OrchestratorState, crate::testing::FaultInjectingTestDb) {
+        use crate::context::ContextManager;
+        let db = crate::testing::FaultInjectingTestDb::new().await;
+        let store = db.database();
+        db.execute_batch(
+            "CREATE TABLE wi1268_writes (id TEXT); \
+                     CREATE TRIGGER wi1268_count_writes AFTER UPDATE OF status ON agent_jobs \
+                     BEGIN INSERT INTO wi1268_writes VALUES(NEW.id); END;",
+        )
+        .await;
+        store
+            .save_sandbox_job(&crate::history::SandboxJobRecord {
+                id: job_id,
+                task: "WI#1268 race".into(),
+                status: "running".into(),
+                user_id: "owner".into(),
+                project_dir: String::new(),
+                success: None,
+                failure_reason: None,
+                created_at: Utc::now(),
+                started_at: Some(Utc::now()),
+                completed_at: None,
+                credential_grants_json: "[]".into(),
+                job_mode: "worker".into(),
+            })
+            .await
+            .unwrap();
+        let contexts = Arc::new(ContextManager::new(8));
+        contexts
+            .register_sandbox_job(job_id, "owner", "race test", "race")
+            .await
+            .unwrap();
+        let mut state = test_state();
+        state.store = Some(store.clone());
+        state.context_manager = Some(contexts.clone());
+        insert_test_handle(&state, job_id, "owner").await;
+        state
+            .job_manager
+            .containers
+            .write()
+            .await
+            .get_mut(&job_id)
+            .unwrap()
+            .container_id = format!("wi1268-{job_id}");
+        state
+            .job_manager
+            .use_docker_for_test(
+                bollard::Docker::connect_with_http(
+                    "http://127.0.0.1:1",
+                    1,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .unwrap(),
+            )
+            .await;
+        (state, db)
+    }
+
+    /// WI#1268: pin the winner in teardown after claiming the handle, before
+    /// its database write. Exercise the competing path inside that interval.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn report_complete_and_cancel_preserve_one_outcome_in_either_order() {
+        use crate::orchestrator::job_cancel::{CancelPolicy, JobCanceller};
+        use crate::tools::Tool;
+        use crate::tools::builtin::{CancelJobTool, JobStatusTool};
+
+        for (success, message, expected) in [
+            (true, "done", "completed"),
+            (false, "failed", "failed"),
+            (false, "requires approval", "stuck"),
+        ] {
+            for complete_first in [true, false] {
+                let job_id = Uuid::new_v4();
+                let (state, db) = competing_writers(job_id).await;
+                let contexts = state.context_manager.clone().unwrap();
+                let store = db.database();
+                let caller = crate::context::JobContext::with_user("owner", "test", "test");
+                let params = serde_json::json!({"job_id": job_id.to_string()});
+                let count = "SELECT count(*) FROM wi1268_writes WHERE id = ?1";
+                let id = job_id.to_string();
+                let guard = state.job_manager.lock_docker_for_test().await;
+                let complete = report_complete(
+                    State(state.clone()),
+                    Path(job_id),
+                    Json(CompletionReport {
+                        success,
+                        message: Some(message.into()),
+                        iterations: 1,
+                    }),
+                );
+                if complete_first {
+                    tokio::pin!(complete);
+                    assert!(futures::poll!(&mut complete).is_pending());
+                    assert!(
+                        state
+                            .job_manager
+                            .get_handle(job_id)
+                            .await
+                            .unwrap()
+                            .completion_result
+                            .is_some(),
+                        "the poll must stop after claiming completion, at Docker teardown"
+                    );
+                    let error = CancelJobTool::new(contexts.clone())
+                        .with_sandbox(state.job_manager.clone(), Some(store.clone()))
+                        .execute(params.clone(), &caller)
+                        .await
+                        .unwrap_err();
+                    assert!(error.to_string().contains("worker result"), "{error}");
+                    assert_eq!(db.query_scalar_i64(count, &id).await, 0);
+                    drop(guard);
+                    let _ = complete.await.unwrap();
+                } else {
+                    let canceller = JobCanceller::new(Some(contexts.clone()))
+                        .with_container_jobs(state.job_manager.clone())
+                        .with_store(store.clone());
+                    let cancel = canceller.cancel(job_id, CancelPolicy::RequireRuntime);
+                    tokio::pin!(cancel);
+                    assert!(futures::poll!(&mut cancel).is_pending());
+                    assert!(
+                        state
+                            .job_manager
+                            .get_handle(job_id)
+                            .await
+                            .unwrap()
+                            .stop_claimed
+                    );
+                    let _ = complete.await.unwrap();
+                    assert_eq!(db.query_scalar_i64(count, &id).await, 0);
+                    drop(guard);
+                    assert!(cancel.await.unwrap().persisted);
+                }
+                let outcome = if complete_first {
+                    expected
+                } else {
+                    "cancelled"
+                };
+                assert_eq!(
+                    contexts
+                        .get_context(job_id)
+                        .await
+                        .unwrap()
+                        .state
+                        .to_string(),
+                    outcome
+                );
+                state.job_manager.cleanup_job(job_id).await;
+                contexts.remove_job(job_id).await.unwrap();
+                let status = JobStatusTool::new(contexts)
+                    .with_store(store)
+                    .execute(params, &caller)
+                    .await
+                    .unwrap();
+                assert_eq!(status.result["source"], "database");
+                assert_eq!(status.result["status"], outcome);
+                assert!(status.result["completed_at"].is_string());
+                assert_eq!(status.result["success"], complete_first && success);
+                assert_eq!(
+                    db.query_scalar_i64(count, &id).await,
+                    1,
+                    "success={success} complete_first={complete_first}"
+                );
+            }
+        }
     }
 }
