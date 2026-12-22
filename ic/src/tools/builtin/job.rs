@@ -4183,6 +4183,63 @@ mod tests {
         assert!(jm.get_handle(job_id).await.is_none());
     }
 
+    /// WI#1262 BIQ-3: an idle `Stuck` context with a claimed stop is a
+    /// cancellation in flight, not a worker that needs attention. The waiter
+    /// must wait for the cancellation to settle and then announce it, instead
+    /// of sending the synthetic stop text and contradicting the row the
+    /// canceller writes.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_sandbox_announces_the_cancellation_behind_a_claimed_stop() {
+        let channels = ChannelManager::new();
+        let tool = release_tool(&channels);
+        let reply = tool
+            .reserve_reply(&routed_job_context(), true, None)
+            .unwrap();
+        let jm = tool.job_manager.unwrap();
+        let job_id = Uuid::new_v4();
+        let contexts = tool.context_manager;
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Stuck, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut handle = completed_handle(job_id);
+        handle.stop_claimed = true;
+        handle.completion_result = Some(crate::orchestrator::job_manager::CompletionResult {
+            success: false,
+            message: Some(
+                crate::orchestrator::job_manager::CLAIMED_STOP_BEFORE_COMPLETION.to_string(),
+            ),
+        });
+        jm.containers.write().await.insert(job_id, handle);
+
+        let wait = deliver_sandbox_result(reply, job_id, jm.clone(), contexts.clone(), None);
+        tokio::pin!(wait);
+        // The cancellation has not settled yet: no notice may be announced.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), &mut wait)
+                .await
+                .is_err()
+        );
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+            .await
+            .unwrap()
+            .unwrap();
+        wait.await;
+
+        let notice = channels.recv_job_result().await.unwrap();
+        assert_eq!(
+            notice.content,
+            format!("[Job {}] cancelled", &job_id.to_string()[..8]),
+            "a claimed stop must announce the cancellation, not a failure"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deferred_sandbox_deadline_does_not_fail_or_remove_a_running_job() {
         let channels = ChannelManager::new();
