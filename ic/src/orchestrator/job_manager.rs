@@ -1328,6 +1328,17 @@ impl ContainerJobManager {
             if handle.state == ContainerState::Finalizing {
                 return Err(OrchestratorError::JobFinalizing { job_id });
             }
+            // WI#1262 (checklist item 4): whichever path claims the handle
+            // first owns the terminal outcome. A worker result recorded by
+            // `/complete` or the exit watcher is a genuine outcome — stop must
+            // refuse BEFORE claiming anything, so the caller reports a conflict
+            // while the context, the stored row and the deferred reply still
+            // agree with that result. Claiming over it would mark the result as
+            // a synthetic stop (`stop_claimed`) and let a waiter persist a
+            // second terminal status.
+            if handle.completion_result.is_some() && !handle.stop_claimed {
+                return Err(OrchestratorError::JobAlreadyCompleted { job_id });
+            }
             if handle.container_id.is_empty() {
                 return Err(OrchestratorError::InvalidContainerState {
                     job_id,
