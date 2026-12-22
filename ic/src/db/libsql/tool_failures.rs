@@ -44,7 +44,7 @@ impl ToolFailureStore for LibSqlBackend {
                 SELECT tool_name, error_message, error_count, first_failure, last_failure,
                        last_build_result, repair_attempts
                 FROM tool_failures
-                WHERE error_count >= ?1 AND repaired_at IS NULL
+                WHERE error_count >= ?1
                 ORDER BY error_count DESC
                 "#,
                 params![threshold as i64],
@@ -76,7 +76,8 @@ impl ToolFailureStore for LibSqlBackend {
         let conn = self.connect().await?;
         let now = fmt_ts(&Utc::now());
         conn.execute(
-            "UPDATE tool_failures SET repaired_at = ?2, error_count = 0 WHERE tool_name = ?1",
+            "UPDATE tool_failures SET repaired_at = ?2, error_count = 0, repair_attempts = 0 \
+             WHERE tool_name = ?1",
             params![tool_name, now],
         )
         .await
