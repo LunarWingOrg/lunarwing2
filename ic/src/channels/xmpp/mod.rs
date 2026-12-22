@@ -252,20 +252,6 @@ impl XmppChannel {
                 reason: format!("OMEMO init failed: {e}"),
             })?;
 
-        Self::with_omemo_manager(config, omemo).await
-    }
-
-    /// Build a channel around an already-constructed [`OmemoManager`].
-    ///
-    /// [`Self::new`] resolves the KEX policy from `LUNARWING_OMEMO_KEX_POLICY`.
-    /// Tests need to exercise a specific policy without mutating the process
-    /// environment, which several of them share, so they build the manager with
-    /// [`OmemoManager::with_kex_policy`] and pass it here.
-    #[cfg(test)]
-    async fn with_omemo_manager(
-        config: XmppConfig,
-        omemo: OmemoManager,
-    ) -> Result<Self, ChannelError> {
         let cap =
             NonZeroUsize::new(MAX_REPLY_TARGETS).ok_or_else(|| ChannelError::StartupFailed {
                 name: "xmpp".into(),
@@ -6325,17 +6311,21 @@ mod tests {
     /// Build a channel whose OMEMO manager carries an explicit KEX policy.
     ///
     /// `XmppChannel::new` resolves the policy from `LUNARWING_OMEMO_KEX_POLICY`,
-    /// which cannot be set per test without racing the others.
+    /// which cannot be set per test without racing the others, so the manager is
+    /// rebuilt with [`OmemoManager::with_kex_policy`] and swapped in.
     async fn test_channel_with_policy(
         config: &XmppConfig,
         policy: pq::OmemoKexPolicy,
     ) -> XmppChannel {
-        let omemo = OmemoManager::with_kex_policy(config, policy)
+        let mut channel = XmppChannel::new(config.clone())
             .await
-            .expect("OMEMO manager initializes");
-        XmppChannel::with_omemo_manager(config.clone(), omemo)
-            .await
-            .expect("channel initializes")
+            .expect("channel initializes");
+        channel.omemo = Arc::new(
+            OmemoManager::with_kex_policy(config, policy)
+                .await
+                .expect("OMEMO manager initializes"),
+        );
+        channel
     }
 
     /// A legacy-namespace payload whose `<header>` parses but whose `<key>` is
