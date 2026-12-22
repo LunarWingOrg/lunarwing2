@@ -199,6 +199,30 @@ fn round_f32_to_f64(val: f32) -> f64 {
     ((val as f64) * 1_000_000.0).round() / 1_000_000.0
 }
 
+/// Neutralize chat-template role-token openers inside tool-call arguments.
+///
+/// Imported transcripts can carry attacker-authored arguments in a durable
+/// `tool_calls` envelope (WI#1263); some wire formats send them as a string,
+/// so a forged opener there is the same boundary break as in prose
+/// (WI#1272). The `sanitize_tool_messages` pass has already rewritten them in
+/// place; this re-walks the value so the converter holds on its own.
+fn neutralize_tool_call_arguments(arguments: &serde_json::Value) -> serde_json::Value {
+    match arguments {
+        serde_json::Value::String(s) if s.contains("<|") => {
+            serde_json::Value::String(lunarwing_safety::neutralize_role_token_openers(s))
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items.iter().map(neutralize_tool_call_arguments).collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), neutralize_tool_call_arguments(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Convert LunarWing messages to rig-core format.
 ///
 /// Returns `(preamble, chat_history)` where preamble is extracted from
@@ -269,11 +293,19 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage
                 }
             }
             crate::llm::Role::Assistant => {
+                // Defense in depth (WI#1272): `sanitize_tool_messages` already
+                // neutralized assistant prose and tool-call arguments for every
+                // caller of this converter, and the constructors neutralize too.
+                // Neutralizing again here keeps the boundary local to the
+                // converter so a future caller that skips the sanitizer cannot
+                // relay a forged `<|im_start|>system` at the assistant position.
+                // Substitution is idempotent, so re-application is a no-op.
+                let content = lunarwing_safety::neutralize_role_token_openers(&msg.content);
                 if let Some(ref tool_calls) = msg.tool_calls {
                     // Assistant message with tool calls
                     let mut contents: Vec<AssistantContent> = Vec::new();
-                    if !msg.content.is_empty() {
-                        contents.push(AssistantContent::text(&msg.content));
+                    if !content.is_empty() {
+                        contents.push(AssistantContent::text(&content));
                     }
                     for (idx, tc) in tool_calls.iter().enumerate() {
                         let tool_call_id =
@@ -281,7 +313,10 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage
                         contents.push(AssistantContent::ToolCall(
                             rig_core::message::ToolCall::new(
                                 tool_call_id.clone(),
-                                ToolFunction::new(tc.name.clone(), tc.arguments.clone()),
+                                ToolFunction::new(
+                                    tc.name.clone(),
+                                    neutralize_tool_call_arguments(&tc.arguments),
+                                ),
                             )
                             .with_call_id(tool_call_id),
                         ));
@@ -293,10 +328,10 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<RigMessage
                         });
                     } else {
                         // Shouldn't happen but fall back to text
-                        history.push(RigMessage::assistant(&msg.content));
+                        history.push(RigMessage::assistant(&content));
                     }
                 } else {
-                    history.push(RigMessage::assistant(&msg.content));
+                    history.push(RigMessage::assistant(&content));
                 }
             }
             crate::llm::Role::Tool => {
