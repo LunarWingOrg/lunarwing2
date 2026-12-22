@@ -2337,6 +2337,20 @@ async fn execute_lightweight_with_tools(
                     execute_routine_tool(&ctx.tools, &ctx.safety, &job_ctx, &allowed_tools, &tc)
                         .await;
 
+                // WI#1273: a tool that just executed successfully is
+                // demonstrably not broken, so clear its accumulated failure
+                // state. Without this a recovered tool stayed eligible for
+                // self-repair until something outside the routine lane
+                // cleared it. Only an actually-executed success counts: a
+                // refusal, timeout, tool error or unexecuted call leaves the
+                // incident visible to its owner. Best-effort and off the
+                // delivery path — the routine still gets its result below.
+                super::dispatcher::note_tool_success(
+                    Some(ctx.store.clone()),
+                    &tc.name,
+                    result.is_ok(),
+                );
+
                 // Sanitize and wrap result (including errors)
                 let result_content = match result {
                     Ok(output) => {
