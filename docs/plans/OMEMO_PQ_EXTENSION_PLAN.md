@@ -555,6 +555,31 @@ returns an error when the room has no OMEMO recipient devices
 policy says (`ic/src/channels/xmpp/mod.rs:1623–1625`). That is a separate
 channel setting with separate handling, not a fallback the OMEMO policy governs.
 
+**The receive-path half of this rule is now enforced too (WI#1265).** The
+sentence above — that the receive path accepts an inbound plaintext message —
+still holds for stanzas that never claimed OMEMO, but it was read as covering
+every inbound case, and it did not. Two sites in `handle_message_stanza`
+handled an `<encrypted>` payload that *failed*: a decrypt failure and a parse
+failure. Each consulted only `allow_plaintext_fallback`, so a daemon with
+`LUNARWING_OMEMO_KEX_POLICY=hybrid-required` *and*
+`XMPP_ALLOW_PLAINTEXT_FALLBACK=1` accepted and delivered the stanza's own
+`<body>` after a failed negotiation — content chosen by a MITM or a compromised
+peer device, acted on by the agent, with only a `warn` log. That is not an
+inbound cleartext message arriving unannounced; it is a negotiation this daemon
+attempted and lost, and G4's own rule forbids reinterpreting a failed
+negotiation as success.
+
+The receive rule is deliberately a **separate predicate**,
+[`OmemoKexPolicy::permits_failed_negotiation_fallback`], because the decision
+differs: `permits_plaintext_fallback` governs what this daemon *emits*, while
+this one governs what it *accepts*. Both refuse under `hybrid-required` only, so
+`hybrid-first` and `classical-only` still defer to the channel setting. The
+refusal logs at `error` with `from`, `phase` (`decrypt_failure` /
+`parse_failure`) and `policy` — no message body. Sender admission, room
+handling, the foreign-namespace refusal and successful encrypted delivery are
+untouched, and an inbound stanza that never claimed OMEMO is still not a
+negotiation this daemon performed.
+
 **Property 2 is now enforced on the shipped receive path.** The rule is code:
 [`route_encrypted_namespace`] classifies an inbound `<encrypted>` element by
 its namespace alone, and `handle_message_stanza` refuses any element it routes
