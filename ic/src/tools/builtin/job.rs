@@ -283,6 +283,11 @@ async fn deliver_sandbox_result(
     let live = handle
         .as_ref()
         .is_some_and(|h| h.state == ContainerState::Running);
+    // WI#1262 (checklist item 4): a cancellation claims the handle before its
+    // context and store writes land. A waiter that reads the context inside
+    // that window would announce an outcome the cancellation is about to
+    // replace, so wait for an in-flight cancellation to settle first.
+    let stop_pending = handle.as_ref().is_some_and(|h| h.stop_claimed);
     let finished =
         handle.filter(|h| matches!(h.state, ContainerState::Stopped | ContainerState::Failed));
     // The stop path claims the handle before Docker I/O. It can still be
@@ -296,8 +301,11 @@ async fn deliver_sandbox_result(
             tracing::warn!(%job_id, "Withholding mismatched sandbox context");
             return;
         }
-        if finished.is_none()
-            || context.state != JobState::InProgress
+        let settling = stop_pending
+            && context.state != JobState::Cancelled
+            && tokio::time::Instant::now() < deadline;
+        if (finished.is_none() || context.state != JobState::InProgress)
+            && !settling
             || tokio::time::Instant::now() >= deadline
         {
             break context.state;
@@ -336,7 +344,16 @@ async fn deliver_sandbox_result(
         // later cancellation's guarded write a no-op. Genuine completions keep
         // their own result and are persisted below.
         if handle.stop_claimed {
-            reply.send(job_id, state, message);
+            // WI#1262 BIQ-3: the cancellation owns this outcome. If it has not
+            // moved the context by the deadline, report the cancellation the
+            // user asked for rather than the synthetic stop text — an
+            // announcement must not contradict the row the canceller writes.
+            let (announced, note) = if state == JobState::Cancelled {
+                (JobState::Cancelled, String::new())
+            } else {
+                (state, message.to_owned())
+            };
+            reply.send(job_id, announced, &note);
             return;
         }
         let outcome = if handle.state == ContainerState::Failed {
@@ -1553,15 +1570,20 @@ impl CreateJobTool {
             }
             // Promotion may have claimed the handle between the last poll
             // and the stop attempt. The finalizer still owns its staging dir.
+            // WI#1262 (checklist item 4): a worker result that claimed the
+            // handle first also owns the outcome — a timeout must never
+            // overwrite it with a synthetic failure, so read the genuine
+            // result on the next poll instead.
             if matches!(
                 jm.stop_job(job_id).await,
-                Err(OrchestratorError::JobFinalizing { .. })
+                Err(OrchestratorError::JobFinalizing { .. }
+                    | OrchestratorError::JobAlreadyCompleted { .. })
             ) {
                 continue;
             }
             jm.cleanup_job(job_id).await;
             let reason = Some("Timed out (10 minutes)".to_string());
-            self.update_status(
+            self.update_status_if_active(
                 job_id,
                 "failed",
                 Some(false),
@@ -1579,6 +1601,11 @@ impl CreateJobTool {
         let failed = handle
             .as_ref()
             .is_some_and(|h| h.state == ContainerState::Failed);
+        // WI#1262 BIQ-2: a claimed stop is a cancellation placeholder, not a
+        // worker-reported failure. The canceller owns the terminal row, so this
+        // waiter must not decide `failed` from it — its guarded write would
+        // land first and the cancellation would then lose the race.
+        let claimed_stop = handle.as_ref().is_some_and(|h| h.stop_claimed);
         let completion = handle.as_ref().and_then(|h| h.completion_result.as_ref());
         let success = !failed && completion.is_none_or(|r| r.success);
         let message = completion
@@ -1588,8 +1615,17 @@ impl CreateJobTool {
             } else {
                 "Container job completed"
             });
-        if handle.is_some() {
+        if handle.is_some() && !claimed_stop {
             jm.cleanup_job(job_id).await;
+        }
+        if claimed_stop {
+            // Preserve whatever outcome the canceller settles on; this waiter
+            // writes nothing and only reports that the job was stopped.
+            return Ok(serde_json::json!({
+                "job_id": job_id.to_string(),
+                "status": JobState::Cancelled.to_string(),
+                "output": "Job was stopped before reporting completion.",
+            }));
         }
         let state = if failed {
             JobState::Failed
@@ -1598,7 +1634,11 @@ impl CreateJobTool {
         };
         let status = state.to_string();
         let reason = (!success).then(|| message.to_owned());
-        self.update_status(
+        // WI#1262 (checklist item 4): the inline waiter is one of several
+        // terminal writers. Guard it like the callback, the cancellation and
+        // the deferred waiter so a cancellation that already landed keeps the
+        // row, instead of this waiter writing a second terminal status.
+        self.update_status_if_active(
             job_id,
             &status,
             Some(success),

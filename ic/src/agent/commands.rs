@@ -15,6 +15,7 @@ use crate::channels::{IncomingMessage, StatusUpdate};
 use crate::context::JobState;
 use crate::error::Error;
 use crate::llm::{ChatMessage, Reasoning};
+use crate::orchestrator::job_cancel::{CancelPolicy, JobCanceller};
 
 /// Format a count with a suffix, using K/M abbreviations for large numbers.
 fn format_count(n: u64, suffix: &str) -> String {
@@ -248,7 +249,15 @@ impl Agent {
         if let Some(ref manager) = self.deps.external_worker_manager {
             stopped |= manager.cancel_task(uuid).await;
         }
-        if let Some(ref manager) = self.deps.container_job_manager {
+
+        // WI#1262 (checklist item 4): a container job is cancelled through the
+        // shared canceller, so this command cannot write the sandbox row behind
+        // the handle's back. `ContainerStopped` is a pure runtime stop with no
+        // terminal row; the canceller refuses a handle a worker result already
+        // owns, and its single guarded write carries status, success and
+        // completion time together.
+        let mut container_terminal_write = false;
+        if let Some(manager) = self.deps.container_job_manager.as_ref() {
             match manager.stop_job(uuid).await {
                 Ok(()) => stopped = true,
                 Err(crate::error::OrchestratorError::ContainerNotFound { .. }) => {}
@@ -261,10 +270,20 @@ impl Agent {
                         "Job {job_id} is finalizing write-back promotion; cancellation is refused — retry once it completes."
                     ));
                 }
+                // WI#1262: `/complete` or the exit watcher already recorded a
+                // worker result. The outcome was preserved and nothing was
+                // stopped, so no cancellation may be reported or persisted.
+                Err(crate::error::OrchestratorError::JobAlreadyCompleted { .. }) => {
+                    return Ok(format!(
+                        "Job {job_id} already reported a result; the outcome was preserved and the job was not cancelled."
+                    ));
+                }
                 Err(error) => {
                     tracing::warn!(job_id = %uuid, "Failed to stop job container: {error}");
                 }
             }
+            self.persist_container_cancellation(uuid, manager).await;
+            container_terminal_write = true;
         }
         if !stopped {
             return Ok(format!(
@@ -272,6 +291,32 @@ impl Agent {
             ));
         }
 
+        if !container_terminal_write {
+            self.sync_cancelled_context(uuid).await;
+            // Also update DB so the Jobs tab reflects cancellation immediately.
+            // WI#1262 (checklist item 4): only an ordinary agent job belongs
+            // here. A container job's terminal row is written by the sandbox
+            // canceller above — the generic update matches by id alone and
+            // writes neither success nor completion time, so it must never
+            // touch a sandbox row.
+            if let Some(store) = self.store()
+                && !store
+                    .get_sandbox_job(uuid)
+                    .await
+                    .is_ok_and(|record| record.is_some())
+                && let Err(error) = store
+                    .update_job_status(uuid, JobState::Cancelled, Some("Cancelled by user"))
+                    .await
+            {
+                tracing::warn!(job_id = %uuid, "Failed to persist agent cancellation: {error}");
+            }
+        }
+
+        Ok(format!("Job {} has been cancelled.", job_id))
+    }
+
+    /// Move the in-memory context to `Cancelled` for a chat-command cancel.
+    async fn sync_cancelled_context(&self, uuid: Uuid) {
         let _ = self
             .context_manager
             .update_context(uuid, |ctx| {
@@ -282,31 +327,24 @@ impl Agent {
                 }
             })
             .await;
+    }
 
-        // Also update DB so the Jobs tab reflects cancellation immediately.
+    /// Persist the terminal `cancelled` row for a container job through the
+    /// shared canceller, which writes status, success and completion time in
+    /// one guarded statement and refuses to overwrite a terminal row.
+    async fn persist_container_cancellation(
+        &self,
+        uuid: Uuid,
+        manager: &Arc<crate::orchestrator::ContainerJobManager>,
+    ) {
+        let mut canceller = JobCanceller::new(Some(Arc::clone(&self.context_manager)))
+            .with_container_jobs(Arc::clone(manager));
         if let Some(store) = self.store() {
-            if let Err(error) = store
-                .update_job_status(uuid, JobState::Cancelled, Some("Cancelled by user"))
-                .await
-            {
-                tracing::warn!(job_id = %uuid, "Failed to persist agent cancellation: {error}");
-            }
-            if let Err(error) = store
-                .update_sandbox_job_status(
-                    uuid,
-                    "cancelled",
-                    Some(false),
-                    Some("Cancelled by user"),
-                    None,
-                    Some(chrono::Utc::now()),
-                )
-                .await
-            {
-                tracing::warn!(job_id = %uuid, "Failed to persist sandbox cancellation: {error}");
-            }
+            canceller = canceller.with_store(Arc::clone(store));
         }
-
-        Ok(format!("Job {} has been cancelled.", job_id))
+        if let Err(error) = canceller.cancel(uuid, CancelPolicy::AllowContextOnly).await {
+            tracing::warn!(job_id = %uuid, "Failed to persist sandbox cancellation: {error}");
+        }
     }
 
     async fn handle_list_jobs(
