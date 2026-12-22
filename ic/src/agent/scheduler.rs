@@ -305,6 +305,7 @@ impl Scheduler {
                 sse_tx: self.sse_tx.clone(),
                 approval_context,
                 http_interceptor: self.http_interceptor.clone(),
+                extension_manager: self.extension_manager.clone(),
             };
             let worker = Worker::new(job_id, deps);
 

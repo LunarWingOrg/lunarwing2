@@ -78,6 +78,9 @@ pub struct WorkerDeps {
     pub approval_context: Option<ApprovalContext>,
     /// HTTP interceptor for trace recording/replay (propagated to JobContext).
     pub http_interceptor: Option<Arc<dyn crate::llm::recording::HttpInterceptor>>,
+    /// Extension manager, so the worker's advertised tool list resolves the
+    /// same autonomous scope its approval context was built from (WI#1266).
+    pub extension_manager: Option<Arc<crate::extensions::ExtensionManager>>,
 }
 
 /// Worker that executes a single job.
@@ -424,17 +427,21 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
         let job_context = self.context_manager().get_context(self.job_id).await.ok();
         let max_iterations = worker_iteration_limit(job_context.as_ref());
 
-        // Initial tool definitions for planning (will be refreshed in loop)
-        reason_ctx.available_tools = if let Some(context) = job_context.as_ref() {
-            self.tools()
-                .tool_definitions_for_user(&context.user_id)
+        // Initial tool definitions for planning (will be refreshed in loop).
+        // Advertise exactly what this job's autonomous permissions permit, so
+        // the model is never shown a tool the execution gate would refuse
+        // (WI#1266).
+        reason_ctx.available_tools = match job_context.as_ref() {
+            Some(context) => {
+                crate::tools::autonomous_tool_definitions(
+                    self.tools(),
+                    self.deps.extension_manager.as_ref(),
+                    &context.user_id,
+                )
                 .await
-        } else {
-            Vec::new()
+            }
+            None => Vec::new(),
         };
-        self.tools()
-            .attach_server_instructions(&mut reason_ctx.available_tools)
-            .await;
 
         // Generate plan if planning is enabled
         let plan = if self.use_planning() {
@@ -954,8 +961,18 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                     "Job tool call failed"
                 );
 
-                // Record failure for self-repair tracking
-                if let Some(store) = self.store() {
+                let refusal = matches!(
+                    &e,
+                    Error::Tool(crate::error::ToolError::AutonomousUnavailable { .. })
+                );
+
+                // Record failure for self-repair tracking. A policy refusal
+                // never executed the tool, so it is not evidence that the tool
+                // is broken: recording it would drive a healthy extension to
+                // "terminal repair required" (WI#1266).
+                if !refusal
+                    && let Some(store) = self.store()
+                {
                     let store = store.clone();
                     let tool_name = selection.tool_name.clone();
                     let error_msg = e.to_string();
@@ -978,10 +995,7 @@ Report when the job is complete or if you encounter issues you cannot resolve."#
                 )
                 .await;
 
-                if matches!(
-                    &e,
-                    Error::Tool(crate::error::ToolError::AutonomousUnavailable { .. })
-                ) {
+                if refusal {
                     self.log_event(
                         "status",
                         serde_json::json!({
@@ -1470,7 +1484,10 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
         reason_ctx: &mut ReasoningContext,
         _iteration: usize,
     ) -> Option<LoopOutcome> {
-        // Refresh tool definitions so newly built tools become visible
+        // Refresh tool definitions so newly built tools become visible. The
+        // list stays intersected with the job's autonomous permissions, so a
+        // tool that becomes permitted mid-job is advertised and one that is
+        // refused is not (WI#1266).
         reason_ctx.available_tools = match self
             .worker
             .context_manager()
@@ -1478,17 +1495,15 @@ impl<'a> LoopDelegate for JobDelegate<'a> {
             .await
         {
             Ok(context) => {
-                self.worker
-                    .tools()
-                    .tool_definitions_for_user(&context.user_id)
-                    .await
+                crate::tools::autonomous_tool_definitions(
+                    self.worker.tools(),
+                    self.worker.deps.extension_manager.as_ref(),
+                    &context.user_id,
+                )
+                .await
             }
             Err(_) => Vec::new(),
         };
-        self.worker
-            .tools()
-            .attach_server_instructions(&mut reason_ctx.available_tools)
-            .await;
         None
     }
 
@@ -1957,6 +1972,7 @@ mod tests {
             sse_tx: None,
             approval_context: None,
             http_interceptor: None,
+            extension_manager: None,
         };
 
         Worker::new(job_id, deps)
@@ -2300,6 +2316,7 @@ mod tests {
             sse_tx: None,
             approval_context,
             http_interceptor: None,
+            extension_manager: None,
         };
 
         Worker::new(job_id, deps)
@@ -3035,6 +3052,7 @@ mod owner_scope_tests {
             sse_tx: Some(sse),
             approval_context: None,
             http_interceptor: None,
+            extension_manager: None,
         };
         (Worker::new(job_id, deps), recording)
     }
