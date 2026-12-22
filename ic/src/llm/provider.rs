@@ -117,10 +117,16 @@ impl ChatMessage {
     }
 
     /// Create an assistant message.
+    ///
+    /// Chat-template role-token openers are neutralized here as a backstop:
+    /// imported and durable assistant prose (WI#1263 replay paths) is
+    /// attacker-reachable and a forged `<|im_start|>system` at the assistant
+    /// position renders as a genuine role boundary on chat-template backends.
     pub fn assistant(content: impl Into<String>) -> Self {
+        let content = content.into();
         Self {
             role: Role::Assistant,
-            content: content.into(),
+            content: neutralize_role_token_openers(&content),
             content_parts: Vec::new(),
             tool_call_id: None,
             result_missing: false,
@@ -141,10 +147,12 @@ impl ChatMessage {
     ///
     /// Per the OpenAI protocol, an assistant message with tool_calls must
     /// precede the corresponding tool result messages in the conversation.
+    ///
+    /// The optional prose is neutralized exactly like [`Self::assistant`].
     pub fn assistant_with_tool_calls(content: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             role: Role::Assistant,
-            content: content.unwrap_or_default(),
+            content: neutralize_role_token_openers(&content.unwrap_or_default()),
             content_parts: Vec::new(),
             tool_call_id: None,
             result_missing: false,
@@ -718,8 +726,11 @@ pub trait LlmProvider: Send + Sync {
 /// This function:
 /// 1. Neutralizes chat-template role-token openers in every tool result,
 ///    including hydrated or deserialized messages that bypassed the constructor.
-/// 2. Tracks all tool_call_ids emitted by assistant messages.
-/// 3. Rewrites orphaned tool_result messages (whose tool_call_id has no
+/// 2. Neutralizes the same openers in assistant prose, for messages built by
+///    struct literal or rehydrated from serde that bypassed the assistant
+///    constructors (WI#1272).
+/// 3. Tracks all tool_call_ids emitted by assistant messages.
+/// 4. Rewrites orphaned tool_result messages (whose tool_call_id has no
 ///    matching assistant tool_call) as user messages so the content is
 ///    preserved without violating the protocol.
 ///
@@ -742,6 +753,10 @@ pub fn sanitize_tool_messages(messages: &mut [ChatMessage]) {
     // Neutralize every tool result at the provider boundary, then rewrite
     // orphaned results as user messages without reintroducing unsafe content.
     for msg in messages.iter_mut() {
+        if msg.role == Role::Assistant {
+            neutralize_assistant_role_tokens(msg);
+            continue;
+        }
         if msg.role != Role::Tool {
             continue;
         }
@@ -765,6 +780,59 @@ pub fn sanitize_tool_messages(messages: &mut [ChatMessage]) {
             msg.tool_call_id = None;
             msg.name = None;
         }
+    }
+}
+
+/// Neutralize chat-template role-token openers in assistant prose and in the
+/// arguments of the assistant's own tool calls.
+///
+/// The assistant constructors already neutralize; this covers messages built
+/// by struct literal, `Clone`, or serde rehydration that bypassed them, so the
+/// provider boundary holds regardless of construction route. Substitution is
+/// idempotent, so double application is safe.
+fn neutralize_assistant_role_tokens(msg: &mut ChatMessage) {
+    if msg.content.contains("<|") {
+        msg.content = neutralize_role_token_openers(&msg.content);
+    }
+
+    for part in &mut msg.content_parts {
+        if let ContentPart::Text { text } = part
+            && text.contains("<|")
+        {
+            *text = neutralize_role_token_openers(text);
+        }
+    }
+
+    if let Some(ref mut calls) = msg.tool_calls {
+        for tc in calls.iter_mut() {
+            neutralize_json_role_tokens(&mut tc.arguments);
+        }
+    }
+}
+
+/// Neutralize role-token openers inside a tool-call argument value.
+///
+/// Tool-call arguments are model-authored JSON that reaches the provider as
+/// a string on some wire formats, so a forged opener there is the same
+/// boundary. Strings are rewritten in place; other JSON shapes are walked.
+fn neutralize_json_role_tokens(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            if s.contains("<|") {
+                *s = neutralize_role_token_openers(s);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                neutralize_json_role_tokens(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, item) in map.iter_mut() {
+                neutralize_json_role_tokens(item);
+            }
+        }
+        _ => {}
     }
 }
 
