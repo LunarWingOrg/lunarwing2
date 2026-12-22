@@ -123,6 +123,7 @@ impl ToolFailureStore for LibSqlBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Database;
 
     /// A tool repaired by a rebuild must stay detectable: four new failures
     /// stay below the threshold and the fifth opens a new incident. Before
