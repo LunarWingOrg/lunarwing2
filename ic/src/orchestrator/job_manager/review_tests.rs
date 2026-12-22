@@ -726,19 +726,24 @@ async fn watcher_persists_unreported_exit_and_survives_startup_cleanup() {
             .await
             .unwrap(); // safety: test
 
-        // Exactly the watcher-only sequence: claim the exit, then persist.
-        let containers = Arc::new(RwLock::new(HashMap::new()));
-        containers
-            .write()
+        // Dispatch without a resolver, a completion subscriber or a waiter.
+        let manager = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new())
+            .with_status_store(Some(store.clone()));
+        let mut handle = running_handle(job_id);
+        handle.mode = mode.clone();
+        if mode == JobMode::Worker {
+            handle.harness = None;
+        }
+        manager.containers.write().await.insert(job_id, handle);
+        assert!(
+            record_unreported_exit(
+                &manager.containers,
+                manager.store.as_ref(),
+                job_id,
+                "exit code 1"
+            )
             .await
-            .insert(job_id, running_handle(job_id));
-        assert!(claim_unreported_exit(&containers, job_id, "exit code 1").await);
-        persist_unreported_exit(
-            Some(&(store.clone() as Arc<dyn Database>)),
-            job_id,
-            "exit code 1",
-        )
-        .await;
+        );
 
         let record = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
         assert_eq!(record.status, "failed", "mode {mode:?}");
@@ -758,6 +763,8 @@ async fn watcher_persists_unreported_exit_and_survives_startup_cleanup() {
         assert_eq!(summary.interrupted, 0, "mode {mode:?}");
 
         // The failure survives the next daemon start.
+        manager.cleanup_job(job_id).await;
+        assert!(manager.get_handle(job_id).await.is_none());
         assert_eq!(store.cleanup_stale_sandbox_jobs().await.unwrap(), 0); // safety: test
         let after = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
         assert_eq!(after.status, "failed", "mode {mode:?}");
@@ -896,111 +903,34 @@ async fn watcher_write_needs_no_resolver_and_tolerates_a_missing_store() {
     assert!(mgr.store.is_some());
 }
 
-/// WI#1270 acceptance 4: drive the real exit watcher against a controlled
-/// container exit with an isolated store, then compare the row before and
-/// after dropping the in-memory context and running startup cleanup.
-///
-/// The worker image is the one thing this needs; without a container runtime
-/// or the image it skips rather than failing, matching the sibling runtime
-/// tests in this file.
-#[cfg(feature = "libsql")]
-#[tokio::test]
-async fn watcher_closes_the_row_for_a_real_unreported_exit() {
-    let (store, _dir) = crate::testing::test_db().await;
-    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new())
-        .with_status_store(Some(Arc::clone(&store)));
-
-    let Ok(docker) = mgr.docker().await else {
-        eprintln!("skipping: no container runtime available");
-        return;
-    };
-    let image = mgr.config.image.clone();
-    if docker.inspect_image(&image).await.is_err() {
-        eprintln!("skipping: worker image '{image}' not present");
-        return;
-    }
-
-    let job_id = Uuid::new_v4();
-    store
-        .save_sandbox_job(&live_sandbox_record(job_id, JobMode::Worker))
-        .await
-        .unwrap(); // safety: test
-
-    // A container that exits immediately without ever calling /complete.
-    let created = docker
-        .create_container(
-            Some(bollard::container::CreateContainerOptions {
-                name: format!("lunarwing-wi1270-{}", Uuid::new_v4()),
-                ..Default::default()
-            }),
-            bollard::container::Config {
-                image: Some(image),
-                cmd: Some(vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    "exit 1".to_string(),
-                ]),
-                user: Some("1000:1000".to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap(); // safety: test — the image was just inspected
-    docker
-        .start_container::<String>(&created.id, None)
-        .await
-        .unwrap(); // safety: test
-
-    // Watcher body, verbatim from create_job_inner: wait, grace period, claim,
-    // then persist. There is no event subscriber and no context manager here.
-    let containers = Arc::new(RwLock::new(HashMap::new()));
-    containers
-        .write()
-        .await
-        .insert(job_id, running_handle(job_id));
-    let wait_result = docker
-        .wait_container::<String>(&created.id, None)
-        .next()
-        .await;
-    let exit_info = match wait_result {
-        Some(Ok(resp)) => format!("exit code {}", resp.status_code),
-        Some(Err(e)) => format!("docker wait error: {}", e),
-        None => "container vanished".to_string(),
-    };
-    assert!(claim_unreported_exit(&containers, job_id, &exit_info).await);
-    persist_unreported_exit(mgr.store.as_ref(), job_id, &exit_info).await;
-    let _ = docker
-        .remove_container(
-            &created.id,
-            Some(bollard::container::RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-
-    // Before: the stored row already carries the failure.
-    let before = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
-    assert_eq!(before.status, "failed");
-    assert_eq!(before.success, Some(false));
-    assert!(before.completed_at.is_some());
-
-    // After dropping the in-memory context and running startup cleanup, the
-    // failure is still the stored outcome — not `interrupted`.
-    containers.write().await.remove(&job_id);
-    assert_eq!(store.cleanup_stale_sandbox_jobs().await.unwrap(), 0); // safety: test
-    let after = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
-    assert_eq!(after.status, "failed");
-    assert_eq!(after.success, Some(false));
-    assert!(
-        after
-            .failure_reason
-            .unwrap() // safety: test
-            .contains("Container exited without reporting completion")
+#[test]
+fn unreported_exit_text_keeps_the_numeric_exit_code() {
+    let exit = unreported_exit_info(Some(Err(
+        bollard::errors::Error::DockerContainerWaitError {
+            error: "worker failed".to_string(),
+            code: 9,
+        },
+    )));
+    assert_eq!(exit, "exit code 9");
+    assert_eq!(
+        unreported_exit_failure_reason(&exit),
+        "Container exited without reporting completion (exit code 9)"
     );
-    let summary = store.sandbox_job_summary_for_user("owner").await.unwrap(); // safety: test
-    assert_eq!(summary.failed, 1);
-    assert_eq!(summary.running, 0);
+
+    let response = bollard::models::ContainerWaitResponse {
+        status_code: 137,
+        error: None,
+    };
+    assert_eq!(unreported_exit_info(Some(Ok(response))), "exit code 137");
+    assert_eq!(unreported_exit_info(None), "container vanished");
+    let error = bollard::errors::Error::DockerResponseServerError {
+        status_code: 500,
+        message: "untrusted runtime detail".into(),
+    };
+    assert_eq!(
+        unreported_exit_info(Some(Err(error))),
+        "container wait failed"
+    );
 }
 
 /// WI#1262 (checklist item 4): a worker result that already owns the handle

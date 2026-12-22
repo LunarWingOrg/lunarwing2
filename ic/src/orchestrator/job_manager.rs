@@ -1266,26 +1266,17 @@ impl ContainerJobManager {
             // Grace period: let /complete finish processing if it's in flight.
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
-            let exit_info = match wait_result {
-                Some(Ok(resp)) => format!("exit code {}", resp.status_code),
-                Some(Err(e)) => format!("docker wait error: {}", e),
-                None => "container vanished".to_string(),
-            };
-
-            if !claim_unreported_exit(&watcher_containers, job_id, &exit_info).await {
+            let exit_info = unreported_exit_info(wait_result);
+            if !record_unreported_exit(
+                &watcher_containers,
+                watcher_store.as_ref(),
+                job_id,
+                &exit_info,
+            )
+            .await
+            {
                 return;
             }
-
-            tracing::warn!(
-                job_id = %job_id,
-                info = %exit_info,
-                "Container exited without calling /complete — force-completing job"
-            );
-
-            // WI#1270: close the stored row before teardown. The claim above is
-            // the in-memory gate; this is the durable half that the gateway's
-            // list, summary, restart gate and DB fallback all read.
-            persist_unreported_exit(watcher_store.as_ref(), job_id, &exit_info).await;
 
             // Clean up container and revoke token
             let _ = docker
@@ -1310,10 +1301,7 @@ impl ContainerJobManager {
                     .update_context(job_id, |ctx| {
                         let _ = ctx.transition_to(
                             crate::context::JobState::Failed,
-                            Some(format!(
-                                "Container exited without reporting completion ({})",
-                                exit_info
-                            )),
+                            Some(unreported_exit_failure_reason(&exit_info)),
                         );
                     })
                     .await;
@@ -1677,7 +1665,27 @@ impl ContainerJobManager {
     }
 }
 
-/// WI#1270: persist the failure the exit watcher just claimed.
+/// Classify an unreported wait result without embedding the runtime's full
+/// error display in user-visible job state. In particular, bollard's positive
+/// exit error displays as "Docker container wait error" without its exit code.
+fn unreported_exit_info(
+    wait_result: Option<Result<bollard::models::ContainerWaitResponse, bollard::errors::Error>>,
+) -> String {
+    match wait_result {
+        Some(Ok(response)) => format!("exit code {}", response.status_code),
+        Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => {
+            format!("exit code {code}")
+        }
+        Some(Err(_)) => "container wait failed".to_string(),
+        None => "container vanished".to_string(),
+    }
+}
+
+fn unreported_exit_failure_reason(exit_info: &str) -> String {
+    format!("Container exited without reporting completion ({exit_info})")
+}
+
+/// WI#1270: claim and persist the failure the exit watcher detected.
 ///
 /// A `wait=false` dispatch has no waiter and no `/complete`, so without this
 /// write the `agent_jobs` row stays `running` while the daemon reports the
@@ -1687,11 +1695,32 @@ impl ContainerJobManager {
 /// it is first-writer-wins: a completion, cancellation or finalization that
 /// already landed keeps its row, and a late `running` mark or callback cannot
 /// reverse the failure.
+async fn record_unreported_exit(
+    containers: &RwLock<HashMap<Uuid, ContainerHandle>>,
+    store: Option<&Arc<dyn Database>>,
+    job_id: Uuid,
+    exit_info: &str,
+) -> bool {
+    if !claim_unreported_exit(containers, job_id, exit_info).await {
+        return false;
+    }
+
+    tracing::warn!(
+        job_id = %job_id,
+        info = %exit_info,
+        "Container exited without calling /complete — force-completing job"
+    );
+    persist_unreported_exit(store, job_id, exit_info).await;
+    true
+}
+
+/// Persist the claimed watcher failure independently of event delivery and
+/// workspace resolution.
 async fn persist_unreported_exit(store: Option<&Arc<dyn Database>>, job_id: Uuid, exit_info: &str) {
     let Some(store) = store else {
         return;
     };
-    let reason = format!("Container exited without reporting completion ({exit_info})");
+    let reason = unreported_exit_failure_reason(exit_info);
     match store
         .update_sandbox_job_status_if_active(
             job_id,
@@ -1739,9 +1768,7 @@ async fn claim_unreported_exit(
     }
     handle.completion_result = Some(CompletionResult {
         success: false,
-        message: Some(format!(
-            "Container exited without reporting completion ({exit_info})"
-        )),
+        message: Some(unreported_exit_failure_reason(exit_info)),
     });
     handle.state = ContainerState::Stopped;
     true

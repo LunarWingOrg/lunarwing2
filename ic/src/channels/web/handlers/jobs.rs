@@ -707,8 +707,17 @@ pub async fn jobs_restart_handler(
                     )
                 })?;
 
+            // The watcher may have recorded an unreported exit while dispatch
+            // was in flight. Never resurrect that terminal row as `running`.
             store
-                .update_sandbox_job_status(new_job_id, "running", None, None, Some(now), None)
+                .update_sandbox_job_status_if_active(
+                    new_job_id,
+                    "running",
+                    None,
+                    None,
+                    Some(now),
+                    None,
+                )
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
