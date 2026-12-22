@@ -921,9 +921,12 @@ fn kex_policy_refuses_plaintext_fallback(
 /// compromised peer device choose the content the agent acts on, which is the
 /// downgrade the send-path gate already refuses to produce.
 ///
-/// Inbound stanzas that never claimed OMEMO are unaffected: they are not a
-/// negotiation this daemon performed, so `allow_plaintext_fallback` still
-/// decides for them.
+/// Two inbound shapes must not be conflated, because only one reaches here. An
+/// **admitted ordinary plaintext DM** — a stanza that never claimed OMEMO — is
+/// not a negotiation this daemon performed; its `<body>` is read directly and
+/// neither this gate nor `allow_plaintext_fallback` is consulted. This gate
+/// covers only **fallback after an encrypted payload fails**, and there the
+/// channel setting and the KEX policy both apply, and both must permit it.
 fn kex_policy_refuses_failed_negotiation_fallback(
     policy: pq::OmemoKexPolicy,
     sender_bare: &str,

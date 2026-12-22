@@ -348,9 +348,13 @@ impl OmemoKexPolicy {
     /// be silently reinterpreted as success, so under [`Self::HybridRequired`]
     /// the delivery must stop rather than fall through to the stanza body.
     ///
-    /// Inbound stanzas that never claimed OMEMO at all are untouched by this
-    /// rule: they are not a negotiation this daemon performed, and they keep
-    /// whatever `allow_plaintext_fallback` decides.
+    /// Two inbound shapes must not be conflated. An **admitted ordinary
+    /// plaintext DM** — a stanza that never claimed OMEMO — is not a
+    /// negotiation this daemon performed; its `<body>` is read directly and
+    /// neither this predicate nor `allow_plaintext_fallback` is consulted.
+    /// A **fallback after an encrypted payload fails** is this predicate's
+    /// case: there the channel setting and the policy both apply, and both
+    /// must permit the delivery.
     pub fn permits_failed_negotiation_fallback(self) -> bool {
         !self.requires_post_quantum()
     }
