@@ -2,7 +2,7 @@
 //!
 //! Cancellation has three separate effects: stop the runtime, move the
 //! in-memory context to `Cancelled`, and persist the `cancelled` sandbox-job
-//! status. The web route and `cancel_job` tool use this module so container
+//! status. The web route, chat and `cancel_job` tool use this module so container
 //! and external runtimes cannot drift into different orderings.
 //!
 //! A still-cancellable context is transitioned before the durable write. This
@@ -48,6 +48,8 @@ pub enum JobCancelError {
     Finalizing { job_id: Uuid },
     #[error("failed to stop scheduled job: {message}")]
     Scheduler { job_id: Uuid, message: String },
+    #[error("failed to read the stored outcome for job {job_id} before cancellation")]
+    StoreRead { job_id: Uuid },
     #[error("job {job_id} has no active runtime to cancel")]
     NoActiveRuntime { job_id: Uuid },
     #[error(
@@ -160,17 +162,28 @@ impl JobCanceller {
         // an approval request) is preserved and the conflict reaches the caller
         // before the context or the deferred reply can claim cancellation. A
         // terminal context keeps its own `ContextConflict` signal below.
-        if let Some(store) = &self.store
-            && let Some(record) = store.get_sandbox_job(job_id).await.ok().flatten()
-            && !stored_status_is_active(&record.status)
-            && record.status != "cancelled"
-            && !self.context_would_conflict(job_id).await
-        {
-            return Err(JobCancelError::StoredOutcomeConflict {
-                job_id,
-                status: record.status,
-            });
-        }
+        let stored = if let Some(store) = &self.store {
+            // A failed preflight read is not an absent/active row. Refuse
+            // before delivery or context mutation: acknowledging cancellation
+            // here could overwrite an unseen worker outcome later.
+            let record = store.get_sandbox_job(job_id).await.map_err(|error| {
+                tracing::warn!(%job_id, %error, "Failed to read job before cancellation");
+                JobCancelError::StoreRead { job_id }
+            })?;
+            if let Some(record) = &record
+                && !stored_status_is_active(&record.status)
+                && record.status != "cancelled"
+                && !self.context_would_conflict(job_id).await
+            {
+                return Err(JobCancelError::StoredOutcomeConflict {
+                    job_id,
+                    status: record.status.clone(),
+                });
+            }
+            record.is_some()
+        } else {
+            false
+        };
         let delivery = self.deliver(job_id).await?;
         let any_runtime_configured = self.external_worker_manager.is_some()
             || self.job_manager.is_some()
@@ -202,6 +215,12 @@ impl JobCanceller {
         // not be loaded. The only exception is the terminal conflict above,
         // where the completion result deliberately wins.
         self.persist_terminal_status(job_id, &mut report).await;
+        // The tool and gateway also cancel jobs without a sandbox row. For
+        // a stored job, a skipped UPDATE is only success if the reread
+        // confirmed the same cancellation (for example, waiter backfill).
+        if stored && !report.persisted && report.persistence_error.is_none() {
+            report.persistence_error = Some("stored cancellation could not be confirmed".into());
+        }
         Ok(report)
     }
 
@@ -475,6 +494,80 @@ mod tests {
         assert!(!report.delivered);
         assert!(report.persisted);
         assert!(report.context_synced);
+    }
+
+    /// WI#1262 BIU: a preflight store read failure refuses cancellation before
+    /// the handle is claimed or the context is changed. Treating `Err` as no
+    /// record would let a later acknowledgement overwrite an unseen outcome.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn failed_store_preflight_refuses_cancellation_before_delivery() {
+        use crate::orchestrator::auth::TokenStore;
+        use crate::orchestrator::job_manager::{ContainerJobConfig, ContainerJobManager};
+
+        let contexts = Arc::new(ContextManager::new(5));
+        let job_manager = Arc::new(ContainerJobManager::new(
+            ContainerJobConfig::default(),
+            TokenStore::new(),
+        ));
+        let job_id = running_container_job(&contexts, &job_manager).await;
+        let db = crate::testing::FaultInjectingTestDb::new().await;
+        // Force the next SELECT of agent_jobs to fail without touching the
+        // canceller's update path or any other runtime.
+        db.execute_batch("ALTER TABLE agent_jobs RENAME TO agent_jobs_unavailable")
+            .await;
+        let error = JobCanceller::new(Some(Arc::clone(&contexts)))
+            .with_container_jobs(Arc::clone(&job_manager))
+            .with_store(db.database())
+            .cancel(job_id, CancelPolicy::AllowContextOnly)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, JobCancelError::StoreRead { .. }));
+        let handle = job_manager.get_handle(job_id).await.unwrap();
+        assert_eq!(
+            handle.state,
+            crate::orchestrator::job_manager::ContainerState::Running
+        );
+        assert!(!handle.stop_claimed);
+        assert_eq!(
+            contexts.get_context(job_id).await.unwrap().state,
+            JobState::InProgress
+        );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn skipped_cancellation_write_must_be_confirmed() {
+        let contexts = Arc::new(ContextManager::new(5));
+        let job_id = in_progress_job(&contexts).await;
+        let db = crate::testing::FaultInjectingTestDb::new().await;
+        let store = db.database();
+        store
+            .save_sandbox_job(&crate::history::SandboxJobRecord {
+                id: job_id,
+                task: "skipped cancellation".into(),
+                status: "running".into(),
+                user_id: "default".into(),
+                project_dir: String::new(),
+                success: None,
+                failure_reason: None,
+                created_at: Utc::now(),
+                started_at: Some(Utc::now()),
+                completed_at: None,
+                credential_grants_json: "[]".into(),
+                job_mode: "worker".into(),
+            })
+            .await
+            .unwrap();
+        db.execute_batch("CREATE TRIGGER skip_cancel BEFORE UPDATE OF status ON agent_jobs BEGIN SELECT RAISE(IGNORE); END;").await;
+        let report = JobCanceller::new(Some(contexts))
+            .with_store(store)
+            .cancel(job_id, CancelPolicy::AllowContextOnly)
+            .await
+            .unwrap();
+        assert!(!report.persisted);
+        assert!(report.persistence_error.is_some());
     }
 
     /// A running handle for a job whose context the canceller can still move.

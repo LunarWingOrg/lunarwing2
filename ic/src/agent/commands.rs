@@ -238,52 +238,43 @@ impl Agent {
         if ctx.user_id != user_id {
             return Err(crate::error::JobError::NotFound { id: uuid }.into());
         }
-        if !ctx.state.is_active() {
+
+        // The context is mandatory even for jobs with no database record.
+        // A failed lookup must not fall through to the generic status writer.
+        let record = if let Some(store) = self.store() {
+            store.get_sandbox_job(uuid).await?
+        } else {
+            None
+        };
+        let handle = match &self.deps.container_job_manager {
+            Some(manager) => manager.get_handle(uuid).await,
+            None => None,
+        };
+        if record.as_ref().is_some_and(|r| r.user_id != user_id)
+            || handle.as_ref().is_some_and(|h| h.owner_id != user_id)
+        {
+            return Err(crate::error::JobError::NotFound { id: uuid }.into());
+        }
+        let retry = ctx.state == JobState::Cancelled
+            && record
+                .as_ref()
+                .is_some_and(|r| matches!(r.status.as_str(), "running" | "creating"));
+        if !ctx.state.is_parallel_blocking() && !retry {
             return Ok(format!(
                 "Job {job_id} is {} and cannot be cancelled.",
                 ctx.state
             ));
         }
+        if record.is_some() || handle.is_some() {
+            let external = record
+                .as_ref()
+                .is_some_and(|r| r.job_mode.starts_with("external:"));
+            return Ok(self.cancel_chat_sandbox(uuid, external).await);
+        }
 
         let mut stopped = self.scheduler.stop(uuid).await?;
         if let Some(ref manager) = self.deps.external_worker_manager {
             stopped |= manager.cancel_task(uuid).await;
-        }
-
-        // WI#1262 (checklist item 4): a container job is cancelled through the
-        // shared canceller, so this command cannot write the sandbox row behind
-        // the handle's back. `ContainerStopped` is a pure runtime stop with no
-        // terminal row; the canceller refuses a handle a worker result already
-        // owns, and its single guarded write carries status, success and
-        // completion time together.
-        let mut container_terminal_write = false;
-        if let Some(manager) = self.deps.container_job_manager.as_ref() {
-            match manager.stop_job(uuid).await {
-                Ok(()) => stopped = true,
-                Err(crate::error::OrchestratorError::ContainerNotFound { .. }) => {}
-                // DG-4: write-back promotion in progress — cancellation is
-                // refused until the staging walk and audit write finish.
-                // Structural refusal variant (DH-4 nit) — no error-string
-                // matching.
-                Err(crate::error::OrchestratorError::JobFinalizing { .. }) => {
-                    return Ok(format!(
-                        "Job {job_id} is finalizing write-back promotion; cancellation is refused — retry once it completes."
-                    ));
-                }
-                // WI#1262: `/complete` or the exit watcher already recorded a
-                // worker result. The outcome was preserved and nothing was
-                // stopped, so no cancellation may be reported or persisted.
-                Err(crate::error::OrchestratorError::JobAlreadyCompleted { .. }) => {
-                    return Ok(format!(
-                        "Job {job_id} already reported a result; the outcome was preserved and the job was not cancelled."
-                    ));
-                }
-                Err(error) => {
-                    tracing::warn!(job_id = %uuid, "Failed to stop job container: {error}");
-                }
-            }
-            self.persist_container_cancellation(uuid, manager).await;
-            container_terminal_write = true;
         }
         if !stopped {
             return Ok(format!(
@@ -291,28 +282,48 @@ impl Agent {
             ));
         }
 
-        if !container_terminal_write {
-            self.sync_cancelled_context(uuid).await;
-            // Also update DB so the Jobs tab reflects cancellation immediately.
-            // WI#1262 (checklist item 4): only an ordinary agent job belongs
-            // here. A container job's terminal row is written by the sandbox
-            // canceller above — the generic update matches by id alone and
-            // writes neither success nor completion time, so it must never
-            // touch a sandbox row.
-            if let Some(store) = self.store()
-                && !store
-                    .get_sandbox_job(uuid)
-                    .await
-                    .is_ok_and(|record| record.is_some())
-                && let Err(error) = store
-                    .update_job_status(uuid, JobState::Cancelled, Some("Cancelled by user"))
-                    .await
-            {
-                tracing::warn!(job_id = %uuid, "Failed to persist agent cancellation: {error}");
-            }
+        self.sync_cancelled_context(uuid).await;
+        // Ordinary agent jobs use the generic cancellation row. Sandbox rows
+        // returned above, including their owner check and terminal fields.
+        if let Some(store) = self.store()
+            && store.get_sandbox_job(uuid).await?.is_none()
+            && let Err(error) = store
+                .update_job_status(uuid, JobState::Cancelled, Some("Cancelled by user"))
+                .await
+        {
+            tracing::warn!(job_id = %uuid, "Failed to persist agent cancellation: {error}");
         }
 
         Ok(format!("Job {} has been cancelled.", job_id))
+    }
+
+    /// A deferred waiter can remove the handle during runtime teardown.
+    /// Keep the original stop and its persistence in the same cancellation.
+    async fn cancel_chat_sandbox(&self, id: Uuid, external: bool) -> String {
+        let mut canceller = JobCanceller::new(Some(Arc::clone(&self.context_manager)));
+        if external {
+            if let Some(manager) = &self.deps.external_worker_manager {
+                canceller = canceller.with_external_workers(Arc::clone(manager));
+            }
+        } else if let Some(manager) = &self.deps.container_job_manager {
+            canceller = canceller.with_container_jobs(Arc::clone(manager));
+        }
+        if let Some(store) = self.store() {
+            canceller = canceller.with_store(Arc::clone(store));
+        }
+        let report = match canceller.cancel(id, CancelPolicy::RequireRuntime).await {
+            Ok(report) => report,
+            Err(error) => return format!("Job {id} was not cancelled: {error}"),
+        };
+        if !report.persisted {
+            return format!("Job {id} cancellation could not be persisted. Check the job status.");
+        }
+        if !report.context_synced {
+            return format!(
+                "Job {id} cancellation was saved but the live status could not be synchronized."
+            );
+        }
+        format!("Job {id} has been cancelled.")
     }
 
     /// Move the in-memory context to `Cancelled` for a chat-command cancel.
@@ -327,24 +338,6 @@ impl Agent {
                 }
             })
             .await;
-    }
-
-    /// Persist the terminal `cancelled` row for a container job through the
-    /// shared canceller, which writes status, success and completion time in
-    /// one guarded statement and refuses to overwrite a terminal row.
-    async fn persist_container_cancellation(
-        &self,
-        uuid: Uuid,
-        manager: &Arc<crate::orchestrator::ContainerJobManager>,
-    ) {
-        let mut canceller = JobCanceller::new(Some(Arc::clone(&self.context_manager)))
-            .with_container_jobs(Arc::clone(manager));
-        if let Some(store) = self.store() {
-            canceller = canceller.with_store(Arc::clone(store));
-        }
-        if let Err(error) = canceller.cancel(uuid, CancelPolicy::AllowContextOnly).await {
-            tracing::warn!(job_id = %uuid, "Failed to persist sandbox cancellation: {error}");
-        }
     }
 
     async fn handle_list_jobs(
@@ -1045,6 +1038,384 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::{QUIT_REFUSED_MESSAGE, quit_refusal};
+
+    #[cfg(feature = "libsql")]
+    mod chat_cancel {
+        use std::sync::Arc;
+
+        use chrono::Utc;
+        use uuid::Uuid;
+
+        use crate::agent::Agent;
+        use crate::channels::ChannelManager;
+        use crate::context::{ContextManager, JobState};
+        use crate::history::SandboxJobRecord;
+        use crate::orchestrator::job_manager::{ContainerJobConfig, ContainerJobManager};
+        use crate::orchestrator::{ExternalWorkerManager, TokenStore};
+        use crate::tools::Tool;
+
+        struct Fixture {
+            agent: Agent,
+            contexts: Arc<ContextManager>,
+            jm: Arc<ContainerJobManager>,
+            store: Arc<dyn crate::db::Database>,
+            job_id: Uuid,
+            db: crate::testing::FaultInjectingTestDb,
+        }
+
+        impl Fixture {
+            async fn new(with_context: bool) -> Self {
+                let db = crate::testing::FaultInjectingTestDb::new().await;
+                let store = db.database();
+                let contexts = Arc::new(ContextManager::new(5));
+                let jm = Arc::new(ContainerJobManager::new(
+                    ContainerJobConfig::default(),
+                    TokenStore::new(),
+                ));
+                jm.use_docker_for_test(
+                    bollard::Docker::connect_with_http(
+                        "http://127.0.0.1:1",
+                        1,
+                        bollard::API_DEFAULT_VERSION,
+                    )
+                    .unwrap(),
+                )
+                .await;
+                let job_id = Uuid::new_v4();
+                store
+                    .save_sandbox_job(&SandboxJobRecord {
+                        id: job_id,
+                        task: "chat cancellation".into(),
+                        status: "running".into(),
+                        user_id: "owner".into(),
+                        project_dir: String::new(),
+                        success: None,
+                        failure_reason: None,
+                        created_at: Utc::now(),
+                        started_at: Some(Utc::now()),
+                        completed_at: None,
+                        credential_grants_json: "[]".into(),
+                        job_mode: "worker".into(),
+                    })
+                    .await
+                    .unwrap();
+                if with_context {
+                    contexts
+                        .register_sandbox_job(job_id, "owner", "chat cancellation", "test")
+                        .await
+                        .unwrap();
+                }
+                jm.containers.write().await.insert(
+                    job_id,
+                    crate::orchestrator::job_manager::ContainerHandle {
+                        job_id,
+                        container_id: "chat-cancel-container".into(),
+                        state: crate::orchestrator::job_manager::ContainerState::Running,
+                        mode: crate::orchestrator::job_manager::JobMode::Worker,
+                        owner_id: "owner".into(),
+                        mcp_servers: Vec::new(),
+                        created_at: Utc::now(),
+                        project_dir: None,
+                        task_description: "chat cancellation".into(),
+                        last_worker_status: None,
+                        worker_iteration: 0,
+                        completion_event: None,
+                        completion_result: None,
+                        stop_claimed: false,
+                        harness: None,
+                    },
+                );
+                let mut harness = crate::testing::TestHarnessBuilder::new()
+                    .with_db(store.clone())
+                    .build()
+                    .await;
+                harness.deps.container_job_manager = Some(jm.clone());
+                let agent = Agent::new(
+                    crate::config::AgentConfig::for_testing(),
+                    harness.deps,
+                    Arc::new(ChannelManager::new()),
+                    None,
+                    None,
+                    None,
+                    Some(contexts.clone()),
+                    None,
+                );
+                Self {
+                    agent,
+                    contexts,
+                    jm,
+                    store,
+                    job_id,
+                    db,
+                }
+            }
+
+            async fn cancel(&self, user: &str) -> Result<String, crate::error::Error> {
+                self.agent
+                    .handle_cancel_job(user, &self.job_id.to_string())
+                    .await
+            }
+
+            async fn assert_cancelled_after_eviction(&self) {
+                self.contexts.remove_job(self.job_id).await.unwrap();
+                let status = crate::tools::builtin::JobStatusTool::new(self.contexts.clone())
+                    .with_store(self.store.clone())
+                    .execute(
+                        serde_json::json!({"job_id": self.job_id.to_string()}),
+                        &crate::context::JobContext::with_user("owner", "test", "test"),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(status.result["source"], "database");
+                assert_eq!(status.result["status"], "cancelled");
+                assert_eq!(status.result["success"], false);
+                assert!(status.result["completed_at"].is_string());
+            }
+        }
+
+        #[tokio::test]
+        async fn container_cancel_persists_and_survives_eviction() {
+            let fixture = Fixture::new(true).await;
+            let response = fixture.cancel("owner").await.unwrap();
+            assert!(response.contains("has been cancelled"));
+            assert!(
+                fixture
+                    .jm
+                    .get_handle(fixture.job_id)
+                    .await
+                    .unwrap()
+                    .stop_claimed
+            );
+            assert_eq!(
+                fixture
+                    .contexts
+                    .get_context(fixture.job_id)
+                    .await
+                    .unwrap()
+                    .state,
+                JobState::Cancelled
+            );
+            fixture.assert_cancelled_after_eviction().await;
+        }
+
+        #[tokio::test]
+        async fn missing_context_and_wrong_owner_do_not_cancel() {
+            let missing = Fixture::new(false).await;
+            assert!(missing.cancel("owner").await.is_err());
+            assert!(
+                !missing
+                    .jm
+                    .get_handle(missing.job_id)
+                    .await
+                    .unwrap()
+                    .stop_claimed
+            );
+
+            let wrong = Fixture::new(true).await;
+            assert!(wrong.cancel("other").await.is_err());
+            wrong
+                .db
+                .execute_batch("UPDATE agent_jobs SET user_id = 'other'")
+                .await;
+            assert!(wrong.cancel("owner").await.is_err());
+            assert!(
+                !wrong
+                    .jm
+                    .get_handle(wrong.job_id)
+                    .await
+                    .unwrap()
+                    .stop_claimed
+            );
+            assert_eq!(
+                wrong
+                    .contexts
+                    .get_context(wrong.job_id)
+                    .await
+                    .unwrap()
+                    .state,
+                JobState::InProgress
+            );
+        }
+
+        #[tokio::test]
+        async fn store_read_failure_does_not_claim_or_acknowledge() {
+            let fixture = Fixture::new(true).await;
+            fixture
+                .db
+                .execute_batch("ALTER TABLE agent_jobs RENAME TO agent_jobs_unavailable")
+                .await;
+            assert!(fixture.cancel("owner").await.is_err());
+            assert!(
+                !fixture
+                    .jm
+                    .get_handle(fixture.job_id)
+                    .await
+                    .unwrap()
+                    .stop_claimed
+            );
+            assert_eq!(
+                fixture
+                    .contexts
+                    .get_context(fixture.job_id)
+                    .await
+                    .unwrap()
+                    .state,
+                JobState::InProgress
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn deferred_cleanup_agrees_with_chat_cancellation() {
+            let fixture = Fixture::new(true).await;
+            assert!(
+                fixture
+                    .cancel("owner")
+                    .await
+                    .unwrap()
+                    .contains("has been cancelled")
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let mut ctx = crate::context::JobContext::with_user("owner", "gateway", "test");
+            ctx.metadata = serde_json::json!({
+                "notify_channel": "gateway",
+                "notify_user": "owner",
+                "notify_thread_id": "thread-1",
+            });
+            let reply = crate::agent::job_monitor::DeferredReply::reserve(&ctx, &tx).unwrap();
+            crate::tools::builtin::job::deliver_sandbox_result(
+                reply,
+                fixture.job_id,
+                fixture.jm.clone(),
+                fixture.contexts.clone(),
+                Some(fixture.store.clone()),
+            )
+            .await;
+            assert!(fixture.jm.get_handle(fixture.job_id).await.is_none());
+            assert!(rx.recv().await.unwrap().content.contains("cancelled"));
+            fixture.assert_cancelled_after_eviction().await;
+        }
+
+        #[tokio::test]
+        async fn external_cancel_does_not_cancel_another_owners_task() {
+            let mut fixture = Fixture::new(true).await;
+            fixture
+                .store
+                .update_sandbox_job_mode(fixture.job_id, "external:opencode")
+                .await
+                .unwrap();
+            let external = Arc::new(ExternalWorkerManager::new(vec![
+                crate::config::ExternalWorkerConfig::test_config(
+                    "opencode",
+                    "ws://127.0.0.1:9/ws/agent",
+                ),
+            ]));
+            let other_job = Uuid::new_v4();
+            external
+                .reserve_task(other_job, "opencode", "other")
+                .await
+                .unwrap();
+            fixture.agent.deps.external_worker_manager = Some(external.clone());
+            assert!(fixture.cancel("other").await.is_err());
+            assert!(external.is_task_active(other_job).await);
+            assert!(external.cancel_reason_for_test(other_job).await.is_none());
+
+            external
+                .reserve_task(fixture.job_id, "opencode", "owner")
+                .await
+                .unwrap();
+            assert!(
+                fixture
+                    .cancel("owner")
+                    .await
+                    .unwrap()
+                    .contains("has been cancelled")
+            );
+            assert!(
+                !fixture
+                    .jm
+                    .get_handle(fixture.job_id)
+                    .await
+                    .unwrap()
+                    .stop_claimed
+            );
+            assert!(
+                external
+                    .cancel_reason_for_test(fixture.job_id)
+                    .await
+                    .is_some()
+            );
+            assert_eq!(
+                fixture
+                    .contexts
+                    .get_context(fixture.job_id)
+                    .await
+                    .unwrap()
+                    .state,
+                JobState::Cancelled
+            );
+            fixture.assert_cancelled_after_eviction().await;
+            assert!(external.is_task_active(other_job).await);
+            assert!(external.cancel_reason_for_test(other_job).await.is_none());
+        }
+
+        #[tokio::test]
+        async fn missing_row_does_not_cancel_another_owners_external_task() {
+            let mut fixture = Fixture::new(true).await;
+            fixture
+                .store
+                .delete_sandbox_job_cascade(fixture.job_id)
+                .await
+                .unwrap();
+            let external = Arc::new(ExternalWorkerManager::new(vec![
+                crate::config::ExternalWorkerConfig::test_config(
+                    "opencode",
+                    "ws://127.0.0.1:9/ws/agent",
+                ),
+            ]));
+            external
+                .reserve_task(fixture.job_id, "opencode", "owner")
+                .await
+                .unwrap();
+            fixture.agent.deps.external_worker_manager = Some(external.clone());
+            assert!(fixture.cancel("other").await.is_err());
+            assert!(
+                external
+                    .cancel_reason_for_test(fixture.job_id)
+                    .await
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        async fn persistence_failure_is_not_acknowledged_as_success() {
+            let fixture = Fixture::new(true).await;
+            fixture
+                .db
+                .execute_batch("CREATE TRIGGER reject_cancel BEFORE UPDATE OF status ON agent_jobs BEGIN SELECT RAISE(ABORT, 'fixture pause'); END")
+                .await;
+            let response = fixture.cancel("owner").await.unwrap();
+            assert!(response.contains("could not be persisted"), "{response}");
+            assert!(!response.contains("has been cancelled"));
+            assert!(
+                fixture
+                    .jm
+                    .get_handle(fixture.job_id)
+                    .await
+                    .unwrap()
+                    .stop_claimed
+            );
+            fixture.db.execute_batch("DROP TRIGGER reject_cancel").await;
+            fixture.jm.cleanup_job(fixture.job_id).await;
+            assert!(
+                fixture
+                    .cancel("owner")
+                    .await
+                    .unwrap()
+                    .contains("has been cancelled")
+            );
+            fixture.assert_cancelled_after_eviction().await;
+        }
+    }
 
     #[test]
     fn quit_refused_for_gateway_and_unix_socket_repl() {

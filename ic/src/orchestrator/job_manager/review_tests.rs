@@ -751,3 +751,58 @@ async fn stop_still_claims_a_running_handle_without_a_worker_result() {
     assert_eq!(handle.state, ContainerState::Stopped);
     assert!(handle.stop_claimed);
 }
+
+/// WI#1262 BIU: after report_complete's owner lookup, the deferred deadline
+/// can remove a claimed handle. complete_job must refuse the now-missing
+/// handle instead of accepting a late result and its side effects.
+#[tokio::test]
+async fn completion_after_handle_removal_is_not_accepted() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let job_id = Uuid::new_v4();
+    let mut handle = running_handle(job_id);
+    handle.harness = None;
+    handle.container_id = String::new();
+    handle.state = ContainerState::Stopped;
+    handle.stop_claimed = true;
+    handle.completion_result = Some(CompletionResult {
+        success: false,
+        message: Some(CLAIMED_STOP_BEFORE_COMPLETION.to_string()),
+    });
+    mgr.containers.write().await.insert(job_id, handle);
+    mgr.cleanup_job(job_id).await;
+
+    assert!(matches!(
+        mgr.complete_job(
+            job_id,
+            CompletionResult {
+                success: true,
+                message: Some("late success".to_string()),
+            },
+        )
+        .await,
+        Err(OrchestratorError::ContainerNotFound { .. })
+    ));
+    assert!(mgr.get_handle(job_id).await.is_none());
+}
+
+#[tokio::test]
+async fn inline_timeout_claim_refuses_a_later_cancellation() {
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new());
+    let id = Uuid::new_v4();
+    let mut handle = running_handle(id);
+    handle.harness = None;
+    mgr.containers.write().await.insert(id, handle);
+    let _guard = mgr.docker.write().await;
+    let timeout = mgr.stop_job_for_timeout(id);
+    tokio::pin!(timeout);
+    assert!(futures::poll!(&mut timeout).is_pending());
+    assert!(matches!(
+        mgr.stop_job(id).await,
+        Err(OrchestratorError::JobAlreadyCompleted { .. })
+    ));
+    let handle = mgr.get_handle(id).await.unwrap();
+    assert!(!handle.stop_claimed);
+    let result = handle.completion_result.unwrap();
+    assert!(!result.success);
+    assert_eq!(result.message.as_deref(), Some(INLINE_TIMEOUT_REASON));
+}

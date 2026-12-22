@@ -264,7 +264,7 @@ async fn persist_deferred_outcome(
     }
 }
 
-async fn deliver_sandbox_result(
+pub(crate) async fn deliver_sandbox_result(
     reply: DeferredReply,
     job_id: Uuid,
     manager: Arc<ContainerJobManager>,
@@ -312,7 +312,9 @@ async fn deliver_sandbox_result(
     if finished.is_some() {
         manager.cleanup_job(job_id).await;
     }
-    if state == JobState::Cancelled {
+    // At the deadline the stop claim is authoritative even if the context
+    // still says InProgress or Stuck. Worker output alone is never a claim.
+    if state == JobState::Cancelled || stop_pending {
         // The cancel path owns the terminal row; this only backfills a
         // cancellation that never reached the store. Carry the same reason the
         // cancel path writes so whichever guarded write lands first keeps it
@@ -332,27 +334,6 @@ async fn deliver_sandbox_result(
         && let Some(result) = handle.completion_result
     {
         let message = result.message.as_deref().unwrap_or_default();
-        // A claimed stop is a stop in progress, not a worker-reported failure
-        // (WI#1262 BIF-1). The handle carries a distinct stop-origin flag, so a
-        // worker's own output that happens to match the synthetic text is never
-        // misread as a claimed stop (BIL-2). Do not persist a terminal outcome
-        // for it: the path that requested the stop owns the terminal write, and
-        // persisting `failed` here would both misreport the outcome and make the
-        // later cancellation's guarded write a no-op. Genuine completions keep
-        // their own result and are persisted below.
-        if handle.stop_claimed {
-            // WI#1262 BIQ-3: the cancellation owns this outcome. If it has not
-            // moved the context by the deadline, report the cancellation the
-            // user asked for rather than the synthetic stop text — an
-            // announcement must not contradict the row the canceller writes.
-            let (announced, note) = if state == JobState::Cancelled {
-                (JobState::Cancelled, String::new())
-            } else {
-                (state, message.to_owned())
-            };
-            reply.send(job_id, announced, &note);
-            return;
-        }
         let outcome = if handle.state == ContainerState::Failed {
             JobState::Failed
         } else {
@@ -1565,21 +1546,17 @@ impl CreateJobTool {
             }) {
                 break handle;
             }
-            // Promotion may have claimed the handle between the last poll
-            // and the stop attempt. The finalizer still owns its staging dir.
-            // WI#1262 (checklist item 4): a worker result that claimed the
-            // handle first also owns the outcome — a timeout must never
-            // overwrite it with a synthetic failure, so read the genuine
-            // result on the next poll instead.
+            // A callback, cancellation, promotion or exit watcher can win
+            // between the final poll and the timeout's stop. Read its result.
             if matches!(
-                jm.stop_job(job_id).await,
+                jm.stop_job_for_timeout(job_id).await,
                 Err(OrchestratorError::JobFinalizing { .. }
                     | OrchestratorError::JobAlreadyCompleted { .. })
             ) {
                 continue;
             }
             jm.cleanup_job(job_id).await;
-            let reason = Some("Timed out (10 minutes)".to_string());
+            let reason = Some(crate::orchestrator::job_manager::INLINE_TIMEOUT_REASON.to_string());
             self.update_status_if_active(
                 job_id,
                 "failed",
@@ -4180,6 +4157,123 @@ mod tests {
         assert!(jm.get_handle(job_id).await.is_none());
     }
 
+    /// BIU-2: the exact deadline still announces the claimed cancellation and
+    /// backfills its terminal row, even when the context is stale.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn deferred_deadline_preserves_claimed_cancellation() {
+        use crate::db::recording::RecordingDb;
+
+        for state in [JobState::InProgress, JobState::Stuck] {
+            let channels = ChannelManager::new();
+            let tool = release_tool(&channels);
+            let reply = tool
+                .reserve_reply(&routed_job_context(), true, None)
+                .unwrap();
+            let (inner, _dir) = crate::testing::test_db().await;
+            let store = Arc::new(RecordingDb::new(inner));
+            let job_id = Uuid::new_v4();
+            store
+                .save_sandbox_job(&running_sandbox_record(job_id))
+                .await
+                .unwrap();
+            let contexts = tool.context_manager.clone();
+            contexts
+                .register_sandbox_job(job_id, "user-1", "test", "test")
+                .await
+                .unwrap();
+            if state == JobState::Stuck {
+                contexts
+                    .update_context(job_id, |ctx| ctx.transition_to(state, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let mut handle = completed_handle(job_id);
+            handle.stop_claimed = true;
+            handle.completion_result = Some(crate::orchestrator::job_manager::CompletionResult {
+                success: false,
+                message: Some(
+                    crate::orchestrator::job_manager::CLAIMED_STOP_BEFORE_COMPLETION.into(),
+                ),
+            });
+            let jm = tool.job_manager.clone().unwrap();
+            jm.containers.write().await.insert(job_id, handle);
+
+            // Paused time advances through the real wait: with stale context
+            // and a claimed stop, the only exit is the 630-second deadline.
+            let start = tokio::time::Instant::now();
+            deliver_sandbox_result(reply, job_id, jm, contexts, Some(store.clone())).await;
+            assert!(start.elapsed() >= SANDBOX_MONITOR_TIMEOUT);
+            assert!(
+                channels
+                    .recv_job_result()
+                    .await
+                    .unwrap()
+                    .content
+                    .contains("cancelled")
+            );
+            assert_eq!(
+                store.terminal_status_attempts(),
+                vec![(job_id, "cancelled".to_string(), Some(false))]
+            );
+        }
+    }
+
+    /// BIU-3: cancellation claims the stop between the final running poll and
+    /// the timeout's stop. The inline waiter must report cancellation, not a
+    /// contradictory ten-minute timeout or a second terminal row.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn inline_deadline_preserves_an_existing_cancellation_claim() {
+        use crate::db::recording::RecordingDb;
+
+        let tool = release_tool(&ChannelManager::new());
+        let jm = tool.job_manager.clone().unwrap();
+        let contexts = tool.context_manager.clone();
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let tool = tool.with_sandbox(jm.clone(), Some(store.clone() as Arc<dyn Database>));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&running_sandbox_record(job_id))
+            .await
+            .unwrap();
+        contexts
+            .register_sandbox_job(job_id, "user-1", "test", "test")
+            .await
+            .unwrap();
+        let mut handle = completed_handle(job_id);
+        handle.state = ContainerState::Running;
+        handle.completion_result = None;
+        handle.container_id = format!("test-{job_id}");
+        jm.containers.write().await.insert(job_id, handle);
+
+        // The last poll saw a live container. Cancellation claims it before
+        // the timeout acquires the write lock. No second teardown may start.
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        jm.use_docker_for_test(docker).await;
+        jm.stop_job(job_id).await.unwrap();
+        assert!(matches!(
+            jm.stop_job_for_timeout(job_id).await,
+            Err(OrchestratorError::JobAlreadyCompleted { .. })
+        ));
+        contexts
+            .update_context(job_id, |ctx| ctx.transition_to(JobState::Cancelled, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let result = tool.finish_sandbox_wait(&jm, job_id, 10).await.unwrap();
+
+        assert_eq!(result["status"], "cancelled");
+        assert!(store.terminal_status_attempts().is_empty());
+    }
+
     /// WI#1262 BIQ-3: an idle `Stuck` context with a claimed stop is a
     /// cancellation in flight, not a worker that needs attention. The waiter
     /// must wait for the cancellation to settle and then announce it, instead
@@ -4707,7 +4801,7 @@ mod tests {
 
     /// WI#1262 BIF-1: a claimed stop (the cancel path claimed the container
     /// before the worker reported) is not a worker failure. The waiter must not
-    /// persist `failed` for it; the cancellation owns the terminal write.
+    /// persist `failed` for it; it may backfill only the claimed cancellation.
     #[cfg(feature = "libsql")]
     #[tokio::test(start_paused = true)]
     async fn claimed_stop_is_not_persisted_as_a_failure() {
@@ -4750,13 +4844,13 @@ mod tests {
         )
         .await;
 
-        assert!(
-            store.terminal_status_attempts().is_empty(),
-            "a claimed stop is not a worker outcome"
+        assert_eq!(
+            store.terminal_status_attempts(),
+            vec![(job_id, "cancelled".to_string(), Some(false))]
         );
         let record = store.get_sandbox_job(job_id).await.unwrap().unwrap();
-        assert_eq!(record.status, "running");
-        assert!(record.completed_at.is_none());
+        assert_eq!(record.status, "cancelled");
+        assert!(record.completed_at.is_some());
     }
 
     /// WI#1262 BIL-2: a worker's own success output that happens to equal the

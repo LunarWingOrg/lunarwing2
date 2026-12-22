@@ -440,7 +440,9 @@ async fn cancel_sandbox_job(
                 | JobCancelError::ContextConflict { .. }
                 | JobCancelError::StoredOutcomeConflict { .. }
                 | JobCancelError::CompletionConflict { .. } => StatusCode::CONFLICT,
-                JobCancelError::Scheduler { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                JobCancelError::Scheduler { .. } | JobCancelError::StoreRead { .. } => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
             };
             (status, error.to_string())
         })?;
