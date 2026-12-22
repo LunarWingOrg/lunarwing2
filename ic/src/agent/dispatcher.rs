@@ -379,7 +379,13 @@ impl Agent {
         params: &serde_json::Value,
         job_ctx: &JobContext,
     ) -> Result<String, Error> {
-        execute_chat_tool_standalone(self.tools(), self.safety(), tool_name, params, job_ctx).await
+        let result =
+            execute_chat_tool_standalone(self.tools(), self.safety(), tool_name, params, job_ctx)
+                .await;
+        if result.is_ok() {
+            self.note_tool_success(tool_name);
+        }
+        result
     }
 
     /// [`Self::execute_chat_tool`] that also returns tool-result images.
@@ -389,8 +395,30 @@ impl Agent {
         params: &serde_json::Value,
         job_ctx: &JobContext,
     ) -> (Result<String, Error>, Vec<crate::tools::ToolImage>) {
-        execute_chat_tool_standalone_rich(self.tools(), self.safety(), tool_name, params, job_ctx)
-            .await
+        let (result, images) =
+            execute_chat_tool_standalone_rich(self.tools(), self.safety(), tool_name, params, job_ctx)
+                .await;
+        if result.is_ok() {
+            self.note_tool_success(tool_name);
+        }
+        (result, images)
+    }
+
+    /// Last-known-good gate for self-repair on the interactive path
+    /// (WI#1266): a tool that just succeeded is demonstrably not broken, so
+    /// clear its accumulated failure state. Without this only worker-path
+    /// successes cleared the row, and a healthy tool stayed "terminal" until
+    /// the next restart.
+    fn note_tool_success(&self, tool_name: &str) {
+        let Some(store) = self.store().cloned() else {
+            return;
+        };
+        let tool_name = tool_name.to_string();
+        tokio::spawn(async move {
+            if let Err(db_err) = store.record_tool_success(&tool_name).await {
+                tracing::warn!("Failed to record tool success: {}", db_err);
+            }
+        });
     }
 }
 
@@ -872,6 +900,7 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                 let tc = tc.clone();
                 let channel = self.message.channel.clone();
                 let metadata = self.message.metadata.clone();
+                let store = self.agent.store().cloned();
 
                 join_set.spawn(async move {
                     let _ = channels
@@ -892,6 +921,17 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                         &job_ctx,
                     )
                     .await;
+
+                    if result.is_ok()
+                        && let Some(store) = store
+                    {
+                        let tool_name = tc.name.clone();
+                        tokio::spawn(async move {
+                            if let Err(db_err) = store.record_tool_success(&tool_name).await {
+                                tracing::warn!("Failed to record tool success: {}", db_err);
+                            }
+                        });
+                    }
 
                     let par_tool = tools.get(&tc.name).await;
                     let _ = channels
