@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::agent::Agent;
 use crate::agent::compaction::ContextCompactor;
 use crate::agent::dispatcher::{
-    AgenticLoopResult, check_auth_required, execute_chat_tool_standalone, parse_auth_result,
+    AgenticLoopResult, check_auth_required, execute_chat_tool_standalone, note_tool_success,
+    parse_auth_result,
 };
 use crate::agent::session::{MAX_PENDING_MESSAGES, PendingApproval, Session, Thread, ThreadState};
 use crate::agent::submission::SubmissionResult;
@@ -1715,6 +1716,7 @@ impl Agent {
                     let tc = tc.clone();
                     let channel = message.channel.clone();
                     let metadata = message.metadata.clone();
+                    let store = self.store().cloned();
 
                     join_set.spawn(async move {
                         let _ = channels
@@ -1735,6 +1737,7 @@ impl Agent {
                             &job_ctx,
                         )
                         .await;
+                        note_tool_success(store, &tc.name, result.is_ok());
 
                         let par_tool = tools.get(&tc.name).await;
                         let _ = channels
