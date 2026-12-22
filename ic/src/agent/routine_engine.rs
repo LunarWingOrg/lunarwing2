@@ -2182,19 +2182,15 @@ impl ToolRoundBudget {
 /// tool, which can be exactly the tool carrying its MCP server's
 /// instructions (WI#986); re-attach them to the first tool of each server
 /// that survives the filter.
+///
+/// Thin wrapper over [`crate::tools::autonomous_tool_definitions`] so the
+/// worker and the lightweight routine path cannot drift (WI#1266).
 async fn autonomous_tool_definitions(
     tools: &ToolRegistry,
-    allowed: &std::collections::HashSet<String>,
+    extension_manager: Option<&Arc<ExtensionManager>>,
     user_id: &str,
 ) -> Vec<ToolDefinition> {
-    let mut tool_defs: Vec<ToolDefinition> = tools
-        .tool_definitions_for_user(user_id)
-        .await
-        .into_iter()
-        .filter(|tool| allowed.contains(&tool.name))
-        .collect();
-    tools.attach_server_instructions(&mut tool_defs).await;
-    tool_defs
+    crate::tools::autonomous_tool_definitions(tools, extension_manager, user_id).await
 }
 
 /// Execute a lightweight routine with tool execution support (agentic loop).
@@ -2243,6 +2239,9 @@ async fn execute_lightweight_with_tools(
     let allowed_tools =
         autonomous_allowed_tool_names(&ctx.tools, ctx.extension_manager.as_ref(), &routine.user_id)
             .await;
+    let tool_defs =
+        autonomous_tool_definitions(&ctx.tools, ctx.extension_manager.as_ref(), &routine.user_id)
+            .await;
 
     loop {
         // Every tool round is spent: force the text-only recovery turn.
@@ -2288,10 +2287,8 @@ async fn execute_lightweight_with_tools(
                 total_output_tokens,
             );
         } else {
-            // Tool-enabled iteration.
-            let tool_defs =
-                autonomous_tool_definitions(&ctx.tools, &allowed_tools, &routine.user_id).await;
-
+            // Tool-enabled iteration. `tool_defs` is resolved once above from
+            // the same scope as `allowed_tools`, so the two cannot drift.
             let request_messages = snapshot_messages_for_tool_iteration(&messages);
             let request = ToolCompletionRequest::new(request_messages, tool_defs)
                 .with_max_tokens(effective_max_tokens)
@@ -4061,19 +4058,7 @@ mod tests {
             crate::tools::mcp::test_support::registry_with_instructions_server(Some(INSTRUCTIONS))
                 .await;
 
-        // The autonomous allow-list is what `autonomous_allowed_tool_names`
-        // resolves per tool: the pinned carrier is dropped, `beta` survives.
-        let allowed: std::collections::HashSet<String> = registry
-            .all()
-            .await
-            .into_iter()
-            .filter(|tool| tool.allows_autonomous_execution())
-            .map(|tool| tool.name().to_string())
-            .collect();
-        assert!(allowed.contains("desktop_beta"));
-        assert!(!allowed.contains("desktop_alpha"));
-
-        let defs = super::autonomous_tool_definitions(&registry, &allowed, "default").await;
+        let defs = super::autonomous_tool_definitions(&registry, None, "default").await;
 
         assert_eq!(
             defs.iter()

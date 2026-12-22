@@ -53,7 +53,7 @@ pub fn autonomous_unavailable_error(tool_name: &str, owner_id: &str) -> crate::e
 /// advertised a tool the gate would refuse (WI#1266). Callers must not filter
 /// this list again.
 pub async fn autonomous_tool_definitions(
-    tools: &Arc<ToolRegistry>,
+    tools: &ToolRegistry,
     extension_manager: Option<&Arc<ExtensionManager>>,
     user_id: &str,
 ) -> Vec<ToolDefinition> {
@@ -79,7 +79,7 @@ pub async fn autonomous_tool_definitions(
 /// extension tools are unscoped (`owner_user_id() == None`), so they stay
 /// subject to the same per-tool owner check as builtins.
 pub async fn autonomous_allowed_tool_names(
-    tools: &Arc<ToolRegistry>,
+    tools: &ToolRegistry,
     extension_manager: Option<&Arc<ExtensionManager>>,
     owner_id: &str,
 ) -> HashSet<String> {
