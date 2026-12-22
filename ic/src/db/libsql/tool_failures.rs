@@ -131,7 +131,10 @@ mod tests {
     /// every later incident for a repaired tool was invisible.
     #[tokio::test]
     async fn repaired_tool_is_detected_again_by_new_failures() {
-        let backend = LibSqlBackend::new_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LibSqlBackend::new_local(&dir.path().join("test.db"))
+            .await
+            .unwrap();
         backend.run_migrations().await.unwrap();
 
         for _ in 0..5 {
@@ -176,7 +179,10 @@ mod tests {
     /// sweep after upgrade, without waiting for another failure.
     #[tokio::test]
     async fn legacy_repaired_row_is_visible_on_the_first_sweep() {
-        let backend = LibSqlBackend::new_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LibSqlBackend::new_local(&dir.path().join("test.db"))
+            .await
+            .unwrap();
         backend.run_migrations().await.unwrap();
         let conn = backend.connect().await.unwrap();
 
@@ -221,7 +227,10 @@ mod tests {
     /// new failures must never erase the time of the last repair.
     #[tokio::test]
     async fn repair_history_survives_new_failures() {
-        let backend = LibSqlBackend::new_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LibSqlBackend::new_local(&dir.path().join("test.db"))
+            .await
+            .unwrap();
         backend.run_migrations().await.unwrap();
         let conn = backend.connect().await.unwrap();
 
@@ -271,7 +280,10 @@ mod tests {
     /// accumulated count and its spent attempts: no per-failure budget reset.
     #[tokio::test]
     async fn unresolved_incident_keeps_its_attempt_cap() {
-        let backend = LibSqlBackend::new_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LibSqlBackend::new_local(&dir.path().join("test.db"))
+            .await
+            .unwrap();
         backend.run_migrations().await.unwrap();
 
         for _ in 0..5 {
