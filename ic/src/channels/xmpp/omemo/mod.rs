@@ -1317,4 +1317,92 @@ mod tests {
             "no session may be bootstrapped when the policy refuses the send"
         );
     }
+
+    /// Concurrent encrypts on one session must not lose a ratchet step.
+    ///
+    /// Gate G5's §7.7 MUST. `OmemoStore::open_signal_state` builds a fresh
+    /// [`libsignal_protocol::Context`] per call, so the library's own
+    /// `signal_lock` cannot serialise two calls; without the manager's
+    /// per-account lock, two concurrent `encrypt` calls both load the same
+    /// session record and both store it back, and the loser's ratchet step is
+    /// gone. The receiver then fails on the next message.
+    ///
+    /// The assertion is on the receiver: every encrypted message must decrypt,
+    /// and the decrypted texts must be exactly the sent set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_encrypts_on_one_session_all_decrypt() {
+        const MESSAGES: [&str; 6] = ["one", "two", "three", "four", "five", "six"];
+
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+        let alice_device_id = alice.device_id().await;
+
+        // Bootstrap the session first, so every concurrent call below takes
+        // the same established ratchet rather than racing to build one.
+        let bootstrap = alice
+            .encrypt(
+                "bootstrap",
+                vec![remote_bundle(
+                    "bob@example.com",
+                    bob_device_id,
+                    bob_bundle.clone(),
+                )],
+            )
+            .await
+            .unwrap();
+        bob.decrypt("alice@example.com", alice_device_id, bootstrap)
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for text in MESSAGES {
+            let alice = alice.clone();
+            let recipients = vec![remote_bundle(
+                "bob@example.com",
+                bob_device_id,
+                bob_bundle.clone(),
+            )];
+            tasks.push(tokio::spawn(async move {
+                alice.encrypt(text, recipients).await.map(|e| (text, e))
+            }));
+        }
+
+        let mut encrypted = Vec::new();
+        for task in tasks {
+            encrypted.push(task.await.expect("encrypt task must not panic").unwrap());
+        }
+
+        // Every message must decrypt, and none may be a duplicate of another:
+        // a lost ratchet step surfaces here as a decrypt failure or a reused
+        // message key rather than as a silent success.
+        let mut decrypted: Vec<String> = Vec::new();
+        for (text, stanza) in encrypted {
+            let result = bob
+                .decrypt("alice@example.com", alice_device_id, stanza)
+                .await
+                .unwrap_or_else(|err| panic!("{text:?} must decrypt, got: {err}"));
+            decrypted.push(result.plaintext);
+        }
+
+        let mut expected: Vec<String> = MESSAGES.iter().map(|text| text.to_string()).collect();
+        decrypted.sort();
+        expected.sort();
+        assert_eq!(decrypted, expected, "every concurrent send must survive");
+    }
 }
