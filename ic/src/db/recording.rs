@@ -54,6 +54,8 @@ pub struct RecordingDb {
     inner: Arc<dyn Database>,
     job_event_attempts: std::sync::Mutex<Vec<(Uuid, String)>>,
     terminal_status_attempts: std::sync::Mutex<Vec<(Uuid, String, Option<bool>)>>,
+    #[cfg(test)]
+    delay_running: Option<tokio::sync::Notify>,
 }
 
 impl RecordingDb {
@@ -62,6 +64,25 @@ impl RecordingDb {
             inner,
             job_event_attempts: std::sync::Mutex::new(Vec::new()),
             terminal_status_attempts: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            delay_running: None,
+        }
+    }
+
+    /// For a single restart: the watcher's failure lands before the delayed
+    /// dispatch mark, regardless of which update method the handler uses.
+    #[cfg(test)]
+    pub(crate) fn delay_running_until_failed(mut self) -> Self {
+        self.delay_running = Some(tokio::sync::Notify::new());
+        self
+    }
+
+    #[cfg(test)]
+    async fn before_status_write(&self, status: &str) {
+        if status == "running"
+            && let Some(gate) = &self.delay_running
+        {
+            gate.notified().await;
         }
     }
 
@@ -109,6 +130,8 @@ impl SandboxStore for RecordingDb {
         started_at: Option<DateTime<Utc>>,
         completed_at: Option<DateTime<Utc>>,
     ) -> Result<(), DatabaseError> {
+        #[cfg(test)]
+        self.before_status_write(status).await;
         self.inner
             .update_sandbox_job_status(id, status, success, message, started_at, completed_at)
             .await
@@ -122,6 +145,8 @@ impl SandboxStore for RecordingDb {
         started_at: Option<DateTime<Utc>>,
         completed_at: Option<DateTime<Utc>>,
     ) -> Result<bool, DatabaseError> {
+        #[cfg(test)]
+        self.before_status_write(status).await;
         let wrote = self
             .inner
             .update_sandbox_job_status_if_active(
@@ -140,6 +165,12 @@ impl SandboxStore for RecordingDb {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((id, status.to_string(), success));
+            #[cfg(test)]
+            if status == "failed"
+                && let Some(gate) = &self.delay_running
+            {
+                gate.notify_one();
+            }
         }
         Ok(wrote)
     }

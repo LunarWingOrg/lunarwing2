@@ -2,6 +2,11 @@
 
 use super::*;
 
+// WI#1270: the watcher store tests read and write the sandbox job row through
+// the trait rather than the concrete backend.
+#[cfg(feature = "libsql")]
+use crate::db::SandboxStore;
+
 #[test]
 fn staging_rejects_unsupported_uid_mappings() {
     let docker = RuntimeFlavor {
@@ -678,6 +683,254 @@ mod promotion {
             write_back.data
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// WI#1270: an unreported container exit must reach the stored job row.
+// ---------------------------------------------------------------------------
+
+/// A stored row that is still live: the dispatch path inserted it and the
+/// guarded `running` mark may or may not have landed yet.
+#[cfg(feature = "libsql")]
+fn live_sandbox_record(job_id: Uuid, mode: JobMode) -> crate::history::SandboxJobRecord {
+    crate::history::SandboxJobRecord {
+        id: job_id,
+        task: "watcher regression".to_string(),
+        status: "running".to_string(),
+        user_id: "owner".to_string(),
+        project_dir: String::new(),
+        success: None,
+        failure_reason: None,
+        created_at: Utc::now(),
+        started_at: Some(Utc::now()),
+        completed_at: None,
+        credential_grants_json: "[]".to_string(),
+        job_mode: mode.db_value(),
+    }
+}
+
+/// WI#1270 acceptance 1+2: the watcher closes the row for both a plain worker
+/// and a harness job, and the failure survives startup cleanup instead of
+/// being rewritten as `interrupted` / "Process restarted".
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn watcher_persists_unreported_exit_and_survives_startup_cleanup() {
+    use crate::db::recording::RecordingDb;
+
+    for mode in [JobMode::Worker, JobMode::Harness] {
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(RecordingDb::new(inner));
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&live_sandbox_record(job_id, mode.clone()))
+            .await
+            .unwrap(); // safety: test
+
+        // Dispatch without a resolver, a completion subscriber or a waiter.
+        let manager = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new())
+            .with_status_store(Some(store.clone()));
+        let mut handle = running_handle(job_id);
+        handle.mode = mode.clone();
+        if mode == JobMode::Worker {
+            handle.harness = None;
+        }
+        manager.containers.write().await.insert(job_id, handle);
+        assert!(
+            record_unreported_exit(
+                &manager.containers,
+                manager.store.as_ref(),
+                job_id,
+                "exit code 1"
+            )
+            .await
+        );
+
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
+        assert_eq!(record.status, "failed", "mode {mode:?}");
+        assert_eq!(record.success, Some(false), "mode {mode:?}");
+        assert!(record.completed_at.is_some(), "mode {mode:?}");
+        let reason = record.failure_reason.unwrap(); // safety: test
+        assert!(reason.contains("Container exited without reporting completion"));
+        assert!(reason.contains("exit code 1"));
+
+        // The owner's list and summary now agree with the live result.
+        let listed = store.list_sandbox_jobs_for_user("owner").await.unwrap(); // safety: test
+        assert_eq!(listed.len(), 1, "mode {mode:?}");
+        assert_eq!(listed[0].status, "failed", "mode {mode:?}");
+        let summary = store.sandbox_job_summary_for_user("owner").await.unwrap(); // safety: test
+        assert_eq!(summary.failed, 1, "mode {mode:?}");
+        assert_eq!(summary.running, 0, "mode {mode:?}");
+        assert_eq!(summary.interrupted, 0, "mode {mode:?}");
+
+        // The failure survives the next daemon start.
+        manager.cleanup_job(job_id).await;
+        assert!(manager.get_handle(job_id).await.is_none());
+        assert_eq!(store.cleanup_stale_sandbox_jobs().await.unwrap(), 0); // safety: test
+        let after = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
+        assert_eq!(after.status, "failed", "mode {mode:?}");
+        assert_eq!(after.success, Some(false), "mode {mode:?}");
+        assert!(after.failure_reason.unwrap().contains("exit code 1"));
+
+        // Exactly one terminal write landed.
+        assert_eq!(store.terminal_status_attempts().len(), 1, "mode {mode:?}");
+    }
+}
+
+/// WI#1270 acceptance 3: the guarded write is first-writer-wins, so a prior
+/// completion, cancellation or finalization claim is preserved, and a late
+/// `running` mark or callback cannot reverse the failure.
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn watcher_failure_cannot_reverse_a_prior_terminal_row() {
+    for prior in ["completed", "cancelled", "failed"] {
+        let (store, _dir) = crate::testing::test_db().await;
+        let job_id = Uuid::new_v4();
+        store
+            .save_sandbox_job(&live_sandbox_record(job_id, JobMode::Worker))
+            .await
+            .unwrap(); // safety: test
+        store
+            .update_sandbox_job_status_if_active(
+                job_id,
+                prior,
+                Some(prior == "completed"),
+                Some("first writer"),
+                None,
+                Some(Utc::now()),
+            )
+            .await
+            .unwrap(); // safety: test
+
+        // The watcher arrives second: its write must be skipped entirely.
+        persist_unreported_exit(Some(&store), job_id, "exit code 137").await;
+
+        let record = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
+        assert_eq!(record.status, prior);
+        assert_eq!(record.failure_reason.as_deref(), Some("first writer"));
+
+        // And a late guarded `running` mark cannot resurrect it either.
+        assert!(
+            !store
+                .update_sandbox_job_status_if_active(
+                    job_id,
+                    "running",
+                    None,
+                    None,
+                    Some(Utc::now()),
+                    None,
+                )
+                .await
+                .unwrap() // safety: test
+        );
+        let after = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
+        assert_eq!(after.status, prior);
+    }
+}
+
+/// WI#1270 acceptance 3, reverse direction: once the watcher has written the
+/// failure, a late callback / deferred waiter / inline waiter cannot replace it
+/// with `completed`, and no second terminal write lands.
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn late_terminal_writers_cannot_replace_the_watcher_failure() {
+    use crate::db::recording::RecordingDb;
+
+    let (inner, _dir) = crate::testing::test_db().await;
+    let store = Arc::new(RecordingDb::new(inner));
+    let job_id = Uuid::new_v4();
+    store
+        .save_sandbox_job(&live_sandbox_record(job_id, JobMode::Worker))
+        .await
+        .unwrap(); // safety: test
+
+    persist_unreported_exit(
+        Some(&(store.clone() as Arc<dyn Database>)),
+        job_id,
+        "exit code 1",
+    )
+    .await;
+
+    // A late /complete, cancel and deferred waiter all lose the guard.
+    for (status, success) in [
+        ("completed", true),
+        ("cancelled", false),
+        ("completed", true),
+    ] {
+        assert!(
+            !store
+                .update_sandbox_job_status_if_active(
+                    job_id,
+                    status,
+                    Some(success),
+                    Some("late writer"),
+                    None,
+                    Some(Utc::now()),
+                )
+                .await
+                .unwrap() // safety: test
+        );
+    }
+
+    let record = store.get_sandbox_job(job_id).await.unwrap().unwrap(); // safety: test
+    assert_eq!(record.status, "failed");
+    assert_eq!(record.success, Some(false));
+    assert!(
+        record
+            .failure_reason
+            .unwrap() // safety: test
+            .contains("Container exited without reporting completion")
+    );
+    // Only the watcher's write changed the row — no duplicate terminal writes.
+    assert_eq!(store.terminal_status_attempts().len(), 1);
+}
+
+/// WI#1270 acceptance 4: the watcher write needs no workspace resolver, and no
+/// store is a clean no-op rather than a panic.
+#[cfg(feature = "libsql")]
+#[tokio::test]
+async fn watcher_write_needs_no_resolver_and_tolerates_a_missing_store() {
+    let (store, _dir) = crate::testing::test_db().await;
+    let job_id = Uuid::new_v4();
+
+    // No store at all: nothing to write, nothing to panic on.
+    persist_unreported_exit(None, job_id, "exit code 1").await;
+
+    // A manager configured with a store and no workspace resolver still has
+    // the writer available to the watcher.
+    let mgr = ContainerJobManager::new(ContainerJobConfig::default(), TokenStore::new())
+        .with_status_store(Some(store));
+    assert!(mgr.write_back_workspace.is_none());
+    assert!(mgr.store.is_some());
+}
+
+#[test]
+fn unreported_exit_text_keeps_the_numeric_exit_code() {
+    let exit = unreported_exit_info(Some(Err(
+        bollard::errors::Error::DockerContainerWaitError {
+            error: "worker failed".to_string(),
+            code: 9,
+        },
+    )));
+    assert_eq!(exit, "exit code 9");
+    assert_eq!(
+        unreported_exit_failure_reason(&exit),
+        "Container exited without reporting completion (exit code 9)"
+    );
+
+    let response = bollard::models::ContainerWaitResponse {
+        status_code: 137,
+        error: None,
+    };
+    assert_eq!(unreported_exit_info(Some(Ok(response))), "exit code 137");
+    assert_eq!(unreported_exit_info(None), "container vanished");
+    let error = bollard::errors::Error::DockerResponseServerError {
+        status_code: 500,
+        message: "untrusted runtime detail".into(),
+    };
+    assert_eq!(
+        unreported_exit_info(Some(Err(error))),
+        "container wait failed"
+    );
 }
 
 /// WI#1262 (checklist item 4): a worker result that already owns the handle

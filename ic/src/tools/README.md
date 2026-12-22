@@ -60,6 +60,13 @@ refused, so it cannot add a late status, event, or context transition. These
 rules preserve owner checks and finalization refusal and do not change
 unrelated scheduler or external-worker cancellation behavior.
 
+When a worker or harness exits without `/complete`, the exit watcher allows
+five seconds for an in-flight report. If the watcher claims the job, it saves
+`failed`, `success=false`, the completion time and a short reason, including
+the exit code when available. This also applies to `wait=false` jobs without
+an event subscriber or workspace resolver. A late dispatch or restart update
+cannot change that row back to `running` (WI#1270).
+
 ### Workload process isolation (WI#671, WI#679)
 
 Direct tool and sandbox workloads use process groups on every Unix host and
