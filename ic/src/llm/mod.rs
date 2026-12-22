@@ -48,6 +48,7 @@ pub use provider::{
     LlmProvider, LlmStream, LlmStreamChunk, LlmStreamObservation, ModelMetadata,
     OutputCorruptionKind, Role, StreamFailureReason, TokenUsage, ToolCall, ToolCompletionRequest,
     ToolCompletionResponse, ToolDefinition, ToolResult, generate_tool_call_id,
+    sanitize_tool_messages,
 };
 pub use reasoning::{
     ActionPlan, Reasoning, ReasoningContext, RespondOutput, RespondResult, SILENT_REPLY_TOKEN,
