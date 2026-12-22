@@ -33,7 +33,7 @@ use xmpp_parsers::disco::{
     DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult, Identity,
 };
 use xmpp_parsers::eme::ExplicitMessageEncryption;
-use xmpp_parsers::hashes::Algo;
+use xmpp_parsers::hashes::{Algo, Hash};
 use xmpp_parsers::http_upload::{SlotRequest, SlotResult};
 use xmpp_parsers::iq::Iq;
 use xmpp_parsers::legacy_omemo::{Bundle, Device, DeviceList, Encrypted};
@@ -565,12 +565,48 @@ fn build_initial_presence() -> Presence {
     let presence = Presence::available();
     // Advertise capabilities (XEP-0115) so peers can discover what this client
     // supports. The ver hash is derived from the same disco#info we answer with.
-    match caps::hash_caps(&caps::compute_disco(&lunarwing_disco_info()), Algo::Sha_1) {
-        Ok(hash) => presence.with_payloads(vec![Caps::new(CAPS_NODE, hash).into()]),
-        Err(e) => {
-            tracing::warn!("XMPP caps hash computation failed; presence sent without caps: {e}");
+    match advertised_caps_hash() {
+        Some(hash) => presence.with_payloads(vec![Caps::new(CAPS_NODE, hash).into()]),
+        None => {
+            tracing::warn!("XMPP caps hash computation failed; presence sent without caps");
             presence
         }
+    }
+}
+
+/// The `ver` hash of the disco#info this client advertises, or `None` when the
+/// hash cannot be computed (in which case no caps element is published and no
+/// caps node can be answered for).
+fn advertised_caps_hash() -> Option<Hash> {
+    match caps::hash_caps(&caps::compute_disco(&lunarwing_disco_info()), Algo::Sha_1) {
+        Ok(hash) => Some(hash),
+        Err(e) => {
+            tracing::warn!("XMPP caps hash computation failed: {e}");
+            None
+        }
+    }
+}
+
+/// The XEP-0115 node this client currently advertises in presence, i.e.
+/// `CAPS_NODE#<base64 ver>`, or `None` while no caps element is published.
+///
+/// This is the only node this entity can answer `disco#info` for (XEP-0030
+/// §3.2), so it is derived from the same presence payload rather than
+/// hardcoded: a reply only ever mirrors a node a peer could have read from us.
+fn advertised_caps_node() -> Option<String> {
+    advertised_caps_hash().map(|hash| format!("{CAPS_NODE}#{}", hash.to_base64()))
+}
+
+/// Whether a `disco#info` query node names the capabilities we currently
+/// advertise.
+///
+/// `None` means the request carried no node at all, which XEP-0030 answers with
+/// a node-less result. Any node we do not advertise is a different item and is
+/// never answered with this entity's identity and features.
+fn requested_node_is_advertised(node: Option<&str>) -> bool {
+    match node {
+        None => true,
+        Some(requested) => advertised_caps_node().is_some_and(|ours| ours == requested),
     }
 }
 
@@ -2981,12 +3017,7 @@ fn build_iq_reply(iq: &Iq) -> Option<Iq> {
         Iq::Get {
             from, id, payload, ..
         } => Some(if payload.is("query", ns::DISCO_INFO) {
-            Iq::Result {
-                from: None,
-                to: from.clone(),
-                id: id.clone(),
-                payload: Some(lunarwing_disco_info().into()),
-            }
+            disco_info_reply(from.clone(), id.clone(), requested_disco_node(payload))
         } else if payload.is("ping", ns::PING) {
             Iq::Result {
                 from: None,
@@ -2999,6 +3030,47 @@ fn build_iq_reply(iq: &Iq) -> Option<Iq> {
         }),
         Iq::Set { from, id, .. } => Some(iq_service_unavailable(from.clone(), id.clone())),
         Iq::Result { .. } | Iq::Error { .. } => None,
+    }
+}
+
+/// The `node` attribute a `disco#info` get asked about, if any.
+fn requested_disco_node(payload: &Element) -> Option<&str> {
+    payload.attr("node")
+}
+
+/// Answer a `disco#info` get (XEP-0030 §3.2).
+///
+/// A node-less query gets the node-less result. A query for the node we
+/// currently advertise in presence gets that exact node mirrored back with the
+/// identity and feature set the advertised `ver` was computed from. A query for
+/// any other node names a different item, so it is refused with
+/// `item-not-found` rather than answered with a result for the wrong node.
+fn disco_info_reply(
+    to: Option<xmpp_parsers::jid::Jid>,
+    id: String,
+    requested_node: Option<&str>,
+) -> Iq {
+    if !requested_node_is_advertised(requested_node) {
+        return iq_item_not_found(to, id);
+    }
+    let mut result = lunarwing_disco_info();
+    result.node = requested_node.map(str::to_string);
+    Iq::Result {
+        from: None,
+        to,
+        id,
+        payload: Some(result.into()),
+    }
+}
+
+/// Construct an `<iq type='error'>` carrying `item-not-found`.
+fn iq_item_not_found(to: Option<xmpp_parsers::jid::Jid>, id: String) -> Iq {
+    Iq::Error {
+        from: None,
+        to,
+        id,
+        error: StanzaError::new(ErrorType::Cancel, DefinedCondition::ItemNotFound, "", ""),
+        payload: None,
     }
 }
 
