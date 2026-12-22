@@ -2762,7 +2762,7 @@ mod tests {
             name: None,
             tool_calls: None,
         });
-        crate::llm::provider::sanitize_tool_messages(&mut replay);
+        crate::llm::sanitize_tool_messages(&mut replay);
         for msg in &replay {
             assert!(
                 !msg.content.contains("<|"),
