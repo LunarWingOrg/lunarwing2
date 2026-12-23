@@ -3567,6 +3567,27 @@ fn terminal_reservation_matches(
             || tombstone.local_fingerprint == public_fingerprint(&secret.local_public)?))
 }
 
+/// The state a durable terminal reservation already committed for this offer.
+///
+/// BJG-1: the terminal ledger update lands before the pending file is removed,
+/// so between those two steps the retained record still carries Stage A's
+/// `Installed` name while the ledger already holds the terminal decision.
+/// Inspection must report the committed state — an operator reading `Installed`
+/// there would believe the contact is still awaiting activation — and only for a
+/// reservation the recovery sweep accepts as that record's terminal outcome.
+fn terminal_reservation_state(
+    secret: &SecretExchange,
+    ledger: &Ledger,
+) -> Result<Option<ExchangeState>> {
+    let Some(tombstone) = ledger.consumed_exchange_ids.get(&secret.offer_id) else {
+        return Ok(None);
+    };
+    if !terminal_reservation_matches(secret, ledger, tombstone)? {
+        return Ok(None);
+    }
+    Ok(parse_exchange_state(&tombstone.state))
+}
+
 fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Result<()> {
     let inventory = pending_inventory(workspace, scope_id)?;
     let old_ledger = workspace.read_optional(LEDGER_FILE)?;
@@ -5601,7 +5622,12 @@ pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<Exch
     let mut entries = Vec::with_capacity(inventory.entries.len());
     for entry in inventory.entries {
         let secret = entry.secret;
-        let state = if rolled_back_reservation(&secret, &ledger)?.is_some() {
+        let state = if let Some(terminal) = terminal_reservation_state(&secret, &ledger)? {
+            // BJG-1: the ledger already holds this exchange's terminal outcome
+            // and the pending file is only awaiting cleanup. Report the committed
+            // state rather than the `Installed` name the retained record carries.
+            terminal.as_str().to_owned()
+        } else if rolled_back_reservation(&secret, &ledger)?.is_some() {
             ExchangeState::RolledBack.as_str().to_owned()
         } else if secret.state == ExchangeState::Prepared.as_str()
             && installed_reservation_matches(&secret, &ledger)?
