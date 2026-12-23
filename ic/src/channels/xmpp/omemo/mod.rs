@@ -140,6 +140,11 @@ pub struct OmemoManager {
 /// account before either publishes its configuration, so two managers over one
 /// directory would each carry their own lock and interleave on one session
 /// record.
+///
+/// Entries are never removed. An entry is one path plus one empty mutex, and a
+/// store directory names one deployment's persisted identity and sessions, so
+/// the set of directories a process opens is bounded by its configured
+/// accounts rather than by its message volume.
 static ACCOUNT_SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
