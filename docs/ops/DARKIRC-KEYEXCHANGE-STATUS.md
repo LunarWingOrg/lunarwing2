@@ -24,7 +24,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Stage B implemented in source; C-D and delivery still disabled | Stage B transitions and their recovery are committed with coverage for healthy activation, rollback, and the blocked migration window. Live-host parity and secret-leak scans remain open. |
+| Stages B-D and delivery | Stage B implemented in source; C-D and delivery still disabled | Stage B transitions and their recovery are committed with coverage for healthy activation, rollback isolation, rollback resolution, the blocked migration window, and crash recovery at every journal boundary. Live-host parity and secret-leak scans remain open. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
 
 ## Which Transitions Permit Migration
@@ -62,10 +62,40 @@ rollback snapshot is retained, so a settled name alone no longer proves a
 contact is settled: `ensure_migration_settled` refuses the whole transition
 window.
 
+The same rule applies to the **incoming** side. `parse_migration_manifest`
+requires `ledger_contacts_permit_migration` as well, so a manifest carrying an
+in-flight contact is refused at staging and import rather than accepted because
+its ledger happens to be readable. Ordinary recovery still reads in-flight
+state; settlement is a migration question, not a readability one.
+
 Widening the settled half is a stage decision, not a preflight fix. A state may
 move to settled only when its stage lands with the transitions, recovery, and
 rollback that make the state truthful; until then a bundle must not carry an
 unconfirmed activation, verification, rollback, or revocation.
+
+## Rolled-Back Activations
+
+A rolled-back contact is `RolledBack`, which never permits migration, and its
+pending record is deliberately retained so the same transcript can be retried
+without regenerating the local private key. That leaves the operator an
+explicit next action, and neither action may touch any other contact:
+
+- `resolve_rolled_back_activation(..., Retried, ...)` reinstalls exactly this
+  contact against the **current** configuration and returns it to `Installed`
+  with its durable reservation intact, so a fresh activation can open.
+- `resolve_rolled_back_activation(..., Cancelled, ...)` retires the record,
+  tombstones the exchange, and retires the superseded `Installed` reservation.
+
+A rollback reverts only the contact whose activation failed, against the
+configuration as it stands when the decision is made. It never restores a
+whole-file snapshot taken at `begin_activation`, so a contact installed during
+the activation window cannot be undone by another contact's rollback, and
+`contacts_agree_with_ledger` requires every other contact to still agree with
+the ledger in both directions.
+
+An abandoned rollback does not wedge the tenant: the retained record stays
+resolvable until its own window passes, after which the expiry pass gives it the
+same terminal `Expired` tombstone a live exchange gets.
 
 ## Boundary
 
