@@ -468,18 +468,23 @@ darkirc_ledger_unresolved() {
   jq -e '.schema == "lunarwing.darkirc-ledger/v1" and (.contacts | type == "object")' \
     "$ledger" >/dev/null 2>&1 \
     || return 0
-  # The settled vocabulary is owned by the Rust key manager's validate_ledger,
-  # which accepts legacy-active, legacy-noncompliant and Installed and rejects
-  # every later state. This list must not diverge from it again: the previous
-  # copy omitted Installed (Stage A's terminal state, refused here while the
-  # helper accepts it) and listed four later states that cleared this friendly
-  # preflight and then failed inside the helper with a generic invalid-ledger
-  # error. Keep the two in step when stages B-D land.
+  # The settled vocabulary is owned by the Rust key manager's
+  # SETTLED_LEDGER_CONTACT_STATES, which validate_ledger reads through
+  # ledger_contact_state_permits_migration. This list must not diverge from it
+  # again: the previous copy omitted Installed (Stage A's terminal state,
+  # refused here while the helper accepts it) and listed four later states that
+  # cleared this friendly preflight and then failed inside the helper with a
+  # generic invalid-ledger error.
+  #
+  # Stage B added LocallyActivated: a contact whose local activation passed the
+  # strict health gate carries no unfinished Stage B decision. RolledBack is
+  # writable but stays refused here, because a rolled-back activation is an
+  # unfinished decision the operator must retry or cancel.
   jq -e '
     [.contacts[]?.state]
     | any(.[];
         . as $state
-        | ["legacy-active", "legacy-noncompliant", "Installed"]
+        | ["legacy-active", "legacy-noncompliant", "Installed", "LocallyActivated"]
         | index($state) | not)
   ' "$ledger" >/dev/null 2>&1
 }
