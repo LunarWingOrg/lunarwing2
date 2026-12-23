@@ -1445,4 +1445,163 @@ mod tests {
         expected.sort();
         assert_eq!(decrypted, expected, "every concurrent send must survive");
     }
+
+    /// Two managers built independently over one store directory share a lock.
+    ///
+    /// This is the ownership case the tenth pass missed: `XmppChannel::new`
+    /// builds a manager per channel, and the bridge can construct two channels
+    /// for one account before either publishes its configuration. A lock owned
+    /// by the manager value leaves both free to interleave on one session
+    /// record, which is exactly the §7.7 failure the per-account lock exists to
+    /// prevent.
+    #[test]
+    fn independently_built_managers_over_one_store_share_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let first = account_session_lock(dir.path());
+        let second = account_session_lock(dir.path());
+
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "one store directory must resolve to one lock"
+        );
+    }
+
+    /// Two managers built independently over one store directory keep every
+    /// concurrent send on that account's session decryptable.
+    ///
+    /// Both managers are constructed before either sends, which is the
+    /// overlapping-initialisation case rather than a clone of one manager.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_managers_over_one_store_serialise_concurrent_sends() {
+        const MESSAGES: [&str; 6] = ["one", "two", "three", "four", "five", "six"];
+
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice_config = config_for("alice@example.com/laptop", alice_dir.path().to_path_buf());
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        // Two independently constructed managers over one directory, both
+        // initialised before either sends.
+        let first = OmemoManager::new(&alice_config).await.unwrap();
+        let second = OmemoManager::new(&alice_config).await.unwrap();
+
+        assert!(
+            Arc::ptr_eq(&first.session_lock, &second.session_lock),
+            "both managers must serialise on the same account lock"
+        );
+
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+        let alice_device_id = first.device_id().await;
+
+        let bootstrap = first
+            .encrypt(
+                "bootstrap",
+                vec![remote_bundle(
+                    "bob@example.com",
+                    bob_device_id,
+                    bob_bundle.clone(),
+                )],
+            )
+            .await
+            .unwrap();
+        bob.decrypt("alice@example.com", alice_device_id, bootstrap)
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for (index, text) in MESSAGES.into_iter().enumerate() {
+            // Alternate senders so an unsynchronised pair of managers would
+            // interleave on the same session record.
+            let manager = if index % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            };
+            let recipients = vec![remote_bundle(
+                "bob@example.com",
+                bob_device_id,
+                bob_bundle.clone(),
+            )];
+            tasks.push(tokio::spawn(async move {
+                manager.encrypt(text, recipients).await.map(|e| (text, e))
+            }));
+        }
+
+        let mut encrypted = Vec::new();
+        for task in tasks {
+            encrypted.push(task.await.expect("encrypt task must not panic").unwrap());
+        }
+
+        let mut decrypted: Vec<String> = Vec::new();
+        for (text, stanza) in encrypted {
+            let result = bob
+                .decrypt("alice@example.com", alice_device_id, stanza)
+                .await
+                .unwrap_or_else(|err| panic!("{text:?} must decrypt, got: {err}"));
+            decrypted.push(result.plaintext);
+        }
+
+        let mut expected: Vec<String> = MESSAGES.iter().map(|text| text.to_string()).collect();
+        decrypted.sort();
+        expected.sort();
+        assert_eq!(
+            decrypted, expected,
+            "every send across both managers must survive"
+        );
+    }
+
+    /// An unrelated store directory keeps its own lock.
+    ///
+    /// The registry is keyed by directory, so one account's traffic must never
+    /// wait behind another's.
+    #[test]
+    fn unrelated_store_directories_keep_independent_locks() {
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        assert!(
+            !Arc::ptr_eq(
+                &account_session_lock(alice_dir.path()),
+                &account_session_lock(bob_dir.path())
+            ),
+            "different store directories must not share a lock"
+        );
+    }
+
+    /// A failed initialisation must not leave a directory unusable.
+    ///
+    /// The lock is registered before the first store access, so a first attempt
+    /// that fails still has to leave the entry usable and the store reachable by
+    /// a later, successful attempt over the same directory.
+    #[tokio::test]
+    async fn a_failed_initialisation_still_permits_a_later_retry() {
+        let dir = TempDir::new().unwrap();
+        let config = config_for("alice@example.com/laptop", dir.path().to_path_buf());
+
+        // A regular file where the store expects its `v2` directory makes the
+        // first attempt fail after the lock has been registered.
+        std::fs::write(dir.path().join("v2"), b"not a directory").unwrap();
+        let failed = OmemoManager::new(&config).await;
+        assert!(
+            failed.is_err(),
+            "initialisation must fail while the store path is unusable"
+        );
+
+        std::fs::remove_file(dir.path().join("v2")).unwrap();
+
+        let retried = OmemoManager::new(&config)
+            .await
+            .expect("a later attempt over the same directory must succeed");
+        assert!(
+            retried.device_id().await > 0,
+            "the retry must reach the store and resolve a device id"
+        );
+    }
 }
