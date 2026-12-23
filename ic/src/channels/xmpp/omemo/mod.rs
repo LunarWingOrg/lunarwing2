@@ -20,7 +20,7 @@ pub mod pq;
 pub mod store;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use aes_gcm::{
@@ -100,7 +100,7 @@ pub struct DecryptResult {
 
 #[derive(Debug, Clone)]
 pub struct OmemoManager {
-    store_dir: PathBuf,
+    store: Arc<OmemoStore>,
     bare_jid: String,
     requested_device_id: u32,
     kex_policy: pq::OmemoKexPolicy,
@@ -110,8 +110,8 @@ pub struct OmemoManager {
     /// Gate G5 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` records the peer's
     /// §7.7 MUST: libsignal does not lock a session record, so each
     /// `process`, `encrypt` and `decrypt` loads the record, advances the
-    /// ratchet and stores it again. Two interleaved calls on one session lose
-    /// a ratchet step and every later message fails to decrypt on one side.
+    /// ratchet and stores it again. Two interleaved calls can lose a ratchet
+    /// step and leave a message undecryptable.
     ///
     /// This path is not immune. `libsignal-protocol-c` does take a lock —
     /// `session_cipher.c` and `session_builder.c` call `signal_lock` around
@@ -120,10 +120,9 @@ pub struct OmemoManager {
     /// operation. The library therefore serialises nothing across two calls,
     /// and `run_blocking` runs each of them on its own blocking task.
     ///
-    /// The lock is owned by the store directory, not by this value: it comes
-    /// from [`account_session_lock`], so every manager over the same directory
-    /// — including one built by a second, independent constructor — shares it,
-    /// and cloning a manager shares it too because the field is an [`Arc`].
+    /// [`account_session_lock`] keys the lock by the canonical `v2` directory.
+    /// Independent managers and clones share it even when their configured
+    /// paths use different names for that directory.
     ///
     /// The lock is held only inside the blocking closure and released before
     /// the caller resumes, so it is the innermost lock in the path and no
@@ -148,13 +147,13 @@ pub struct OmemoManager {
 static ACCOUNT_SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
-/// The lock that serialises every store operation for `store_dir`.
+/// The lock that serialises every operation on this store's session data.
 ///
 /// Two calls naming the same directory return the same lock, so an overlapping
 /// second initialisation and a channel that replaces an earlier one both
-/// serialise against the first from its first store access onward. Different
-/// directories keep different locks and never wait on each other.
-fn account_session_lock(store_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+/// serialise against the first from its first state read onward. Distinct
+/// data directories have independent session locks.
+fn account_session_lock(store: &OmemoStore) -> Arc<tokio::sync::Mutex<()>> {
     // A panic while the registry is held would poison it, but the registry
     // only inserts and clones, so the poisoned map is still consistent and
     // reading it back is the intended recovery.
@@ -164,7 +163,7 @@ fn account_session_lock(store_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .unwrap_or_else(PoisonError::into_inner);
     Arc::clone(
         registry
-            .entry(store_dir.to_path_buf())
+            .entry(store.v2_dir().to_path_buf())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
     )
 }
@@ -190,20 +189,22 @@ impl OmemoManager {
     ) -> Result<Self, OmemoError> {
         let store_dir = config.omemo_store_dir.clone();
         let requested_device_id = config.device_id;
-        // Taken from the registry before the first store access, so a second
-        // manager over this directory serialises against this initialisation
-        // rather than against nothing.
-        let session_lock = account_session_lock(&store_dir);
+        // Only directory creation and resolution may precede the lock. Keep
+        // using this store so later operations cannot follow a retargeted alias.
+        let store = tokio::task::spawn_blocking(move || OmemoStore::new(&store_dir))
+            .await
+            .map_err(|e| OmemoError::Task(e.to_string()))??;
+        let store = Arc::new(store);
+        let session_lock = account_session_lock(&store);
         let metadata = run_blocking(
-            store_dir.clone(),
-            requested_device_id,
+            Arc::clone(&store),
             Arc::clone(&session_lock),
             move |store| Ok(store.initialize(requested_device_id)?),
         )
         .await?;
 
         Ok(Self {
-            store_dir,
+            store,
             bare_jid: bare_jid(&config.jid).to_string(),
             requested_device_id,
             kex_policy: policy,
@@ -299,8 +300,7 @@ impl OmemoManager {
     pub async fn bundle(&self) -> Result<Bundle, OmemoError> {
         let requested_device_id = self.requested_device_id;
         let (bundle, metadata) = run_blocking(
-            self.store_dir.clone(),
-            requested_device_id,
+            Arc::clone(&self.store),
             Arc::clone(&self.session_lock),
             move |store| Ok(store.build_local_bundle(requested_device_id)?),
         )
@@ -310,12 +310,10 @@ impl OmemoManager {
     }
 
     pub async fn has_session(&self, jid: &str, device_id: u32) -> Result<bool, OmemoError> {
-        let store_dir = self.store_dir.clone();
         let requested_device_id = self.requested_device_id;
         let jid = jid.to_string();
         run_blocking(
-            store_dir,
-            requested_device_id,
+            Arc::clone(&self.store),
             Arc::clone(&self.session_lock),
             move |store| {
                 let open = store.open_signal_state(requested_device_id)?;
@@ -337,12 +335,10 @@ impl OmemoManager {
         // hybrid-required must not produce an `Encrypted` value at all.
         self.enforce_kex_policy(self.kex_policy).await?;
 
-        let store_dir = self.store_dir.clone();
         let requested_device_id = self.requested_device_id;
         let plaintext = plaintext.to_string();
         let result = run_blocking(
-            store_dir,
-            requested_device_id,
+            Arc::clone(&self.store),
             Arc::clone(&self.session_lock),
             move |store| {
                 let open = store.open_signal_state(requested_device_id)?;
@@ -513,12 +509,10 @@ impl OmemoManager {
         sender_device_id: u32,
         encrypted: Encrypted,
     ) -> Result<DecryptResult, OmemoError> {
-        let store_dir = self.store_dir.clone();
         let requested_device_id = self.requested_device_id;
         let sender_jid = sender_jid.to_string();
         let result = run_blocking(
-            store_dir,
-            requested_device_id,
+            Arc::clone(&self.store),
             Arc::clone(&self.session_lock),
             move |store| {
                 let open = store.open_signal_state(requested_device_id)?;
@@ -616,8 +610,7 @@ impl OmemoManager {
         let jid = jid.to_string();
         let devices = devices.to_vec();
         run_blocking(
-            self.store_dir.clone(),
-            self.requested_device_id,
+            Arc::clone(&self.store),
             Arc::clone(&self.session_lock),
             move |store| Ok(store.save_remote_device_list(&jid, &devices)?),
         )
@@ -640,8 +633,7 @@ impl OmemoManager {
             String::from_utf8(bytes).map_err(|e| OmemoError::Signal(e.to_string()))?
         };
         run_blocking(
-            self.store_dir.clone(),
-            self.requested_device_id,
+            Arc::clone(&self.store),
             Arc::clone(&self.session_lock),
             move |store| Ok(store.save_remote_bundle(&jid, device_id, &bundle_xml)?),
         )
@@ -698,23 +690,17 @@ fn local_fingerprint(local: &store::LocalSignalState) -> Result<String, OmemoErr
 /// guard is dropped when the closure returns, so no caller resumes while it is
 /// still held and no caller-side lock is ever taken under it.
 async fn run_blocking<F, R>(
-    store_dir: PathBuf,
-    requested_device_id: u32,
+    store: Arc<OmemoStore>,
     session_lock: Arc<tokio::sync::Mutex<()>>,
     f: F,
 ) -> Result<R, OmemoError>
 where
-    F: FnOnce(OmemoStore) -> Result<R, OmemoError> + Send + 'static,
+    F: FnOnce(&OmemoStore) -> Result<R, OmemoError> + Send + 'static,
     R: Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let store = OmemoStore::new(store_dir);
-        let _ = requested_device_id;
-        // A poisoned lock cannot happen here: the guard is held for the
-        // duration of one closure and this path never panics while holding
-        // it, so `into_inner` is only reached with the mutex unpoisoned.
         let _guard = session_lock.blocking_lock();
-        f(store)
+        f(&store)
     })
     .await
     .map_err(|e| OmemoError::Task(e.to_string()))?
@@ -1154,8 +1140,7 @@ mod tests {
             .unwrap();
 
         let version = run_blocking(
-            alice_dir.path().to_path_buf(),
-            0,
+            Arc::clone(&alice.store),
             Arc::clone(&alice.session_lock),
             move |store| {
                 let open = store.open_signal_state(0)?;
@@ -1368,9 +1353,8 @@ mod tests {
     /// Gate G5's §7.7 MUST. `OmemoStore::open_signal_state` builds a fresh
     /// [`libsignal_protocol::Context`] per call, so the library's own
     /// `signal_lock` cannot serialise two calls; without the manager's
-    /// per-account lock, two concurrent `encrypt` calls both load the same
-    /// session record and both store it back, and the loser's ratchet step is
-    /// gone. The receiver then fails on the next message.
+    /// per-account lock, two concurrent `encrypt` calls could load the same
+    /// session record and overwrite one another's ratchet updates.
     ///
     /// The assertion is on the receiver: every encrypted message must decrypt,
     /// and the decrypted texts must be exactly the sent set.
@@ -1451,31 +1435,65 @@ mod tests {
         assert_eq!(decrypted, expected, "every concurrent send must survive");
     }
 
-    /// Two managers built independently over one store directory share a lock.
-    ///
-    /// This is the ownership case the tenth pass missed: `XmppChannel::new`
-    /// builds a manager per channel, and the bridge can construct two channels
-    /// for one account before either publishes its configuration. A lock owned
-    /// by the manager value leaves both free to interleave on one session
-    /// record, which is exactly the §7.7 failure the per-account lock exists to
-    /// prevent.
-    #[test]
-    fn independently_built_managers_over_one_store_share_the_lock() {
+    /// Two concurrent first opens and a later replacement share one identity
+    /// and one lock, including when the configured directory is missing.
+    #[tokio::test]
+    async fn independently_built_managers_over_one_store_share_the_lock() {
         let dir = TempDir::new().unwrap();
-        let first = account_session_lock(dir.path());
-        let second = account_session_lock(dir.path());
+        let config = config_for("alice@example.com/laptop", dir.path().join("new/store"));
+        let (first, second) =
+            tokio::try_join!(OmemoManager::new(&config), OmemoManager::new(&config)).unwrap();
+        let replacement = OmemoManager::new(&config).await.unwrap();
 
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "one store directory must resolve to one lock"
-        );
+        assert_eq!(first.device_id().await, second.device_id().await);
+        assert_eq!(first.device_id().await, replacement.device_id().await);
+        let _guard = first.session_lock.try_lock().unwrap();
+        assert!(second.session_lock.try_lock().is_err());
+        assert!(replacement.session_lock.try_lock().is_err());
     }
 
-    /// Two managers built independently over one store directory keep every
-    /// concurrent send on that account's session decryptable.
-    ///
-    /// Both managers are constructed before either sends, which is the
-    /// overlapping-initialisation case rather than a clone of one manager.
+    /// A symlink can name the configured root or just its `v2` directory.
+    /// Repointing it after construction must not redirect a manager's I/O.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_stores_keep_the_original_lock_and_data_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("store");
+        let root_link = dir.path().join("alias");
+        let other_root = dir.path().join("other");
+        let v2_link = other_root.join("v2");
+        let redirected = TempDir::new().unwrap();
+        let config = config_for("alice@example.com/laptop", root.clone());
+        let first = OmemoManager::new(&config).await.unwrap();
+        symlink(&root, &root_link).unwrap();
+        std::fs::create_dir(&other_root).unwrap();
+        symlink(root.join("v2"), &v2_link).unwrap();
+
+        for (path, link) in [(&root_link, &root_link), (&other_root, &v2_link)] {
+            let alias = config_for(&config.jid, path.clone());
+            let manager = OmemoManager::new(&alias).await.unwrap();
+            assert!(Arc::ptr_eq(&first.session_lock, &manager.session_lock));
+
+            std::fs::remove_file(link).unwrap();
+            symlink(redirected.path(), link).unwrap();
+            manager.bundle().await.unwrap();
+            assert_eq!(
+                manager.diagnostics().await.fingerprint,
+                first.diagnostics().await.fingerprint
+            );
+            assert!(
+                std::fs::read_dir(redirected.path())
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+    }
+
+    /// Open the same fresh store concurrently through a direct path and a
+    /// sibling's `..`, then alternate the sends between the two managers.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_managers_over_one_store_serialise_concurrent_sends() {
         const MESSAGES: [&str; 6] = ["one", "two", "three", "four", "five", "six"];
@@ -1483,7 +1501,10 @@ mod tests {
         let alice_dir = TempDir::new().unwrap();
         let bob_dir = TempDir::new().unwrap();
 
-        let alice_config = config_for("alice@example.com/laptop", alice_dir.path().to_path_buf());
+        let sibling = alice_dir.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        let alice_config = config_for("alice@example.com/laptop", alice_dir.path().join("store"));
+        let alias_config = config_for(&alice_config.jid, sibling.join("../store"));
         let bob = OmemoManager::new(&config_for(
             "bob@example.com/phone",
             bob_dir.path().to_path_buf(),
@@ -1491,11 +1512,13 @@ mod tests {
         .await
         .unwrap();
 
-        // Two independently constructed managers over one directory, both
-        // initialised before either sends.
-        let first = OmemoManager::new(&alice_config).await.unwrap();
-        let second = OmemoManager::new(&alice_config).await.unwrap();
+        let (first, second) = tokio::try_join!(
+            OmemoManager::new(&alice_config),
+            OmemoManager::new(&alias_config)
+        )
+        .unwrap();
 
+        assert_eq!(first.device_id().await, second.device_id().await);
         assert!(
             Arc::ptr_eq(&first.session_lock, &second.session_lock),
             "both managers must serialise on the same account lock"
@@ -1562,44 +1585,44 @@ mod tests {
         );
     }
 
-    /// An unrelated store directory keeps its own lock.
-    ///
-    /// The registry is keyed by directory, so one account's traffic must never
-    /// wait behind another's.
-    #[test]
-    fn unrelated_store_directories_keep_independent_locks() {
-        let alice_dir = TempDir::new().unwrap();
-        let bob_dir = TempDir::new().unwrap();
+    /// Even the same JID can have two independent stores.
+    #[tokio::test]
+    async fn unrelated_store_directories_keep_independent_locks() {
+        let dir = TempDir::new().unwrap();
+        let a = config_for("alice@example.com/laptop", dir.path().join("a"));
+        let b = config_for(&a.jid, dir.path().join("b"));
+        let (first, second) =
+            tokio::try_join!(OmemoManager::new(&a), OmemoManager::new(&b)).unwrap();
 
-        assert!(
-            !Arc::ptr_eq(
-                &account_session_lock(alice_dir.path()),
-                &account_session_lock(bob_dir.path())
-            ),
-            "different store directories must not share a lock"
-        );
+        let _guard = first.session_lock.try_lock().unwrap();
+        assert!(second.session_lock.try_lock().is_ok());
     }
 
-    /// A failed initialisation must not leave a directory unusable.
-    ///
-    /// The lock is registered before the first store access, so a first attempt
-    /// that fails still has to leave the entry usable and the store reachable by
-    /// a later, successful attempt over the same directory.
+    /// Both directory preparation and reading state under the lock can fail.
+    /// Fixing either problem must allow a later attempt to proceed.
     #[tokio::test]
     async fn a_failed_initialisation_still_permits_a_later_retry() {
         let dir = TempDir::new().unwrap();
         let config = config_for("alice@example.com/laptop", dir.path().to_path_buf());
 
-        // A regular file where the store expects its `v2` directory makes the
-        // first attempt fail after the lock has been registered.
-        std::fs::write(dir.path().join("v2"), b"not a directory").unwrap();
-        let failed = OmemoManager::new(&config).await;
-        assert!(
-            failed.is_err(),
-            "initialisation must fail while the store path is unusable"
-        );
+        let v2 = dir.path().join("v2");
+        std::fs::write(&v2, b"not a directory").unwrap();
+        assert!(matches!(
+            OmemoManager::new(&config).await,
+            Err(OmemoError::Store(OmemoStoreError::Io(_)))
+        ));
+        std::fs::remove_file(&v2).unwrap();
 
-        std::fs::remove_file(dir.path().join("v2")).unwrap();
+        std::fs::create_dir(&v2).unwrap();
+        let identity = v2.join("identity.json");
+        std::fs::write(&identity, b"invalid json").unwrap();
+        let failed = OmemoManager::new(&config).await;
+        assert!(matches!(
+            failed,
+            Err(OmemoError::Store(OmemoStoreError::Json(_)))
+        ));
+
+        std::fs::remove_file(identity).unwrap();
 
         let retried = OmemoManager::new(&config)
             .await

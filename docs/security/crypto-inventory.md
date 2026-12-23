@@ -74,7 +74,7 @@ downgrade is still visible:
   Under `hybrid-required` the provider's `kx_groups` list drops every classical
   group, so a classical-only server produces a handshake failure rather than a
   silent classical session.
-- **OMEMO:** [`OmemoManager::enforce_kex_policy`](../../ic/src/channels/xmpp/omemo/mod.rs#L167)
+- **OMEMO:** [`OmemoManager::enforce_kex_policy`](../../ic/src/channels/xmpp/omemo/mod.rs#L239)
   classifies each OMEMO encryption attempt against `LUNARWING_OMEMO_KEX_POLICY`
   before producing ciphertext. The shipped path is classical, so
   `hybrid-required` rejects encryption with `OmemoError::KexPolicyViolation`;
@@ -120,12 +120,13 @@ downgrade is still visible:
   when reconnection creates a new manager. Blank or absent input uses
   `hybrid-first`. Invalid names and non-Unicode input warn once and use the
   same default without logging the rejected value.
-- **OMEMO session access is serialised per account.** The lock is one
-  `Arc<tokio::sync::Mutex<()>>` per store directory, held in a process-wide
-  registry and resolved before the first store access, so every manager over
-  that directory shares it — including one built by a second, independent
-  `XmppChannel::new` while the bridge still has an unconfigured channel.
-  Different directories keep different locks. Every store operation takes it
+- **OMEMO session access is serialised per account within one process.**
+  `OmemoStore::new` creates missing directories and resolves the configured
+  root and its `v2` directory. The process-wide registry keys one
+  `Arc<tokio::sync::Mutex<()>>` by the same canonical `v2` path used for I/O.
+  Managers opened via `..` or symlinks share the lock from the first state
+  read, even during concurrent initialisation. Different data directories
+  keep independent locks. Every operation on the persisted state takes it
   inside the blocking closure of `run_blocking`, so it is the innermost lock
   and no diagnostic `RwLock` is held while it is. This is required because the
   library's own lock is not sufficient here: `session_cipher.c` and
@@ -136,11 +137,10 @@ downgrade is still visible:
   it back. Two interleaved calls could therefore lose a ratchet step.
   `concurrent_encrypts_on_one_session_all_decrypt` (six concurrent sends from
   one manager) and `two_managers_over_one_store_serialise_concurrent_sends`
-  (six concurrent sends alternating between two independently constructed
-  managers) both require every sent message to decrypt; both fail when the
-  lock is removed. That is the scope of what they establish: that no send
-  observed in those tests loses a ratchet step, not that every later message
-  on the session is unaffected. This is gate G5's §7.7 MUST in
+  (six concurrent sends alternating between managers opened through different
+  paths to the same store) require every tested message to decrypt and the
+  received texts to match the sent set. These checks cover those sends only.
+  This is gate G5's §7.7 MUST in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
@@ -258,7 +258,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
-| OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:167`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
+| OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:239`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
 | OMEMO (startup) | `pq::log_omemo_kex_startup`, from `OmemoManager::new` | `env`, `policy`, and a fixed `reason` (`invalid-input`) for invalid settings |
 | OMEMO (namespace refusal) | `handle_message_stanza`, from `find_foreign_omemo_payload` | `from`, `namespace` — names only, no payload bytes |
 | OMEMO (plaintext fallback refusal) | `kex_policy_refuses_plaintext_fallback`, from the three lookup-failure sites and the separate empty-recipient-list branch (`no_recipients_plaintext_dm`) | `target`, `phase`, `policy` — names only, no message body |
