@@ -22,10 +22,43 @@ use xmpp_parsers::legacy_omemo::{
     Bundle, IdentityKey, PreKeyPublic, Prekeys, SignedPreKeyPublic, SignedPreKeySignature,
 };
 
+use super::pq;
+
 const STORE_VERSION: u32 = 3;
 const ACTIVE_SIGNED_PRE_KEY_ID: u32 = 1;
 const TARGET_PRE_KEY_COUNT: u32 = 100;
 const MIN_PRE_KEY_COUNT: usize = 20;
+
+/// How the last load of the persisted identity resolved its algorithm tag.
+///
+/// Gate G5 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` point 4 requires the
+/// purge of retained key material to be keyed off the algorithm tag rather than
+/// a migration flag, so the repair is idempotent. This records what that purge
+/// did, so an operator can see a store that was repaired rather than having to
+/// infer it from an empty session directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileTagState {
+    /// No persisted identity existed, so there was nothing to purge.
+    Absent,
+    /// The persisted identity carried this path's own tag and was kept.
+    Current,
+    /// The persisted identity carried a different tag. Every session, one-time
+    /// prekey and trusted identity was removed and the identity was rewritten
+    /// under this path's tag, keeping the device id and identity key so
+    /// published bundles stay valid.
+    Purged,
+}
+
+impl ProfileTagState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Current => "current",
+            Self::Purged => "purged",
+        }
+    }
+}
+
 
 #[derive(Debug, Error)]
 pub enum OmemoStoreError {
@@ -67,6 +100,9 @@ pub struct StoreMetadata {
     pub fingerprint: String,
     pub migration_state: MigrationState,
     pub prekeys_available: usize,
+    /// How the last load resolved the persisted algorithm tag. `None` on the
+    /// paths that build metadata without reading a persisted identity.
+    pub profile_tag_state: Option<ProfileTagState>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +120,7 @@ pub struct OpenSignalState {
     pub store_context: StoreContext,
     pub local: LocalSignalState,
     pub prekeys_available: usize,
+    pub profile_tag_state: ProfileTagState,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +139,15 @@ struct IdentityDisk {
     signed_pre_key_b64: String,
     next_pre_key_id: u32,
     migration_state: MigrationState,
+    /// Algorithm profile this material was written under.
+    ///
+    /// Absent in stores written before the tag existed, which is why it is
+    /// optional: an untagged store is this path's own profile by definition,
+    /// since no other stack has ever written here. A store that *does* carry
+    /// a tag this path does not serve has its retained key material purged
+    /// rather than served — see [`ProfileTagState`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_tag: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -157,6 +203,7 @@ impl OmemoStore {
             ),
             migration_state: state.local.migration_state.clone(),
             prekeys_available: state.prekeys_available,
+            profile_tag_state: Some(state.profile_tag_state),
         })
     }
 
@@ -166,7 +213,8 @@ impl OmemoStore {
     ) -> Result<OpenSignalState, OmemoStoreError> {
         let context =
             Context::new(DefaultCrypto).map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
-        let mut state = self.load_or_init_local_state(&context, requested_device_id)?;
+        let (mut state, profile_tag_state) =
+            self.load_or_init_local_state(&context, requested_device_id)?;
         let prekeys_available = self.ensure_prekeys(&context, &mut state)?;
         let store_context = self.create_store_context(&context, &state)?;
 
@@ -175,6 +223,7 @@ impl OmemoStore {
             store_context,
             local: state,
             prekeys_available,
+            profile_tag_state,
         })
     }
 
@@ -199,6 +248,7 @@ impl OmemoStore {
                 ),
                 migration_state: state.local.migration_state.clone(),
                 prekeys_available: state.prekeys_available,
+                profile_tag_state: Some(state.profile_tag_state),
             },
         ))
     }
@@ -273,33 +323,11 @@ impl OmemoStore {
         &self,
         context: &Context,
         requested_device_id: u32,
-    ) -> Result<LocalSignalState, OmemoStoreError> {
+    ) -> Result<(LocalSignalState, ProfileTagState), OmemoStoreError> {
         let identity_path = self.identity_path();
         if identity_path.exists() {
             let disk: IdentityDisk = serde_json::from_slice(&fs::read(&identity_path)?)?;
-            let identity_key_pair =
-                IdentityKeyPair::deserialize(&B64.decode(disk.identity_key_pair_b64.as_bytes())?)
-                    .map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
-            let signed_pre_key =
-                SessionSignedPreKey::deserialize(&B64.decode(disk.signed_pre_key_b64.as_bytes())?)
-                    .map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
-            let expected_registration_id = registration_id_from_device_id(disk.device_id);
-            let state = LocalSignalState {
-                device_id: disk.device_id,
-                registration_id: expected_registration_id,
-                identity_key_pair,
-                signed_pre_key_id: disk.signed_pre_key_id,
-                signed_pre_key,
-                migration_state: disk.migration_state,
-            };
-            if disk.version < STORE_VERSION || disk.registration_id != expected_registration_id {
-                let sessions_dir = self.sessions_dir();
-                if sessions_dir.exists() {
-                    fs::remove_dir_all(&sessions_dir)?;
-                }
-                self.persist_local_state(&state, disk.next_pre_key_id.max(1))?;
-            }
-            return Ok(state);
+            return self.load_persisted_state(context, disk);
         }
 
         let migrated = self.try_migrate_legacy_identity(context, requested_device_id)?;
@@ -343,7 +371,125 @@ impl OmemoStore {
         };
 
         self.persist_local_state(&state, 1)?;
-        Ok(state)
+        Ok((state, ProfileTagState::Absent))
+    }
+
+    /// Rebuild local state from a persisted identity, purging retained key
+    /// material that was written under an algorithm profile this path does not
+    /// serve.
+    ///
+    /// Gate G5 point 4 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`: a device that
+    /// changes a published key's algorithm and merely generates new keys leaves
+    /// its retention path serving the old ones, every peer refuses the bundle,
+    /// and the one-time pool never refills because its count already sits at
+    /// target. The repair therefore purges at load time, keyed off the
+    /// algorithm tag rather than a migration flag, so it is idempotent: a second
+    /// load of the rewritten store is a no-op.
+    ///
+    /// The identity key pair, device id and signed prekey are kept. They are
+    /// what the device has already published, and dropping them would strand
+    /// every peer that pinned this identity. What is removed is everything a
+    /// peer could still be handed from the old profile: sessions, one-time
+    /// prekeys, retained signed prekeys and pinned remote identities.
+    fn load_persisted_state(
+        &self,
+        context: &Context,
+        disk: IdentityDisk,
+    ) -> Result<(LocalSignalState, ProfileTagState), OmemoStoreError> {
+        let identity_key_pair =
+            IdentityKeyPair::deserialize(&B64.decode(disk.identity_key_pair_b64.as_bytes())?)
+                .map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
+        let expected_registration_id = registration_id_from_device_id(disk.device_id);
+        let tag_state = self.resolve_profile_tag(disk.profile_tag.as_deref())?;
+
+        let signed_pre_key = if tag_state == ProfileTagState::Purged {
+            // The persisted signed prekey was generated under the other
+            // profile, so it is not served; a fresh one is signed by the kept
+            // identity key pair.
+            generate_signed_pre_key(
+                context,
+                &identity_key_pair,
+                ACTIVE_SIGNED_PRE_KEY_ID,
+                SystemTime::now(),
+            )
+            .map_err(|e| OmemoStoreError::Signal(e.to_string()))?
+        } else {
+            SessionSignedPreKey::deserialize(&B64.decode(disk.signed_pre_key_b64.as_bytes())?)
+                .map_err(|e| OmemoStoreError::Signal(e.to_string()))?
+        };
+        let signed_pre_key_id = if tag_state == ProfileTagState::Purged {
+            ACTIVE_SIGNED_PRE_KEY_ID
+        } else {
+            disk.signed_pre_key_id
+        };
+
+        let state = LocalSignalState {
+            device_id: disk.device_id,
+            registration_id: expected_registration_id,
+            identity_key_pair,
+            signed_pre_key_id,
+            signed_pre_key,
+            migration_state: disk.migration_state,
+        };
+
+        let envelope_stale =
+            disk.version < STORE_VERSION || disk.registration_id != expected_registration_id;
+        let next_pre_key_id = disk.next_pre_key_id.max(1);
+        if tag_state == ProfileTagState::Purged {
+            self.purge_retained_key_material()?;
+            self.persist_local_state(&state, next_pre_key_id)?;
+        } else if envelope_stale {
+            let sessions_dir = self.sessions_dir();
+            if sessions_dir.exists() {
+                fs::remove_dir_all(&sessions_dir)?;
+            }
+            self.persist_local_state(&state, next_pre_key_id)?;
+        }
+
+        Ok((state, tag_state))
+    }
+
+    /// Classify a persisted algorithm tag and record what it implies.
+    ///
+    /// An absent tag means this path's own profile: no other stack has ever
+    /// written this directory, so there is nothing to purge and no reason to
+    /// distrust an existing session.
+    fn resolve_profile_tag(
+        &self,
+        tag: Option<&str>,
+    ) -> Result<ProfileTagState, OmemoStoreError> {
+        let Some(tag) = tag else {
+            return Ok(ProfileTagState::Absent);
+        };
+        if pq::serves_profile(tag) {
+            return Ok(ProfileTagState::Current);
+        }
+        tracing::warn!(
+            tag = tag,
+            served = pq::PROFILE_TAG,
+            "purging retained OMEMO key material written under an unserved algorithm profile"
+        );
+        Ok(ProfileTagState::Purged)
+    }
+
+    /// Remove every retained key artefact this store could still serve.
+    ///
+    /// The remote caches are removed with the rest. They are not key material,
+    /// but a cached bundle from the old profile is exactly what a peer would
+    /// have to refuse, and nothing on this path reads them back anyway.
+    fn purge_retained_key_material(&self) -> Result<(), OmemoStoreError> {
+        for dir in [
+            self.sessions_dir(),
+            self.prekeys_dir(),
+            self.signed_prekeys_dir(),
+            self.trusted_identities_dir(),
+            self.cache_dir(),
+        ] {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+        }
+        Ok(())
     }
 
     fn ensure_prekeys(
@@ -493,6 +639,7 @@ impl OmemoStore {
             signed_pre_key_b64: B64.encode(signed_pre_key.as_slice()),
             next_pre_key_id,
             migration_state: state.migration_state.clone(),
+            profile_tag: Some(pq::PROFILE_TAG.to_string()),
         };
 
         let bytes = serde_json::to_vec_pretty(&disk)?;

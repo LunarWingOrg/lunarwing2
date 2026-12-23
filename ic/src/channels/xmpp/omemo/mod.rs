@@ -76,6 +76,10 @@ pub struct OmemoDiagnostics {
     pub bundle_published: bool,
     pub prekeys_available: usize,
     pub migration_state: String,
+    /// How the last load resolved the persisted algorithm tag: `absent`,
+    /// `current` or `purged`. Names only — this is a migration record, not key
+    /// material.
+    pub profile_tag_state: String,
     pub last_omemo_error: Option<String>,
     /// The resolved key-establishment policy.
     pub kex_policy: String,
@@ -216,6 +220,7 @@ impl OmemoManager {
                 bundle_published: false,
                 prekeys_available: metadata.prekeys_available,
                 migration_state: metadata.migration_state.as_str().to_string(),
+                profile_tag_state: profile_tag_label(metadata.profile_tag_state),
                 last_omemo_error: None,
                 kex_policy: policy.to_string(),
                 last_kex_verdict: None,
@@ -484,6 +489,7 @@ impl OmemoManager {
                         fingerprint: local_fingerprint(&open.local)?,
                         migration_state: open.local.migration_state,
                         prekeys_available: open.prekeys_available,
+                        profile_tag_state: Some(open.profile_tag_state),
                     },
                 ))
             },
@@ -579,6 +585,7 @@ impl OmemoManager {
                         fingerprint: local_fingerprint(&open.local)?,
                         migration_state: open.local.migration_state,
                         prekeys_available: open.prekeys_available,
+                        profile_tag_state: Some(open.profile_tag_state),
                     },
                 ))
             },
@@ -668,7 +675,14 @@ impl OmemoManager {
         diagnostics.fingerprint = Some(metadata.fingerprint);
         diagnostics.prekeys_available = metadata.prekeys_available;
         diagnostics.migration_state = metadata.migration_state.as_str().to_string();
+        diagnostics.profile_tag_state = profile_tag_label(metadata.profile_tag_state);
     }
+}
+
+/// The diagnostics label for a resolved profile tag, keeping the last known
+/// value when an operation built no metadata from a persisted identity.
+fn profile_tag_label(state: Option<store::ProfileTagState>) -> String {
+    state.map_or_else(|| "unknown".to_string(), |state| state.as_str().to_string())
 }
 
 fn local_fingerprint(local: &store::LocalSignalState) -> Result<String, OmemoError> {
