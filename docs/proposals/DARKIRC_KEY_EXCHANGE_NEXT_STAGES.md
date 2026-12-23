@@ -97,6 +97,9 @@ reversed contact from the ledger and update the matching local and peer offer
 reservations together, preserving their transcript and fingerprints. A
 conflicting reservation blocks the update. The pending file is removed after
 the ledger commit, so recovery can safely finish an interrupted cleanup.
+Between those two steps `inspect_exchanges` reports the committed terminal
+state, not the `Installed` name the retained record still carries, so an
+operator never reads a settled exchange as one still awaiting activation.
 
 Both activation journals name the snapshot they own, so a crash between the
 commit and the cleanup is finished idempotently by recovery, and a snapshot no
@@ -120,6 +123,30 @@ settled one. `LocallyActivated` is settled and travels in a bundle;
 The operator path must require activation on the source before moving a
 contact that needs Stage B. The destination cannot activate it from the
 migrated config and ledger alone.
+
+### Supported Procedure For An Already-Migrated Contact
+
+A destination that imported a settled `Installed` contact holds the config and
+the ledger entry, and nothing else. It has no pending record, so no local
+private key for that contact: activation needs a pending record whose private
+key matches the contact's ledger `local_fingerprint`, and there is none. A
+rollback snapshot cannot be reconstructed either, because the destination never
+held a config without that contact. Operator activation must therefore stay
+refused on a destination, and the supported procedure is:
+
+1. Leave the contact `Installed` on the destination. It is settled: it does not
+   block maintenance there, and it never carries a pending record.
+2. If Stage B activation is required, treat the contact as not activated. Either
+   return to the source and activate there, or retire the contact on the
+   destination and run a fresh exchange with the peer. Hand-copying or
+   hand-deleting pending records is not a supported way to enable activation.
+
+The library already fails closed for this case rather than depending on the
+operator: `begin_activation` needs a pending record whose state is `Installed`
+and whose reservation matches the ledger contact, so a contact with no pending
+record is refused with `InvalidExchangeArtifact` before any intent is recorded.
+The call site must not weaken that — it may not synthesize, copy, or accept a
+pending record from anywhere else.
 
 Remaining before Stage B acceptance: init-agnostic restart or verified reload
 exclusively through mt-admin, strict service/adapter health plus active-config
