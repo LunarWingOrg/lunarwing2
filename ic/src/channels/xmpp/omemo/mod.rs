@@ -19,8 +19,9 @@
 pub mod pq;
 pub mod store;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use aes_gcm::{
     Aes128Gcm, Nonce,
@@ -99,11 +100,72 @@ pub struct DecryptResult {
 
 #[derive(Debug, Clone)]
 pub struct OmemoManager {
-    store_dir: PathBuf,
+    store: Arc<OmemoStore>,
     bare_jid: String,
     requested_device_id: u32,
     kex_policy: pq::OmemoKexPolicy,
     diagnostics: Arc<RwLock<OmemoDiagnostics>>,
+    /// Serialises every access to the persisted Signal state of this account.
+    ///
+    /// Gate G5 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` records the peer's
+    /// §7.7 MUST: libsignal does not lock a session record, so each
+    /// `process`, `encrypt` and `decrypt` loads the record, advances the
+    /// ratchet and stores it again. Two interleaved calls can lose a ratchet
+    /// step and leave a message undecryptable.
+    ///
+    /// This path is not immune. `libsignal-protocol-c` does take a lock —
+    /// `session_cipher.c` and `session_builder.c` call `signal_lock` around
+    /// each operation — but the lock belongs to the [`libsignal_protocol::Context`],
+    /// and `OmemoStore::open_signal_state` builds a **fresh** context per
+    /// operation. The library therefore serialises nothing across two calls,
+    /// and `run_blocking` runs each of them on its own blocking task.
+    ///
+    /// [`account_session_lock`] keys the lock by the canonical `v2` directory.
+    /// Independent managers and clones share it even when their configured
+    /// paths use different names for that directory.
+    ///
+    /// The lock is held only inside the blocking closure and released before
+    /// the caller resumes, so it is the innermost lock in the path and no
+    /// diagnostic `RwLock` is ever acquired while it is held.
+    session_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Every store directory this process has opened, and the lock that serialises
+/// it.
+///
+/// The peer's §7.7 MUST is *per account*, which on this path means per store
+/// directory. A per-manager lock is not enough: `XmppChannel::new` builds a
+/// manager per channel, and the bridge can construct two channels for one
+/// account before either publishes its configuration, so two managers over one
+/// directory would each carry their own lock and interleave on one session
+/// record.
+///
+/// Entries are never removed. An entry is one path plus one empty mutex, and a
+/// store directory names one deployment's persisted identity and sessions, so
+/// the set of directories a process opens is bounded by its configured
+/// accounts rather than by its message volume.
+static ACCOUNT_SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+/// The lock that serialises every operation on this store's session data.
+///
+/// Two calls naming the same directory return the same lock, so an overlapping
+/// second initialisation and a channel that replaces an earlier one both
+/// serialise against the first from its first state read onward. Distinct
+/// data directories have independent session locks.
+fn account_session_lock(store: &OmemoStore) -> Arc<tokio::sync::Mutex<()>> {
+    // A panic while the registry is held would poison it, but the registry
+    // only inserts and clones, so the poisoned map is still consistent and
+    // reading it back is the intended recovery.
+    let mut registry = ACCOUNT_SESSION_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        registry
+            .entry(store.v2_dir().to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
 }
 
 impl OmemoManager {
@@ -127,16 +189,26 @@ impl OmemoManager {
     ) -> Result<Self, OmemoError> {
         let store_dir = config.omemo_store_dir.clone();
         let requested_device_id = config.device_id;
-        let metadata = run_blocking(store_dir.clone(), requested_device_id, move |store| {
-            Ok(store.initialize(requested_device_id)?)
-        })
+        // Only directory creation and resolution may precede the lock. Keep
+        // using this store so later operations cannot follow a retargeted alias.
+        let store = tokio::task::spawn_blocking(move || OmemoStore::new(&store_dir))
+            .await
+            .map_err(|e| OmemoError::Task(e.to_string()))??;
+        let store = Arc::new(store);
+        let session_lock = account_session_lock(&store);
+        let metadata = run_blocking(
+            Arc::clone(&store),
+            Arc::clone(&session_lock),
+            move |store| Ok(store.initialize(requested_device_id)?),
+        )
         .await?;
 
         Ok(Self {
-            store_dir,
+            store,
             bare_jid: bare_jid(&config.jid).to_string(),
             requested_device_id,
             kex_policy: policy,
+            session_lock,
             diagnostics: Arc::new(RwLock::new(OmemoDiagnostics {
                 omemo_enabled: true,
                 device_id: Some(metadata.device_id),
@@ -227,26 +299,30 @@ impl OmemoManager {
 
     pub async fn bundle(&self) -> Result<Bundle, OmemoError> {
         let requested_device_id = self.requested_device_id;
-        let (bundle, metadata) =
-            run_blocking(self.store_dir.clone(), requested_device_id, move |store| {
-                Ok(store.build_local_bundle(requested_device_id)?)
-            })
-            .await?;
+        let (bundle, metadata) = run_blocking(
+            Arc::clone(&self.store),
+            Arc::clone(&self.session_lock),
+            move |store| Ok(store.build_local_bundle(requested_device_id)?),
+        )
+        .await?;
         self.apply_metadata(metadata).await;
         Ok(bundle)
     }
 
     pub async fn has_session(&self, jid: &str, device_id: u32) -> Result<bool, OmemoError> {
-        let store_dir = self.store_dir.clone();
         let requested_device_id = self.requested_device_id;
         let jid = jid.to_string();
-        run_blocking(store_dir, requested_device_id, move |store| {
-            let open = store.open_signal_state(requested_device_id)?;
-            let address = Address::new(jid.as_bytes(), device_id as i32);
-            open.store_context
-                .contains_session(&address)
-                .map_err(|e| OmemoError::Signal(e.to_string()))
-        })
+        run_blocking(
+            Arc::clone(&self.store),
+            Arc::clone(&self.session_lock),
+            move |store| {
+                let open = store.open_signal_state(requested_device_id)?;
+                let address = Address::new(jid.as_bytes(), device_id as i32);
+                open.store_context
+                    .contains_session(&address)
+                    .map_err(|e| OmemoError::Signal(e.to_string()))
+            },
+        )
         .await
     }
 
@@ -259,155 +335,159 @@ impl OmemoManager {
         // hybrid-required must not produce an `Encrypted` value at all.
         self.enforce_kex_policy(self.kex_policy).await?;
 
-        let store_dir = self.store_dir.clone();
         let requested_device_id = self.requested_device_id;
         let plaintext = plaintext.to_string();
-        let result = run_blocking(store_dir, requested_device_id, move |store| {
-            let open = store.open_signal_state(requested_device_id)?;
-            let local_device_id = open.local.device_id;
+        let result = run_blocking(
+            Arc::clone(&self.store),
+            Arc::clone(&self.session_lock),
+            move |store| {
+                let open = store.open_signal_state(requested_device_id)?;
+                let local_device_id = open.local.device_id;
 
-            let mut key_bytes = [0u8; 16];
-            let mut iv = [0u8; 12];
-            rand::thread_rng().fill_bytes(&mut key_bytes);
-            rand::thread_rng().fill_bytes(&mut iv);
+                let mut key_bytes = [0u8; 16];
+                let mut iv = [0u8; 12];
+                rand::thread_rng().fill_bytes(&mut key_bytes);
+                rand::thread_rng().fill_bytes(&mut iv);
 
-            let cipher = Aes128Gcm::new_from_slice(&key_bytes)
-                .map_err(|e| OmemoError::Crypto(e.to_string()))?;
-            let mut payload_bytes = plaintext.into_bytes();
-            let tag = cipher
-                .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut payload_bytes)
-                .map_err(|e| OmemoError::Crypto(e.to_string()))?;
+                let cipher = Aes128Gcm::new_from_slice(&key_bytes)
+                    .map_err(|e| OmemoError::Crypto(e.to_string()))?;
+                let mut payload_bytes = plaintext.into_bytes();
+                let tag = cipher
+                    .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut payload_bytes)
+                    .map_err(|e| OmemoError::Crypto(e.to_string()))?;
 
-            let mut transport = Vec::with_capacity(32);
-            transport.extend_from_slice(&key_bytes);
-            transport.extend_from_slice(tag.as_slice());
+                let mut transport = Vec::with_capacity(32);
+                transport.extend_from_slice(&key_bytes);
+                transport.extend_from_slice(tag.as_slice());
 
-            let mut header_keys = Vec::new();
-            let mut skipped_recipients = Vec::new();
-            for recipient in dedupe_recipients(recipients) {
-                let address = Address::new(recipient.jid.as_bytes(), recipient.device_id as i32);
-                if !open
-                    .store_context
-                    .contains_session(&address)
-                    .map_err(|e| OmemoError::Signal(e.to_string()))?
-                {
-                    let bundle = match build_pre_key_bundle(&open.context, &recipient) {
-                        Ok(bundle) => bundle,
-                        Err(err) => {
+                let mut header_keys = Vec::new();
+                let mut skipped_recipients = Vec::new();
+                for recipient in dedupe_recipients(recipients) {
+                    let address =
+                        Address::new(recipient.jid.as_bytes(), recipient.device_id as i32);
+                    if !open
+                        .store_context
+                        .contains_session(&address)
+                        .map_err(|e| OmemoError::Signal(e.to_string()))?
+                    {
+                        let bundle = match build_pre_key_bundle(&open.context, &recipient) {
+                            Ok(bundle) => bundle,
+                            Err(err) => {
+                                tracing::warn!(
+                                    jid = %recipient.jid,
+                                    device_id = recipient.device_id,
+                                    error = %err,
+                                    "Skipping invalid OMEMO recipient bundle"
+                                );
+                                skipped_recipients.push(format!(
+                                    "{}#{} (bundle: {})",
+                                    recipient.jid, recipient.device_id, err
+                                ));
+                                continue;
+                            }
+                        };
+                        if let Err(err) =
+                            SessionBuilder::new(&open.context, &open.store_context, &address)
+                                .process_pre_key_bundle(&bundle)
+                        {
+                            let err = OmemoError::Signal(err.to_string());
                             tracing::warn!(
                                 jid = %recipient.jid,
                                 device_id = recipient.device_id,
                                 error = %err,
-                                "Skipping invalid OMEMO recipient bundle"
+                                "Skipping OMEMO recipient after prekey bundle processing failure"
                             );
                             skipped_recipients.push(format!(
-                                "{}#{} (bundle: {})",
+                                "{}#{} (session bootstrap: {})",
                                 recipient.jid, recipient.device_id, err
                             ));
                             continue;
                         }
-                    };
-                    if let Err(err) =
-                        SessionBuilder::new(&open.context, &open.store_context, &address)
-                            .process_pre_key_bundle(&bundle)
-                    {
-                        let err = OmemoError::Signal(err.to_string());
-                        tracing::warn!(
-                            jid = %recipient.jid,
-                            device_id = recipient.device_id,
-                            error = %err,
-                            "Skipping OMEMO recipient after prekey bundle processing failure"
-                        );
-                        skipped_recipients.push(format!(
-                            "{}#{} (session bootstrap: {})",
-                            recipient.jid, recipient.device_id, err
-                        ));
-                        continue;
                     }
-                }
 
-                let session_cipher =
-                    match SessionCipher::new(&open.context, &open.store_context, &address) {
-                        Ok(cipher) => cipher,
+                    let session_cipher =
+                        match SessionCipher::new(&open.context, &open.store_context, &address) {
+                            Ok(cipher) => cipher,
+                            Err(err) => {
+                                let err = OmemoError::Signal(err.to_string());
+                                tracing::warn!(
+                                    jid = %recipient.jid,
+                                    device_id = recipient.device_id,
+                                    error = %err,
+                                    "Skipping OMEMO recipient after session cipher creation failure"
+                                );
+                                skipped_recipients.push(format!(
+                                    "{}#{} (session cipher: {})",
+                                    recipient.jid, recipient.device_id, err
+                                ));
+                                continue;
+                            }
+                        };
+                    let ciphertext = match session_cipher.encrypt(&transport) {
+                        Ok(ciphertext) => ciphertext,
                         Err(err) => {
                             let err = OmemoError::Signal(err.to_string());
                             tracing::warn!(
                                 jid = %recipient.jid,
                                 device_id = recipient.device_id,
                                 error = %err,
-                                "Skipping OMEMO recipient after session cipher creation failure"
+                                "Skipping OMEMO recipient after encrypt failure"
                             );
                             skipped_recipients.push(format!(
-                                "{}#{} (session cipher: {})",
+                                "{}#{} (encrypt: {})",
                                 recipient.jid, recipient.device_id, err
                             ));
                             continue;
                         }
                     };
-                let ciphertext = match session_cipher.encrypt(&transport) {
-                    Ok(ciphertext) => ciphertext,
-                    Err(err) => {
-                        let err = OmemoError::Signal(err.to_string());
-                        tracing::warn!(
-                            jid = %recipient.jid,
-                            device_id = recipient.device_id,
-                            error = %err,
-                            "Skipping OMEMO recipient after encrypt failure"
-                        );
-                        skipped_recipients.push(format!(
-                            "{}#{} (encrypt: {})",
-                            recipient.jid, recipient.device_id, err
-                        ));
-                        continue;
-                    }
-                };
-                let serialized = ciphertext
-                    .serialize()
-                    .map_err(|e| OmemoError::Signal(e.to_string()))?;
-                let is_prekey = matches!(
-                    ciphertext
-                        .get_type()
-                        .map_err(|e| OmemoError::Signal(e.to_string()))?,
-                    CiphertextType::PreKey
-                );
-                header_keys.push(Key {
-                    rid: recipient.device_id,
-                    prekey: is_prekey,
-                    data: serialized.as_slice().to_vec(),
-                });
-            }
+                    let serialized = ciphertext
+                        .serialize()
+                        .map_err(|e| OmemoError::Signal(e.to_string()))?;
+                    let is_prekey = matches!(
+                        ciphertext
+                            .get_type()
+                            .map_err(|e| OmemoError::Signal(e.to_string()))?,
+                        CiphertextType::PreKey
+                    );
+                    header_keys.push(Key {
+                        rid: recipient.device_id,
+                        prekey: is_prekey,
+                        data: serialized.as_slice().to_vec(),
+                    });
+                }
 
-            if header_keys.is_empty() {
-                let details = if skipped_recipients.is_empty() {
-                    "no usable OMEMO recipients".to_string()
-                } else {
-                    format!(
-                        "no usable OMEMO recipients; skipped {}",
-                        skipped_recipients.join(", ")
-                    )
-                };
-                return Err(OmemoError::Signal(details));
-            }
+                if header_keys.is_empty() {
+                    let details = if skipped_recipients.is_empty() {
+                        "no usable OMEMO recipients".to_string()
+                    } else {
+                        format!(
+                            "no usable OMEMO recipients; skipped {}",
+                            skipped_recipients.join(", ")
+                        )
+                    };
+                    return Err(OmemoError::Signal(details));
+                }
 
-            Ok((
-                Encrypted {
-                    header: Header {
-                        sid: local_device_id,
-                        keys: header_keys,
-                        iv: IV { data: iv.to_vec() },
+                Ok((
+                    Encrypted {
+                        header: Header {
+                            sid: local_device_id,
+                            keys: header_keys,
+                            iv: IV { data: iv.to_vec() },
+                        },
+                        payload: Some(Payload {
+                            data: payload_bytes,
+                        }),
                     },
-                    payload: Some(Payload {
-                        data: payload_bytes,
-                    }),
-                },
-                StoreMetadata {
-                    device_id: open.local.device_id,
-                    fingerprint: local_fingerprint(&open.local)?,
-                    migration_state: open.local.migration_state,
-                    prekeys_available: open.prekeys_available,
-                },
-            ))
-        })
+                    StoreMetadata {
+                        device_id: open.local.device_id,
+                        fingerprint: local_fingerprint(&open.local)?,
+                        migration_state: open.local.migration_state,
+                        prekeys_available: open.prekeys_available,
+                    },
+                ))
+            },
+        )
         .await;
 
         match result {
@@ -429,74 +509,80 @@ impl OmemoManager {
         sender_device_id: u32,
         encrypted: Encrypted,
     ) -> Result<DecryptResult, OmemoError> {
-        let store_dir = self.store_dir.clone();
         let requested_device_id = self.requested_device_id;
         let sender_jid = sender_jid.to_string();
-        let result = run_blocking(store_dir, requested_device_id, move |store| {
-            let open = store.open_signal_state(requested_device_id)?;
-            let local_device_id = open.local.device_id;
-            let local_key = encrypted
-                .header
-                .keys
-                .iter()
-                .find(|key| key.rid == local_device_id)
-                .cloned()
-                .ok_or(OmemoError::NoKeyForDevice)?;
-            let payload = encrypted.payload.ok_or(OmemoError::MissingPayload)?;
+        let result = run_blocking(
+            Arc::clone(&self.store),
+            Arc::clone(&self.session_lock),
+            move |store| {
+                let open = store.open_signal_state(requested_device_id)?;
+                let local_device_id = open.local.device_id;
+                let local_key = encrypted
+                    .header
+                    .keys
+                    .iter()
+                    .find(|key| key.rid == local_device_id)
+                    .cloned()
+                    .ok_or(OmemoError::NoKeyForDevice)?;
+                let payload = encrypted.payload.ok_or(OmemoError::MissingPayload)?;
 
-            let address = Address::new(sender_jid.as_bytes(), sender_device_id as i32);
-            let session_cipher = SessionCipher::new(&open.context, &open.store_context, &address)
-                .map_err(|e| OmemoError::Signal(e.to_string()))?;
-
-            let transport = if local_key.prekey {
-                let message =
-                    PreKeySignalMessage::deserialize_with_context(&open.context, &local_key.data)
+                let address = Address::new(sender_jid.as_bytes(), sender_device_id as i32);
+                let session_cipher =
+                    SessionCipher::new(&open.context, &open.store_context, &address)
                         .map_err(|e| OmemoError::Signal(e.to_string()))?;
-                session_cipher
-                    .decrypt_pre_key_signal_message(&message)
-                    .map_err(|e| OmemoError::Signal(e.to_string()))?
-            } else {
-                let message =
-                    SignalMessage::deserialize_with_context(&open.context, &local_key.data)
-                        .map_err(|e| OmemoError::Signal(e.to_string()))?;
-                session_cipher
-                    .decrypt_signal_message(&message)
-                    .map_err(|e| OmemoError::Signal(e.to_string()))?
-            };
 
-            let transport_bytes = transport.as_slice();
-            if transport_bytes.len() < 32 {
-                return Err(OmemoError::InvalidTransportKey);
-            }
+                let transport = if local_key.prekey {
+                    let message = PreKeySignalMessage::deserialize_with_context(
+                        &open.context,
+                        &local_key.data,
+                    )
+                    .map_err(|e| OmemoError::Signal(e.to_string()))?;
+                    session_cipher
+                        .decrypt_pre_key_signal_message(&message)
+                        .map_err(|e| OmemoError::Signal(e.to_string()))?
+                } else {
+                    let message =
+                        SignalMessage::deserialize_with_context(&open.context, &local_key.data)
+                            .map_err(|e| OmemoError::Signal(e.to_string()))?;
+                    session_cipher
+                        .decrypt_signal_message(&message)
+                        .map_err(|e| OmemoError::Signal(e.to_string()))?
+                };
 
-            let cipher = Aes128Gcm::new_from_slice(&transport_bytes[..16])
-                .map_err(|e| OmemoError::Crypto(e.to_string()))?;
-            let tag = GenericArray::clone_from_slice(&transport_bytes[16..32]);
-            let mut plaintext = payload.data;
-            cipher
-                .decrypt_in_place_detached(
-                    Nonce::from_slice(&encrypted.header.iv.data),
-                    b"",
-                    &mut plaintext,
-                    &tag,
-                )
-                .map_err(|e| OmemoError::Crypto(e.to_string()))?;
+                let transport_bytes = transport.as_slice();
+                if transport_bytes.len() < 32 {
+                    return Err(OmemoError::InvalidTransportKey);
+                }
 
-            let text =
-                String::from_utf8(plaintext).map_err(|e| OmemoError::Crypto(e.to_string()))?;
-            Ok((
-                DecryptResult {
-                    plaintext: text,
-                    used_prekey: local_key.prekey,
-                },
-                StoreMetadata {
-                    device_id: open.local.device_id,
-                    fingerprint: local_fingerprint(&open.local)?,
-                    migration_state: open.local.migration_state,
-                    prekeys_available: open.prekeys_available,
-                },
-            ))
-        })
+                let cipher = Aes128Gcm::new_from_slice(&transport_bytes[..16])
+                    .map_err(|e| OmemoError::Crypto(e.to_string()))?;
+                let tag = GenericArray::clone_from_slice(&transport_bytes[16..32]);
+                let mut plaintext = payload.data;
+                cipher
+                    .decrypt_in_place_detached(
+                        Nonce::from_slice(&encrypted.header.iv.data),
+                        b"",
+                        &mut plaintext,
+                        &tag,
+                    )
+                    .map_err(|e| OmemoError::Crypto(e.to_string()))?;
+
+                let text =
+                    String::from_utf8(plaintext).map_err(|e| OmemoError::Crypto(e.to_string()))?;
+                Ok((
+                    DecryptResult {
+                        plaintext: text,
+                        used_prekey: local_key.prekey,
+                    },
+                    StoreMetadata {
+                        device_id: open.local.device_id,
+                        fingerprint: local_fingerprint(&open.local)?,
+                        migration_state: open.local.migration_state,
+                        prekeys_available: open.prekeys_available,
+                    },
+                ))
+            },
+        )
         .await;
 
         match result {
@@ -524,8 +610,8 @@ impl OmemoManager {
         let jid = jid.to_string();
         let devices = devices.to_vec();
         run_blocking(
-            self.store_dir.clone(),
-            self.requested_device_id,
+            Arc::clone(&self.store),
+            Arc::clone(&self.session_lock),
             move |store| Ok(store.save_remote_device_list(&jid, &devices)?),
         )
         .await
@@ -547,8 +633,8 @@ impl OmemoManager {
             String::from_utf8(bytes).map_err(|e| OmemoError::Signal(e.to_string()))?
         };
         run_blocking(
-            self.store_dir.clone(),
-            self.requested_device_id,
+            Arc::clone(&self.store),
+            Arc::clone(&self.session_lock),
             move |store| Ok(store.save_remote_bundle(&jid, device_id, &bundle_xml)?),
         )
         .await
@@ -594,19 +680,27 @@ fn local_fingerprint(local: &store::LocalSignalState) -> Result<String, OmemoErr
     Ok(hex::encode(public.as_slice().get(1..).unwrap_or(&[])))
 }
 
+/// Run one store operation on a blocking task, serialised against every other
+/// operation on the same account.
+///
+/// `session_lock` is the G5 per-account lock described on
+/// [`OmemoManager::session_lock`], obtained from [`account_session_lock`] so
+/// that every manager over the same store directory passes the same one. It is
+/// held inside the blocking closure so no async task is blocked on it, and the
+/// guard is dropped when the closure returns, so no caller resumes while it is
+/// still held and no caller-side lock is ever taken under it.
 async fn run_blocking<F, R>(
-    store_dir: PathBuf,
-    requested_device_id: u32,
+    store: Arc<OmemoStore>,
+    session_lock: Arc<tokio::sync::Mutex<()>>,
     f: F,
 ) -> Result<R, OmemoError>
 where
-    F: FnOnce(OmemoStore) -> Result<R, OmemoError> + Send + 'static,
+    F: FnOnce(&OmemoStore) -> Result<R, OmemoError> + Send + 'static,
     R: Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let store = OmemoStore::new(store_dir);
-        let _ = requested_device_id;
-        f(store)
+        let _guard = session_lock.blocking_lock();
+        f(&store)
     })
     .await
     .map_err(|e| OmemoError::Task(e.to_string()))?
@@ -1045,17 +1139,21 @@ mod tests {
             .await
             .unwrap();
 
-        let version = run_blocking(alice_dir.path().to_path_buf(), 0, move |store| {
-            let open = store.open_signal_state(0)?;
-            // `Address` wraps an `Rc`, so it is built inside the blocking
-            // closure rather than captured by it.
-            let address = Address::new("bob@example.com".as_bytes(), bob_device_id as i32);
-            let record = open
-                .store_context
-                .load_session(&address)
-                .map_err(|e| OmemoError::Signal(e.to_string()))?;
-            Ok(record.state().version())
-        })
+        let version = run_blocking(
+            Arc::clone(&alice.store),
+            Arc::clone(&alice.session_lock),
+            move |store| {
+                let open = store.open_signal_state(0)?;
+                // `Address` wraps an `Rc`, so it is built inside the blocking
+                // closure rather than captured by it.
+                let address = Address::new("bob@example.com".as_bytes(), bob_device_id as i32);
+                let record = open
+                    .store_context
+                    .load_session(&address)
+                    .map_err(|e| OmemoError::Signal(e.to_string()))?;
+                Ok(record.state().version())
+            },
+        )
         .await
         .unwrap();
 
@@ -1247,6 +1345,291 @@ mod tests {
                 .await
                 .unwrap(),
             "no session may be bootstrapped when the policy refuses the send"
+        );
+    }
+
+    /// Concurrent encrypts on one session must not lose a ratchet step.
+    ///
+    /// Gate G5's §7.7 MUST. `OmemoStore::open_signal_state` builds a fresh
+    /// [`libsignal_protocol::Context`] per call, so the library's own
+    /// `signal_lock` cannot serialise two calls; without the manager's
+    /// per-account lock, two concurrent `encrypt` calls could load the same
+    /// session record and overwrite one another's ratchet updates.
+    ///
+    /// The assertion is on the receiver: every encrypted message must decrypt,
+    /// and the decrypted texts must be exactly the sent set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_encrypts_on_one_session_all_decrypt() {
+        const MESSAGES: [&str; 6] = ["one", "two", "three", "four", "five", "six"];
+
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let alice = OmemoManager::new(&config_for(
+            "alice@example.com/laptop",
+            alice_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+        let alice_device_id = alice.device_id().await;
+
+        // Bootstrap the session first, so every concurrent call below takes
+        // the same established ratchet rather than racing to build one.
+        let bootstrap = alice
+            .encrypt(
+                "bootstrap",
+                vec![remote_bundle(
+                    "bob@example.com",
+                    bob_device_id,
+                    bob_bundle.clone(),
+                )],
+            )
+            .await
+            .unwrap();
+        bob.decrypt("alice@example.com", alice_device_id, bootstrap)
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for text in MESSAGES {
+            let alice = alice.clone();
+            let recipients = vec![remote_bundle(
+                "bob@example.com",
+                bob_device_id,
+                bob_bundle.clone(),
+            )];
+            tasks.push(tokio::spawn(async move {
+                alice.encrypt(text, recipients).await.map(|e| (text, e))
+            }));
+        }
+
+        let mut encrypted = Vec::new();
+        for task in tasks {
+            encrypted.push(task.await.expect("encrypt task must not panic").unwrap());
+        }
+
+        // Every message must decrypt, and none may be a duplicate of another:
+        // a lost ratchet step surfaces here as a decrypt failure or a reused
+        // message key rather than as a silent success.
+        let mut decrypted: Vec<String> = Vec::new();
+        for (text, stanza) in encrypted {
+            let result = bob
+                .decrypt("alice@example.com", alice_device_id, stanza)
+                .await
+                .unwrap_or_else(|err| panic!("{text:?} must decrypt, got: {err}"));
+            decrypted.push(result.plaintext);
+        }
+
+        let mut expected: Vec<String> = MESSAGES.iter().map(|text| text.to_string()).collect();
+        decrypted.sort();
+        expected.sort();
+        assert_eq!(decrypted, expected, "every concurrent send must survive");
+    }
+
+    /// Two concurrent first opens and a later replacement share one identity
+    /// and one lock, including when the configured directory is missing.
+    #[tokio::test]
+    async fn independently_built_managers_over_one_store_share_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let config = config_for("alice@example.com/laptop", dir.path().join("new/store"));
+        let (first, second) =
+            tokio::try_join!(OmemoManager::new(&config), OmemoManager::new(&config)).unwrap();
+        let replacement = OmemoManager::new(&config).await.unwrap();
+
+        assert_eq!(first.device_id().await, second.device_id().await);
+        assert_eq!(first.device_id().await, replacement.device_id().await);
+        let _guard = first.session_lock.try_lock().unwrap();
+        assert!(second.session_lock.try_lock().is_err());
+        assert!(replacement.session_lock.try_lock().is_err());
+    }
+
+    /// A symlink can name the configured root or just its `v2` directory.
+    /// Repointing it after construction must not redirect a manager's I/O.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_stores_keep_the_original_lock_and_data_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("store");
+        let root_link = dir.path().join("alias");
+        let other_root = dir.path().join("other");
+        let v2_link = other_root.join("v2");
+        let redirected = TempDir::new().unwrap();
+        let config = config_for("alice@example.com/laptop", root.clone());
+        let first = OmemoManager::new(&config).await.unwrap();
+        symlink(&root, &root_link).unwrap();
+        std::fs::create_dir(&other_root).unwrap();
+        symlink(root.join("v2"), &v2_link).unwrap();
+
+        for (path, link) in [(&root_link, &root_link), (&other_root, &v2_link)] {
+            let alias = config_for(&config.jid, path.clone());
+            let manager = OmemoManager::new(&alias).await.unwrap();
+            assert!(Arc::ptr_eq(&first.session_lock, &manager.session_lock));
+
+            std::fs::remove_file(link).unwrap();
+            symlink(redirected.path(), link).unwrap();
+            manager.bundle().await.unwrap();
+            assert_eq!(
+                manager.diagnostics().await.fingerprint,
+                first.diagnostics().await.fingerprint
+            );
+            assert!(
+                std::fs::read_dir(redirected.path())
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+    }
+
+    /// Open the same fresh store concurrently through a direct path and a
+    /// sibling's `..`, then alternate the sends between the two managers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_managers_over_one_store_serialise_concurrent_sends() {
+        const MESSAGES: [&str; 6] = ["one", "two", "three", "four", "five", "six"];
+
+        let alice_dir = TempDir::new().unwrap();
+        let bob_dir = TempDir::new().unwrap();
+
+        let sibling = alice_dir.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        let alice_config = config_for("alice@example.com/laptop", alice_dir.path().join("store"));
+        let alias_config = config_for(&alice_config.jid, sibling.join("../store"));
+        let bob = OmemoManager::new(&config_for(
+            "bob@example.com/phone",
+            bob_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        let (first, second) = tokio::try_join!(
+            OmemoManager::new(&alice_config),
+            OmemoManager::new(&alias_config)
+        )
+        .unwrap();
+
+        assert_eq!(first.device_id().await, second.device_id().await);
+        assert!(
+            Arc::ptr_eq(&first.session_lock, &second.session_lock),
+            "both managers must serialise on the same account lock"
+        );
+
+        let bob_device_id = bob.device_id().await;
+        let bob_bundle = bob.bundle().await.unwrap();
+        let alice_device_id = first.device_id().await;
+
+        let bootstrap = first
+            .encrypt(
+                "bootstrap",
+                vec![remote_bundle(
+                    "bob@example.com",
+                    bob_device_id,
+                    bob_bundle.clone(),
+                )],
+            )
+            .await
+            .unwrap();
+        bob.decrypt("alice@example.com", alice_device_id, bootstrap)
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for (index, text) in MESSAGES.into_iter().enumerate() {
+            // Alternate senders so an unsynchronised pair of managers would
+            // interleave on the same session record.
+            let manager = if index % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            };
+            let recipients = vec![remote_bundle(
+                "bob@example.com",
+                bob_device_id,
+                bob_bundle.clone(),
+            )];
+            tasks.push(tokio::spawn(async move {
+                manager.encrypt(text, recipients).await.map(|e| (text, e))
+            }));
+        }
+
+        let mut encrypted = Vec::new();
+        for task in tasks {
+            encrypted.push(task.await.expect("encrypt task must not panic").unwrap());
+        }
+
+        let mut decrypted: Vec<String> = Vec::new();
+        for (text, stanza) in encrypted {
+            let result = bob
+                .decrypt("alice@example.com", alice_device_id, stanza)
+                .await
+                .unwrap_or_else(|err| panic!("{text:?} must decrypt, got: {err}"));
+            decrypted.push(result.plaintext);
+        }
+
+        let mut expected: Vec<String> = MESSAGES.iter().map(|text| text.to_string()).collect();
+        decrypted.sort();
+        expected.sort();
+        assert_eq!(
+            decrypted, expected,
+            "every send across both managers must survive"
+        );
+    }
+
+    /// Even the same JID can have two independent stores.
+    #[tokio::test]
+    async fn unrelated_store_directories_keep_independent_locks() {
+        let dir = TempDir::new().unwrap();
+        let a = config_for("alice@example.com/laptop", dir.path().join("a"));
+        let b = config_for(&a.jid, dir.path().join("b"));
+        let (first, second) =
+            tokio::try_join!(OmemoManager::new(&a), OmemoManager::new(&b)).unwrap();
+
+        let _guard = first.session_lock.try_lock().unwrap();
+        assert!(second.session_lock.try_lock().is_ok());
+    }
+
+    /// Both directory preparation and reading state under the lock can fail.
+    /// Fixing either problem must allow a later attempt to proceed.
+    #[tokio::test]
+    async fn a_failed_initialisation_still_permits_a_later_retry() {
+        let dir = TempDir::new().unwrap();
+        let config = config_for("alice@example.com/laptop", dir.path().to_path_buf());
+
+        let v2 = dir.path().join("v2");
+        std::fs::write(&v2, b"not a directory").unwrap();
+        assert!(matches!(
+            OmemoManager::new(&config).await,
+            Err(OmemoError::Store(OmemoStoreError::Io(_)))
+        ));
+        std::fs::remove_file(&v2).unwrap();
+
+        std::fs::create_dir(&v2).unwrap();
+        let identity = v2.join("identity.json");
+        std::fs::write(&identity, b"invalid json").unwrap();
+        let failed = OmemoManager::new(&config).await;
+        assert!(matches!(
+            failed,
+            Err(OmemoError::Store(OmemoStoreError::Json(_)))
+        ));
+
+        std::fs::remove_file(identity).unwrap();
+
+        let retried = OmemoManager::new(&config)
+            .await
+            .expect("a later attempt over the same directory must succeed");
+        assert!(
+            retried.device_id().await > 0,
+            "the retry must reach the store and resolve a device id"
         );
     }
 }

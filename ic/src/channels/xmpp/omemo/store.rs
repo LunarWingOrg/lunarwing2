@@ -89,6 +89,7 @@ pub struct OpenSignalState {
 #[derive(Debug, Clone)]
 pub struct OmemoStore {
     root: PathBuf,
+    v2_dir: PathBuf,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -127,8 +128,18 @@ struct LegacyIdentityDisk {
 }
 
 impl OmemoStore {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+    /// Prepare directories without reading any account state. Keep the root for
+    /// legacy identity migration and resolve `v2` separately: it can itself be
+    /// a symlink. The manager uses the same resolved path for locking and I/O.
+    pub fn new(root: &Path) -> Result<Self, OmemoStoreError> {
+        fs::create_dir_all(root)?;
+        let root = root.canonicalize()?;
+        let v2_dir = root.join("v2");
+        fs::create_dir_all(&v2_dir)?;
+        Ok(Self {
+            root,
+            v2_dir: v2_dir.canonicalize()?,
+        })
     }
 
     pub fn initialize(&self, requested_device_id: u32) -> Result<StoreMetadata, OmemoStoreError> {
@@ -153,8 +164,6 @@ impl OmemoStore {
         &self,
         requested_device_id: u32,
     ) -> Result<OpenSignalState, OmemoStoreError> {
-        fs::create_dir_all(self.v2_dir())?;
-
         let context =
             Context::new(DefaultCrypto).map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
         let mut state = self.load_or_init_local_state(&context, requested_device_id)?;
@@ -527,8 +536,8 @@ impl OmemoStore {
         Ok(())
     }
 
-    fn v2_dir(&self) -> PathBuf {
-        self.root.join("v2")
+    pub(super) fn v2_dir(&self) -> &Path {
+        &self.v2_dir
     }
 
     fn identity_path(&self) -> PathBuf {
@@ -866,7 +875,7 @@ mod tests {
     #[test]
     fn initialize_creates_v2_store_and_prekeys() {
         let dir = TempDir::new().unwrap();
-        let store = OmemoStore::new(dir.path().to_path_buf());
+        let store = OmemoStore::new(dir.path()).unwrap();
 
         let metadata = store.initialize(0).unwrap();
 
@@ -890,7 +899,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = OmemoStore::new(dir.path().to_path_buf());
+        let store = OmemoStore::new(dir.path()).unwrap();
         let metadata = store.initialize(4242).unwrap();
         assert_eq!(metadata.device_id, 4242);
         assert_eq!(
