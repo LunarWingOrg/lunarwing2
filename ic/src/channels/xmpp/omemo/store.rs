@@ -59,7 +59,6 @@ impl ProfileTagState {
     }
 }
 
-
 #[derive(Debug, Error)]
 pub enum OmemoStoreError {
     #[error("I/O error: {0}")]
@@ -400,7 +399,7 @@ impl OmemoStore {
             IdentityKeyPair::deserialize(&B64.decode(disk.identity_key_pair_b64.as_bytes())?)
                 .map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
         let expected_registration_id = registration_id_from_device_id(disk.device_id);
-        let tag_state = self.resolve_profile_tag(disk.profile_tag.as_deref())?;
+        let tag_state = self.resolve_profile_tag(disk.profile_tag.as_deref());
 
         let signed_pre_key = if tag_state == ProfileTagState::Purged {
             // The persisted signed prekey was generated under the other
@@ -454,22 +453,19 @@ impl OmemoStore {
     /// An absent tag means this path's own profile: no other stack has ever
     /// written this directory, so there is nothing to purge and no reason to
     /// distrust an existing session.
-    fn resolve_profile_tag(
-        &self,
-        tag: Option<&str>,
-    ) -> Result<ProfileTagState, OmemoStoreError> {
+    fn resolve_profile_tag(&self, tag: Option<&str>) -> ProfileTagState {
         let Some(tag) = tag else {
-            return Ok(ProfileTagState::Absent);
+            return ProfileTagState::Absent;
         };
         if pq::serves_profile(tag) {
-            return Ok(ProfileTagState::Current);
+            return ProfileTagState::Current;
         }
         tracing::warn!(
             tag = tag,
             served = pq::PROFILE_TAG,
             "purging retained OMEMO key material written under an unserved algorithm profile"
         );
-        Ok(ProfileTagState::Purged)
+        ProfileTagState::Purged
     }
 
     /// Remove every retained key artefact this store could still serve.
@@ -658,6 +654,39 @@ impl OmemoStore {
         }
         let disk: IdentityDisk = serde_json::from_slice(&fs::read(path)?)?;
         Ok(disk.next_pre_key_id.max(1))
+    }
+
+    /// Rewrite the persisted identity's algorithm tag, leaving every other
+    /// field as it was on disk.
+    ///
+    /// Test-only: it is how a store written under another profile is staged
+    /// without a second stack, which LunarWing does not have.
+    #[cfg(test)]
+    fn retag_persisted_identity(&self, tag: Option<String>) {
+        let path = self.identity_path();
+        let mut disk: IdentityDisk = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        disk.profile_tag = tag;
+        fs::write(&path, serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
+    }
+
+    /// Write one retained session record and one pinned remote identity.
+    ///
+    /// Test-only: these are the artefacts a purge has to remove, and the store
+    /// has no production path that creates them for an address without an
+    /// established session.
+    #[cfg(test)]
+    fn stage_retained_session(&self, address: &Address) {
+        let session = SessionDisk {
+            session_b64: B64.encode([1u8, 2, 3]),
+            extra_data_b64: None,
+        };
+        let session_path = self.session_path_for_addr(address);
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        fs::write(&session_path, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
+
+        let identity_path = self.trusted_identity_path_for_addr(address);
+        fs::create_dir_all(identity_path.parent().unwrap()).unwrap();
+        fs::write(&identity_path, [9u8; 33]).unwrap();
     }
 
     fn count_files(&self, dir: &Path) -> Result<usize, OmemoStoreError> {
@@ -1067,5 +1096,80 @@ mod tests {
         assert_eq!(identity_fingerprint(&[0x05, 0xaa, 0xbb, 0xcc]), "aabbcc");
         assert_eq!(identity_fingerprint(&[0xaa, 0xbb, 0xcc]), "bbcc");
         assert_eq!(identity_fingerprint(&[]), "");
+    }
+
+    /// A store whose persisted identity carries an algorithm tag this path does
+    /// not serve must not hand any of that material to a peer.
+    #[test]
+    fn an_unserved_profile_tag_purges_retained_key_material() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        let metadata = store.initialize(0).unwrap();
+        assert_eq!(metadata.profile_tag_state, Some(ProfileTagState::Absent));
+
+        let device_id = metadata.device_id;
+        let fingerprint = metadata.fingerprint.clone();
+        let signed_pre_key_id = store.open_signal_state(0).unwrap().local.signed_pre_key_id;
+        let address = Address::new(b"bob@example.com", 9);
+        store.stage_retained_session(&address);
+
+        let retained = store.signed_pre_key_path(signed_pre_key_id);
+        let stale_signed_pre_key = fs::read(&retained).unwrap();
+        assert!(store.session_path_for_addr(&address).exists());
+        assert!(retained.exists());
+        assert!(store.trusted_identity_path_for_addr(&address).exists());
+
+        store.retag_persisted_identity(Some("omemo-pq-1".to_string()));
+
+        let metadata = store.initialize(0).unwrap();
+
+        assert_eq!(metadata.profile_tag_state, Some(ProfileTagState::Purged));
+        // The identity a device already published stays, so peers that pinned
+        // it are not stranded; only what a peer could still be handed is gone.
+        assert_eq!(metadata.device_id, device_id);
+        assert_eq!(metadata.fingerprint, fingerprint);
+        assert!(!store.session_path_for_addr(&address).exists());
+        assert!(!store.trusted_identity_path_for_addr(&address).exists());
+        assert_ne!(fs::read(&retained).unwrap(), stale_signed_pre_key);
+        assert!(metadata.prekeys_available >= MIN_PRE_KEY_COUNT);
+    }
+
+    /// Purging is keyed off the tag, not a migration flag, so a second load of
+    /// the rewritten store must be a no-op.
+    #[test]
+    fn a_purged_store_is_idempotent_on_the_next_load() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+
+        store.retag_persisted_identity(Some("omemo-pq-1".to_string()));
+        assert_eq!(
+            store.initialize(0).unwrap().profile_tag_state,
+            Some(ProfileTagState::Purged)
+        );
+
+        let second = store.initialize(0).unwrap();
+        assert_eq!(second.profile_tag_state, Some(ProfileTagState::Current));
+        assert_eq!(
+            store.initialize(0).unwrap().profile_tag_state,
+            Some(ProfileTagState::Current)
+        );
+    }
+
+    /// An untagged store predates the tag and has only ever held this path's
+    /// own profile, so nothing may be purged and sessions must survive.
+    #[test]
+    fn an_untagged_store_is_served_without_purging() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        let metadata = store.initialize(0).unwrap();
+        let fingerprint = metadata.fingerprint.clone();
+
+        store.retag_persisted_identity(None);
+        let reopened = store.initialize(0).unwrap();
+
+        assert_eq!(reopened.profile_tag_state, Some(ProfileTagState::Absent));
+        assert_eq!(reopened.fingerprint, fingerprint);
+        assert_eq!(reopened.device_id, metadata.device_id);
     }
 }
