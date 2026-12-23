@@ -2046,6 +2046,14 @@ fn parse_migration_manifest(
     if manifest.ledger.scope_id != manifest.scope_id {
         return Err(KeyManagerError::InvalidLedger);
     }
+    // BJC-4: the incoming side must apply the same settlement rule the
+    // outgoing side does. A readable ledger is not a settled one — an in-flight
+    // activation keeps the `Installed` name while its rollback snapshot is
+    // retained — so a manifest carrying such a contact must be refused here
+    // rather than imported and left to fail later.
+    if !ledger_contacts_permit_migration(&manifest.ledger) {
+        return Err(KeyManagerError::InvalidLedger);
+    }
     validate_manifest_ledger(contacts_toml.as_bytes(), &manifest.ledger, false)
         .map_err(|_| KeyManagerError::InvalidLedger)?;
     Ok(manifest)
@@ -9558,6 +9566,102 @@ my_dm_chacha_secret = "{bob_private}"
         replace_file(&workspace, &path, b"{ not a pending record").expect("corrupt record");
         assert!(migration_ready(&pair.initiator, SCOPE).is_err());
         assert!(export_migration(&pair.initiator, SCOPE, &pair.attestation).is_err());
+    }
+
+    // BJC-4: the outgoing side refuses an in-flight activation because it
+    // checks settlement, so the incoming side must refuse the same ledger and
+    // contact data too. A readable ledger is not a settled one.
+    #[test]
+    fn incoming_manifest_requires_settled_ledger_contacts() {
+        let (pair, _) = installed_pair();
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        let installed_config =
+            fs::read(pair.initiator.darkirc_dir().join(CONFIG_FILE)).expect("read installed config");
+        let contacts = contacts_toml(&installed_config).expect("contacts toml");
+        let installed = parse_ledger(
+            &workspace.read_required(LEDGER_FILE).expect("ledger bytes"),
+            SCOPE,
+        )
+        .expect("installed ledger");
+
+        // The settled Stage A contact still passes: this is the ordinary
+        // migration path and the new check must not break it.
+        let settled = migration_manifest(contacts.expose_secret(), installed.clone());
+        let settled_bytes = migration_bytes(&settled).expect("settled manifest bytes");
+        parse_migration_manifest(&settled_bytes, &pair.attestation)
+            .expect("settled manifest parses");
+
+        // The same contact carrying an in-flight activation intent is readable
+        // but unsettled, so no manifest may be accepted for it.
+        let mut in_flight = installed;
+        let contact = in_flight
+            .contacts
+            .get_mut("bob")
+            .expect("installed bob contact");
+        contact.activation_deadline = EXCHANGE_NOW + ACTIVATION_WINDOW_SECONDS;
+        contact.rollback_tx_id = "b".repeat(32);
+        contact.rollback_contact_toml_hash = format!("sha256:{}", "c".repeat(64));
+        validate_ledger(&in_flight).expect("in-flight activation stays readable");
+        assert!(!ledger_contacts_permit_migration(&in_flight));
+
+        let unsettled = migration_manifest(contacts.expose_secret(), in_flight);
+        let unsettled_bytes = migration_bytes(&unsettled).expect("unsettled manifest bytes");
+        assert!(matches!(
+            parse_migration_manifest(&unsettled_bytes, &pair.attestation),
+            Err(KeyManagerError::InvalidLedger)
+        ));
+        assert!(matches!(
+            parse_migration_manifest_unbound(&unsettled_bytes),
+            Err(KeyManagerError::InvalidLedger)
+        ));
+        assert!(matches!(
+            validate_migration(&unsettled_bytes, &pair.attestation),
+            Err(KeyManagerError::InvalidLedger)
+        ));
+
+        // Ordinary recovery still reads in-flight state: the settlement rule
+        // belongs to the migration path, not to reading the ledger. The
+        // read-only snapshot refuses a held rollback snapshot, so read the
+        // committed bytes through the workspace instead.
+        let (pending_pair, _) = installed_pair();
+        begin_activation(
+            &pending_pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            EXCHANGE_NOW + 10,
+        )
+        .expect("record activation intent");
+        let pending_workspace = Workspace::open(pending_pair.initiator.clone()).expect("workspace");
+        let intent_ledger = parse_ledger(
+            &pending_workspace
+                .read_required(LEDGER_FILE)
+                .expect("intent ledger bytes"),
+            SCOPE,
+        )
+        .expect("in-flight ledger parses for ordinary recovery");
+        assert_eq!(
+            intent_ledger.contacts["bob"].rollback_tx_id.len(),
+            32,
+            "the recorded intent must survive an ordinary read"
+        );
+    }
+
+    // Build a manifest around an explicit ledger so a test can assert the
+    // incoming settlement rule without an export that would refuse it.
+    fn migration_manifest(contacts_toml: &str, ledger: Ledger) -> MigrationManifest {
+        let ledger_bytes = ledger_bytes(&ledger).expect("ledger bytes");
+        MigrationManifest {
+            schema: MIGRATION_SCHEMA.to_owned(),
+            scope_id: SCOPE.to_owned(),
+            generator_profile: MIGRATION_GENERATOR_PROFILE.to_owned(),
+            binary_sha256: exchange_attestation().binary_sha256().to_owned(),
+            key_format: MIGRATION_KEY_FORMAT.to_owned(),
+            source_revision: MIGRATION_SOURCE_REVISION.to_owned(),
+            contacts_hash: sha256(contacts_toml.as_bytes()),
+            contacts_toml: SecretString::from(contacts_toml.to_owned()),
+            ledger_hash: sha256(&ledger_bytes),
+            ledger,
+        }
     }
 
     #[test]
