@@ -412,6 +412,9 @@ impl Agent {
 /// failure state is cleared. Without this only worker-path successes cleared
 /// the row, so a healthy tool stayed "terminal" until the next restart. Only
 /// successes count: an error or a refusal must never clear a prior incident.
+/// Interactive hooks and approval checks gate calls before enqueueing.
+/// For calls that run, use the execution result: returned data may itself
+/// describe a denial unrelated to this call (WI#1275).
 pub(super) fn note_tool_success(store: Option<Arc<dyn crate::db::Database>>, name: &str, ok: bool) {
     let Some(store) = store else {
         return;

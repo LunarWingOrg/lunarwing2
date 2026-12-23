@@ -38,6 +38,10 @@ mod thread_ops;
 mod tool_images;
 pub mod undo;
 
+#[cfg(all(test, feature = "libsql"))]
+#[path = "wi1275_tests.rs"]
+mod wi1275_tests;
+
 pub use agent_loop::{Agent, AgentDeps};
 pub(crate) use agent_loop::{HARD_KILL_GRACE_SECS, truncate_for_preview};
 #[cfg(test)]
