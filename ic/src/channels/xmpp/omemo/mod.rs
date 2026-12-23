@@ -76,9 +76,9 @@ pub struct OmemoDiagnostics {
     pub bundle_published: bool,
     pub prekeys_available: usize,
     pub migration_state: String,
-    /// How the last load resolved the persisted algorithm tag: `absent`,
-    /// `current` or `purged`. Names only — this is a migration record, not key
-    /// material.
+    /// Profile tag state in the latest metadata applied to this manager.
+    /// Session lookups leave it unchanged; a later bundle can supersede a
+    /// `purged` result with `current`. The bridge omits this field.
     pub profile_tag_state: String,
     pub last_omemo_error: Option<String>,
     /// The resolved key-establishment policy.
@@ -679,8 +679,7 @@ impl OmemoManager {
     }
 }
 
-/// The diagnostics label for a resolved profile tag, keeping the last known
-/// value when an operation built no metadata from a persisted identity.
+/// Label the supplied metadata, using `unknown` when it has no tag state.
 fn profile_tag_label(state: Option<store::ProfileTagState>) -> String {
     state.map_or_else(|| "unknown".to_string(), |state| state.as_str().to_string())
 }
@@ -814,6 +813,23 @@ mod tests {
             device_id,
             bundle,
         }
+    }
+
+    #[tokio::test]
+    async fn profile_diagnostics_follow_applied_metadata_across_session_lookups() {
+        let dir = TempDir::new().unwrap();
+        let config = config_for("alice@example.com/laptop", dir.path().to_path_buf());
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
+
+        let manager = OmemoManager::new(&config).await.unwrap();
+        assert_eq!(manager.diagnostics().await.profile_tag_state, "purged");
+
+        assert!(!manager.has_session("bob@example.com", 9).await.unwrap());
+        assert_eq!(manager.diagnostics().await.profile_tag_state, "purged");
+        manager.bundle().await.unwrap();
+        assert_eq!(manager.diagnostics().await.profile_tag_state, "current");
     }
 
     #[tokio::test]

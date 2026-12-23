@@ -29,23 +29,15 @@ const ACTIVE_SIGNED_PRE_KEY_ID: u32 = 1;
 const TARGET_PRE_KEY_COUNT: u32 = 100;
 const MIN_PRE_KEY_COUNT: usize = 20;
 
-/// How the last load of the persisted identity resolved its algorithm tag.
-///
-/// Gate G5 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` point 4 requires the
-/// purge of retained key material to be keyed off the algorithm tag rather than
-/// a migration flag, so the repair is idempotent. This records what that purge
-/// did, so an operator can see a store that was repaired rather than having to
-/// infer it from an empty session directory.
+/// How one successful store open resolved the persisted profile tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileTagState {
-    /// No persisted identity existed, so there was nothing to purge.
+    /// A fresh store or an identity written before profile tags existed.
     Absent,
     /// The persisted identity carried this path's own tag and was kept.
     Current,
-    /// The persisted identity carried a different tag. Every session, one-time
-    /// prekey and trusted identity was removed and the identity was rewritten
-    /// under this path's tag, keeping the device id and identity key so
-    /// published bundles stay valid.
+    /// An explicitly supported migration replaced the signed and one-time
+    /// prekeys, retaining the local identity, device ID and peer trust pins.
     Purged,
 }
 
@@ -71,6 +63,12 @@ pub enum OmemoStoreError {
     Signal(String),
     #[error("record not found: {0}")]
     NotFound(String),
+    #[error("unsupported OMEMO store profile")]
+    UnsupportedProfile,
+    #[error("incomplete replacement OMEMO prekey pool")]
+    IncompletePreKeyPool,
+    #[error("OMEMO profile migration rollback failed; previous records retained for recovery")]
+    ProfileRollback,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,8 +97,7 @@ pub struct StoreMetadata {
     pub fingerprint: String,
     pub migration_state: MigrationState,
     pub prekeys_available: usize,
-    /// How the last load resolved the persisted algorithm tag. `None` on the
-    /// paths that build metadata without reading a persisted identity.
+    /// The profile tag result for the open that produced this metadata.
     pub profile_tag_state: Option<ProfileTagState>,
 }
 
@@ -138,15 +135,21 @@ struct IdentityDisk {
     signed_pre_key_b64: String,
     next_pre_key_id: u32,
     migration_state: MigrationState,
-    /// Algorithm profile this material was written under.
-    ///
-    /// Absent in stores written before the tag existed, which is why it is
-    /// optional: an untagged store is this path's own profile by definition,
-    /// since no other stack has ever written here. A store that *does* carry
-    /// a tag this path does not serve has its retained key material purged
-    /// rather than served — see [`ProfileTagState`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Only an omitted field denotes a pre-tag store. Explicit null is invalid.
+    #[serde(
+        default,
+        deserialize_with = "present_profile_tag",
+        skip_serializing_if = "Option::is_none"
+    )]
     profile_tag: Option<String>,
+}
+
+fn present_profile_tag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid OMEMO profile tag"))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -212,9 +215,14 @@ impl OmemoStore {
     ) -> Result<OpenSignalState, OmemoStoreError> {
         let context =
             Context::new(DefaultCrypto).map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
-        let (mut state, profile_tag_state) =
+        let (state, profile_tag_state) =
             self.load_or_init_local_state(&context, requested_device_id)?;
-        let prekeys_available = self.ensure_prekeys(&context, &mut state)?;
+        let prekeys_available = if profile_tag_state == ProfileTagState::Purged {
+            // Migration checks the entire replacement pool before commit.
+            TARGET_PRE_KEY_COUNT as usize
+        } else {
+            self.ensure_prekeys(&context, &state)?
+        };
         let store_context = self.create_store_context(&context, &state)?;
 
         Ok(OpenSignalState {
@@ -324,7 +332,7 @@ impl OmemoStore {
         requested_device_id: u32,
     ) -> Result<(LocalSignalState, ProfileTagState), OmemoStoreError> {
         let identity_path = self.identity_path();
-        if identity_path.exists() {
+        if identity_path.try_exists()? {
             let disk: IdentityDisk = serde_json::from_slice(&fs::read(&identity_path)?)?;
             return self.load_persisted_state(context, disk);
         }
@@ -373,53 +381,34 @@ impl OmemoStore {
         Ok((state, ProfileTagState::Absent))
     }
 
-    /// Rebuild local state from a persisted identity, purging retained key
-    /// material that was written under an algorithm profile this path does not
-    /// serve.
-    ///
-    /// Gate G5 point 4 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`: a device that
-    /// changes a published key's algorithm and merely generates new keys leaves
-    /// its retention path serving the old ones, every peer refuses the bundle,
-    /// and the one-time pool never refills because its count already sits at
-    /// target. The repair therefore purges at load time, keyed off the
-    /// algorithm tag rather than a migration flag, so it is idempotent: a second
-    /// load of the rewritten store is a no-op.
-    ///
-    /// The identity key pair, device id and signed prekey are kept. They are
-    /// what the device has already published, and dropping them would strand
-    /// every peer that pinned this identity. What is removed is everything a
-    /// peer could still be handed from the old profile: sessions, one-time
-    /// prekeys, retained signed prekeys and pinned remote identities.
+    /// Validate the profile before processing any keys or repairing the
+    /// envelope. A supported transition keeps the identity and device ID,
+    /// signs a new prekey and retires the incompatible material (G5 §7.6).
     fn load_persisted_state(
         &self,
         context: &Context,
         disk: IdentityDisk,
     ) -> Result<(LocalSignalState, ProfileTagState), OmemoStoreError> {
+        let tag_state = Self::resolve_profile_tag(disk.profile_tag.as_deref())?;
         let identity_key_pair =
             IdentityKeyPair::deserialize(&B64.decode(disk.identity_key_pair_b64.as_bytes())?)
                 .map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
         let expected_registration_id = registration_id_from_device_id(disk.device_id);
-        let tag_state = self.resolve_profile_tag(disk.profile_tag.as_deref());
 
-        let signed_pre_key = if tag_state == ProfileTagState::Purged {
-            // The persisted signed prekey was generated under the other
-            // profile, so it is not served; a fresh one is signed by the kept
-            // identity key pair.
-            generate_signed_pre_key(
+        let (signed_pre_key_id, signed_pre_key) = if tag_state == ProfileTagState::Purged {
+            let replacement = generate_signed_pre_key(
                 context,
                 &identity_key_pair,
                 ACTIVE_SIGNED_PRE_KEY_ID,
                 SystemTime::now(),
             )
-            .map_err(|e| OmemoStoreError::Signal(e.to_string()))?
+            .map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
+            (ACTIVE_SIGNED_PRE_KEY_ID, replacement)
         } else {
-            SessionSignedPreKey::deserialize(&B64.decode(disk.signed_pre_key_b64.as_bytes())?)
-                .map_err(|e| OmemoStoreError::Signal(e.to_string()))?
-        };
-        let signed_pre_key_id = if tag_state == ProfileTagState::Purged {
-            ACTIVE_SIGNED_PRE_KEY_ID
-        } else {
-            disk.signed_pre_key_id
+            let retained =
+                SessionSignedPreKey::deserialize(&B64.decode(disk.signed_pre_key_b64.as_bytes())?)
+                    .map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
+            (disk.signed_pre_key_id, retained)
         };
 
         let state = LocalSignalState {
@@ -435,8 +424,7 @@ impl OmemoStore {
             disk.version < STORE_VERSION || disk.registration_id != expected_registration_id;
         let next_pre_key_id = disk.next_pre_key_id.max(1);
         if tag_state == ProfileTagState::Purged {
-            self.purge_retained_key_material()?;
-            self.persist_local_state(&state, next_pre_key_id)?;
+            self.migrate_profile(context, &state, next_pre_key_id)?;
         } else if envelope_stale {
             let sessions_dir = self.sessions_dir();
             if sessions_dir.exists() {
@@ -448,50 +436,93 @@ impl OmemoStore {
         Ok((state, tag_state))
     }
 
-    /// Classify a persisted algorithm tag and record what it implies.
-    ///
-    /// An absent tag means this path's own profile: no other stack has ever
-    /// written this directory, so there is nothing to purge and no reason to
-    /// distrust an existing session.
-    fn resolve_profile_tag(&self, tag: Option<&str>) -> ProfileTagState {
-        let Some(tag) = tag else {
-            return ProfileTagState::Absent;
-        };
-        if pq::serves_profile(tag) {
-            return ProfileTagState::Current;
-        }
-        tracing::warn!(
-            tag = tag,
-            served = pq::PROFILE_TAG,
-            "purging retained OMEMO key material written under an unserved algorithm profile"
-        );
-        ProfileTagState::Purged
-    }
-
-    /// Remove every retained key artefact this store could still serve.
-    ///
-    /// The remote caches are removed with the rest. They are not key material,
-    /// but a cached bundle from the old profile is exactly what a peer would
-    /// have to refuse, and nothing on this path reads them back anyway.
-    fn purge_retained_key_material(&self) -> Result<(), OmemoStoreError> {
-        for dir in [
-            self.sessions_dir(),
-            self.prekeys_dir(),
-            self.signed_prekeys_dir(),
-            self.trusted_identities_dir(),
-            self.cache_dir(),
-        ] {
-            if dir.exists() {
-                fs::remove_dir_all(&dir)?;
+    fn resolve_profile_tag(tag: Option<&str>) -> Result<ProfileTagState, OmemoStoreError> {
+        match tag {
+            None => Ok(ProfileTagState::Absent),
+            Some(tag) if pq::serves_profile(tag) => Ok(ProfileTagState::Current),
+            Some(tag) if pq::can_migrate_profile(tag) => Ok(ProfileTagState::Purged),
+            Some(_) => {
+                tracing::warn!(
+                    reason = "unsupported-profile",
+                    served = pq::PROFILE_TAG,
+                    "refusing to open OMEMO store"
+                );
+                Err(OmemoStoreError::UnsupportedProfile)
             }
         }
-        Ok(())
+    }
+
+    /// Stage the full replacement on the same filesystem under the account
+    /// lock. Peer trust pins stay in place throughout. The identity rename
+    /// commits the new tag only after the new pool and signed prekey are live.
+    fn migrate_profile(
+        &self,
+        context: &Context,
+        state: &LocalSignalState,
+        next_pre_key_id: u32,
+    ) -> Result<(), OmemoStoreError> {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let work = builder.prefix(".profile-").tempdir_in(self.v2_dir())?;
+        let staged = Self {
+            root: self.root.clone(),
+            v2_dir: work.path().join("next"),
+        };
+        staged.persist_local_state(state, next_pre_key_id)?;
+        if staged.ensure_prekeys(context, state)? != TARGET_PRE_KEY_COUNT as usize {
+            return Err(OmemoStoreError::IncompletePreKeyPool);
+        }
+
+        // Record each completed rename so a failed install can undo just
+        // those moves, in reverse order, before releasing the account lock.
+        let mut moves = Vec::new();
+        let result = (|| {
+            let mut move_record = |from: PathBuf, to: PathBuf| -> io::Result<()> {
+                fs::rename(&from, &to)?;
+                moves.push((from, to));
+                Ok(())
+            };
+            let backup = Self {
+                root: self.root.clone(),
+                v2_dir: work.path().to_owned(),
+            };
+            for dir in [
+                Self::sessions_dir,
+                Self::cache_dir,
+                Self::prekeys_dir,
+                Self::signed_prekeys_dir,
+            ] {
+                let live = dir(self);
+                if live.try_exists()? {
+                    move_record(live, dir(&backup))?;
+                }
+            }
+            move_record(staged.prekeys_dir(), self.prekeys_dir())?;
+            move_record(staged.signed_prekeys_dir(), self.signed_prekeys_dir())?;
+            let tmp = self.identity_path().with_extension("tmp");
+            move_record(staged.identity_path(), tmp.clone())?;
+            fs::rename(tmp, self.identity_path())
+        })();
+        if result.is_err() {
+            for (from, to) in moves.into_iter().rev() {
+                if fs::rename(to, from).is_err() {
+                    // Never let TempDir cleanup destroy an unrestored backup.
+                    let _ = work.keep();
+                    return Err(OmemoStoreError::ProfileRollback);
+                }
+            }
+        }
+        result.map_err(OmemoStoreError::Io)
     }
 
     fn ensure_prekeys(
         &self,
         context: &Context,
-        state: &mut LocalSignalState,
+        state: &LocalSignalState,
     ) -> Result<usize, OmemoStoreError> {
         fs::create_dir_all(self.prekeys_dir())?;
         fs::create_dir_all(self.signed_prekeys_dir())?;
@@ -662,31 +693,33 @@ impl OmemoStore {
     /// Test-only: it is how a store written under another profile is staged
     /// without a second stack, which LunarWing does not have.
     #[cfg(test)]
-    fn retag_persisted_identity(&self, tag: Option<String>) {
+    pub(super) fn retag_persisted_identity(&self, tag: Option<String>) {
         let path = self.identity_path();
         let mut disk: IdentityDisk = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         disk.profile_tag = tag;
         fs::write(&path, serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
     }
 
-    /// Write one retained session record and one pinned remote identity.
-    ///
-    /// Test-only: these are the artefacts a purge has to remove, and the store
-    /// has no production path that creates them for an address without an
-    /// established session.
+    /// A supported migration retires sessions and caches but preserves pins.
     #[cfg(test)]
-    fn stage_retained_session(&self, address: &Address) {
+    fn stage_peer_records(&self) -> Address {
+        let address = Address::new(b"bob@example.com", 9);
         let session = SessionDisk {
             session_b64: B64.encode([1u8, 2, 3]),
             extra_data_b64: None,
         };
-        let session_path = self.session_path_for_addr(address);
+        let session_path = self.session_path_for_addr(&address);
         fs::create_dir_all(session_path.parent().unwrap()).unwrap();
         fs::write(&session_path, serde_json::to_vec_pretty(&session).unwrap()).unwrap();
 
-        let identity_path = self.trusted_identity_path_for_addr(address);
+        let identity_path = self.trusted_identity_path_for_addr(&address);
         fs::create_dir_all(identity_path.parent().unwrap()).unwrap();
         fs::write(&identity_path, [9u8; 33]).unwrap();
+        self.save_remote_device_list("bob@example.com", &[9])
+            .unwrap();
+        self.save_remote_bundle("bob@example.com", 9, "<bundle/>")
+            .unwrap();
+        address
     }
 
     fn count_files(&self, dir: &Path) -> Result<usize, OmemoStoreError> {
@@ -1045,8 +1078,24 @@ fn identity_fingerprint(public_key: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+
     use tempfile::TempDir;
+
+    use super::*;
+
+    fn store_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(store_files(&path));
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+        files
+    }
 
     #[test]
     fn initialize_creates_v2_store_and_prekeys() {
@@ -1098,10 +1147,60 @@ mod tests {
         assert_eq!(identity_fingerprint(&[]), "");
     }
 
-    /// A store whose persisted identity carries an algorithm tag this path does
-    /// not serve must not hand any of that material to a peer.
     #[test]
-    fn an_unserved_profile_tag_purges_retained_key_material() {
+    fn unknown_and_malformed_profiles_leave_all_records_untouched() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+        let path = store.identity_path();
+        let mut disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // Refusal must also precede the older envelope migration.
+        disk["version"] = serde_json::json!(STORE_VERSION - 1);
+        for invalid in [
+            serde_json::json!(""),
+            serde_json::json!("legacy-omemo-0.3.0 "),
+            serde_json::json!("unknown-profile"),
+            serde_json::json!("omemo-pq-1"),
+            serde_json::json!(null),
+            serde_json::json!(42),
+            serde_json::json!({"name": pq::PROFILE_TAG}),
+        ] {
+            disk["profile_tag"] = invalid;
+            fs::write(&path, serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
+            let before = store_files(store.v2_dir());
+            assert!(store.initialize(0).is_err());
+            assert!(store.build_local_bundle(0).is_err());
+            assert!(store_files(store.v2_dir()) == before);
+        }
+    }
+
+    #[test]
+    fn rejected_profile_warning_omits_the_untrusted_value() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        let marker = "synthetic-profile-marker";
+        store.retag_persisted_identity(Some(marker.to_string()));
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let err =
+            tracing::subscriber::with_default(subscriber, || store.initialize(0)).unwrap_err();
+        assert!(matches!(err, OmemoStoreError::UnsupportedProfile));
+        assert!(!format!("{err:?} {err}").contains(marker));
+        let warning = fs::read_to_string(log.path()).unwrap();
+        assert_eq!(warning.matches("WARN").count(), 1);
+        assert!(warning.contains("unsupported-profile"));
+        assert!(warning.contains(pq::PROFILE_TAG));
+        assert!(!warning.contains(marker));
+    }
+
+    #[test]
+    fn supported_profile_migration_replaces_prekeys_and_preserves_trust() {
         let dir = TempDir::new().unwrap();
         let store = OmemoStore::new(dir.path()).unwrap();
         let metadata = store.initialize(0).unwrap();
@@ -1110,50 +1209,73 @@ mod tests {
         let device_id = metadata.device_id;
         let fingerprint = metadata.fingerprint.clone();
         let signed_pre_key_id = store.open_signal_state(0).unwrap().local.signed_pre_key_id;
-        let address = Address::new(b"bob@example.com", 9);
-        store.stage_retained_session(&address);
+        let address = store.stage_peer_records();
 
         let retained = store.signed_pre_key_path(signed_pre_key_id);
         let stale_signed_pre_key = fs::read(&retained).unwrap();
-        assert!(store.session_path_for_addr(&address).exists());
-        assert!(retained.exists());
-        assert!(store.trusted_identity_path_for_addr(&address).exists());
-
-        store.retag_persisted_identity(Some("omemo-pq-1".to_string()));
+        let inactive = store.signed_pre_key_path(signed_pre_key_id + 1);
+        fs::write(&inactive, &stale_signed_pre_key).unwrap();
+        let old_prekeys = store_files(&store.prekeys_dir());
+        let pin = store.trusted_identity_path_for_addr(&address);
+        let trusted = fs::read(&pin).unwrap();
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
 
         let metadata = store.initialize(0).unwrap();
 
         assert_eq!(metadata.profile_tag_state, Some(ProfileTagState::Purged));
-        // The identity a device already published stays, so peers that pinned
-        // it are not stranded; only what a peer could still be handed is gone.
         assert_eq!(metadata.device_id, device_id);
         assert_eq!(metadata.fingerprint, fingerprint);
         assert!(!store.session_path_for_addr(&address).exists());
-        assert!(!store.trusted_identity_path_for_addr(&address).exists());
-        assert_ne!(fs::read(&retained).unwrap(), stale_signed_pre_key);
-        assert!(metadata.prekeys_available >= MIN_PRE_KEY_COUNT);
+        assert!(!store.cache_dir().exists());
+        assert_eq!(fs::read(pin).unwrap(), trusted);
+        assert!(fs::read(retained).unwrap() != stale_signed_pre_key);
+        assert!(!inactive.exists());
+        assert_eq!(metadata.prekeys_available, TARGET_PRE_KEY_COUNT as usize);
+        assert!(old_prekeys.keys().all(|path| !path.exists()));
     }
 
-    /// Purging is keyed off the tag, not a migration flag, so a second load of
-    /// the rewritten store must be a no-op.
+    #[test]
+    fn failed_profile_rewrite_restores_the_original_store_and_allows_retry() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        let address = store.stage_peer_records();
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
+        let blocker = store.identity_path().with_extension("tmp");
+        fs::create_dir(&blocker).unwrap();
+        let before = store_files(store.v2_dir());
+
+        assert!(matches!(store.initialize(0), Err(OmemoStoreError::Io(_))));
+        assert!(store_files(store.v2_dir()) == before);
+        fs::remove_dir(blocker).unwrap();
+        let (bundle, retry) = store.build_local_bundle(0).unwrap();
+        assert_eq!(retry.profile_tag_state, Some(ProfileTagState::Purged));
+        assert_eq!(retry.prekeys_available, TARGET_PRE_KEY_COUNT as usize);
+        assert_eq!(bundle.prekeys.unwrap().keys.len(), retry.prekeys_available);
+        assert_eq!(
+            fs::read(store.trusted_identity_path_for_addr(&address)).unwrap(),
+            [9u8; 33]
+        );
+    }
+
+    /// The new tag prevents a second migration on the next open.
     #[test]
     fn a_purged_store_is_idempotent_on_the_next_load() {
         let dir = TempDir::new().unwrap();
         let store = OmemoStore::new(dir.path()).unwrap();
         store.initialize(0).unwrap();
 
-        store.retag_persisted_identity(Some("omemo-pq-1".to_string()));
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
         assert_eq!(
             store.initialize(0).unwrap().profile_tag_state,
             Some(ProfileTagState::Purged)
         );
 
+        store.stage_peer_records();
+        let before = store_files(store.v2_dir());
         let second = store.initialize(0).unwrap();
         assert_eq!(second.profile_tag_state, Some(ProfileTagState::Current));
-        assert_eq!(
-            store.initialize(0).unwrap().profile_tag_state,
-            Some(ProfileTagState::Current)
-        );
+        assert!(store_files(store.v2_dir()) == before);
     }
 
     /// An untagged store predates the tag and has only ever held this path's
@@ -1165,11 +1287,14 @@ mod tests {
         let metadata = store.initialize(0).unwrap();
         let fingerprint = metadata.fingerprint.clone();
 
+        store.stage_peer_records();
+        let tagged = store_files(store.v2_dir());
         store.retag_persisted_identity(None);
         let reopened = store.initialize(0).unwrap();
 
         assert_eq!(reopened.profile_tag_state, Some(ProfileTagState::Absent));
         assert_eq!(reopened.fingerprint, fingerprint);
         assert_eq!(reopened.device_id, metadata.device_id);
+        assert!(store_files(store.v2_dir()) == tagged);
     }
 }
