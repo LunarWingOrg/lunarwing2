@@ -49,17 +49,50 @@ The non-destructive test suite covers code and fixture acceptance. Final Stage A
 promotion still requires `ic/scripts/live-tests/darkirc-stage-a-h3.sh` to pass
 on dedicated real systemd-user and OpenRC hosts.
 
-## Stage B: Local Activation — Disabled
+## Stage B: Local Activation — Implemented In Source
 
-Implement only after a dedicated design and recovery review:
+Stage B drives exactly two transitions out of Stage A's terminal `Installed`
+state, and only these two:
 
-1. Durable activation intent, operation ID, and bounded deadline.
-2. Init-agnostic restart or verified reload exclusively through mt-admin.
-3. Strict service/adapter health plus active-config fingerprint verification.
-4. Journal recovery for every pre-restart, restart, health, and cleanup phase.
-5. Automatic local rollback with a bounded previous-config snapshot when health
-   fails; no restart loop after rollback failure.
-6. Exact systemd-user/OpenRC parity tests and secret-leak scans.
+```text
+Installed ──begin_activation──▶ activation intent (snapshot held)
+    ├──confirm_activation(Healthy)───▶ LocallyActivated (pending record retired)
+    └──confirm_activation(Unhealthy)─▶ RolledBack      (snapshot restored)
+```
+
+`begin_activation` records a durable activation intent under the normal
+transaction journal, sets a bounded `ACTIVATION_WINDOW_SECONDS` deadline, and
+holds one bounded rollback snapshot per contact. The snapshot is the config
+rebuilt **without** the contact: Stage A already wrote the contact into the
+active TOML, so restoring that file would restore the key whose activation
+never passed a health check.
+
+`confirm_activation` resolves the intent against a strict health verdict
+supplied by the caller. A healthy verdict advances the contact to
+`LocallyActivated` and retires Stage A's secret-bearing pending record — the
+only path that ever retires an `Installed` record. An unhealthy verdict
+restores the snapshot, removes the contact from the active config, and advances
+the contact to `RolledBack`; it never retries and never loops. A verdict past
+the recorded deadline may only roll back: a healthy verdict for an overdue
+intent is refused with `VerificationOverdue` rather than silently accepted.
+
+The key manager never restarts a service or opens an authenticated adapter
+connection itself. It records intent, gates on the caller's verdict, and
+commits state; mt-admin still owns every init and lifecycle path. That split
+is what makes the transition testable without a live daemon.
+
+Migration fails closed for the whole transition window, not only for the states
+Stage B writes. An in-flight intent keeps the `Installed` name while its
+rollback columns are populated, so `ensure_migration_settled` checks the
+stage-owned columns as well as the state name. `LocallyActivated` is settled
+and travels in a bundle; `RolledBack` is writable but never migration-
+permitting, because a rolled-back activation is an unfinished decision the
+operator must retry or cancel.
+
+Remaining before Stage B acceptance: init-agnostic restart or verified reload
+exclusively through mt-admin, strict service/adapter health plus active-config
+fingerprint verification at the call site, and exact systemd-user/OpenRC parity
+tests and secret-leak scans on a real host.
 
 Stage B may advance `Installed` to `LocallyActivated`. It must not infer peer
 installation or encrypted-message success from local health.

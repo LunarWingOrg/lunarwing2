@@ -62,17 +62,113 @@ pub const DEFAULT_OFFER_TTL_SECONDS: i64 = 30 * 60;
 pub const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 const INITIAL_EXCHANGE_GENERATION: u64 = 1;
 
-/// Ledger contact states an implemented path can write today, and therefore the
-/// only states that permit migration (export, upgrade, baseline rewrite, and
-/// adoption all gate on this).
+/// Ledger contact states that permit migration (export, upgrade, baseline
+/// rewrite, and adoption all gate on this).
 ///
-/// `validate_ledger` accepts exactly these names and the export preflight in
-/// `ic/scripts/export-tenant.sh` carries the same list. The two were
+/// `validate_ledger` accepts exactly the writable names below and the export
+/// preflight in `ic/scripts/export-tenant.sh` carries this list. The two were
 /// hand-maintained copies that drifted in both directions — the shell refused
 /// `Installed` while Rust accepted it, and the shell admitted four Stage B–D
 /// states Rust rejects. Keep one source and let the shell test read it.
-const SETTLED_LEDGER_CONTACT_STATES: [&str; 3] =
-    ["legacy-active", "legacy-noncompliant", "Installed"];
+///
+/// Stage B added `LocallyActivated`: a contact whose local activation passed
+/// the strict health gate carries no unfinished Stage B decision. It does not
+/// prove the peer installed matching keys — that stays Stage C's `PeerVerified`.
+const SETTLED_LEDGER_CONTACT_STATES: [&str; 4] = [
+    "legacy-active",
+    "legacy-noncompliant",
+    "Installed",
+    "LocallyActivated",
+];
+
+/// How a ledger contact state relates to migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedgerStateClass {
+    /// An implemented path writes it and it carries no unfinished decision.
+    Settled,
+    /// An implemented path writes it, but it carries an unfinished decision.
+    Deferred,
+    /// Reserved for a later stage; a ledger claiming one is unreadable.
+    Unwritable,
+    /// An exchange still in flight; it never reaches a ledger contact.
+    InFlight,
+}
+
+/// Classify an exchange state for ledger and migration purposes.
+///
+/// The match is deliberately exhaustive with no wildcard arm: a new
+/// `ExchangeState` variant must be classified here or this stops compiling,
+/// rather than silently deciding for itself whether a bundle may carry it.
+const fn classify_ledger_state(state: ExchangeState) -> LedgerStateClass {
+    match state {
+        ExchangeState::Prepared | ExchangeState::PeerReceived | ExchangeState::Confirmed => {
+            LedgerStateClass::InFlight
+        }
+        ExchangeState::Installed => LedgerStateClass::Settled,
+        // Local activation passed this tenant's own strict health gate, so the
+        // contact carries no unfinished Stage B decision. It proves nothing
+        // about the peer — that stays Stage C's `PeerVerified`.
+        ExchangeState::LocallyActivated => LedgerStateClass::Settled,
+        // A rolled-back activation is an unfinished decision the operator must
+        // retry or cancel, so it is writable but never migration-permitting.
+        ExchangeState::RolledBack => LedgerStateClass::Deferred,
+        ExchangeState::PeerVerified
+        | ExchangeState::VerificationOverdue
+        | ExchangeState::Expired
+        | ExchangeState::Cancelled
+        | ExchangeState::Revoked => LedgerStateClass::Unwritable,
+    }
+}
+
+/// Every exchange state, for tests that must cover the whole vocabulary.
+#[cfg(test)]
+const ALL_EXCHANGE_STATES: [ExchangeState; 11] = [
+    ExchangeState::Prepared,
+    ExchangeState::PeerReceived,
+    ExchangeState::Confirmed,
+    ExchangeState::Installed,
+    ExchangeState::LocallyActivated,
+    ExchangeState::PeerVerified,
+    ExchangeState::VerificationOverdue,
+    ExchangeState::RolledBack,
+    ExchangeState::Expired,
+    ExchangeState::Cancelled,
+    ExchangeState::Revoked,
+];
+
+/// Ledger contact states that predate the exchange and carry no exchange ID.
+const LEGACY_LEDGER_CONTACT_STATES: [&str; 2] = ["legacy-active", "legacy-noncompliant"];
+
+/// Parse a ledger state name back into the enum it was rendered from.
+fn parse_exchange_state(value: &str) -> Option<ExchangeState> {
+    match value {
+        "Prepared" => Some(ExchangeState::Prepared),
+        "PeerReceived" => Some(ExchangeState::PeerReceived),
+        "Confirmed" => Some(ExchangeState::Confirmed),
+        "Installed" => Some(ExchangeState::Installed),
+        "LocallyActivated" => Some(ExchangeState::LocallyActivated),
+        "PeerVerified" => Some(ExchangeState::PeerVerified),
+        "VerificationOverdue" => Some(ExchangeState::VerificationOverdue),
+        "RolledBack" => Some(ExchangeState::RolledBack),
+        "Expired" => Some(ExchangeState::Expired),
+        "Cancelled" => Some(ExchangeState::Cancelled),
+        "Revoked" => Some(ExchangeState::Revoked),
+        _ => None,
+    }
+}
+
+/// Whether an implemented path can write this ledger contact state.
+fn ledger_contact_state_is_writable(state: &str) -> bool {
+    if LEGACY_LEDGER_CONTACT_STATES.contains(&state) {
+        return true;
+    }
+    parse_exchange_state(state).is_some_and(|parsed| {
+        matches!(
+            classify_ledger_state(parsed),
+            LedgerStateClass::Settled | LedgerStateClass::Deferred
+        )
+    })
+}
 
 /// Whether a ledger contact state permits migration.
 ///
@@ -83,6 +179,29 @@ const SETTLED_LEDGER_CONTACT_STATES: [&str; 3] =
 /// rollback, or revocation.
 fn ledger_contact_state_permits_migration(state: &str) -> bool {
     SETTLED_LEDGER_CONTACT_STATES.contains(&state)
+}
+
+/// Whether this contact carries no unfinished Stage B–D decision.
+///
+/// `validate_ledger` checks the state name and the shape of these columns;
+/// migration checks them again here, because an in-flight Stage B activation
+/// keeps a settled state name while recording its bounded rollback snapshot.
+fn ledger_contact_permits_migration(contact: &LedgerContact) -> bool {
+    ledger_contact_state_permits_migration(&contact.state)
+        && contact.activation_deadline == 0
+        && contact.rollback_tx_id.is_empty()
+        && contact.rollback_contact_toml_hash.is_empty()
+        && contact.pending_offer_id.is_empty()
+        && !contact.compromised
+        && contact.revocation_generation == 0
+}
+
+/// Whether every contact in this ledger may travel in a migration bundle.
+fn ledger_contacts_permit_migration(ledger: &Ledger) -> bool {
+    ledger
+        .contacts
+        .values()
+        .all(ledger_contact_permits_migration)
 }
 
 pub const EXCHANGE_V1_DOMAIN_SEPARATOR: &str = "lunarwing.darkirc.exchange.v1";
@@ -1556,6 +1675,33 @@ fn parse_ledger_unscoped(bytes: &[u8]) -> Result<Ledger> {
     Ok(ledger)
 }
 
+// Structural validation: what a ledger must satisfy to be readable at all.
+//
+// Stage B writes `LocallyActivated` and `RolledBack`, and an in-flight
+// activation keeps the `Installed` name while recording its bounded rollback
+// snapshot, so the stage-owned columns can no longer be required empty here.
+// Whether a contact may travel in a migration bundle is a separate question
+// answered by `ledger_contact_permits_migration`, which still requires both a
+// settled state name and empty stage columns.
+fn validate_ledger_contact_structure(contact: &LedgerContact) -> Result<()> {
+    if !ledger_contact_state_is_writable(contact.state.as_str())
+        || !valid_hash(&contact.peer_fingerprint)
+        || contact.activation_deadline < 0
+        || contact.rollback_tx_id.is_empty() != contact.rollback_contact_toml_hash.is_empty()
+        || (!contact.rollback_tx_id.is_empty()
+            && (validate_transaction_id(&contact.rollback_tx_id).is_err()
+                || !valid_hash(&contact.rollback_contact_toml_hash)))
+        // No implemented path writes these three columns, so a ledger claiming
+        // one stays unreadable rather than merely unexportable.
+        || !contact.pending_offer_id.is_empty()
+        || contact.compromised
+        || contact.revocation_generation != 0
+    {
+        return Err(KeyManagerError::InvalidLedger);
+    }
+    Ok(())
+}
+
 fn validate_ledger(ledger: &Ledger) -> Result<()> {
     if ledger.schema != LEDGER_SCHEMA || validate_scope_id(&ledger.scope_id).is_err() {
         return Err(KeyManagerError::InvalidLedger);
@@ -1565,17 +1711,7 @@ fn validate_ledger(ledger: &Ledger) -> Result<()> {
     let mut peer_fingerprints = HashSet::new();
     for (name, contact) in &ledger.contacts {
         validate_contact_name(name).map_err(|_| KeyManagerError::InvalidLedger)?;
-        if !ledger_contact_state_permits_migration(contact.state.as_str())
-            || !valid_hash(&contact.peer_fingerprint)
-            || contact.activation_deadline != 0
-            || !contact.rollback_tx_id.is_empty()
-            || !contact.rollback_contact_toml_hash.is_empty()
-            || !contact.pending_offer_id.is_empty()
-            || contact.compromised
-            || contact.revocation_generation != 0
-        {
-            return Err(KeyManagerError::InvalidLedger);
-        }
+        validate_ledger_contact_structure(contact)?;
         if contact.state.starts_with("legacy-") {
             if contact.generation != 0
                 || !contact.contact_id.is_empty()
@@ -1651,7 +1787,23 @@ fn validate_state_directory(workspace: &Workspace, relative: &str) -> Result<()>
 fn ensure_migration_settled(workspace: &Workspace) -> Result<()> {
     ensure_snapshot_settled(workspace)?;
     ensure_pending_directory_settled(workspace)?;
+    ensure_ledger_contacts_settled(workspace)?;
     Ok(())
+}
+
+// An in-flight Stage B activation keeps the `Installed` state name while its
+// bounded rollback snapshot is retained, so the state name alone no longer
+// proves the contact is settled. Fail closed for the whole transition window,
+// not just for the states it writes.
+fn ensure_ledger_contacts_settled(workspace: &Workspace) -> Result<()> {
+    let Some(bytes) = workspace.read_optional(LEDGER_FILE)? else {
+        return Ok(());
+    };
+    let ledger = parse_ledger_unscoped(&bytes)?;
+    if ledger_contacts_permit_migration(&ledger) {
+        return Ok(());
+    }
+    Err(KeyManagerError::RecoveryRequired)
 }
 
 // A pending directory holding only records whose Stage A exchange already
@@ -4653,6 +4805,392 @@ pub fn cancel_exchange_at(
     })
 }
 
+// ── Stage B: local activation ───────────────────────────────────────────────
+//
+// Stage A leaves an `Installed` contact whose config and ledger are committed
+// but whose service was never health-checked. Stage B drives exactly two
+// transitions out of that state, and only these two:
+//
+//   Installed ──begin_activation──▶ activation intent (snapshot held)
+//       ├──confirm_activation(Healthy)───▶ LocallyActivated (record retired)
+//       └──confirm_activation(Unhealthy)─▶ RolledBack      (snapshot restored)
+//
+// The health verdict is supplied by the caller rather than measured here. This
+// module owns tenant state and must not restart a service or open an
+// authenticated adapter connection itself — mt-admin owns every init and
+// lifecycle path. That split is what makes the transition testable and what
+// keeps the migration gate honest for the whole window in between.
+//
+// Neither transition infers anything about the peer. `LocallyActivated` means
+// only that this tenant's own daemon and adapter passed the strict check.
+
+/// The strict health verdict for a local activation attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationHealth {
+    /// The tenant daemon and adapter both passed the strict health contract.
+    Healthy,
+    /// The strict health contract did not pass; activation must roll back.
+    Unhealthy,
+}
+
+/// Outcome of a confirmed activation attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationOutcome {
+    /// The contact advanced to `LocallyActivated` and its pending record retired.
+    Activated,
+    /// The previous config was restored and the contact advanced to `RolledBack`.
+    RolledBack,
+}
+
+/// What `begin_activation` recorded, for the caller's health gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivationIntent {
+    pub contact_name: String,
+    pub contact_id: String,
+    pub offer_id: String,
+    pub transaction_id: String,
+    pub peer_fingerprint: String,
+    /// POSIX deadline for the health verdict. Past it the intent may only be
+    /// rolled back, never activated.
+    pub activation_deadline: i64,
+}
+
+impl ActivationIntent {
+    /// Status for an activation intent that has been resolved.
+    fn status(&self, state: ExchangeState, secret: &SecretExchange) -> ExchangeStatus {
+        ExchangeStatus {
+            contact_name: self.contact_name.clone(),
+            contact_id: self.contact_id.clone(),
+            offer_id: self.offer_id.clone(),
+            state: state.as_str().to_owned(),
+            peer_fingerprint: self.peer_fingerprint.clone(),
+            created_at: secret.created_at,
+            expires_at: secret.expires_at,
+            confirmed_at: Some(secret.created_at),
+            installed_at: Some(secret.created_at),
+            activation_deadline: Some(self.activation_deadline),
+        }
+    }
+}
+
+/// Render the active config without one contact.
+///
+/// Stage A already wrote the contact into the active TOML, so the truthful
+/// previous config for a rollback is the one that never carried it. Rebuilding
+/// it by removal — rather than snapshotting the config that already contains
+/// the contact — is what makes a failed activation restore service.
+fn config_without_contact(config: &[u8], contact_name: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let mut document = parse_document(config)?;
+    validate_document(&document.table)?;
+    let contacts = document
+        .table
+        .get_mut("contact")
+        .and_then(Value::as_table_mut)
+        .ok_or(KeyManagerError::ContactNotFound)?;
+    let mut removed = contacts
+        .remove(contact_name)
+        .ok_or(KeyManagerError::ContactNotFound)?;
+    zeroize_value(&mut removed);
+    let rendered = serialize_table(&document.table)?;
+    let check = parse_document(&rendered)?;
+    validate_document(&check.table)?;
+    validate_contact_uniqueness(&rendered)?;
+    Ok(rendered)
+}
+
+/// Read the one `Installed` pending record an activation targets.
+fn installed_pending_for_activation(
+    workspace: &Workspace,
+    scope_id: &str,
+    exchange_id: &str,
+) -> Result<SecretExchange> {
+    let secret = read_pending_secret(workspace, exchange_id, scope_id)?;
+    if secret.state != ExchangeState::Installed.as_str() {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok(secret)
+}
+
+/// Resolve the ledger contact an activation targets, proving it sits at Stage
+/// A's terminal state with no other transition already in flight for it.
+fn activation_target_contact(
+    ledger: &Ledger,
+    secret: &SecretExchange,
+) -> Result<(String, LedgerContact)> {
+    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    if contact.state != ExchangeState::Installed.as_str()
+        || contact.contact_id != secret.contact_id
+        || contact.generation != secret.generation
+        || contact.activation_deadline != 0
+        || !contact.rollback_tx_id.is_empty()
+        || !contact.rollback_contact_toml_hash.is_empty()
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok((secret.contact_name.clone(), contact.clone()))
+}
+
+/// Resolve the contact a recorded activation intent belongs to.
+///
+/// The intent deliberately leaves the state name at `Installed` and moves only
+/// the stage columns, so this is the inverse of `activation_target_contact`:
+/// it requires those columns to be populated rather than empty. A contact with
+/// no recorded intent is refused, which is what stops a second transition from
+/// opening on the same contact.
+fn recorded_activation_contact(
+    ledger: &Ledger,
+    secret: &SecretExchange,
+) -> Result<(String, LedgerContact)> {
+    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    if contact.state != ExchangeState::Installed.as_str()
+        || contact.contact_id != secret.contact_id
+        || contact.generation != secret.generation
+        || contact.activation_deadline == 0
+        || contact.rollback_tx_id.is_empty()
+        || contact.rollback_contact_toml_hash.is_empty()
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok((secret.contact_name.clone(), contact.clone()))
+}
+
+/// Read and verify the bounded rollback snapshot for one activation intent.
+fn rollback_snapshot_bytes(
+    workspace: &Workspace,
+    transaction_id: &str,
+    contact: &LedgerContact,
+) -> Result<Zeroizing<Vec<u8>>> {
+    validate_transaction_id(transaction_id)?;
+    let path = format!("{ROLLBACK_DIR}/{transaction_id}.toml");
+    let bytes = workspace.read_required(&path)?;
+    if sha256(&bytes) != contact.rollback_contact_toml_hash {
+        return Err(KeyManagerError::RecoveryRequired);
+    }
+    let document = parse_document(&bytes)?;
+    validate_document(&document.table)?;
+    Ok(bytes)
+}
+
+/// Record a durable activation intent: hold the bounded previous-config
+/// snapshot and mark the contact's stage columns.
+///
+/// The active config and the contact's own ledger fields stay byte-identical;
+/// only the stage columns move. The intent is a normal journaled transaction,
+/// so a crash at any point recovers through `recover_locked` and leaves either
+/// the pre-activation state or the intent, never a half-written one.
+pub fn begin_activation(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+    now: i64,
+) -> Result<ActivationIntent> {
+    validate_scope_id(scope_id)?;
+    validate_offer_id(exchange_id)?;
+    if now < 0 {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let workspace = Workspace::open(paths.clone())?;
+    let _lock = workspace.lock()?;
+    recover_locked(&workspace, scope_id)?;
+    expire_pending_locked(&workspace, scope_id, now)?;
+
+    let secret = installed_pending_for_activation(&workspace, scope_id, exchange_id)?;
+    let old_ledger = workspace.read_required(LEDGER_FILE)?;
+    let old_config = workspace.read_required(CONFIG_FILE)?;
+    let mut ledger = parse_ledger(&old_ledger, scope_id)?;
+    if !installed_reservation_matches(&secret, &ledger)? {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let peer = validate_pending_peer(&secret)?.ok_or(KeyManagerError::InvalidExchangeArtifact)?;
+    let (contact_name, contact) = activation_target_contact(&ledger, &secret)?;
+    if !installed_contact_matches(&workspace, &secret, &peer, &ledger)? {
+        return Err(KeyManagerError::RecoveryRequired);
+    }
+
+    // The snapshot is the config this tenant had before Stage A installed the
+    // contact, so a failed health check restores a service that never carried
+    // the unverified key.
+    let previous_config = config_without_contact(&old_config, &contact_name)?;
+    let deadline = now.saturating_add(ACTIVATION_WINDOW_SECONDS);
+    let transaction_id = Uuid::new_v4().simple().to_string();
+    let snapshot = format!("{ROLLBACK_DIR}/{transaction_id}.toml");
+    workspace.write_new(&snapshot, &previous_config)?;
+
+    let mut intent_contact = contact;
+    intent_contact.activation_deadline = deadline;
+    intent_contact.rollback_tx_id = transaction_id.clone();
+    intent_contact.rollback_contact_toml_hash = sha256(&previous_config);
+    ledger.contacts.insert(contact_name.clone(), intent_contact);
+
+    let new_ledger = ledger_bytes(&ledger)?;
+    exchange_journal(
+        &workspace,
+        ExchangeJournalRequest {
+            scope_id,
+            operation: "exchange-activation",
+            contact_name: &contact_name,
+            contact_id: &secret.contact_id,
+            offer_id: &secret.offer_id,
+            peer_contact_id: secret.peer_contact_id.as_deref(),
+            transcript: secret.transcript.as_deref(),
+            generation: secret.generation,
+            peer_generation: peer.generation,
+            peer_artifact: secret.peer_artifact.as_deref(),
+            old_config: Some(&old_config),
+            old_ledger: Some(&old_ledger),
+            new_config: &old_config,
+            new_ledger: &new_ledger,
+            operation_kind: "exchange-activation",
+            rollback_contact_toml_hash: None,
+            confirmed_peer_fingerprint: Some(peer.public_fingerprint.as_str()),
+            rollback_tx_id: Some(&transaction_id),
+            crash_point: None,
+        },
+    )?;
+
+    Ok(ActivationIntent {
+        contact_name,
+        contact_id: secret.contact_id,
+        offer_id: secret.offer_id,
+        transaction_id,
+        peer_fingerprint: peer.public_fingerprint.as_str().to_owned(),
+        activation_deadline: deadline,
+    })
+}
+
+/// The state a resolved activation leaves its contact in.
+fn resolved_activation_state(health: ActivationHealth) -> ExchangeState {
+    match health {
+        ActivationHealth::Healthy => ExchangeState::LocallyActivated,
+        ActivationHealth::Unhealthy => ExchangeState::RolledBack,
+    }
+}
+
+/// Clear the stage columns an activation intent populated.
+///
+/// The intent deliberately keeps the settled `Installed` name and moves only
+/// these columns, so resolving it must move them back: a leftover deadline or
+/// rollback reference would keep the contact unsettled for every migration
+/// caller even after the decision is made.
+fn resolved_contact(contact: LedgerContact, state: ExchangeState) -> LedgerContact {
+    LedgerContact {
+        state: state.as_str().to_owned(),
+        activation_deadline: 0,
+        rollback_tx_id: String::new(),
+        rollback_contact_toml_hash: String::new(),
+        ..contact
+    }
+}
+
+/// Resolve a recorded activation intent against the caller's health verdict.
+///
+/// A healthy verdict retires the pending record and advances the contact to
+/// `LocallyActivated`, which is what finally releases Stage A's secret-bearing
+/// pending state. An unhealthy verdict restores the bounded previous config,
+/// drops the contact from the active config, and advances it to `RolledBack`.
+/// A rollback never retries and never loops: it reports the outcome and stops.
+pub fn confirm_activation(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+    health: ActivationHealth,
+    now: i64,
+) -> Result<(ActivationOutcome, ExchangeStatus)> {
+    validate_scope_id(scope_id)?;
+    validate_offer_id(exchange_id)?;
+    if now < 0 {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let workspace = Workspace::open(paths.clone())?;
+    let _lock = workspace.lock()?;
+    recover_locked(&workspace, scope_id)?;
+
+    let secret = installed_pending_for_activation(&workspace, scope_id, exchange_id)?;
+    let old_ledger = workspace.read_required(LEDGER_FILE)?;
+    let old_config = workspace.read_required(CONFIG_FILE)?;
+    let mut ledger = parse_ledger(&old_ledger, scope_id)?;
+    let (contact_name, contact) = recorded_activation_contact(&ledger, &secret)?;
+    let deadline = contact.activation_deadline;
+    let snapshot_tx_id = contact.rollback_tx_id.clone();
+    // An intent may only be confirmed inside its own window. Past the deadline
+    // a healthy verdict is refused rather than silently accepted, so an
+    // operator must roll back or restart the activation deliberately.
+    if health == ActivationHealth::Healthy && now > deadline {
+        return Err(KeyManagerError::VerificationOverdue);
+    }
+
+    let healthy = health == ActivationHealth::Healthy;
+    let new_config = if healthy {
+        Zeroizing::new(old_config.to_vec())
+    } else {
+        rollback_snapshot_bytes(&workspace, &snapshot_tx_id, &contact)?
+    };
+    let resolved_state = resolved_activation_state(health);
+    ledger.contacts.insert(
+        contact_name.clone(),
+        resolved_contact(contact, resolved_state),
+    );
+
+    let new_ledger = ledger_bytes(&ledger)?;
+    let peer_fingerprint = secret
+        .peer_fingerprint
+        .clone()
+        .ok_or(KeyManagerError::InvalidExchangeArtifact)?;
+    exchange_journal(
+        &workspace,
+        ExchangeJournalRequest {
+            scope_id,
+            operation: "exchange-activation",
+            contact_name: &contact_name,
+            contact_id: &secret.contact_id,
+            offer_id: &secret.offer_id,
+            peer_contact_id: secret.peer_contact_id.as_deref(),
+            transcript: secret.transcript.as_deref(),
+            generation: secret.generation,
+            peer_generation: 0,
+            peer_artifact: secret.peer_artifact.as_deref(),
+            old_config: Some(&old_config),
+            old_ledger: Some(&old_ledger),
+            new_config: &new_config,
+            new_ledger: &new_ledger,
+            operation_kind: "exchange-activation",
+            rollback_contact_toml_hash: None,
+            confirmed_peer_fingerprint: Some(&peer_fingerprint),
+            rollback_tx_id: None,
+            crash_point: None,
+        },
+    )?;
+
+    // Only a healthy activation retires Stage A's secret-bearing record. A
+    // rollback keeps it, because the same transcript may be retried
+    // explicitly and the local private key must never be regenerated.
+    if healthy {
+        remove_pending(&workspace, exchange_id)?;
+    }
+    // The snapshot is retired with the decision it protected. Leaving it would
+    // keep this contact's transaction unsettled for every migration caller.
+    workspace.remove_if_present(&format!("{ROLLBACK_DIR}/{}.toml", snapshot_tx_id))?;
+    Ok((
+        if healthy {
+            ActivationOutcome::Activated
+        } else {
+            ActivationOutcome::RolledBack
+        },
+        ActivationIntent {
+            contact_name,
+            contact_id: secret.contact_id.clone(),
+            offer_id: secret.offer_id.clone(),
+            transaction_id: String::new(),
+            peer_fingerprint,
+            activation_deadline: deadline,
+        }
+        .status(resolved_state, &secret),
+    ))
+}
 pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<ExchangeStatus>> {
     validate_scope_id(scope_id)?;
     let workspace = Workspace::open_read_only(paths.clone())?;
@@ -5124,7 +5662,11 @@ fn parse_journal_unbound(bytes: &[u8], path: &str) -> Result<JournalFile> {
     validate_scope_id(&journal.scope_id)?;
     if !matches!(
         journal.operation.as_str(),
-        "baseline-update" | "legacy-adopt" | "migration-import" | "exchange-complete"
+        "baseline-update"
+            | "legacy-adopt"
+            | "migration-import"
+            | "exchange-complete"
+            | "exchange-activation"
     ) || !valid_hash(&journal.new_config_hash)
         || !valid_hash(&journal.new_ledger_hash)
         || journal
@@ -5138,12 +5680,17 @@ fn parse_journal_unbound(bytes: &[u8], path: &str) -> Result<JournalFile> {
     {
         return Err(KeyManagerError::RecoveryRequired);
     }
+    // Exchange operations name their kind; every other operation must leave it
+    // empty. Stage B drives the standard commit phases, so its journals recover
+    // through the same path as a completion.
+    let expected_kind = match journal.operation.as_str() {
+        "exchange-complete" | "exchange-activation" => journal.operation.as_str(),
+        _ => "",
+    };
     if !matches!(
         journal.phase()?,
         JournalPhase::Prepared | JournalPhase::LedgerCommitted | JournalPhase::ConfigCommitted
-    ) || (journal.operation == "exchange-complete"
-        && journal.operation_kind != "exchange-complete")
-        || (journal.operation != "exchange-complete" && !journal.operation_kind.is_empty())
+    ) || journal.operation_kind != expected_kind
     {
         return Err(KeyManagerError::RecoveryRequired);
     }
@@ -8175,30 +8722,37 @@ my_dm_chacha_secret = "{bob_private}"
         ));
     }
 
+    // A state reserved for a later stage stays unreadable. `LocallyActivated`
+    // is no longer one of them — Stage B writes it — but every Stage C/D state
+    // still must fail closed rather than pass as a merely unexportable ledger.
     #[test]
     fn ledger_rejects_deferred_future_stage_state() {
         let peer_fingerprint = public_fingerprint(&valid_public(54)).expect("peer fingerprint");
-        let mut ledger = empty_ledger(SCOPE);
-        let mut contact = build_install_ledger_contact(
-            &peer_fingerprint,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            1,
-            &public_fingerprint(&valid_public(55)).expect("local fingerprint"),
-        );
-        contact.state = ExchangeState::LocallyActivated.as_str().to_owned();
-        ledger.contacts.insert("alice".to_owned(), contact.clone());
-        assert!(matches!(
-            validate_ledger(&ledger),
-            Err(KeyManagerError::InvalidLedger)
-        ));
-
-        contact.state = ExchangeState::Installed.as_str().to_owned();
-        contact.activation_deadline = 1;
-        ledger.contacts.insert("alice".to_owned(), contact);
-        assert!(matches!(
-            validate_ledger(&ledger),
-            Err(KeyManagerError::InvalidLedger)
-        ));
+        for state in [
+            ExchangeState::PeerVerified,
+            ExchangeState::VerificationOverdue,
+            ExchangeState::Expired,
+            ExchangeState::Cancelled,
+            ExchangeState::Revoked,
+        ] {
+            let mut ledger = empty_ledger(SCOPE);
+            let mut contact = build_install_ledger_contact(
+                &peer_fingerprint,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                1,
+                &public_fingerprint(&valid_public(55)).expect("local fingerprint"),
+            );
+            contact.state = state.as_str().to_owned();
+            ledger.contacts.insert("alice".to_owned(), contact);
+            assert!(
+                matches!(
+                    validate_ledger(&ledger),
+                    Err(KeyManagerError::InvalidLedger)
+                ),
+                "{} must stay unreadable until its stage lands",
+                state.as_str()
+            );
+        }
     }
 
     // WI#1111: one fixture table drives both layers. Every state a Stage B-D
@@ -8210,20 +8764,6 @@ my_dm_chacha_secret = "{bob_private}"
     // that restates the list can only prove the copy matches itself.
     const SETTLED_LEDGER_STATES: [&str; SETTLED_LEDGER_CONTACT_STATES.len()] =
         SETTLED_LEDGER_CONTACT_STATES;
-
-    // States a later stage may write that no implemented path can produce yet.
-    // They must stay unreadable by every consumer until their stage lands.
-    // Derived from ExchangeState so a new variant cannot be added to the enum
-    // without also being pinned as deferred here.
-    const DEFERRED_LEDGER_STATES: [ExchangeState; 7] = [
-        ExchangeState::LocallyActivated,
-        ExchangeState::PeerVerified,
-        ExchangeState::VerificationOverdue,
-        ExchangeState::RolledBack,
-        ExchangeState::Expired,
-        ExchangeState::Cancelled,
-        ExchangeState::Revoked,
-    ];
 
     fn deferred_stage_contact(index: usize, state: &str) -> LedgerContact {
         let mut contact = build_install_ledger_contact(
@@ -8249,7 +8789,8 @@ my_dm_chacha_secret = "{bob_private}"
             [
                 "legacy-active",
                 "legacy-noncompliant",
-                ExchangeState::Installed.as_str()
+                ExchangeState::Installed.as_str(),
+                ExchangeState::LocallyActivated.as_str()
             ]
         );
         assert_eq!(
@@ -8292,12 +8833,15 @@ my_dm_chacha_secret = "{bob_private}"
         }
     }
 
-    // Every deferred Stage B-D state must fail closed through the validator,
-    // which is what keeps export from carrying an unfinished activation,
-    // verification, rollback, or revocation decision.
+    // Every state no implemented path can write must fail closed through the
+    // validator, which is what keeps a ledger claiming one unreadable rather
+    // than merely unexportable.
     #[test]
-    fn deferred_stage_states_fail_closed_through_the_validator() {
-        for (index, state) in DEFERRED_LEDGER_STATES.iter().enumerate() {
+    fn unwritable_stage_states_fail_closed_through_the_validator() {
+        for (index, state) in ALL_EXCHANGE_STATES.iter().enumerate() {
+            if classify_ledger_state(*state) != LedgerStateClass::Unwritable {
+                continue;
+            }
             let mut ledger = empty_ledger(SCOPE);
             ledger.contacts.insert(
                 "alice".to_owned(),
@@ -8316,55 +8860,48 @@ my_dm_chacha_secret = "{bob_private}"
 
     // WI#1111 note 30812 asked for the classification to be pinned rather than
     // implied by two allowlists. Every state the ExchangeState enum can render
-    // must land in exactly one bucket — settled, deferred, or in-flight — so a
-    // new variant cannot arrive unclassified and quietly decide on its own
-    // whether a migration bundle may carry it.
+    // must land in exactly one bucket, and the classifier — not a hand-kept
+    // list — is what decides which one. A test that restated the buckets would
+    // still pass if a new variant and a new renderer arm arrived together.
     #[test]
     fn every_exchange_state_is_classified_for_migration() {
-        // An exchange that has not reached a terminal state never writes a
-        // ledger contact, so it is neither migration-permitting nor deferred.
-        const IN_FLIGHT_STATES: [ExchangeState; 3] = [
-            ExchangeState::Prepared,
-            ExchangeState::PeerReceived,
-            ExchangeState::Confirmed,
-        ];
-        const ALL_STATES: [ExchangeState; 11] = [
-            ExchangeState::Prepared,
-            ExchangeState::PeerReceived,
-            ExchangeState::Confirmed,
-            ExchangeState::Installed,
-            ExchangeState::LocallyActivated,
-            ExchangeState::PeerVerified,
-            ExchangeState::VerificationOverdue,
-            ExchangeState::RolledBack,
-            ExchangeState::Expired,
-            ExchangeState::Cancelled,
-            ExchangeState::Revoked,
-        ];
-        for state in ALL_STATES {
+        for state in ALL_EXCHANGE_STATES {
             let name = state.as_str();
+            let class = classify_ledger_state(state);
             let settled = ledger_contact_state_permits_migration(name);
-            let deferred = DEFERRED_LEDGER_STATES.contains(&state);
-            let in_flight = IN_FLIGHT_STATES.contains(&state);
-            let classified = [settled, deferred, in_flight]
-                .iter()
-                .filter(|member| **member)
-                .count();
-            assert_eq!(
-                classified, 1,
-                "{name} must be exactly one of settled, deferred, or in-flight"
-            );
-        }
-        // The deferred set must cover every variant that is neither settled nor
-        // in flight, so a variant added without a classification fails here.
-        for state in ALL_STATES {
-            let name = state.as_str();
-            if ledger_contact_state_permits_migration(name) || IN_FLIGHT_STATES.contains(&state) {
-                continue;
+            let writable = ledger_contact_state_is_writable(name);
+            match class {
+                LedgerStateClass::Settled => {
+                    assert!(settled, "{name} is settled, so it must permit migration");
+                    assert!(writable, "{name} is settled, so it must be writable");
+                }
+                LedgerStateClass::Deferred => {
+                    assert!(!settled, "{name} is deferred, so it must not migrate");
+                    assert!(
+                        writable,
+                        "{name} is deferred, so an implemented path writes it"
+                    );
+                }
+                LedgerStateClass::Unwritable => {
+                    assert!(!settled, "{name} is unwritable, so it must not migrate");
+                    assert!(!writable, "{name} is reserved for a later stage");
+                }
+                LedgerStateClass::InFlight => {
+                    assert!(!settled, "{name} never reaches a ledger contact");
+                    assert!(!writable, "{name} never reaches a ledger contact");
+                }
             }
-            assert!(
-                DEFERRED_LEDGER_STATES.contains(&state),
-                "{name} is neither settled nor in-flight and must be pinned deferred"
+        }
+        // The classifier must cover the whole enum: every variant renders to a
+        // name that parses back to itself, so a variant added without a
+        // renderer arm or a parse arm fails here rather than silently passing
+        // as unclassified.
+        for state in ALL_EXCHANGE_STATES {
+            assert_eq!(
+                parse_exchange_state(state.as_str()),
+                Some(state),
+                "{} must round-trip through its rendered name",
+                state.as_str()
             );
         }
     }
@@ -8412,29 +8949,57 @@ my_dm_chacha_secret = "{bob_private}"
     }
 
     // A settled state is only settled while its stage-owned columns are empty.
-    // These columns exist for Stages B-D, so a ledger that populates any of them
-    // is claiming a transition no implemented path can make.
+    // Stage B populates the rollback columns for a bounded window while it
+    // holds an activation intent, so the columns are structurally valid but
+    // must still refuse migration for the whole transition.
     #[test]
-    fn settled_state_with_stage_b_to_d_columns_is_refused() {
+    fn settled_state_with_unfinished_stage_columns_is_refused_for_migration() {
         let peer_fingerprint = public_fingerprint(&valid_public(80)).expect("peer fingerprint");
         let local_fingerprint = public_fingerprint(&valid_public(81)).expect("local fingerprint");
         type StageColumnMutation = (&'static str, fn(&mut LedgerContact));
-        let mutations: [StageColumnMutation; 5] = [
+        let mutations: [StageColumnMutation; 2] = [
             ("activation_deadline", |contact| {
                 contact.activation_deadline = 1
             }),
             ("rollback_tx_id", |contact| {
                 contact.rollback_tx_id = "b".repeat(32);
-            }),
-            ("rollback_contact_toml_hash", |contact| {
                 contact.rollback_contact_toml_hash = format!("sha256:{}", "c".repeat(64));
             }),
-            ("pending_offer_id", |contact| {
-                contact.pending_offer_id = "d".repeat(32);
-            }),
-            ("compromised", |contact| contact.compromised = true),
         ];
         for (column, mutate) in mutations {
+            let mut ledger = empty_ledger(SCOPE);
+            let mut contact = build_install_ledger_contact(
+                &peer_fingerprint,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                1,
+                &local_fingerprint,
+            );
+            mutate(&mut contact);
+            ledger.contacts.insert("alice".to_owned(), contact);
+            // Structurally readable: Stage B writes exactly these columns.
+            validate_ledger(&ledger).expect("in-flight activation is readable");
+            assert!(
+                !ledger_contacts_permit_migration(&ledger),
+                "settled Installed contact with {column} set must not migrate"
+            );
+        }
+
+        // Columns no implemented path writes stay unreadable, not merely
+        // unexportable.
+        for (column, mutate) in [
+            (
+                "pending_offer_id",
+                (|contact: &mut LedgerContact| {
+                    contact.pending_offer_id = "d".repeat(32);
+                }) as fn(&mut LedgerContact),
+            ),
+            ("compromised", |contact: &mut LedgerContact| {
+                contact.compromised = true
+            }),
+            ("revocation_generation", |contact: &mut LedgerContact| {
+                contact.revocation_generation = 1
+            }),
+        ] {
             let mut ledger = empty_ledger(SCOPE);
             let mut contact = build_install_ledger_contact(
                 &peer_fingerprint,
@@ -8452,20 +9017,6 @@ my_dm_chacha_secret = "{bob_private}"
                 "settled Installed contact with {column} set must fail closed"
             );
         }
-
-        let mut ledger = empty_ledger(SCOPE);
-        let mut contact = build_install_ledger_contact(
-            &peer_fingerprint,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            1,
-            &local_fingerprint,
-        );
-        contact.revocation_generation = 1;
-        ledger.contacts.insert("alice".to_owned(), contact);
-        assert!(matches!(
-            validate_ledger(&ledger),
-            Err(KeyManagerError::InvalidLedger)
-        ));
     }
 
     #[test]
@@ -8514,10 +9065,25 @@ my_dm_chacha_secret = "{bob_private}"
         fs::remove_file(pair.initiator.darkirc_dir().join(MIGRATION_FILE))
             .expect("remove exported manifest");
 
-        // Stage B will remove this record only after health-gated activation.
-        // Simulate that future promotion boundary to verify migration payloads.
-        remove_pending(&source_workspace, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-            .expect("simulate Stage B promotion");
+        // Stage B removes this record only after health-gated activation. Drive
+        // the real transition rather than simulating it by hand, so this test
+        // can no longer pass against an activation that does not exist.
+        begin_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            EXCHANGE_NOW + 10,
+        )
+        .expect("record activation intent");
+        let (outcome, _) = confirm_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ActivationHealth::Healthy,
+            EXCHANGE_NOW + 20,
+        )
+        .expect("confirm healthy activation");
+        assert_eq!(outcome, ActivationOutcome::Activated);
         export_migration(&pair.initiator, SCOPE, &pair.attestation)
             .expect("export managed contact");
         let manifest = fs::read(pair.initiator.darkirc_dir().join(MIGRATION_FILE))
@@ -8531,7 +9097,7 @@ my_dm_chacha_secret = "{bob_private}"
         let ledger = read_ledger(&target, SCOPE).expect("target ledger");
         assert_eq!(
             ledger.contacts["bob"].state,
-            ExchangeState::Installed.as_str()
+            ExchangeState::LocallyActivated.as_str()
         );
         for exchange_id in [
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -8568,17 +9134,15 @@ my_dm_chacha_secret = "{bob_private}"
         (pair, responder_fingerprint.as_str().to_owned())
     }
 
-    // Stage B owns the transition out of Stage A's terminal state. Until it
-    // lands, the only non-test caller of remove_pending reachable for an
-    // `Installed` record must keep refusing it: retiring that record is what
-    // Stage B does after health-confirmed activation, never before.
+    // Stage B owns the transition out of Stage A's terminal state. Until an
+    // activation is confirmed healthy, the `Installed` record must not be
+    // retirable by any other verb: cancellation is the operator's only manual
+    // retirement path and it must keep refusing a record Stage A installed.
     #[test]
     fn installed_pending_record_cannot_be_retired_before_stage_b_activation() {
         let (pair, _) = installed_pair();
         let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
 
-        // Cancellation is the operator's only manual retirement verb, and it
-        // must still refuse a record Stage A already installed.
         assert!(matches!(
             cancel_exchange_at(
                 &pair.initiator,
@@ -8607,38 +9171,37 @@ my_dm_chacha_secret = "{bob_private}"
                 .expect("read pending")
                 .is_some()
         );
-        migration_ready(&pair.initiator, SCOPE).expect("settled while Stage B is absent");
+        migration_ready(&pair.initiator, SCOPE).expect("settled before activation");
     }
 
-    // Stage B may advance `Installed` to `LocallyActivated` only after health
-    // confirmation, and must roll back to a settled contact when health fails.
-    // Neither transition exists yet, so a ledger claiming one is unreadable and
-    // a pending record claiming one fails closed rather than passing as settled.
+    // A pending record may not claim a Stage B state: those states describe a
+    // ledger contact, never a secret-bearing pending record. Only the real
+    // transition may write them, and it writes them to the ledger.
     #[test]
-    fn stage_b_activation_transition_is_not_yet_reachable() {
+    fn stage_b_states_are_not_writable_into_a_pending_record() {
         let (pair, _) = installed_pair();
         let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
         let mut secret = read_pending_secret(&workspace, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SCOPE)
             .expect("installed pending secret");
 
-        // Claiming local activation without the real transition must not be
-        // readable as a pending record at all.
-        secret.state = ExchangeState::LocallyActivated.as_str().to_owned();
-        assert!(matches!(
-            pending_secret_bytes(&secret),
-            Err(KeyManagerError::InvalidExchangeArtifact)
-        ));
+        for state in [ExchangeState::LocallyActivated, ExchangeState::RolledBack] {
+            secret.state = state.as_str().to_owned();
+            assert!(
+                matches!(
+                    pending_secret_bytes(&secret),
+                    Err(KeyManagerError::InvalidExchangeArtifact)
+                ),
+                "pending record must not claim {}",
+                state.as_str()
+            );
+        }
+    }
 
-        // A rollback claim is equally unreachable.
-        secret.state = ExchangeState::RolledBack.as_str().to_owned();
-        assert!(matches!(
-            pending_secret_bytes(&secret),
-            Err(KeyManagerError::InvalidExchangeArtifact)
-        ));
-
-        // And the journal phases Stage B will drive are still refused by
-        // recovery, so a forged activation journal cannot finish itself.
-        // Keep the operation valid so only the phase can cause rejection.
+    // The journal phases reserved for Stages C and D stay unrecoverable, so a
+    // forged journal cannot finish a verification or revocation decision on its
+    // own. Stage B drives the standard commit phases and recovers through them.
+    #[test]
+    fn later_stage_journal_phases_stay_unrecoverable() {
         let transaction_id = "0".repeat(32);
         let path = format!("{TRANSACTIONS_DIR}/{transaction_id}.json");
         let mut journal = serde_json::json!({
@@ -8675,6 +9238,295 @@ my_dm_chacha_secret = "{bob_private}"
                 "journal phase {phase} must stay unrecoverable until its stage lands"
             );
         }
+    }
+
+    // WI#1111 note 32618: the real transition out of Stage A. An activation is
+    // only ever confirmed against a strict health verdict, and a healthy one
+    // must retire the pending record and leave a contact that migration accepts.
+    #[test]
+    fn health_confirmed_activation_retires_the_record_and_settles_the_contact() {
+        let (pair, responder_fingerprint) = installed_pair();
+        let intent = begin_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            EXCHANGE_NOW + 10,
+        )
+        .expect("record activation intent");
+
+        assert_eq!(intent.contact_name, "bob");
+        assert_eq!(intent.peer_fingerprint, responder_fingerprint);
+        assert_eq!(
+            intent.activation_deadline,
+            EXCHANGE_NOW + 10 + ACTIVATION_WINDOW_SECONDS
+        );
+        // The intent holds a bounded previous-config snapshot, so the whole
+        // transition window is unsettled even though the state name has not
+        // moved yet.
+        assert!(
+            migration_ready(&pair.initiator, SCOPE).is_err(),
+            "an in-flight activation must block migration"
+        );
+        assert!(matches!(
+            export_migration(&pair.initiator, SCOPE, &pair.attestation),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+
+        let (outcome, status) = confirm_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ActivationHealth::Healthy,
+            EXCHANGE_NOW + 20,
+        )
+        .expect("confirm healthy activation");
+        assert_eq!(outcome, ActivationOutcome::Activated);
+        assert_eq!(status.state, ExchangeState::LocallyActivated.as_str());
+
+        // The pending record is gone: Stage B is what finally releases Stage
+        // A's secret-bearing state.
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        assert!(
+            workspace
+                .read_optional(&format!(
+                    "{PENDING_DIR}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+                ))
+                .expect("read pending")
+                .is_none()
+        );
+        // The rollback snapshot is retired with the decision it protected.
+        assert!(
+            secure_directory_files(&workspace, ROLLBACK_DIR)
+                .expect("rollback directory")
+                .is_empty()
+        );
+
+        // A healthy activation leaves a settled contact ready for migration.
+        let ledger = read_ledger(&pair.initiator, SCOPE).expect("activated ledger");
+        let contact = &ledger.contacts["bob"];
+        assert_eq!(contact.state, ExchangeState::LocallyActivated.as_str());
+        assert_eq!(contact.activation_deadline, 0);
+        assert!(contact.rollback_tx_id.is_empty());
+        assert!(contact.rollback_contact_toml_hash.is_empty());
+        migration_ready(&pair.initiator, SCOPE).expect("activated contact is settled");
+        export_migration(&pair.initiator, SCOPE, &pair.attestation)
+            .expect("activated contact exports");
+
+        // The contact still works: activation must not rewrite the active key.
+        let config = fs::read(pair.initiator.darkirc_dir().join(CONFIG_FILE)).expect("config");
+        assert_contact_field(&config, "bob", "dm_chacha_public", &pair.responder_public);
+    }
+
+    // The converse boundary: a failed health check rolls back. It must restore
+    // a config that never carried the unverified contact, keep the pending
+    // record for an explicit retry, and never loop.
+    #[test]
+    fn failed_health_check_rolls_back_without_retiring_the_record() {
+        let (pair, _) = installed_pair();
+        begin_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            EXCHANGE_NOW + 10,
+        )
+        .expect("record activation intent");
+
+        let (outcome, status) = confirm_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ActivationHealth::Unhealthy,
+            EXCHANGE_NOW + 20,
+        )
+        .expect("confirm failed activation");
+        assert_eq!(outcome, ActivationOutcome::RolledBack);
+        assert_eq!(status.state, ExchangeState::RolledBack.as_str());
+
+        // The restored config must not carry the contact whose activation
+        // failed. Stage A already wrote it into the active TOML, so restoring
+        // that file would restore the unverified key.
+        let config = fs::read(pair.initiator.darkirc_dir().join(CONFIG_FILE)).expect("config");
+        let document = parse_document(&config).expect("parse restored config");
+        let present = document
+            .table
+            .get("contact")
+            .and_then(Value::as_table)
+            .is_some_and(|contacts| contacts.contains_key("bob"));
+        assert!(!present, "rollback must remove the unverified contact");
+
+        // The pending record survives: the same transcript may be retried
+        // explicitly, and the local private key must never be regenerated.
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        let secret = read_pending_secret(&workspace, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SCOPE)
+            .expect("pending record survives rollback");
+        assert_eq!(secret.state, ExchangeState::Installed.as_str());
+        assert!(
+            secure_directory_files(&workspace, ROLLBACK_DIR)
+                .expect("rollback directory")
+                .is_empty()
+        );
+
+        // A rolled-back contact carries an unfinished decision, so it must not
+        // travel in a migration bundle.
+        let ledger = read_ledger(&pair.initiator, SCOPE).expect("rolled back ledger");
+        assert_eq!(
+            ledger.contacts["bob"].state,
+            ExchangeState::RolledBack.as_str()
+        );
+        assert!(migration_ready(&pair.initiator, SCOPE).is_err());
+        assert!(matches!(
+            export_migration(&pair.initiator, SCOPE, &pair.attestation),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+
+        // No retry loop: a second confirmation of a resolved intent is refused
+        // rather than re-running the transition.
+        assert!(matches!(
+            confirm_activation(
+                &pair.initiator,
+                SCOPE,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ActivationHealth::Unhealthy,
+                EXCHANGE_NOW + 30,
+            ),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+    }
+
+    // An intent may only be confirmed inside its own window. Past the deadline
+    // a healthy verdict must be refused rather than silently accepted.
+    #[test]
+    fn activation_past_its_deadline_may_not_confirm_healthy() {
+        let (pair, _) = installed_pair();
+        let intent = begin_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            EXCHANGE_NOW + 10,
+        )
+        .expect("record activation intent");
+
+        assert!(matches!(
+            confirm_activation(
+                &pair.initiator,
+                SCOPE,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ActivationHealth::Healthy,
+                intent.activation_deadline + 1,
+            ),
+            Err(KeyManagerError::VerificationOverdue)
+        ));
+        // The refusal must not have mutated the intent. The snapshot is still
+        // held, so a read-only ledger snapshot refuses — which is the same
+        // unsettled window the migration gate refuses.
+        assert!(matches!(
+            read_ledger(&pair.initiator, SCOPE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        assert!(migration_ready(&pair.initiator, SCOPE).is_err());
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        let ledger = parse_ledger(
+            &workspace.read_required(LEDGER_FILE).expect("ledger bytes"),
+            SCOPE,
+        )
+        .expect("intent ledger");
+        assert_eq!(
+            ledger.contacts["bob"].state,
+            ExchangeState::Installed.as_str()
+        );
+        assert_eq!(
+            ledger.contacts["bob"].activation_deadline,
+            intent.activation_deadline
+        );
+        assert_eq!(ledger.contacts["bob"].rollback_tx_id, intent.transaction_id);
+
+        // An overdue intent may still be rolled back.
+        let (outcome, _) = confirm_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ActivationHealth::Unhealthy,
+            intent.activation_deadline + 1,
+        )
+        .expect("overdue intent rolls back");
+        assert_eq!(outcome, ActivationOutcome::RolledBack);
+    }
+
+    // Activation requires Stage A's terminal state. A record that never reached
+    // `Installed`, and a second intent for a contact already in flight, must
+    // both be refused rather than opening a second transition.
+    #[test]
+    fn activation_refuses_non_terminal_and_already_in_flight_records() {
+        let pair = prepared_pair();
+        assert!(matches!(
+            begin_activation(
+                &pair.initiator,
+                SCOPE,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                EXCHANGE_NOW + 10,
+            ),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        let (installed, _) = installed_pair();
+        begin_activation(
+            &installed.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            EXCHANGE_NOW + 10,
+        )
+        .expect("first intent");
+        assert!(matches!(
+            begin_activation(
+                &installed.initiator,
+                SCOPE,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                EXCHANGE_NOW + 11,
+            ),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        // Confirming without a recorded intent is refused too.
+        let (unconfirmed, _) = installed_pair();
+        assert!(matches!(
+            confirm_activation(
+                &unconfirmed.initiator,
+                SCOPE,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ActivationHealth::Healthy,
+                EXCHANGE_NOW + 20,
+            ),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+    }
+
+    // The rollback snapshot is secret-bearing state: it must never appear in a
+    // migration payload, and its presence must block one.
+    #[test]
+    fn rollback_snapshot_never_reaches_a_migration_payload() {
+        let (pair, _) = installed_pair();
+        let intent = begin_activation(
+            &pair.initiator,
+            SCOPE,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            EXCHANGE_NOW + 10,
+        )
+        .expect("record activation intent");
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        let snapshot = workspace
+            .read_optional(&format!("{ROLLBACK_DIR}/{}.toml", intent.transaction_id))
+            .expect("read snapshot")
+            .expect("snapshot exists");
+        assert!(!snapshot.is_empty());
+        // The snapshot holds the previous config, so it must not contain the
+        // contact's private key — it is the config from before installation.
+        let secrets = [&pair.initiator_private[..], &pair.responder_private[..]];
+        assert_bytes_exclude_secrets(&snapshot, &secrets, "rollback snapshot");
+
+        assert!(export_migration(&pair.initiator, SCOPE, &pair.attestation).is_err());
+        assert!(
+            !pair.initiator.darkirc_dir().join(MIGRATION_FILE).exists(),
+            "no manifest may be written while a snapshot is held"
+        );
     }
 
     #[test]
