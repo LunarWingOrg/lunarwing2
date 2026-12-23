@@ -154,4 +154,73 @@ mod tests {
         ));
         assert!(!reason_marks_refusal("connection refused"));
     }
+
+    /// Pins the wire shape the interactive lane actually classifies: a tool
+    /// that answers `Ok` with a refusal payload must still be readable as a
+    /// refusal after the shared execution pipeline serialized it.
+    #[cfg(feature = "libsql")]
+    mod pipeline_shape {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use async_trait::async_trait;
+
+        use crate::context::JobContext;
+        use crate::safety::SafetyLayer;
+        use crate::tools::{Tool, ToolOutput, ToolRegistry};
+
+        use super::payload_reports_refusal;
+
+        struct RefusalFixture;
+
+        #[async_trait]
+        impl Tool for RefusalFixture {
+            fn name(&self) -> &str {
+                "refusal_fixture"
+            }
+
+            fn description(&self) -> &str {
+                "reports its own refusal"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+
+            async fn execute(
+                &self,
+                _params: serde_json::Value,
+                _ctx: &JobContext,
+            ) -> Result<ToolOutput, crate::tools::ToolError> {
+                let payload = serde_json::json!({
+                    "refused": true,
+                    "reason": "needs approval and was not executed",
+                });
+                Ok(ToolOutput::text(payload.to_string(), Duration::ZERO))
+            }
+        }
+
+        #[tokio::test]
+        async fn ok_payloads_reach_the_classifier_verbatim() {
+            let tools = ToolRegistry::new();
+            tools.register_sync(Arc::new(RefusalFixture));
+            let safety = SafetyLayer::new(&crate::config::SafetyConfig {
+                max_output_length: 100_000,
+                injection_check_enabled: false,
+            });
+            let ctx = JobContext::with_user("wi1275", "test", "pipeline shape");
+
+            let result = crate::tools::execute::execute_tool_with_safety(
+                &tools,
+                &safety,
+                "refusal_fixture",
+                serde_json::json!({}),
+                &ctx,
+            )
+            .await
+            .expect("fixture runs"); // safety: test
+
+            assert_eq!(payload_reports_refusal(&result), Some(true));
+        }
+    }
 }

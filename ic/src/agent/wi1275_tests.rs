@@ -163,10 +163,8 @@ mod wi1275 {
             .await
             .expect("seed repair attempt"); // safety: test
         let broken = db.get_broken_tools(5).await.expect("broken tools"); // safety: test
-        assert!(
-            broken.iter().any(|row| row.name == name),
-            "{name} must be selected before the turn"
-        );
+        let selected = broken.iter().any(|row| row.name == name);
+        assert!(selected, "{name} must be selected before the turn"); // safety: test
     }
 
     async fn counters(db: &Arc<dyn Database>, name: &str) -> Option<(u32, u32)> {
