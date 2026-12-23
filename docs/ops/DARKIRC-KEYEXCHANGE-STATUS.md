@@ -26,6 +26,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
 | Stages B-D and delivery | Stage B library implemented; operator path, C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. The mt-admin caller, strict health and loaded-config checks, live-host parity and secret-leak scans remain open. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
+| Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests; no operator command is enabled yet. |
 
 ## Which Transitions Permit Migration
 
@@ -105,6 +106,13 @@ pending file is removed only after that update is durable. Recovery can finish
 the removal after an interruption. The replay history travels with the ledger,
 and migration is allowed once all other contacts are settled.
 
+That commit-then-clean ordering leaves one visible window: the ledger already
+holds the terminal decision while the retained record still carries Stage A's
+`Installed` name. `inspect_exchanges` reports the committed `Cancelled` or
+`Expired` state in that window, using the same predicate the recovery sweep
+applies, so an operator never reads a settled exchange as one still awaiting
+activation. Migration stays blocked and recovery removes the stale file.
+
 ## Boundary
 
 Phase 0/1 and Stage A provide public-only `prepare` and `respond` artifacts,
@@ -123,9 +131,11 @@ asks `darkirc-contact migration-ready` and fails closed on an unavailable or
 negative verdict. Export carries contacts and the ledger only. Stage B needs
 the pending record, which stays on the source. If local activation is required,
 it must complete on the source before migration. A destination that imports a
-deferred `Installed` contact cannot start activation from the manifest alone.
-Do not copy or hand-delete pending files. These later surfaces remain separately
-disabled and gated:
+deferred `Installed` contact cannot start activation from the manifest alone:
+it holds no pending record, therefore no local private key for that contact and
+no rollback snapshot. Leave such a contact settled on the destination, or retire
+it and run a fresh exchange. Do not copy or hand-delete pending files. These
+later surfaces remain separately disabled and gated:
 
 - Stage C peer verification.
 - Stage D rotation, revocation, and same-host pairing.
