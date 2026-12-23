@@ -57,7 +57,9 @@ state, and only these two:
 ```text
 Installed ──begin_activation──▶ activation intent (snapshot held)
     ├──confirm_activation(Healthy)───▶ LocallyActivated (pending record retired)
-    └──confirm_activation(Unhealthy)─▶ RolledBack      (snapshot restored)
+    └──confirm_activation(Unhealthy)─▶ RolledBack      (contact reverted)
+                                            ├──resolve(Retried)──▶ Installed
+                                            └──resolve(Cancelled)─▶ Cancelled
 ```
 
 `begin_activation` records a durable activation intent under the normal
@@ -70,11 +72,34 @@ never passed a health check.
 `confirm_activation` resolves the intent against a strict health verdict
 supplied by the caller. A healthy verdict advances the contact to
 `LocallyActivated` and retires Stage A's secret-bearing pending record — the
-only path that ever retires an `Installed` record. An unhealthy verdict
-restores the snapshot, removes the contact from the active config, and advances
-the contact to `RolledBack`; it never retries and never loops. A verdict past
-the recorded deadline may only roll back: a healthy verdict for an overdue
-intent is refused with `VerificationOverdue` rather than silently accepted.
+only path that ever retires an `Installed` record. An unhealthy verdict removes
+**only this contact** from the active config and advances it to `RolledBack`;
+it never retries and never loops. A verdict past the recorded deadline may only
+roll back: a healthy verdict for an overdue intent is refused with
+`VerificationOverdue` rather than silently accepted.
+
+The revert is computed against the configuration as it stands when the decision
+is made, never by restoring the whole snapshot taken at `begin_activation`.
+A rollback that ran after another contact was installed would otherwise drop
+that contact from the config while its ledger entry stayed settled, so
+`contacts_agree_with_ledger` requires every other contact to still agree with
+the ledger in both directions.
+
+A rollback deliberately keeps the pending record and its original transcript so
+the local private key is never regenerated, and therefore needs an explicit
+next action: `resolve_rolled_back_activation` retries the same transcript —
+reinstalling this contact against the current config and returning it to
+`Installed` — or cancels it, retiring the record and the exchange. Until its
+own window passes the retained record stays resolvable; after that the expiry
+pass retires it with the same terminal `Expired` tombstone a live exchange
+gets, so an abandoned rollback cannot wedge recovery.
+
+Both activation journals name the snapshot they own, so a crash between the
+commit and the cleanup is finished idempotently by recovery, and a snapshot no
+ledger contact references is retired rather than left to block every later
+caller. When the old and new config hashes coincide — a rollback that removed
+the only contact — recovery recognises the already completed rename instead of
+demanding a consumed candidate.
 
 The key manager never restarts a service or opens an authenticated adapter
 connection itself. It records intent, gates on the caller's verdict, and
@@ -84,10 +109,11 @@ is what makes the transition testable without a live daemon.
 Migration fails closed for the whole transition window, not only for the states
 Stage B writes. An in-flight intent keeps the `Installed` name while its
 rollback columns are populated, so `ensure_migration_settled` checks the
-stage-owned columns as well as the state name. `LocallyActivated` is settled
-and travels in a bundle; `RolledBack` is writable but never migration-
-permitting, because a rolled-back activation is an unfinished decision the
-operator must retry or cancel.
+stage-owned columns as well as the state name, and the incoming
+`parse_migration_manifest` applies the same rule — a readable ledger is not a
+settled one. `LocallyActivated` is settled and travels in a bundle;
+`RolledBack` is writable but never migration-permitting, because a rolled-back
+activation is an unfinished decision the operator must retry or cancel.
 
 Remaining before Stage B acceptance: init-agnostic restart or verified reload
 exclusively through mt-admin, strict service/adapter health plus active-config
