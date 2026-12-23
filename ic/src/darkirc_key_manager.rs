@@ -3496,6 +3496,18 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
         if installed_reservation_matches(secret, &ledger)? {
             continue;
         }
+        // BJC-2: a rolled-back record's `Installed` reservation no longer
+        // matches its `RolledBack` contact, so it must be recognised before
+        // the tombstone arm below rejects it as a dangling retention. Until
+        // its own window passes it stays retained for an explicit retry or
+        // cancellation; after that the same terminal `Expired` tombstone a
+        // live exchange gets is what retires it.
+        if rolled_back_pending_matches(secret, &ledger)? {
+            if now >= secret.expires_at {
+                expired.push(entry);
+            }
+            continue;
+        }
         if let Some(tombstone) = ledger.consumed_exchange_ids.get(&secret.offer_id) {
             let local_fingerprint = public_fingerprint(&secret.local_public)?;
             if !matches!(tombstone.state.as_str(), "Cancelled" | "Expired")
@@ -3522,6 +3534,9 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
         let secret = &entry.secret;
         let peer_fingerprint = secret.peer_fingerprint.as_deref().unwrap_or_default();
         let tombstone = exchange_tombstone(secret, ExchangeState::Expired, peer_fingerprint)?;
+        // An expired record that still holds an `Installed` reservation would
+        // keep failing the arm above on the next pass, so retire it first.
+        ledger.consumed_exchange_ids.remove(&secret.offer_id);
         insert_exchange_tombstone(&mut ledger, &secret.offer_id, &tombstone)?;
         if let Some(peer_offer_id) = pending_peer_offer_id(secret)? {
             insert_exchange_tombstone(&mut ledger, &peer_offer_id, &tombstone)?;
@@ -3534,6 +3549,23 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
         remove_pending(workspace, &entry.secret.offer_id)?;
     }
     Ok(())
+}
+
+/// Whether this record is the one a rolled-back activation left behind.
+///
+/// A rolled-back contact carries no durable `Installed` reservation, so it can
+/// no longer satisfy `installed_reservation_matches`. Identity is proven by the
+/// contact id, generation and both fingerprints the record and the ledger
+/// carry, which is what lets the expiry pass retire it instead of rejecting it.
+fn rolled_back_pending_matches(secret: &SecretExchange, ledger: &Ledger) -> Result<bool> {
+    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
+        return Ok(false);
+    };
+    Ok(contact.state == ExchangeState::RolledBack.as_str()
+        && contact.contact_id == secret.contact_id
+        && contact.generation == secret.generation
+        && contact.peer_fingerprint == secret.peer_fingerprint.clone().unwrap_or_default()
+        && contact.local_fingerprint == public_fingerprint(&secret.local_public)?)
 }
 
 fn installed_reservation_matches(secret: &SecretExchange, ledger: &Ledger) -> Result<bool> {
@@ -5478,6 +5510,10 @@ pub fn resolve_rolled_back_activation(
         }
         RolledBackResolution::Cancelled => {
             let tombstone = exchange_tombstone(&secret, ExchangeState::Cancelled, &peer_fingerprint)?;
+            // Cancelling retires the exchange, so the `Installed` reservation
+            // this offer still holds must go with it. Leaving it behind would
+            // make the expiry pass reject the now-tombstoned record.
+            ledger.consumed_exchange_ids.remove(exchange_id);
             insert_exchange_tombstone(&mut ledger, exchange_id, &tombstone)?;
             if let Some(peer_offer_id) = pending_peer_offer_id(&secret)? {
                 insert_exchange_tombstone(&mut ledger, &peer_offer_id, &tombstone)?;
@@ -6104,7 +6140,12 @@ fn recover_ledger_committed(
     if ledger_hash != Some(journal.new_ledger_hash.clone()) {
         return Err(KeyManagerError::RecoveryRequired);
     }
-    if config_hash == journal.old_config_hash {
+    // BJC-3: when the old and new config hashes coincide — a rollback that
+    // removed the only contact is byte-identical to a config that never had it
+    // — the rename already happened and the candidate is gone. Recognise the
+    // completed rename before demanding the consumed candidate.
+    let already_renamed = config_hash == Some(journal.new_config_hash.clone());
+    if config_hash == journal.old_config_hash && !already_renamed {
         let candidate = workspace
             .read_optional(&journal.config_candidate)?
             .ok_or(KeyManagerError::RecoveryRequired)?;
@@ -6112,7 +6153,7 @@ fn recover_ledger_committed(
             return Err(KeyManagerError::RecoveryRequired);
         }
         workspace.rename(&journal.config_candidate, CONFIG_FILE)?;
-    } else if config_hash != Some(journal.new_config_hash.clone()) {
+    } else if !already_renamed {
         return Err(KeyManagerError::RecoveryRequired);
     }
     journal.phase = JournalPhase::ConfigCommitted.as_str().to_owned();
