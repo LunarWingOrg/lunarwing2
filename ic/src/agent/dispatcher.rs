@@ -382,7 +382,7 @@ impl Agent {
         let result =
             execute_chat_tool_standalone(self.tools(), self.safety(), tool_name, params, job_ctx)
                 .await;
-        note_tool_success(self.store().cloned(), tool_name, result.is_ok());
+        note_tool_result(self.store().cloned(), tool_name, &result);
         result
     }
 
@@ -401,8 +401,60 @@ impl Agent {
             job_ctx,
         )
         .await;
-        note_tool_success(self.store().cloned(), tool_name, result.is_ok());
+        note_tool_result(self.store().cloned(), tool_name, &result);
         (result, images)
+    }
+}
+
+/// How a finished interactive tool call may touch `tool_failures` (WI#1275).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolFailureVerdict {
+    /// The tool really ran and returned success: clear the incident.
+    Clear,
+    /// The tool really ran and failed: leave the incident untouched.
+    Keep,
+    /// The call never ran — gated, denied, or refused before execution.
+    /// Neither an error nor a success; it must never touch the row.
+    Untouched,
+}
+
+/// Classify one interactive tool result for the self-repair ledger (WI#1275).
+///
+/// `result.is_ok()` alone is not enough on the interactive lane: a tool can
+/// answer `Ok` with a payload that reports its own refusal, so a blocked call
+/// would look like a success and clear a real incident. The payload is
+/// classified first, so only an actually-executed success clears anything.
+/// Nothing else is treated as evidence either way — refusal bookkeeping
+/// belongs to the lanes that own a pre-execution gate.
+pub(super) fn classify_tool_result(result: &Result<String, Error>) -> ToolFailureVerdict {
+    match result {
+        Ok(payload) => match crate::tools::refusal::payload_reports_refusal(payload) {
+            Some(true) => ToolFailureVerdict::Untouched,
+            _ => ToolFailureVerdict::Clear,
+        },
+        Err(error) => match tool_error_is_refusal(error) {
+            Some(true) => ToolFailureVerdict::Untouched,
+            _ => ToolFailureVerdict::Keep,
+        },
+    }
+}
+
+/// `Some(true)` when the error was raised before the tool ran — a policy or
+/// approval refusal rather than evidence that the tool is broken.
+pub(super) fn tool_error_is_refusal(error: &Error) -> Option<bool> {
+    match error {
+        Error::Tool(
+            crate::error::ToolError::AutonomousUnavailable { .. }
+            | crate::error::ToolError::Disabled { .. }
+            | crate::error::ToolError::AuthRequired { .. }
+            | crate::error::ToolError::RateLimited { .. },
+        ) => Some(true),
+        // A pre-execution rejection that was rewritten into a generic
+        // execution failure keeps its own marker so the ledger stays honest.
+        Error::Tool(crate::error::ToolError::ExecutionFailed { reason, .. }) => {
+            Some(crate::tools::refusal::reason_marks_refusal(reason))
+        }
+        _ => Some(false),
     }
 }
 
@@ -412,6 +464,9 @@ impl Agent {
 /// failure state is cleared. Without this only worker-path successes cleared
 /// the row, so a healthy tool stayed "terminal" until the next restart. Only
 /// successes count: an error or a refusal must never clear a prior incident.
+/// WI#1275: the interactive lane has no pre-execution gate, so the result is
+/// classified before anything is written — an approval-gated, denied or
+/// policy-refused call leaves `tool_failures` untouched.
 pub(super) fn note_tool_success(store: Option<Arc<dyn crate::db::Database>>, name: &str, ok: bool) {
     let Some(store) = store else {
         return;
@@ -425,6 +480,22 @@ pub(super) fn note_tool_success(store: Option<Arc<dyn crate::db::Database>>, nam
             tracing::warn!("Failed to record tool success: {}", db_err);
         }
     });
+}
+
+/// Apply [`classify_tool_result`] to one finished interactive tool call.
+///
+/// Callers that already hold the result pass it here instead of
+/// `note_tool_success(store, name, result.is_ok())`, so a blocked or refused
+/// call cannot be mistaken for a success that clears an open incident.
+pub(super) fn note_tool_result(
+    store: Option<Arc<dyn crate::db::Database>>,
+    name: &str,
+    result: &Result<String, Error>,
+) {
+    match classify_tool_result(result) {
+        ToolFailureVerdict::Clear => note_tool_success(store, name, true),
+        ToolFailureVerdict::Keep | ToolFailureVerdict::Untouched => {}
+    }
 }
 
 /// Delegate for the chat (dispatcher) context.
@@ -926,7 +997,7 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                         &job_ctx,
                     )
                     .await;
-                    note_tool_success(store, &tc.name, result.is_ok());
+                    note_tool_result(store, &tc.name, &result);
 
                     let par_tool = tools.get(&tc.name).await;
                     let _ = channels

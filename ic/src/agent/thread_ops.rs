@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::agent::Agent;
 use crate::agent::compaction::ContextCompactor;
 use crate::agent::dispatcher::{
-    AgenticLoopResult, check_auth_required, execute_chat_tool_standalone, note_tool_success,
+    AgenticLoopResult, check_auth_required, execute_chat_tool_standalone, note_tool_result,
     parse_auth_result,
 };
 use crate::agent::session::{MAX_PENDING_MESSAGES, PendingApproval, Session, Thread, ThreadState};
@@ -1737,7 +1737,7 @@ impl Agent {
                             &job_ctx,
                         )
                         .await;
-                        note_tool_success(store, &tc.name, result.is_ok());
+                        note_tool_result(store, &tc.name, &result);
 
                         let par_tool = tools.get(&tc.name).await;
                         let _ = channels

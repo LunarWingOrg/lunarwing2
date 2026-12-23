@@ -20,6 +20,7 @@ pub mod permissions;
 pub mod process;
 pub mod rate_limiter;
 pub mod redaction;
+pub mod refusal;
 pub mod schema_validator;
 pub mod wasm;
 
