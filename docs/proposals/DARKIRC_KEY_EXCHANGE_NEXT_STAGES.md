@@ -1,7 +1,8 @@
 # DarkIRC Key Exchange Next Stages
 
-**Status (2026-08-04):** Phase 0/1 and Stage A implemented. Stage A live-host
-acceptance remains pending; later stages remain disabled.
+**Status (2026-12-23):** Phase 0/1, Stage A and the Stage B library are
+implemented. Stage A live-host acceptance remains pending. Stage B operator
+commands and later stages remain disabled.
 
 This document is the sequencing boundary for
 [`DARKIRC_SECURE_KEY_EXCHANGE.md`](DARKIRC_SECURE_KEY_EXCHANGE.md). A later stage
@@ -59,7 +60,8 @@ Installed ──begin_activation──▶ activation intent (snapshot held)
     ├──confirm_activation(Healthy)───▶ LocallyActivated (pending record retired)
     └──confirm_activation(Unhealthy)─▶ RolledBack      (contact reverted)
                                             ├──resolve(Retried)──▶ Installed
-                                            └──resolve(Cancelled)─▶ Cancelled
+                                            ├──resolve(Cancelled)─▶ Cancelled
+                                            └──offer expires─────▶ Expired
 ```
 
 `begin_activation` records a durable activation intent under the normal
@@ -71,12 +73,11 @@ never passed a health check.
 
 `confirm_activation` resolves the intent against a strict health verdict
 supplied by the caller. A healthy verdict advances the contact to
-`LocallyActivated` and retires Stage A's secret-bearing pending record — the
-only path that ever retires an `Installed` record. An unhealthy verdict removes
-**only this contact** from the active config and advances it to `RolledBack`;
-it never retries and never loops. A verdict past the recorded deadline may only
-roll back: a healthy verdict for an overdue intent is refused with
-`VerificationOverdue` rather than silently accepted.
+`LocallyActivated` and retires Stage A's secret-bearing pending record.
+An unhealthy verdict removes **only this contact** from the active config
+and advances it to `RolledBack`. Retry requires an explicit request. After
+the recorded deadline only rollback is allowed; a healthy verdict returns
+`VerificationOverdue`.
 
 The revert is computed against the configuration as it stands when the decision
 is made, never by restoring the whole snapshot taken at `begin_activation`.
@@ -85,21 +86,23 @@ that contact from the config while its ledger entry stayed settled, so
 `contacts_agree_with_ledger` requires every other contact to still agree with
 the ledger in both directions.
 
-A rollback deliberately keeps the pending record and its original transcript so
-the local private key is never regenerated, and therefore needs an explicit
-next action: `resolve_rolled_back_activation` retries the same transcript —
-reinstalling this contact against the current config and returning it to
-`Installed` — or cancels it, retiring the record and the exchange. Until its
-own window passes the retained record stays resolvable; after that the expiry
-pass retires it with the same terminal `Expired` tombstone a live exchange
-gets, so an abandoned rollback cannot wedge recovery.
+Inspection reports `RolledBack` while the pending file retains the original
+transcript. Before the local offer expires, `resolve_rolled_back_activation`
+can reinstall that contact against the current config with the same key, or
+cancel the exchange. At `now >= expires_at`, explicit resolution and recovery
+both expire the exchange. A late retry cannot reinstall the contact.
+
+`Cancelled` and `Expired` are terminal exchange outcomes. Both remove the
+reversed contact from the ledger and update the matching local and peer offer
+reservations together, preserving their transcript and fingerprints. A
+conflicting reservation blocks the update. The pending file is removed after
+the ledger commit, so recovery can safely finish an interrupted cleanup.
 
 Both activation journals name the snapshot they own, so a crash between the
 commit and the cleanup is finished idempotently by recovery, and a snapshot no
 ledger contact references is retired rather than left to block every later
-caller. When the old and new config hashes coincide — a rollback that removed
-the only contact — recovery recognises the already completed rename instead of
-demanding a consumed candidate.
+caller. When a decision leaves the config unchanged, recovery recognises
+the matching config hash even if the rename already consumed its candidate.
 
 The key manager never restarts a service or opens an authenticated adapter
 connection itself. It records intent, gates on the caller's verdict, and
@@ -112,8 +115,11 @@ rollback columns are populated, so `ensure_migration_settled` checks the
 stage-owned columns as well as the state name, and the incoming
 `parse_migration_manifest` applies the same rule — a readable ledger is not a
 settled one. `LocallyActivated` is settled and travels in a bundle;
-`RolledBack` is writable but never migration-permitting, because a rolled-back
-activation is an unfinished decision the operator must retry or cancel.
+`RolledBack` blocks migration until retry, cancellation or expiry. A settled
+`Installed` contact can migrate, but its pending file stays on the source.
+The operator path must require activation on the source before moving a
+contact that needs Stage B. The destination cannot activate it from the
+migrated config and ledger alone.
 
 Remaining before Stage B acceptance: init-agnostic restart or verified reload
 exclusively through mt-admin, strict service/adapter health plus active-config

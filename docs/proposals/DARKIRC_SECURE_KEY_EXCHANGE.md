@@ -8,7 +8,7 @@
 > `cancel` commands are implemented through `lunarwing-mt-admin.sh` and the
 > typed Unix helper.
 >
-> The implemented boundary intentionally stops at `Installed`. Strict health is
+> The operator command surface stops at `Installed`. Strict health is
 > diagnostic only. Activation, rollback, round-trip confirmation, rotation,
 > revocation, same-host pairing, QR/web delivery, and trusted-channel
 > automation remain disabled pending separate threat-model and recovery review.
@@ -19,7 +19,8 @@
 > See [DarkIRC Key Exchange Next Stages](DARKIRC_KEY_EXCHANGE_NEXT_STAGES.md).
 
 **Status:** Phase 0/1 and Stage A implemented; Stage A live acceptance pending;
-Stage B and later deferred.
+Stage B local activation is implemented in the key manager. Stage B operator
+commands and later stages remain disabled.
 
 **Scope:** LunarWing multi-tenant DarkIRC deployments managed through
 `ic/scripts/lunarwing-mt-admin.sh`.
@@ -455,18 +456,19 @@ export fail closed until resolved.
 | `LocallyActivated` | Strict DarkIRC service and adapter checks succeeded locally | `PeerVerified`, `VerificationOverdue`, `Revoked`, rotation flow |
 | `PeerVerified` | A bidirectional encrypted DM round trip confirmed matching peer state | `Revoked`, rotation flow |
 | `VerificationOverdue` | Peer round trip was not confirmed within the rollback window | Explicit keep, rollback, or revoke decision |
-| `RolledBack` | Installation was reversed; the same transcript may be retried explicitly | `Installed`, `Cancelled` |
-| `Expired` / `Cancelled` | Pending secret removed; offer ID retained | Terminal |
+| `RolledBack` | Installation was reversed; the same transcript may be retried before local offer expiry | `Installed`, `Cancelled`, `Expired` |
+| `Expired` / `Cancelled` | Pending secret removed; both offer IDs retained for a rolled-back installation | Terminal |
 | `Revoked` | Contact removed and replay tombstone retained | New explicitly verified exchange only |
 
 A repeated operation with the same offer, fingerprint, and state is
 idempotent. A different key for an active nickname is a conflict, not an
 implicit update. The caller must use the rotation flow.
 
-`Installed` Stage A records remain protected maintenance state until deferred
-Stage B performs strict health-gated promotion. They do not consume active
-pending count or byte quota, but still block migration and remain available for
-idempotent replay. Separate retained-state bounds limit their disk footprint.
+`Installed` Stage A records remain protected maintenance state and do not
+consume active pending count or byte quota. Separate retained-state bounds
+limit their disk footprint. A settled installation permits migration; the
+pending record stays on the source. An activation in progress or an unresolved
+rollback blocks migration. See [DarkIRC Key Exchange Next Stages](DARKIRC_KEY_EXCHANGE_NEXT_STAGES.md).
 
 ### CLI Flow
 

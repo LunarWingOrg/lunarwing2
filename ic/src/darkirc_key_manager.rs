@@ -1,10 +1,9 @@
-//! Tenant-scoped DarkIRC configuration ownership, legacy-contact adoption, and
-//! Stage A public key exchange.
+//! Tenant-scoped DarkIRC configuration ownership, legacy-contact adoption,
+//! Stage A public key exchange, and Stage B local activation.
 //!
 //! Public artifacts contain only attested public keys and exchange bindings.
-//! Local private keys remain in mode-0600 pending records until an exchange is
-//! completed or cancelled. Rotation, activation, rollback, and revocation are
-//! not implemented here.
+//! Local private keys remain in mode-0600 pending records until activation,
+//! cancellation, or expiry. Rotation and revocation are not implemented here.
 //!
 //! Stage A's terminal `Installed` record is durable, secret-bearing state that
 //! Stage B retires after health-gated activation. It is therefore not
@@ -109,8 +108,7 @@ const fn classify_ledger_state(state: ExchangeState) -> LedgerStateClass {
         // contact carries no unfinished Stage B decision. It proves nothing
         // about the peer — that stays Stage C's `PeerVerified`.
         ExchangeState::LocallyActivated => LedgerStateClass::Settled,
-        // A rolled-back activation is an unfinished decision the operator must
-        // retry or cancel, so it is writable but never migration-permitting.
+        // A rollback blocks migration until retry, cancellation or expiry.
         ExchangeState::RolledBack => LedgerStateClass::Deferred,
         ExchangeState::PeerVerified
         | ExchangeState::VerificationOverdue
@@ -357,6 +355,12 @@ pub struct SecretExchange {
     pub peer_artifact: Option<String>,
 }
 
+impl SecretExchange {
+    fn offer_expired_at(&self, now: i64) -> bool {
+        now >= self.expires_at
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ExchangeStatus {
     pub contact_name: String,
@@ -555,7 +559,7 @@ pub struct Ledger {
     pub scope_id: String,
     #[serde(default)]
     pub contacts: BTreeMap<String, LedgerContact>,
-    /// Durable public replay records for cancelled Stage A exchanges.
+    /// Durable public replay records for installed, cancelled and expired exchanges.
     #[serde(default)]
     pub consumed_exchange_ids: BTreeMap<String, ExchangeTombstone>,
 }
@@ -3479,6 +3483,90 @@ fn pending_peer_offer_id(secret: &SecretExchange) -> Result<Option<String>> {
     Ok(validate_pending_peer(secret)?.map(|peer| peer.offer_id))
 }
 
+// Completion stores the same exchange under both offer IDs, for either role.
+fn both_offers_reserved(ledger: &Ledger, reservation: &ExchangeTombstone) -> bool {
+    reservation.local_offer_id != reservation.peer_offer_id
+        && [&reservation.local_offer_id, &reservation.peer_offer_id]
+            .into_iter()
+            .all(|id| ledger.consumed_exchange_ids.get(id) == Some(reservation))
+}
+
+/// A rollback retains Stage A's pending record and both reservations. Check
+/// the contact and the full transcript binding before using either offer ID.
+fn rolled_back_reservation(
+    secret: &SecretExchange,
+    ledger: &Ledger,
+) -> Result<Option<ExchangeTombstone>> {
+    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
+        return Ok(None);
+    };
+    if contact.state != ExchangeState::RolledBack.as_str() {
+        return Ok(None);
+    }
+    let reservation =
+        exchange_tombstone(secret, ExchangeState::Installed, &contact.peer_fingerprint)?;
+    if secret.state != ExchangeState::Installed.as_str()
+        || contact.contact_id != secret.contact_id
+        || contact.generation != secret.generation
+        || contact.activation_deadline != 0
+        || !contact.rollback_tx_id.is_empty()
+        || !contact.rollback_contact_toml_hash.is_empty()
+        || secret.peer_fingerprint.as_deref() != Some(&contact.peer_fingerprint)
+        || contact.local_fingerprint != reservation.local_fingerprint
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    if !both_offers_reserved(ledger, &reservation) {
+        return Err(KeyManagerError::OfferConflict);
+    }
+    Ok(Some(reservation))
+}
+
+/// Commit the reversed contact's removal and both replay records in one ledger
+/// update. Only the state changes on the reservation verified above.
+fn retire_rolled_back_exchange(
+    ledger: &mut Ledger,
+    mut reservation: ExchangeTombstone,
+    state: ExchangeState,
+) {
+    ledger.contacts.remove(&reservation.contact_name);
+    reservation.state = state.as_str().to_owned();
+    ledger
+        .consumed_exchange_ids
+        .insert(reservation.local_offer_id.clone(), reservation.clone());
+    ledger
+        .consumed_exchange_ids
+        .insert(reservation.peer_offer_id.clone(), reservation);
+}
+
+/// Recovery may find a pending file after the terminal ledger update. A
+/// retained installation must still match both records before we remove it.
+fn terminal_reservation_matches(
+    secret: &SecretExchange,
+    ledger: &Ledger,
+    tombstone: &ExchangeTombstone,
+) -> Result<bool> {
+    let Some(state @ (ExchangeState::Cancelled | ExchangeState::Expired)) =
+        parse_exchange_state(&tombstone.state)
+    else {
+        return Ok(false);
+    };
+    if secret.state == ExchangeState::Installed.as_str() {
+        let peer = secret
+            .peer_fingerprint
+            .as_deref()
+            .ok_or(KeyManagerError::InvalidExchangeArtifact)?;
+        let expected = exchange_tombstone(secret, state, peer)?;
+        return Ok(both_offers_reserved(ledger, &expected));
+    }
+    Ok(tombstone.contact_name == secret.contact_name
+        && tombstone.contact_id == secret.contact_id
+        && tombstone.created_at == secret.created_at
+        && tombstone.expires_at == secret.expires_at
+        && (tombstone.local_fingerprint.is_empty()
+            || tombstone.local_fingerprint == public_fingerprint(&secret.local_public)?))
+}
+
 fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Result<()> {
     let inventory = pending_inventory(workspace, scope_id)?;
     let old_ledger = workspace.read_optional(LEDGER_FILE)?;
@@ -3493,67 +3581,32 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
         if installed_reservation_matches(secret, &ledger)? {
             continue;
         }
-        // BJC-2: a rolled-back record's `Installed` reservation no longer
-        // matches its `RolledBack` contact, so it must be recognised before
-        // the tombstone arm below rejects it as a dangling retention. Until
-        // its own window passes it stays retained for an explicit retry or
-        // cancellation; after that the same terminal `Expired` tombstone a
-        // live exchange gets is what retires it.
-        let rolled_back = rolled_back_pending_matches(secret, &ledger)?;
-        if let Some(tombstone) = ledger.consumed_exchange_ids.get(&secret.offer_id) {
-            // An `Installed` reservation belongs to a contact that no longer
-            // claims it, so it is superseded and gets the terminal tombstone
-            // rather than a hard refusal.
-            if rolled_back && tombstone.state == ExchangeState::Installed.as_str() {
-                if now >= secret.expires_at {
-                    expired.push(entry);
-                }
-                continue;
+        if let Some(reservation) = rolled_back_reservation(secret, &ledger)? {
+            if secret.offer_expired_at(now) {
+                retire_rolled_back_exchange(&mut ledger, reservation, ExchangeState::Expired);
+                expired.push(entry);
             }
-            let local_fingerprint = public_fingerprint(&secret.local_public)?;
-            if !matches!(tombstone.state.as_str(), "Cancelled" | "Expired")
-                || tombstone.contact_name != secret.contact_name
-                || tombstone.contact_id != secret.contact_id
-                || tombstone.created_at != secret.created_at
-                || tombstone.expires_at != secret.expires_at
-                || (!tombstone.local_fingerprint.is_empty()
-                    && tombstone.local_fingerprint != local_fingerprint)
-            {
+            continue;
+        }
+        if let Some(tombstone) = ledger.consumed_exchange_ids.get(&secret.offer_id) {
+            if !terminal_reservation_matches(secret, &ledger, tombstone)? {
                 return Err(KeyManagerError::OfferConflict);
             }
             settled.push(entry);
             continue;
         }
-        if rolled_back {
-            if now >= secret.expires_at {
-                expired.push(entry);
-            }
+        if !matches!(secret.state.as_str(), "Prepared" | "Confirmed")
+            || !secret.offer_expired_at(now)
+        {
             continue;
         }
-        if matches!(secret.state.as_str(), "Prepared" | "Confirmed") && now >= secret.expires_at {
-            expired.push(entry);
-        }
-    }
-    if expired.is_empty() && settled.is_empty() {
-        return Ok(());
-    }
-    for entry in &expired {
-        let secret = &entry.secret;
         let peer_fingerprint = secret.peer_fingerprint.as_deref().unwrap_or_default();
         let tombstone = exchange_tombstone(secret, ExchangeState::Expired, peer_fingerprint)?;
-        // A superseded `Installed` reservation would keep failing the arm
-        // above on the next pass, so retire it before the terminal tombstone.
-        let superseded = ledger
-            .consumed_exchange_ids
-            .get(&secret.offer_id)
-            .is_some_and(|existing| existing.state == ExchangeState::Installed.as_str());
-        if superseded {
-            ledger.consumed_exchange_ids.remove(&secret.offer_id);
-        }
         insert_exchange_tombstone(&mut ledger, &secret.offer_id, &tombstone)?;
         if let Some(peer_offer_id) = pending_peer_offer_id(secret)? {
             insert_exchange_tombstone(&mut ledger, &peer_offer_id, &tombstone)?;
         }
+        expired.push(entry);
     }
     if !expired.is_empty() {
         replace_file(workspace, LEDGER_FILE, &ledger_bytes(&ledger)?)?;
@@ -3562,23 +3615,6 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
         remove_pending(workspace, &entry.secret.offer_id)?;
     }
     Ok(())
-}
-
-/// Whether this record is the one a rolled-back activation left behind.
-///
-/// A rolled-back contact carries no durable `Installed` reservation, so it can
-/// no longer satisfy `installed_reservation_matches`. Identity is proven by the
-/// contact id, generation and both fingerprints the record and the ledger
-/// carry, which is what lets the expiry pass retire it instead of rejecting it.
-fn rolled_back_pending_matches(secret: &SecretExchange, ledger: &Ledger) -> Result<bool> {
-    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
-        return Ok(false);
-    };
-    Ok(contact.state == ExchangeState::RolledBack.as_str()
-        && contact.contact_id == secret.contact_id
-        && contact.generation == secret.generation
-        && contact.peer_fingerprint == secret.peer_fingerprint.clone().unwrap_or_default()
-        && contact.local_fingerprint == public_fingerprint(&secret.local_public)?)
 }
 
 fn installed_reservation_matches(secret: &SecretExchange, ledger: &Ledger) -> Result<bool> {
@@ -4764,10 +4800,9 @@ fn complete_exchange_with_crash(
         peer.public_fingerprint.as_str(),
     )?;
     if ledger.contacts.contains_key(&secret.contact_name) {
-        let ids_consumed = [&secret.offer_id, &peer.offer_id]
-            .into_iter()
-            .all(|id| ledger.consumed_exchange_ids.get(id) == Some(&installed_tombstone));
-        if !ids_consumed || !installed_contact_matches(&workspace, &secret, &peer, &ledger)? {
+        if !both_offers_reserved(&ledger, &installed_tombstone)
+            || !installed_contact_matches(&workspace, &secret, &peer, &ledger)?
+        {
             return Err(KeyManagerError::ContactConflict);
         }
         let mut post_secret = confirmed_secret.clone();
@@ -4958,7 +4993,7 @@ pub fn cancel_exchange_at(
 //
 //   Installed ──begin_activation──▶ activation intent (snapshot held)
 //       ├──confirm_activation(Healthy)───▶ LocallyActivated (record retired)
-//       └──confirm_activation(Unhealthy)─▶ RolledBack      (snapshot restored)
+//       └──confirm_activation(Unhealthy)─▶ RolledBack      (contact removed)
 //
 // The health verdict is supplied by the caller rather than measured here. This
 // module owns tenant state and must not restart a service or open an
@@ -4983,7 +5018,7 @@ pub enum ActivationHealth {
 pub enum ActivationOutcome {
     /// The contact advanced to `LocallyActivated` and its pending record retired.
     Activated,
-    /// The previous config was restored and the contact advanced to `RolledBack`.
+    /// The failed contact was removed from the current config and marked `RolledBack`.
     RolledBack,
 }
 
@@ -5094,25 +5129,6 @@ fn config_with_contact(
 
 /// Read the one `Installed` pending record an activation targets.
 fn installed_pending_for_activation(
-    workspace: &Workspace,
-    scope_id: &str,
-    exchange_id: &str,
-) -> Result<SecretExchange> {
-    let secret = read_pending_secret(workspace, exchange_id, scope_id)?;
-    if secret.state != ExchangeState::Installed.as_str() {
-        return Err(KeyManagerError::InvalidExchangeState);
-    }
-    Ok(secret)
-}
-
-/// Read the one `Installed` pending record a rollback left behind.
-///
-/// BJC-2: a rolled-back activation must stay resolvable. Stage A's terminal
-/// state name is what makes the record retainable, so the `RolledBack` contact
-/// is accepted here and only here — `installed_reservation_matches` keeps
-/// requiring the durable `Installed` reservation, which is what makes a
-/// rolled-back record expire rather than linger.
-fn installed_pending_for_resolution(
     workspace: &Workspace,
     scope_id: &str,
     exchange_id: &str,
@@ -5347,8 +5363,7 @@ fn resolved_activation_config(
 /// `LocallyActivated`, which is what finally releases Stage A's secret-bearing
 /// pending state. An unhealthy verdict removes this contact from the active
 /// config — leaving every other contact exactly as it is — and advances it to
-/// `RolledBack`, which the operator must then retry or cancel explicitly. A
-/// rollback never retries and never loops: it reports the outcome and stops.
+/// `RolledBack`. The operator can retry or cancel until the offer expires.
 pub fn confirm_activation(
     paths: &TenantPaths,
     scope_id: &str,
@@ -5438,9 +5453,7 @@ fn confirm_activation_with_crash(
         },
     )?;
 
-    // Only a healthy activation retires Stage A's secret-bearing record. A
-    // rollback keeps it, because the same transcript may be retried
-    // explicitly and the local private key must never be regenerated.
+    // A rollback keeps the record for an explicit retry with the same key.
     if healthy {
         remove_pending(&workspace, exchange_id)?;
     }
@@ -5467,11 +5480,9 @@ fn confirm_activation_with_crash(
 
 /// Resolve a rolled-back activation explicitly.
 ///
-/// BJC-2: a rollback must leave the operator a next action. The record and its
-/// original transcript are preserved, so the same exchange can be retried —
-/// reinstalling exactly this contact against the current config and returning
-/// it to `Installed` with its durable reservation intact — or cancelled, which
-/// retires the record and leaves the exchange terminal.
+/// Before offer expiry, retry reinstalls the original transcript and cancellation
+/// retires the exchange. At or after expiry, either request expires this exchange
+/// and returns `InvalidExchangeState`.
 pub fn resolve_rolled_back_activation(
     paths: &TenantPaths,
     scope_id: &str,
@@ -5488,135 +5499,88 @@ pub fn resolve_rolled_back_activation(
     let _lock = workspace.lock()?;
     recover_locked(&workspace, scope_id)?;
 
-    let secret = installed_pending_for_resolution(&workspace, scope_id, exchange_id)?;
     let old_ledger = workspace.read_required(LEDGER_FILE)?;
-    let old_config = workspace.read_required(CONFIG_FILE)?;
     let mut ledger = parse_ledger(&old_ledger, scope_id)?;
-    let (contact_name, contact) = rolled_back_contact(&ledger, &secret)?;
-    let peer = validate_pending_peer(&secret)?.ok_or(KeyManagerError::InvalidExchangeArtifact)?;
-    let peer_fingerprint = peer.public_fingerprint.as_str().to_owned();
-    match resolution {
-        RolledBackResolution::Retried => {
-            let reinstalled = config_with_contact(
-                &old_config,
-                &contact_name,
-                &peer.public_key,
-                secret.local_private.expose_secret(),
-            )?;
-            ledger.contacts.insert(
-                contact_name.clone(),
-                resolved_contact(contact, ExchangeState::Installed),
-            );
-            contacts_agree_with_ledger(&reinstalled, &ledger)?;
-            let new_ledger = ledger_bytes(&ledger)?;
-            exchange_journal(
-                &workspace,
-                ExchangeJournalRequest {
-                    scope_id,
-                    operation: "exchange-activation",
-                    contact_name: &contact_name,
-                    contact_id: &secret.contact_id,
-                    offer_id: &secret.offer_id,
-                    peer_contact_id: secret.peer_contact_id.as_deref(),
-                    transcript: secret.transcript.as_deref(),
-                    generation: secret.generation,
-                    peer_generation: peer.generation,
-                    peer_artifact: secret.peer_artifact.as_deref(),
-                    old_config: Some(&old_config),
-                    old_ledger: Some(&old_ledger),
-                    new_config: &reinstalled,
-                    new_ledger: &new_ledger,
-                    operation_kind: "exchange-activation",
-                    rollback_contact_toml_hash: None,
-                    confirmed_peer_fingerprint: Some(&peer_fingerprint),
-                    rollback_tx_id: None,
-                    crash_point: None,
-                },
-            )?;
-            Ok(ActivationIntent {
-                contact_name,
-                contact_id: secret.contact_id.clone(),
-                offer_id: secret.offer_id.clone(),
-                transaction_id: String::new(),
-                peer_fingerprint,
-                activation_deadline: 0,
-            }
-            .status(ExchangeState::Installed, &secret))
-        }
-        RolledBackResolution::Cancelled => {
-            let tombstone =
-                exchange_tombstone(&secret, ExchangeState::Cancelled, &peer_fingerprint)?;
-            // Cancelling retires the exchange, so the `Installed` reservation
-            // this offer still holds must go with it. Leaving it behind would
-            // make the expiry pass reject the now-tombstoned record.
-            ledger.consumed_exchange_ids.remove(exchange_id);
-            insert_exchange_tombstone(&mut ledger, exchange_id, &tombstone)?;
-            if let Some(peer_offer_id) = pending_peer_offer_id(&secret)? {
-                insert_exchange_tombstone(&mut ledger, &peer_offer_id, &tombstone)?;
-            }
-            let new_ledger = ledger_bytes(&ledger)?;
-            exchange_journal(
-                &workspace,
-                ExchangeJournalRequest {
-                    scope_id,
-                    operation: "exchange-activation",
-                    contact_name: &contact_name,
-                    contact_id: &secret.contact_id,
-                    offer_id: &secret.offer_id,
-                    peer_contact_id: secret.peer_contact_id.as_deref(),
-                    transcript: secret.transcript.as_deref(),
-                    generation: secret.generation,
-                    peer_generation: peer.generation,
-                    peer_artifact: secret.peer_artifact.as_deref(),
-                    old_config: Some(&old_config),
-                    old_ledger: Some(&old_ledger),
-                    new_config: &old_config,
-                    new_ledger: &new_ledger,
-                    operation_kind: "exchange-activation",
-                    rollback_contact_toml_hash: None,
-                    confirmed_peer_fingerprint: Some(&peer_fingerprint),
-                    rollback_tx_id: None,
-                    crash_point: None,
-                },
-            )?;
-            remove_pending(&workspace, exchange_id)?;
-            Ok(ActivationIntent {
-                contact_name,
-                contact_id: secret.contact_id.clone(),
-                offer_id: secret.offer_id.clone(),
-                transaction_id: String::new(),
-                peer_fingerprint,
-                activation_deadline: 0,
-            }
-            .status(ExchangeState::Cancelled, &secret))
-        }
-    }
-}
-
-/// Resolve the contact a rolled-back activation left behind.
-///
-/// A rolled-back contact has no stage columns left to key on, so identity is
-/// proven by the contact id, generation and fingerprints the record and the
-/// ledger both carry.
-fn rolled_back_contact(
-    ledger: &Ledger,
-    secret: &SecretExchange,
-) -> Result<(String, LedgerContact)> {
-    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
-        return Err(KeyManagerError::ContactNotFound);
-    };
-    if contact.state != ExchangeState::RolledBack.as_str()
-        || contact.contact_id != secret.contact_id
-        || contact.generation != secret.generation
-        || contact.activation_deadline != 0
-        || !contact.rollback_tx_id.is_empty()
-        || !contact.rollback_contact_toml_hash.is_empty()
-        || contact.peer_fingerprint != secret.peer_fingerprint.clone().unwrap_or_default()
-        || contact.local_fingerprint != public_fingerprint(&secret.local_public)?
+    // Expiry commits the terminal reservation before removing the pending
+    // file. A late retry gets the same refusal even if recovery ran first.
+    if let Some(entry) = ledger.consumed_exchange_ids.get(exchange_id)
+        && matches!(entry.state.as_str(), "Expired" | "Cancelled")
     {
         return Err(KeyManagerError::InvalidExchangeState);
     }
-    Ok((secret.contact_name.clone(), contact.clone()))
+    let secret = installed_pending_for_activation(&workspace, scope_id, exchange_id)?;
+    let reservation =
+        rolled_back_reservation(&secret, &ledger)?.ok_or(KeyManagerError::InvalidExchangeState)?;
+    // Resolve only this offer. The normal recovery sweep can expire other
+    // exchanges independently.
+    if secret.offer_expired_at(now) {
+        retire_rolled_back_exchange(&mut ledger, reservation, ExchangeState::Expired);
+        replace_file(&workspace, LEDGER_FILE, &ledger_bytes(&ledger)?)?;
+        remove_pending(&workspace, exchange_id)?;
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let old_config = workspace.read_required(CONFIG_FILE)?;
+    let peer = validate_pending_peer(&secret)?.ok_or(KeyManagerError::InvalidExchangeArtifact)?;
+    let peer_fingerprint = peer.public_fingerprint.as_str().to_owned();
+    let (reinstalled, state) = match resolution {
+        RolledBackResolution::Retried => {
+            let config = config_with_contact(
+                &old_config,
+                &secret.contact_name,
+                &peer.public_key,
+                secret.local_private.expose_secret(),
+            )?;
+            let contact = ledger
+                .contacts
+                .get_mut(&secret.contact_name)
+                .ok_or(KeyManagerError::ContactNotFound)?;
+            contact.state = ExchangeState::Installed.as_str().to_owned();
+            (Some(config), ExchangeState::Installed)
+        }
+        RolledBackResolution::Cancelled => {
+            retire_rolled_back_exchange(&mut ledger, reservation, ExchangeState::Cancelled);
+            (None, ExchangeState::Cancelled)
+        }
+    };
+    let new_config = reinstalled.as_deref().unwrap_or(&old_config);
+    contacts_agree_with_ledger(new_config, &ledger)?;
+    let new_ledger = ledger_bytes(&ledger)?;
+    exchange_journal(
+        &workspace,
+        ExchangeJournalRequest {
+            scope_id,
+            operation: "exchange-activation",
+            contact_name: &secret.contact_name,
+            contact_id: &secret.contact_id,
+            offer_id: &secret.offer_id,
+            peer_contact_id: secret.peer_contact_id.as_deref(),
+            transcript: secret.transcript.as_deref(),
+            generation: secret.generation,
+            peer_generation: peer.generation,
+            peer_artifact: secret.peer_artifact.as_deref(),
+            old_config: Some(&old_config),
+            old_ledger: Some(&old_ledger),
+            new_config,
+            new_ledger: &new_ledger,
+            operation_kind: "exchange-activation",
+            rollback_contact_toml_hash: None,
+            confirmed_peer_fingerprint: Some(&peer_fingerprint),
+            rollback_tx_id: None,
+            crash_point: None,
+        },
+    )?;
+    if resolution == RolledBackResolution::Cancelled {
+        remove_pending(&workspace, exchange_id)?;
+    }
+    Ok(ActivationIntent {
+        contact_name: secret.contact_name.clone(),
+        contact_id: secret.contact_id.clone(),
+        offer_id: secret.offer_id.clone(),
+        transaction_id: String::new(),
+        peer_fingerprint,
+        activation_deadline: 0,
+    }
+    .status(state, &secret))
 }
 
 pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<ExchangeStatus>> {
@@ -5637,11 +5601,13 @@ pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<Exch
     let mut entries = Vec::with_capacity(inventory.entries.len());
     for entry in inventory.entries {
         let secret = entry.secret;
-        let state = if secret.state == ExchangeState::Prepared.as_str()
+        let state = if rolled_back_reservation(&secret, &ledger)?.is_some() {
+            ExchangeState::RolledBack.as_str().to_owned()
+        } else if secret.state == ExchangeState::Prepared.as_str()
             && installed_reservation_matches(&secret, &ledger)?
         {
             ExchangeState::Installed.as_str().to_owned()
-        } else if secret.state == ExchangeState::Prepared.as_str() && now >= secret.expires_at {
+        } else if secret.state == ExchangeState::Prepared.as_str() && secret.offer_expired_at(now) {
             ExchangeState::Expired.as_str().to_owned()
         } else {
             secret.state
@@ -5661,9 +5627,6 @@ pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<Exch
     }
     Ok(entries)
 }
-
-// Stage B/C prototypes remain excluded until their state transitions and
-// recovery contracts receive dedicated implementation and review.
 
 pub fn recover(paths: &TenantPaths, scope_id: &str) -> Result<()> {
     validate_scope_id(scope_id)?;
@@ -6176,10 +6139,8 @@ fn recover_ledger_committed(
     if ledger_hash != Some(journal.new_ledger_hash.clone()) {
         return Err(KeyManagerError::RecoveryRequired);
     }
-    // BJC-3: when the old and new config hashes coincide — a rollback that
-    // removed the only contact is byte-identical to a config that never had it
-    // — the rename already happened and the candidate is gone. Recognise the
-    // completed rename before demanding the consumed candidate.
+    // Some activation decisions leave the config unchanged. A matching hash
+    // suffices even when the rename has already consumed the candidate.
     let already_renamed = config_hash == Some(journal.new_config_hash.clone());
     if config_hash == journal.old_config_hash && !already_renamed {
         let candidate = workspace
@@ -9777,11 +9738,9 @@ my_dm_chacha_secret = "{bob_private}"
         assert_eq!(outcome, ActivationOutcome::RolledBack);
         assert_eq!(status.state, ExchangeState::RolledBack.as_str());
 
-        // The restored config must not carry the contact whose activation
-        // failed. Stage A already wrote it into the active TOML, so restoring
-        // that file would restore the unverified key.
+        // The active config must no longer carry the unverified contact.
         let config = fs::read(pair.initiator.darkirc_dir().join(CONFIG_FILE)).expect("config");
-        let document = parse_document(&config).expect("parse restored config");
+        let document = parse_document(&config).expect("parse active config");
         let present = document
             .table
             .get("contact")
@@ -9795,6 +9754,8 @@ my_dm_chacha_secret = "{bob_private}"
         let secret = read_pending_secret(&workspace, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SCOPE)
             .expect("pending record survives rollback");
         assert_eq!(secret.state, ExchangeState::Installed.as_str());
+        let exchanges = inspect_exchanges(&pair.initiator, SCOPE).expect("inspect rollback");
+        assert_eq!(exchanges[0].state, ExchangeState::RolledBack.as_str());
         assert!(
             secure_directory_files(&workspace, ROLLBACK_DIR)
                 .expect("rollback directory")
@@ -9952,8 +9913,7 @@ my_dm_chacha_secret = "{bob_private}"
             .expect("read snapshot")
             .expect("snapshot exists");
         assert!(!snapshot.is_empty());
-        // The snapshot holds the previous config, so it must not contain the
-        // contact's private key — it is the config from before installation.
+        // The snapshot excludes the contact being activated and its key.
         let secrets = [&pair.initiator_private[..], &pair.responder_private[..]];
         assert_bytes_exclude_secrets(&snapshot, &secrets, "rollback snapshot");
 
@@ -10295,100 +10255,245 @@ my_dm_chacha_secret = "{bob_private}"
         migration_ready(&pair.initiator, SCOPE).expect("resolved contact is settled");
     }
 
-    // BJC-2: the other explicit resolution. Cancelling retires the record and
-    // leaves the exchange terminal, and migration is unblocked.
-    #[test]
-    fn rolled_back_activation_can_be_cancelled_and_settles_migration() {
-        let (pair, _) = installed_pair();
-        begin_activation(
-            &pair.initiator,
-            SCOPE,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            EXCHANGE_NOW + 10,
-        )
-        .expect("record intent");
-        confirm_activation(
-            &pair.initiator,
-            SCOPE,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ActivationHealth::Unhealthy,
-            EXCHANGE_NOW + 20,
-        )
-        .expect("roll back");
-        assert!(migration_ready(&pair.initiator, SCOPE).is_err());
-
-        let status = resolve_rolled_back_activation(
-            &pair.initiator,
-            SCOPE,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            RolledBackResolution::Cancelled,
-            EXCHANGE_NOW + 30,
-        )
-        .expect("cancel the rolled-back activation");
-        assert_eq!(status.state, ExchangeState::Cancelled.as_str());
-
-        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
-        assert!(
-            workspace
-                .read_optional(&format!(
-                    "{PENDING_DIR}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
-                ))
-                .expect("read pending")
-                .is_none(),
-            "cancellation retires the record"
-        );
-        // The exchange is terminal, so recovery and expiry stay clean.
-        recover(&pair.initiator, SCOPE).expect("recovery after cancellation");
-        expire_pending_locked(&workspace, SCOPE, EXCHANGE_NOW + 40)
-            .expect("expiry after cancellation");
+    fn exchange_sides(pair: &PairFixture) -> [(&TenantPaths, &PreparedResult); 2] {
+        [
+            (&pair.initiator, &pair.offer),
+            (&pair.responder, &pair.response),
+        ]
     }
 
-    // BJC-2: a rolled-back record must not wedge the expiry pass. Before its
-    // window passes it stays retained; after that it retires terminally.
+    fn rolled_back_pair() -> PairFixture {
+        let (pair, _) = installed_pair();
+        let initiator_fingerprint =
+            PublicFingerprint::from_encoded_public_key(&pair.initiator_public)
+                .expect("initiator fingerprint");
+        complete_exchange(
+            &pair.responder,
+            SCOPE,
+            pair.offer.public_artifact.as_bytes(),
+            &CompleteExchange {
+                exchange_id: &pair.response.offer_id,
+                contact_name: "alice",
+                expected_peer_fingerprint: &initiator_fingerprint,
+                defer_apply: true,
+                now: EXCHANGE_NOW + 2,
+                attestation: &pair.attestation,
+            },
+        )
+        .expect("complete responder");
+        // One side has unrelated reservations; the other will have no contacts.
+        install_second_contact(&pair);
+        for (paths, offer) in exchange_sides(&pair) {
+            migration_ready(paths, SCOPE).expect("settled before activation");
+            begin_activation(paths, SCOPE, &offer.offer_id, EXCHANGE_NOW + 10)
+                .expect("record intent");
+            confirm_activation(
+                paths,
+                SCOPE,
+                &offer.offer_id,
+                ActivationHealth::Unhealthy,
+                EXCHANGE_NOW + 20,
+            )
+            .expect("roll back");
+            assert!(matches!(
+                migration_ready(paths, SCOPE),
+                Err(KeyManagerError::RecoveryRequired)
+            ));
+        }
+        pair
+    }
+
+    fn assert_rollback_retired(
+        paths: &TenantPaths,
+        offer: &PreparedResult,
+        mut expected: Ledger,
+        state: ExchangeState,
+        attestation: &CompatibilityAttestation,
+    ) {
+        let reservation = expected.consumed_exchange_ids[&offer.offer_id].clone();
+        expected
+            .contacts
+            .remove(&reservation.contact_name)
+            .expect("reversed contact");
+        for id in [&offer.offer_id, &reservation.peer_offer_id] {
+            let entry = expected
+                .consumed_exchange_ids
+                .get_mut(id)
+                .expect("reservation");
+            assert_eq!(entry.state, ExchangeState::Installed.as_str());
+            entry.state = state.as_str().to_owned();
+        }
+
+        let pending = paths
+            .darkirc_dir()
+            .join(PENDING_DIR)
+            .join(format!("{}.json", offer.offer_id));
+        assert!(!pending.exists());
+        assert_eq!(
+            read_ledger(paths, SCOPE).expect("terminal ledger"),
+            expected
+        );
+        migration_ready(paths, SCOPE).expect("terminal exchange permits migration");
+        recover(paths, SCOPE).expect("recover after retirement");
+        recover(paths, SCOPE).expect("repeat recovery");
+        migration_ready(paths, SCOPE).expect("still settled after recovery");
+        export_migration(paths, SCOPE, attestation).expect("export after retirement");
+        let bytes = fs::read(paths.darkirc_dir().join(MIGRATION_FILE)).expect("manifest");
+        let manifest = parse_migration_manifest(&bytes, attestation).expect("valid export");
+        assert_eq!(manifest.ledger, expected);
+    }
+
+    #[test]
+    fn rolled_back_activation_can_be_cancelled_and_settles_migration() {
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            let before = read_ledger(paths, SCOPE).expect("rollback ledger");
+            let status = resolve_rolled_back_activation(
+                paths,
+                SCOPE,
+                &offer.offer_id,
+                RolledBackResolution::Cancelled,
+                EXCHANGE_NOW + 30,
+            )
+            .expect("cancel the rolled-back activation");
+            assert_eq!(status.state, ExchangeState::Cancelled.as_str());
+            assert_rollback_retired(
+                paths,
+                offer,
+                before,
+                ExchangeState::Cancelled,
+                &pair.attestation,
+            );
+        }
+    }
+
     #[test]
     fn rolled_back_record_expires_instead_of_wedging_recovery() {
-        let (pair, _) = installed_pair();
-        begin_activation(
-            &pair.initiator,
-            SCOPE,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            EXCHANGE_NOW + 10,
-        )
-        .expect("record intent");
-        confirm_activation(
-            &pair.initiator,
-            SCOPE,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ActivationHealth::Unhealthy,
-            EXCHANGE_NOW + 20,
-        )
-        .expect("roll back");
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            let before = read_ledger(paths, SCOPE).expect("rollback ledger");
+            let workspace = Workspace::open(paths.clone()).expect("workspace");
+            expire_pending_locked(&workspace, SCOPE, offer.expires_at - 1).expect("inside window");
+            read_pending_secret(&workspace, &offer.offer_id, SCOPE).expect("still retained");
+            assert_eq!(read_ledger(paths, SCOPE).expect("retained ledger"), before);
+            // The fixture's offer has expired by the time public recovery runs.
+            recover(paths, SCOPE).expect("expire abandoned rollback");
+            assert_rollback_retired(
+                paths,
+                offer,
+                before,
+                ExchangeState::Expired,
+                &pair.attestation,
+            );
+        }
+    }
 
-        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
-        expire_pending_locked(&workspace, SCOPE, EXCHANGE_NOW + 30)
-            .expect("a retained rollback does not wedge the expiry pass");
-        assert!(
-            workspace
-                .read_optional(&format!(
-                    "{PENDING_DIR}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
-                ))
-                .expect("read pending")
-                .is_some(),
-            "the record stays retained inside its own window"
-        );
+    #[test]
+    fn rolled_back_retry_observes_offer_deadline_with_or_without_expiry_first() {
+        for offset in [-1, 0, 1] {
+            for expire_first in [false, true] {
+                let pair = rolled_back_pair();
+                for (paths, offer) in exchange_sides(&pair) {
+                    let before = read_ledger(paths, SCOPE).expect("rollback ledger");
+                    let now = offer.expires_at + offset;
+                    if expire_first {
+                        let workspace = Workspace::open(paths.clone()).expect("workspace");
+                        expire_pending_locked(&workspace, SCOPE, now).expect("run expiry first");
+                        let ledger = read_ledger(paths, SCOPE).expect("ledger after expiry pass");
+                        assert_eq!(
+                            ledger.consumed_exchange_ids[&offer.offer_id].state,
+                            if offset < 0 { "Installed" } else { "Expired" }
+                        );
+                    }
+                    let retry = resolve_rolled_back_activation(
+                        paths,
+                        SCOPE,
+                        &offer.offer_id,
+                        RolledBackResolution::Retried,
+                        now,
+                    );
+                    if offset < 0 {
+                        assert_eq!(retry.expect("retry before expiry").state, "Installed");
+                        migration_ready(paths, SCOPE).expect("reinstalled contact is settled");
+                    } else {
+                        assert!(matches!(retry, Err(KeyManagerError::InvalidExchangeState)));
+                        assert_rollback_retired(
+                            paths,
+                            offer,
+                            before,
+                            ExchangeState::Expired,
+                            &pair.attestation,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
-        let after_window = EXCHANGE_NOW + DEFAULT_OFFER_TTL_SECONDS + 1;
-        expire_pending_locked(&workspace, SCOPE, after_window).expect("expiry past the window");
-        assert!(
-            workspace
-                .read_optional(&format!(
-                    "{PENDING_DIR}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
-                ))
-                .expect("read pending")
-                .is_none(),
-            "an abandoned rollback retires terminally"
-        );
-        recover(&pair.initiator, SCOPE).expect("recovery after expiry");
+    #[test]
+    fn recovery_finishes_interrupted_rollback_retirement() {
+        for (offset, state) in [(-1, ExchangeState::Cancelled), (0, ExchangeState::Expired)] {
+            let pair = rolled_back_pair();
+            for (paths, offer) in exchange_sides(&pair) {
+                let workspace = Workspace::open(paths.clone()).expect("workspace");
+                let before = read_ledger(paths, SCOPE).expect("rollback ledger");
+                let pending = read_pending_secret(&workspace, &offer.offer_id, SCOPE)
+                    .expect("retained exchange");
+                let result = resolve_rolled_back_activation(
+                    paths,
+                    SCOPE,
+                    &offer.offer_id,
+                    RolledBackResolution::Cancelled,
+                    offer.expires_at + offset,
+                );
+                if state == ExchangeState::Cancelled {
+                    result.expect("cancel before expiry");
+                } else {
+                    assert!(matches!(result, Err(KeyManagerError::InvalidExchangeState)));
+                }
+                // Recreate the state just after the ledger commit, before unlink.
+                replace_pending_secret(&workspace, &pending).expect("restore pending record");
+                recover(paths, SCOPE).expect("finish pending removal");
+                assert_rollback_retired(paths, offer, before, state, &pair.attestation);
+            }
+        }
+    }
+
+    #[test]
+    fn rolled_back_resolution_preserves_conflicting_reservations() {
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            let workspace = Workspace::open(paths.clone()).expect("workspace");
+            let mut ledger = read_ledger(paths, SCOPE).expect("rollback ledger");
+            // This is the initiator's local ID and the responder's peer ID.
+            ledger
+                .consumed_exchange_ids
+                .get_mut(&pair.offer.offer_id)
+                .expect("reserved offer")
+                .transcript = sha256(b"different transcript");
+            replace_file(
+                &workspace,
+                LEDGER_FILE,
+                &ledger_bytes(&ledger).expect("ledger bytes"),
+            )
+            .expect("store conflict");
+            assert!(matches!(
+                resolve_rolled_back_activation(
+                    paths,
+                    SCOPE,
+                    &offer.offer_id,
+                    RolledBackResolution::Cancelled,
+                    EXCHANGE_NOW + 30,
+                ),
+                Err(KeyManagerError::OfferConflict)
+            ));
+            assert!(matches!(
+                expire_pending_locked(&workspace, SCOPE, offer.expires_at),
+                Err(KeyManagerError::OfferConflict)
+            ));
+            assert_eq!(read_ledger(paths, SCOPE).expect("unchanged ledger"), ledger);
+            read_pending_secret(&workspace, &offer.offer_id, SCOPE).expect("pending retained");
+        }
     }
 
     // BJC-3: an interrupted activation must converge at every journal boundary.

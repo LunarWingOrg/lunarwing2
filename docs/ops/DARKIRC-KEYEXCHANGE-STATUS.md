@@ -5,7 +5,7 @@
 - **Stage A implementation baseline:** `cae4770` (`fix(darkirc): harden Stage A exchange recovery`).
 - **Acceptance-hardening baseline:** `fb548a6` (`fix(darkirc): harden Stage A acceptance gates`).
 - **Current integration branch:** `rarity/kimi-7-20260805-1803`.
-- **Last updated:** 2026-08-05.
+- **Last updated:** 2026-12-23.
 - **Historical live evidence:** OpenRC run on 2026-08-05, before immutable release v2.
 
 ## Current Decision
@@ -24,7 +24,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Stage B implemented in source; C-D and delivery still disabled | Stage B transitions and their recovery are committed with coverage for healthy activation, rollback isolation, rollback resolution, the blocked migration window, and crash recovery at every journal boundary. Live-host parity and secret-leak scans remain open. |
+| Stages B-D and delivery | Stage B library implemented; operator path, C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. The mt-admin caller, strict health and loaded-config checks, live-host parity and secret-leak scans remain open. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
 
 ## Which Transitions Permit Migration
@@ -40,7 +40,7 @@ exactly four classes:
 |---|---|---|
 | Settled | `legacy-active`, `legacy-noncompliant`, `Installed`, `LocallyActivated` | Permits migration. `validate_ledger` accepts them and the export preflight carries the same list. |
 | Deferred | `RolledBack` | An implemented path writes it, but it carries an unfinished decision, so it never travels in a bundle. |
-| Unwritable | `PeerVerified`, `VerificationOverdue`, `Expired`, `Cancelled`, `Revoked` | Fails closed everywhere. No implemented path writes them, so a ledger claiming one is unreadable rather than merely unexportable. |
+| Unwritable | `PeerVerified`, `VerificationOverdue`, `Expired`, `Cancelled`, `Revoked` | These contact states make a ledger unreadable. `Expired` and `Cancelled` are valid only in exchange history. |
 | In flight | `Prepared`, `PeerReceived`, `Confirmed` | Describe an exchange still in flight and never reach a ledger contact at all. |
 
 The settled half is owned by one production constant
@@ -75,16 +75,17 @@ unconfirmed activation, verification, rollback, or revocation.
 
 ## Rolled-Back Activations
 
-A rolled-back contact is `RolledBack`, which never permits migration, and its
-pending record is deliberately retained so the same transcript can be retried
-without regenerating the local private key. That leaves the operator an
-explicit next action, and neither action may touch any other contact:
+`inspect_exchanges` reports `RolledBack` while a failed activation awaits a
+decision. Migration stays blocked. The pending record retains its original
+`Installed` state and transcript so the local private key can be reused for
+this exchange. Before the local offer expires, the key manager accepts two
+actions:
 
 - `resolve_rolled_back_activation(..., Retried, ...)` reinstalls exactly this
   contact against the **current** configuration and returns it to `Installed`
   with its durable reservation intact, so a fresh activation can open.
-- `resolve_rolled_back_activation(..., Cancelled, ...)` retires the record,
-  tombstones the exchange, and retires the superseded `Installed` reservation.
+- `resolve_rolled_back_activation(..., Cancelled, ...)` retires the exchange
+  and leaves the contact out of the active configuration.
 
 A rollback reverts only the contact whose activation failed, against the
 configuration as it stands when the decision is made. It never restores a
@@ -93,9 +94,16 @@ the activation window cannot be undone by another contact's rollback, and
 `contacts_agree_with_ledger` requires every other contact to still agree with
 the ledger in both directions.
 
-An abandoned rollback does not wedge the tenant: the retained record stays
-resolvable until its own window passes, after which the expiry pass gives it the
-same terminal `Expired` tombstone a live exchange gets.
+At `now >= expires_at`, recovery expires the rollback. A direct request at or
+after that deadline also expires the exchange and returns `InvalidExchangeState`.
+The offer deadline is separate from the activation health deadline.
+
+On either side of the exchange, cancellation and expiry verify both offer
+reservations against the retained transcript. One ledger update removes the
+reversed contact and marks **both** offer IDs `Cancelled` or `Expired`. The
+pending file is removed only after that update is durable. Recovery can finish
+the removal after an interruption. The replay history travels with the ledger,
+and migration is allowed once all other contacts are settled.
 
 ## Boundary
 
@@ -112,10 +120,11 @@ longer blocks `upgrade-tenant`, `export-tenant`, `patch-env`, or
 nothing in the migration payload depends on the record. `export-tenant --dry-run`
 reports that readiness is deferred without invoking mt-admin. A real export
 asks `darkirc-contact migration-ready` and fails closed on an unavailable or
-negative verdict. The pending record is never exported —
-export carries contacts and the ledger only — and Stage B still owns its
-retirement. Do not hand-delete it: a record that stops matching its reservation
-fails closed with `RecoveryRequired`. These later surfaces remain separately
+negative verdict. Export carries contacts and the ledger only. Stage B needs
+the pending record, which stays on the source. If local activation is required,
+it must complete on the source before migration. A destination that imports a
+deferred `Installed` contact cannot start activation from the manifest alone.
+Do not copy or hand-delete pending files. These later surfaces remain separately
 disabled and gated:
 
 - Stage C peer verification.
