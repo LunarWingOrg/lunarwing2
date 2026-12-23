@@ -1,5 +1,5 @@
-//! WI#1275 acceptance tests: the interactive lane must classify a tool call
-//! before it touches `tool_failures`.
+//! WI#1275: interactive success accounting follows execution, independent
+//! of returned data and approval gates on other calls.
 //!
 //! Two-name regression (crucible #note_36512, kumo #note_36515): seed an
 //! incident for X and for Y, run X successfully, deny Y. X must be cleared,
@@ -16,15 +16,12 @@ mod wi1275 {
 
     use crate::agent::agent_loop::{Agent, AgentDeps};
     use crate::agent::cost_guard::{CostGuard, CostGuardConfig};
-    use crate::agent::dispatcher::{ToolFailureVerdict, classify_tool_result};
     use crate::agent::session::Session;
     use crate::agent::submission::SubmissionResult;
     use crate::channels::{ChannelManager, IncomingMessage};
     use crate::config::{AgentConfig, SafetyConfig, SkillsConfig};
     use crate::context::{ContextManager, JobContext};
     use crate::db::Database;
-    use crate::error::Error;
-    use crate::error::ToolError as PipelineToolError;
     use crate::hooks::HookRegistry;
     use crate::llm::{
         ChatMessage, CompletionRequest, CompletionResponse, FinishReason, LlmProvider, ToolCall,
@@ -198,8 +195,16 @@ mod wi1275 {
                 seen: Arc::clone(&seen),
             }));
         }
+        agent_for_batch(db, tools, batch_calls(names))
+    }
+
+    fn agent_for_batch(
+        db: &Arc<dyn Database>,
+        tools: Arc<ToolRegistry>,
+        calls: Vec<ToolCall>,
+    ) -> (Agent, Arc<OneBatchProvider>) {
         let provider = Arc::new(OneBatchProvider {
-            calls: batch_calls(names),
+            calls,
             requests: std::sync::Mutex::new(Vec::new()),
         });
         let deps = AgentDeps {
@@ -428,67 +433,55 @@ mod wi1275 {
         );
     }
 
-    #[test]
-    fn quoted_refusals_do_not_override_the_execution_outcome() {
-        for payload in [
-            r#"{"message":"connection refused"}"#,
-            r#"{"detail":"not allowed by policy"}"#,
-            r#"{"reason":"the user denied the request"}"#,
-            r#"{"status":"previous attempt required approval and was not run"}"#,
+    #[tokio::test]
+    async fn successful_queries_clear_incidents_even_when_data_describes_denial() {
+        use crate::tools::builtin::{EchoTool, JsonTool};
+        use serde_json::json;
+
+        for (record, parallel) in [
+            (json!({"denied": true}), false),
+            (json!({"code": 403}), false),
+            (json!({"message": "connection refused"}), false),
+            (json!({"status": "denied"}), true),
         ] {
-            for output in [payload.to_string(), serde_json::json!(payload).to_string()] {
-                assert_eq!(classify_tool_result(&Ok(output)), ToolFailureVerdict::Clear);
+            let (db, _tmp) = crate::testing::test_db().await;
+            let tools = Arc::new(ToolRegistry::new());
+            tools.register_sync(Arc::new(JsonTool));
+            tools.register_sync(Arc::new(EchoTool));
+            let mut calls = batch_calls(if parallel {
+                &["json", "echo"]
+            } else {
+                &["json"]
+            });
+            calls[0].arguments = json!({
+                "operation": "query", "data": {"record": record}, "path": "record"
+            });
+            if parallel {
+                calls[1].arguments = json!({"message": record.to_string()});
+            }
+            for call in &calls {
+                seed_incident(&db, &call.name).await;
+            }
+            let (agent, provider) = agent_for_batch(&db, tools, calls);
+            let (session, thread_id) = new_session();
+            agent
+                .run_agentic_loop(
+                    &IncomingMessage::new("test", "wi1275-user", "hello"),
+                    session,
+                    thread_id,
+                    vec![ChatMessage::user("hello")],
+                )
+                .await
+                .expect("query batch runs"); // safety: test
+            for call in &provider.calls {
+                await_cleared(&db, &call.name).await;
+                assert_eq!(
+                    counters(&db, &call.name).await,
+                    Some((0, 0)),
+                    "{}: {record}",
+                    call.name
+                );
             }
         }
-        let fault = Err(Error::Tool(PipelineToolError::ExecutionFailed {
-            name: "x".to_string(),
-            reason: "lunarwing:refusal: quoted output".to_string(),
-        }));
-        assert_eq!(classify_tool_result(&fault), ToolFailureVerdict::Keep);
-    }
-
-    /// The classifier is the gate: a refusal must never read as a success.
-    #[test]
-    fn refusals_are_never_classified_as_clearing() {
-        let refusal = Err(Error::Tool(PipelineToolError::AutonomousUnavailable {
-            name: "y".to_string(),
-            reason: "not permitted for this run".to_string(),
-        }));
-        assert_eq!(
-            classify_tool_result(&refusal),
-            ToolFailureVerdict::Untouched
-        );
-
-        let disabled = Err(Error::Tool(PipelineToolError::Disabled {
-            name: "y".to_string(),
-            reason: "policy".to_string(),
-        }));
-        assert_eq!(
-            classify_tool_result(&disabled),
-            ToolFailureVerdict::Untouched
-        );
-
-        let auth = Err(Error::Tool(PipelineToolError::AuthRequired {
-            name: "y".to_string(),
-        }));
-        assert_eq!(classify_tool_result(&auth), ToolFailureVerdict::Untouched);
-
-        // An Ok payload that reports its own refusal is still not a success.
-        let refused_ok =
-            Ok(serde_json::json!({"refused": true, "reason": "needs approval"}).to_string());
-        assert_eq!(
-            classify_tool_result(&refused_ok),
-            ToolFailureVerdict::Untouched
-        );
-
-        // A real fault keeps the incident, and a real success clears it.
-        let fault = Err(Error::Tool(PipelineToolError::ExecutionFailed {
-            name: "x".to_string(),
-            reason: "connection refused".to_string(),
-        }));
-        assert_eq!(classify_tool_result(&fault), ToolFailureVerdict::Keep);
-
-        let success = Ok(serde_json::json!({"result": "ok"}).to_string());
-        assert_eq!(classify_tool_result(&success), ToolFailureVerdict::Clear);
     }
 }
