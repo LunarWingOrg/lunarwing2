@@ -123,9 +123,12 @@ else
   fail "export ledger allowlist matches the Rust settled vocabulary"
   printf '        rust:  %s\n        shell: %s\n' "$rust_settled" "$shell_settled"
 fi
+# Stage B settled LocallyActivated, so it is no longer forbidden here. Every
+# other later-stage state — including RolledBack, which an implemented path
+# writes but which still carries an unfinished decision — must stay absent.
 assert_file_not_matches \
   "export does not accept ledger states the Rust validator rejects" \
-  "$EXPORT_SRC" 'PeerVerified|Revoked|Expired|Cancelled|LocallyActivated|VerificationOverdue|RolledBack'
+  "$EXPORT_SRC" 'PeerVerified|Revoked|Expired|Cancelled|VerificationOverdue|RolledBack'
 
 echo "=== unsafe archive rejection happens before mt-admin mutation ==="
 tmp="$(mktemp -d)"
@@ -733,7 +736,10 @@ fi
 # that admitted one of them would have gone unnoticed until a bundle carried an
 # unfinished activation, verification, or rollback decision. Exercise the full
 # deferred set, and assert the rejection happens before any lifecycle mutation.
-for rejected_state in LocallyActivated PeerVerified VerificationOverdue \
+# LocallyActivated left this list when Stage B landed: a health-confirmed
+# activation is settled. RolledBack stays, because a rolled-back activation is
+# an unfinished decision the operator must retry or cancel.
+for rejected_state in PeerVerified VerificationOverdue \
                      RolledBack Expired Cancelled Revoked; do
   cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<LEDGER
 {
@@ -743,15 +749,20 @@ for rejected_state in LocallyActivated PeerVerified VerificationOverdue \
 }
 LEDGER
   rm -f "$export_tmp/mt.log"
+  # BIO-1: a non-zero exit alone proves nothing here. With no passphrase
+  # supplied, an export that skipped the ledger preflight entirely would still
+  # fail further along, so requiring only failure let an omitted ledger check
+  # pass. Require the refusal this preflight actually emits.
   if PATH="$export_tmp/bin:$PATH" \
      LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
      LUNARWING_CONTAINER_RUNTIME=podman \
      LUNARWING_MIGRATE_DIR="$export_out" \
      bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
-       >"$export_tmp/export-rejected.out" 2>&1; then
-    fail "export rejects $rejected_state ledger state the helper would reject"
+       >"$export_tmp/export-rejected.out" 2>&1 \
+     || ! grep -Fq 'unresolved or invalid state' "$export_tmp/export-rejected.out"; then
+    fail "export rejects $rejected_state ledger state at the ledger preflight"
   else
-    pass "export rejects $rejected_state ledger state the helper would reject"
+    pass "export rejects $rejected_state ledger state at the ledger preflight"
   fi
   if [[ -e "$export_tmp/mt.log" ]]; then
     fail "$rejected_state rejection occurs before lifecycle mutation"
@@ -764,7 +775,7 @@ done
 # The converse of the loop above: every state the Rust vocabulary declares
 # settled must clear this preflight. A shell that refused a settled state would
 # wedge completed tenants while every deferred check above still passed.
-for settled_state in legacy-active legacy-noncompliant Installed; do
+for settled_state in legacy-active legacy-noncompliant Installed LocallyActivated; do
   cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<LEDGER
 {
   "schema": "lunarwing.darkirc-ledger/v1",
@@ -778,6 +789,9 @@ LEDGER
     LUNARWING_MIGRATE_DIR="$export_out" \
     bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
       >"$export_tmp/export-settled.out" 2>&1 || true
+  # Paired with the refusal message above: the rejected arm requires it, this
+  # arm requires its absence, so an omitted preflight fails the rejected arm
+  # instead of passing both.
   if grep -Fq 'unresolved or invalid state' "$export_tmp/export-settled.out"; then
     fail "settled $settled_state ledger clears the unresolved-ledger preflight"
   else
