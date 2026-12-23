@@ -999,7 +999,12 @@ impl From<ChatMessage> for ChatCompletionMessage {
                     call_type: "function".to_string(),
                     function: ChatCompletionToolCallFunction {
                         name: tc.name,
-                        arguments: tc.arguments.to_string(),
+                        // Arguments go on the wire as a JSON string, so a
+                        // forged opener in an imported tool_calls envelope is
+                        // the same boundary break as in prose (WI#1272).
+                        arguments: lunarwing_safety::neutralize_role_token_openers(
+                            &tc.arguments.to_string(),
+                        ),
                     },
                 })
                 .collect()
@@ -1008,9 +1013,12 @@ impl From<ChatMessage> for ChatCompletionMessage {
         // System content is the highest-authority role; neutralize role-token
         // openers as a final backstop (idempotent on already-neutralized
         // content) so explicit-message paths cannot relay untrusted retrieved
-        // content into the system role (WI#132 item 1).
+        // content into the system role (WI#132 item 1). Assistant prose gets
+        // the same backstop (WI#1272): imported/durable assistant text is
+        // attacker-reachable, and a forged `<|im_start|>system` at the
+        // assistant position renders as a genuine role boundary.
         let empty_content = msg.content.is_empty();
-        let text_content = if role == "system" {
+        let text_content = if role == "system" || role == "assistant" {
             lunarwing_safety::neutralize_role_token_openers(&msg.content)
         } else {
             msg.content
