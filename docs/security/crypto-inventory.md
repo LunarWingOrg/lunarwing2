@@ -120,6 +120,19 @@ downgrade is still visible:
   when reconnection creates a new manager. Blank or absent input uses
   `hybrid-first`. Invalid names and non-Unicode input warn once and use the
   same default without logging the rejected value.
+- **OMEMO session access is serialised per account.** `OmemoManager` holds one
+  `Arc<tokio::sync::Mutex<()>>` and every store operation takes it inside the
+  blocking closure of `run_blocking`, so it is the innermost lock and no
+  diagnostic `RwLock` is held while it is. This is required because the
+  library's own lock is not sufficient here: `session_cipher.c` and
+  `session_builder.c` call `signal_lock`, but that lock belongs to the
+  `signal_context`, and `OmemoStore::open_signal_state` builds a fresh
+  `Context` per operation — so nothing serialised two operations, and each
+  `encrypt`/`decrypt` loads a session record, advances the ratchet and stores
+  it back. Two interleaved calls therefore lost a ratchet step and every later
+  message failed to decrypt. `concurrent_encrypts_on_one_session_all_decrypt`
+  covers it and fails when the lock is removed. This is gate G5's §7.7 MUST in
+  [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
   handshake's group at `info` and appends it to the in-process observation sink,

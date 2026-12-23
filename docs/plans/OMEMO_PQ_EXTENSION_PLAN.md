@@ -160,9 +160,9 @@ G4 remains the only discharged gate.
 1. **The missing link definition was added.**
    [`OmemoKexPolicy::permits_failed_negotiation_fallback`] was referenced in
    prose with no definition, so it rendered as literal bracket text. It now
-   resolves to `pq.rs:354`.
+   resolves to `pq.rs:358`.
 2. **`OmemoKexStartup::resolve` pointed at a stale anchor.** `#L293` predated
-   the receive predicate; the function is declared at `pq.rs:411`.
+   the receive predicate; the function is declared at `pq.rs:415`.
 3. **The two receive-gate comments now separate the inbound shapes.** Both said
    an inbound stanza that never claimed OMEMO "keeps whatever
    `allow_plaintext_fallback` decides". No such stanza reaches the gate: the
@@ -179,6 +179,46 @@ discovery advertises the classical namespace only. G2 and G7 remain blocked on
 a compatible session stack and a real client exchange; G1 and G6 remain
 deferred maintainer decisions. No PQ wire code was written and the shipped path
 remains classical at every layer.
+
+**Status as of 2026-12-22, tenth #1240 pass:** this pass closed the one
+non-blocking item the
+[ninth-pass review](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36149)
+left — the two stale `pq.rs` anchors, now `pq.rs:358` and `pq.rs:415` — and
+then made **one runtime change, inside G5 rather than towards an open gate**.
+G5's row is *Design written*, and its point 6 records the peer's §7.7 MUST to
+serialise session access per account as "a property of a stack LunarWing does
+not have, so it is a design input rather than a finding against the shipped
+code". That last clause was wrong, and the error is worth stating precisely
+because it is the reason nothing had tested for it.
+
+LunarWing does have a persisted session stack, and it was **not** serialised:
+
+- `libsignal-protocol-c` does take a lock — `session_cipher.c:121,270,333,392,731,762`
+  and `session_builder.c:211` call `signal_lock` around each operation.
+- That lock belongs to the `signal_context`, and `OmemoStore::open_signal_state`
+  builds a **fresh** `Context` per call (`omemo/store.rs:157–169`).
+- Every store operation goes through `run_blocking`, which spawns its own
+  blocking task.
+
+So the library serialised nothing across two calls, and the two calls were free
+to interleave. Each `encrypt`/`decrypt` loads a session record, advances the
+ratchet and stores it back, so two concurrent calls on one session lose a
+ratchet step — exactly the peer's §7.7 failure mode, on the shipped path.
+
+`OmemoManager` now carries an `Arc<tokio::sync::Mutex<()>>` held inside the
+blocking closure: the innermost lock, released before the caller resumes, so
+no diagnostic `RwLock` is ever taken while it is held, and clones of a manager
+share it. The wire format, the policy default, every refusal and the classical
+profile are unchanged.
+
+**No gate moved.** G5's artefact is a stated upgrade path for sessions
+established before the extension, which still does not exist; G5 stays
+**Design written**. This pass corrected a claim *inside* G5 that had been
+recorded as not applicable to LunarWing, in the same shape as the sixth pass's
+correction inside G4. G4 remains the only discharged gate; G1 and G6 remain
+deferred maintainer decisions; G2 and G7 remain blocked on a compatible
+session stack and a real client exchange. No PQ wire code was written and the
+shipped path remains classical at every layer.
 
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
@@ -301,8 +341,10 @@ source:
   [Scope of the peer's profile](#scope-of-the-peers-profile-and-what-the-designs-below-do-not-cover).
 - **G5** — the design now also records the peer's §7.7 MUST to serialise session
   access per account, and the 0.0.16 heal and members-only receiver rules. The
-  gate stays **Design written**: these are requirements a future stack inherits,
-  not defects in the shipped path.
+  gate stays **Design written**: these are requirements a future stack inherits.
+  The §7.7 serialisation is no longer only a requirement a future stack inherits
+  — the tenth pass found the shipped legacy path did not satisfy it either, and
+  fixed that. See [G5](#g5-migration-of-existing-sessions-and-persisted-state).
 - **G7** — the verifier matches the three known-answer fixtures. A real
   client exchange remains outstanding.
 
@@ -770,8 +812,29 @@ neither is implied by the five points above:
    be the innermost one, so nothing reached while it is held waits on another.
    The peer adds that "the legacy v0.3 library serialises internally, but
    libsignal does not", so a LunarWing PQ stack cannot inherit this property from
-   the shipped path. This is a property of a stack LunarWing does not have, so it
-   is a design input rather than a finding against the shipped code.
+   the shipped path.
+
+   **Corrected on 2026-12-22 (tenth pass).** An earlier draft of this point
+   concluded that "this is a property of a stack LunarWing does not have, so it
+   is a design input rather than a finding against the shipped code". That
+   conclusion was wrong on both halves. LunarWing does have a persisted session
+   stack, and the peer's premise that "the legacy v0.3 library serialises
+   internally" does not hold here: `libsignal-protocol-c` takes its lock on the
+   `signal_context`, and `OmemoStore::open_signal_state` builds a fresh
+   `Context` per operation, so no two operations ever shared a lock. Every
+   store operation also ran on its own blocking task. The shipped path was
+   therefore not serialised, and a lost ratchet step was reachable on the
+   legacy stack.
+
+   `OmemoManager` now holds one `Arc<tokio::sync::Mutex<()>>` per account and
+   takes it inside the blocking closure of every store operation — bundle
+   build, session probe, encrypt, decrypt, and the two remote-cache writes —
+   which satisfies all three of the peer's requirements: it is per account, it
+   is the innermost lock, and a session-record delete reached through
+   `FileSessionStore` happens inside an operation that already holds it.
+   `concurrent_encrypts_on_one_session_all_decrypt` covers it, and fails when
+   the lock is removed. A future PQ stack still needs its own lock, because
+   this one belongs to the legacy manager.
 
 7. **Receiver rules added at 0.0.16 that a PQ stack would inherit.** Two are
    named here because both interact with migration and neither appears in
@@ -1027,9 +1090,14 @@ send path: the empty-recipient-list branch moved into
 the one its tests actually call, and the record above is narrowed to outbound
 OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
 
+The 2026-12-22 tenth pass made one runtime change, inside G5 rather than towards
+an open gate: every store operation now takes a per-account lock, because the
+shipped legacy path did not satisfy the peer's §7.7 serialisation MUST either.
+**No gate moved**, and G4 remains the sole completed gate.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
-[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L354
+[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L358
 [`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
@@ -1063,7 +1131,7 @@ OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L411)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L415)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.
@@ -1078,6 +1146,13 @@ OMEMO DMs. **No gate moved**, and G4 remains the sole completed gate.
    `payload_finders_separate_legacy_from_foreign_namespaces` pins the two
    finders directly. All of these assert a *refusal*; none observes a
    negotiated session, and none can — there is no PQ stack to negotiate with.
+8. **Check the per-account session lock (G5's §7.7 MUST).**
+   `omemo::tests::concurrent_encrypts_on_one_session_all_decrypt` bootstraps one
+   session, then sends six messages from six concurrent tasks and requires
+   every one to decrypt on the receiver. It is a real regression test: with the
+   lock removed from `run_blocking`, the same test fails — the receiver cannot
+   decrypt the messages that were produced while two calls interleaved on one
+   session record.
 
 ## Out of scope
 
