@@ -128,14 +128,22 @@ longer blocks `upgrade-tenant`, `export-tenant`, `patch-env`, or
 nothing in the migration payload depends on the record. `export-tenant --dry-run`
 reports that readiness is deferred without invoking mt-admin. A real export
 asks `darkirc-contact migration-ready` and fails closed on an unavailable or
-negative verdict. Export carries contacts and the ledger only. Stage B needs
-the pending record, which stays on the source. If local activation is required,
-it must complete on the source before migration. A destination that imports a
-deferred `Installed` contact cannot start activation from the manifest alone:
-it holds no pending record, therefore no local private key for that contact and
-no rollback snapshot. Leave such a contact settled on the destination, or retire
-it and run a fresh exchange. Do not copy or hand-delete pending files. These
-later surfaces remain separately disabled and gated:
+negative verdict.
+
+**Protect the export as an owner-only credential archive.** The
+`darkirc-contacts-v1` manifest carries the ledger and the contact tables,
+including each installed contact's local private key (`my_dm_chacha_secret`).
+Import merges those tables into the destination config. The pending exchange
+record stays on the source, and rollback snapshots are excluded from migration.
+
+**Leave an imported `Installed` contact settled and unactivated.** It permits
+maintenance. Without the pending record, `begin_activation` returns
+`InvalidLedger` before recording intent. Do not copy, fabricate or manually
+delete pending records. Retirement and re-exchange are future work. If local
+activation is required, defer migration until activation can be completed on
+the source. The Stage B operator command remains disabled.
+
+These later surfaces remain separately disabled and gated:
 
 - Stage C peer verification.
 - Stage D rotation, revocation, and same-host pairing.
