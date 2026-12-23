@@ -432,29 +432,27 @@ pub(super) fn classify_tool_result(result: &Result<String, Error>) -> ToolFailur
             Some(true) => ToolFailureVerdict::Untouched,
             _ => ToolFailureVerdict::Clear,
         },
-        Err(error) => match tool_error_is_refusal(error) {
-            Some(true) => ToolFailureVerdict::Untouched,
-            _ => ToolFailureVerdict::Keep,
-        },
+        Err(error) if tool_error_is_refusal(error) => ToolFailureVerdict::Untouched,
+        Err(_) => ToolFailureVerdict::Keep,
     }
 }
 
-/// `Some(true)` when the error was raised before the tool ran — a policy or
-/// approval refusal rather than evidence that the tool is broken.
-pub(super) fn tool_error_is_refusal(error: &Error) -> Option<bool> {
+/// Whether the error was raised before the tool ran — a policy or approval
+/// refusal rather than evidence that the tool is broken.
+pub(super) fn tool_error_is_refusal(error: &Error) -> bool {
     match error {
         Error::Tool(
             crate::error::ToolError::AutonomousUnavailable { .. }
             | crate::error::ToolError::Disabled { .. }
             | crate::error::ToolError::AuthRequired { .. }
             | crate::error::ToolError::RateLimited { .. },
-        ) => Some(true),
+        ) => true,
         // A pre-execution rejection that was rewritten into a generic
         // execution failure keeps its own marker so the ledger stays honest.
         Error::Tool(crate::error::ToolError::ExecutionFailed { reason, .. }) => {
-            Some(crate::tools::refusal::reason_marks_refusal(reason))
+            crate::tools::refusal::reason_marks_refusal(reason)
         }
-        _ => Some(false),
+        _ => false,
     }
 }
 

@@ -50,7 +50,10 @@ pub(crate) fn payload_reports_refusal(payload: &str) -> Option<bool> {
     if object.is_empty() {
         return Some(false);
     }
-    if REFUSAL_KEYS.iter().any(|key| object.get(*key) == Some(&true.into())) {
+    if REFUSAL_KEYS
+        .iter()
+        .any(|key| object.get(*key) == Some(&true.into()))
+    {
         return Some(true);
     }
     if POLICY_KEYS
