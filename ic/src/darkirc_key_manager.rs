@@ -5062,6 +5062,30 @@ pub fn begin_activation(
     })
 }
 
+/// The state a resolved activation leaves its contact in.
+fn resolved_activation_state(health: ActivationHealth) -> ExchangeState {
+    match health {
+        ActivationHealth::Healthy => ExchangeState::LocallyActivated,
+        ActivationHealth::Unhealthy => ExchangeState::RolledBack,
+    }
+}
+
+/// Clear the stage columns an activation intent populated.
+///
+/// The intent deliberately keeps the settled `Installed` name and moves only
+/// these columns, so resolving it must move them back: a leftover deadline or
+/// rollback reference would keep the contact unsettled for every migration
+/// caller even after the decision is made.
+fn resolved_contact(contact: LedgerContact, state: ExchangeState) -> LedgerContact {
+    LedgerContact {
+        state: state.as_str().to_owned(),
+        activation_deadline: 0,
+        rollback_tx_id: String::new(),
+        rollback_contact_toml_hash: String::new(),
+        ..contact
+    }
+}
+
 /// Resolve a recorded activation intent against the caller's health verdict.
 ///
 /// A healthy verdict retires the pending record and advances the contact to
@@ -5103,19 +5127,13 @@ pub fn confirm_activation(
     let new_config = if healthy {
         Zeroizing::new(old_config.to_vec())
     } else {
-        rollback_snapshot_bytes(&workspace, &contact.rollback_tx_id, &contact)?
+        rollback_snapshot_bytes(&workspace, &snapshot_tx_id, &contact)?
     };
-    let resolved_state = if healthy {
-        ExchangeState::LocallyActivated
-    } else {
-        ExchangeState::RolledBack
-    };
-    let mut resolved = contact;
-    resolved.state = resolved_state.as_str().to_owned();
-    resolved.activation_deadline = 0;
-    resolved.rollback_tx_id = String::new();
-    resolved.rollback_contact_toml_hash = String::new();
-    ledger.contacts.insert(contact_name.clone(), resolved);
+    let resolved_state = resolved_activation_state(health);
+    ledger.contacts.insert(
+        contact_name.clone(),
+        resolved_contact(contact, resolved_state),
+    );
 
     let new_ledger = ledger_bytes(&ledger)?;
     let peer_fingerprint = secret
