@@ -19,8 +19,9 @@
 pub mod pq;
 pub mod store;
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use aes_gcm::{
     Aes128Gcm, Nonce,
@@ -117,13 +118,50 @@ pub struct OmemoManager {
     /// each operation — but the lock belongs to the [`libsignal_protocol::Context`],
     /// and `OmemoStore::open_signal_state` builds a **fresh** context per
     /// operation. The library therefore serialises nothing across two calls,
-    /// and `run_blocking` runs each of them on its own blocking task. Cloning
-    /// a manager shares this lock, because the field is an [`Arc`].
+    /// and `run_blocking` runs each of them on its own blocking task.
+    ///
+    /// The lock is owned by the store directory, not by this value: it comes
+    /// from [`account_session_lock`], so every manager over the same directory
+    /// — including one built by a second, independent constructor — shares it,
+    /// and cloning a manager shares it too because the field is an [`Arc`].
     ///
     /// The lock is held only inside the blocking closure and released before
     /// the caller resumes, so it is the innermost lock in the path and no
     /// diagnostic `RwLock` is ever acquired while it is held.
     session_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Every store directory this process has opened, and the lock that serialises
+/// it.
+///
+/// The peer's §7.7 MUST is *per account*, which on this path means per store
+/// directory. A per-manager lock is not enough: `XmppChannel::new` builds a
+/// manager per channel, and the bridge can construct two channels for one
+/// account before either publishes its configuration, so two managers over one
+/// directory would each carry their own lock and interleave on one session
+/// record.
+static ACCOUNT_SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+/// The lock that serialises every store operation for `store_dir`.
+///
+/// Two calls naming the same directory return the same lock, so an overlapping
+/// second initialisation and a channel that replaces an earlier one both
+/// serialise against the first from its first store access onward. Different
+/// directories keep different locks and never wait on each other.
+fn account_session_lock(store_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    // A panic while the registry is held would poison it, but the registry
+    // only inserts and clones, so the poisoned map is still consistent and
+    // reading it back is the intended recovery.
+    let mut registry = ACCOUNT_SESSION_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        registry
+            .entry(store_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
 }
 
 impl OmemoManager {
@@ -147,7 +185,10 @@ impl OmemoManager {
     ) -> Result<Self, OmemoError> {
         let store_dir = config.omemo_store_dir.clone();
         let requested_device_id = config.device_id;
-        let session_lock = Arc::new(tokio::sync::Mutex::new(()));
+        // Taken from the registry before the first store access, so a second
+        // manager over this directory serialises against this initialisation
+        // rather than against nothing.
+        let session_lock = account_session_lock(&store_dir);
         let metadata = run_blocking(
             store_dir.clone(),
             requested_device_id,
@@ -646,12 +687,11 @@ fn local_fingerprint(local: &store::LocalSignalState) -> Result<String, OmemoErr
 /// operation on the same account.
 ///
 /// `session_lock` is the G5 per-account lock described on
-/// [`OmemoManager::session_lock`]. It is held inside the blocking closure so
-/// no async task is blocked on it, and it is dropped before this function
-/// returns so the caller's own locks are never taken while it is held.
-///
-/// Every caller passes the lock of the manager that owns the store directory,
-/// including the two free-function call sites in this module's tests.
+/// [`OmemoManager::session_lock`], obtained from [`account_session_lock`] so
+/// that every manager over the same store directory passes the same one. It is
+/// held inside the blocking closure so no async task is blocked on it, and the
+/// guard is dropped when the closure returns, so no caller resumes while it is
+/// still held and no caller-side lock is ever taken under it.
 async fn run_blocking<F, R>(
     store_dir: PathBuf,
     requested_device_id: u32,
