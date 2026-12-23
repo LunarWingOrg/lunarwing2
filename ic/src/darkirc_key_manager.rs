@@ -1977,10 +1977,7 @@ fn contacts_agree_with_ledger(config: &[u8], ledger: &Ledger) -> Result<()> {
         if entry.state == ExchangeState::RolledBack.as_str() {
             continue;
         }
-        if !contacts
-            .iter()
-            .any(|contact| contact.summary.name == *name)
-        {
+        if !contacts.iter().any(|contact| contact.summary.name == *name) {
             return Err(KeyManagerError::ContactConflict);
         }
     }
@@ -5506,9 +5503,10 @@ pub fn resolve_rolled_back_activation(
                 &peer.public_key,
                 secret.local_private.expose_secret(),
             )?;
-            ledger
-                .contacts
-                .insert(contact_name.clone(), resolved_contact(contact, ExchangeState::Installed));
+            ledger.contacts.insert(
+                contact_name.clone(),
+                resolved_contact(contact, ExchangeState::Installed),
+            );
             contacts_agree_with_ledger(&reinstalled, &ledger)?;
             let new_ledger = ledger_bytes(&ledger)?;
             exchange_journal(
@@ -5546,7 +5544,8 @@ pub fn resolve_rolled_back_activation(
             .status(ExchangeState::Installed, &secret))
         }
         RolledBackResolution::Cancelled => {
-            let tombstone = exchange_tombstone(&secret, ExchangeState::Cancelled, &peer_fingerprint)?;
+            let tombstone =
+                exchange_tombstone(&secret, ExchangeState::Cancelled, &peer_fingerprint)?;
             // Cancelling retires the exchange, so the `Installed` reservation
             // this offer still holds must go with it. Leaving it behind would
             // make the expiry pass reject the now-tombstoned record.
@@ -10003,8 +10002,8 @@ my_dm_chacha_secret = "{bob_private}"
     fn incoming_manifest_requires_settled_ledger_contacts() {
         let (pair, _) = installed_pair();
         let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
-        let installed_config =
-            fs::read(pair.initiator.darkirc_dir().join(CONFIG_FILE)).expect("read installed config");
+        let installed_config = fs::read(pair.initiator.darkirc_dir().join(CONFIG_FILE))
+            .expect("read installed config");
         let contacts = contacts_toml(&installed_config).expect("contacts toml");
         let installed = parse_ledger(
             &workspace.read_required(LEDGER_FILE).expect("ledger bytes"),
@@ -10094,8 +10093,8 @@ my_dm_chacha_secret = "{bob_private}"
         );
         let offer = prepare_exchange(&pair.initiator, SCOPE, &prepare).expect("prepare carol");
         let (_temp, peer_paths) = fixture();
-        let carol_fingerprint = PublicFingerprint::from_encoded_public_key(&carol_public)
-            .expect("carol fingerprint");
+        let carol_fingerprint =
+            PublicFingerprint::from_encoded_public_key(&carol_public).expect("carol fingerprint");
         let respond = RespondExchange {
             contact_name: "dave",
             offer_id: "33333333333333333333333333333333",
@@ -10436,8 +10435,8 @@ my_dm_chacha_secret = "{bob_private}"
                     .is_empty(),
                 "{crash_point:?}: the journal must be retired"
             );
-            let snapshots = secure_directory_files(&workspace, ROLLBACK_DIR)
-                .expect("rollback directory");
+            let snapshots =
+                secure_directory_files(&workspace, ROLLBACK_DIR).expect("rollback directory");
             let ledger = parse_ledger(
                 &workspace.read_required(LEDGER_FILE).expect("ledger"),
                 SCOPE,
