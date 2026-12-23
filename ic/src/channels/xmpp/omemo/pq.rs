@@ -98,6 +98,35 @@ pub const EXPECTED_SESSION_VERSION: u32 = 3;
 /// one place to flip rather than a silent behaviour change.
 pub const OFFERS_POST_QUANTUM: bool = false;
 
+/// Persisted label for the classical profile. The wire namespace and this
+/// storage label are separate literals; a test pins the pair.
+pub const PROFILE_TAG: &str = "legacy-omemo-0.3.0";
+
+/// Only an exact match authorises serving tagged material as-is.
+pub const fn serves_profile(tag: &str) -> bool {
+    namespaces_equal(PROFILE_TAG, tag)
+}
+
+#[cfg(test)]
+pub(super) const TEST_PRIOR_PROFILE: &str = "test-prior-classical-profile";
+
+/// No earlier tagged profile has shipped. Each future migration needs a
+/// reviewed source and destination; changing PROFILE_TAG must not enable it.
+pub(super) fn can_migrate_profile(source: &str) -> bool {
+    const TRANSITIONS: &[(&str, &str)] = &[
+        #[cfg(test)]
+        (TEST_PRIOR_PROFILE, "legacy-omemo-0.3.0"),
+    ];
+    TRANSITIONS.contains(&(source, PROFILE_TAG))
+}
+
+const _: () = {
+    // safety: compile-time checks for the current tag and a foreign example.
+    assert!(serves_profile("legacy-omemo-0.3.0"));
+    // safety: a legacy session must never serve this example PQ profile.
+    assert!(!serves_profile("omemo-pq-1"));
+};
+
 /// How an inbound `<encrypted>` element must be routed.
 ///
 /// Gate G3 in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` states the rule: a
@@ -713,6 +742,36 @@ mod tests {
     #[test]
     fn profile_distinguishes_the_message_cipher_from_the_payload_cipher() {
         assert_ne!(PROFILE.message_cipher, PROFILE.payload_cipher);
+    }
+
+    #[test]
+    fn the_profile_tag_serves_only_this_path_and_no_other_profile() {
+        assert!(serves_profile(PROFILE_TAG));
+        assert!(!can_migrate_profile(PROFILE_TAG));
+        assert!(!serves_profile(TEST_PRIOR_PROFILE));
+        assert!(can_migrate_profile(TEST_PRIOR_PROFILE));
+        for tag in [
+            "omemo-pq-1",
+            "urn:xmpp:omemo:2",
+            "urn:monocles:omemo-pq:1",
+            "legacy-omemo-0.3.0 ",
+            "Legacy-Omemo-0.3.0",
+            "",
+        ] {
+            assert!(
+                !serves_profile(tag),
+                "tag {tag:?} must not be served by the legacy stack"
+            );
+            assert!(!can_migrate_profile(tag));
+        }
+    }
+
+    #[test]
+    fn the_profile_tag_names_the_namespace_this_path_publishes_under() {
+        assert_eq!(
+            (WIRE_NAMESPACE, PROFILE_TAG),
+            ("eu.siacs.conversations.axolotl", "legacy-omemo-0.3.0")
+        );
     }
 
     #[test]
