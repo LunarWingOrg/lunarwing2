@@ -76,6 +76,10 @@ pub struct OmemoDiagnostics {
     pub bundle_published: bool,
     pub prekeys_available: usize,
     pub migration_state: String,
+    /// Profile tag state in the latest metadata applied to this manager.
+    /// Session lookups leave it unchanged; a later bundle can supersede a
+    /// `purged` result with `current`. The bridge omits this field.
+    pub profile_tag_state: String,
     pub last_omemo_error: Option<String>,
     /// The resolved key-establishment policy.
     pub kex_policy: String,
@@ -216,6 +220,7 @@ impl OmemoManager {
                 bundle_published: false,
                 prekeys_available: metadata.prekeys_available,
                 migration_state: metadata.migration_state.as_str().to_string(),
+                profile_tag_state: profile_tag_label(metadata.profile_tag_state),
                 last_omemo_error: None,
                 kex_policy: policy.to_string(),
                 last_kex_verdict: None,
@@ -484,6 +489,7 @@ impl OmemoManager {
                         fingerprint: local_fingerprint(&open.local)?,
                         migration_state: open.local.migration_state,
                         prekeys_available: open.prekeys_available,
+                        profile_tag_state: Some(open.profile_tag_state),
                     },
                 ))
             },
@@ -579,6 +585,7 @@ impl OmemoManager {
                         fingerprint: local_fingerprint(&open.local)?,
                         migration_state: open.local.migration_state,
                         prekeys_available: open.prekeys_available,
+                        profile_tag_state: Some(open.profile_tag_state),
                     },
                 ))
             },
@@ -668,7 +675,13 @@ impl OmemoManager {
         diagnostics.fingerprint = Some(metadata.fingerprint);
         diagnostics.prekeys_available = metadata.prekeys_available;
         diagnostics.migration_state = metadata.migration_state.as_str().to_string();
+        diagnostics.profile_tag_state = profile_tag_label(metadata.profile_tag_state);
     }
+}
+
+/// Label the supplied metadata, using `unknown` when it has no tag state.
+fn profile_tag_label(state: Option<store::ProfileTagState>) -> String {
+    state.map_or_else(|| "unknown".to_string(), |state| state.as_str().to_string())
 }
 
 fn local_fingerprint(local: &store::LocalSignalState) -> Result<String, OmemoError> {
@@ -800,6 +813,23 @@ mod tests {
             device_id,
             bundle,
         }
+    }
+
+    #[tokio::test]
+    async fn profile_diagnostics_follow_applied_metadata_across_session_lookups() {
+        let dir = TempDir::new().unwrap();
+        let config = config_for("alice@example.com/laptop", dir.path().to_path_buf());
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
+
+        let manager = OmemoManager::new(&config).await.unwrap();
+        assert_eq!(manager.diagnostics().await.profile_tag_state, "purged");
+
+        assert!(!manager.has_session("bob@example.com", 9).await.unwrap());
+        assert_eq!(manager.diagnostics().await.profile_tag_state, "purged");
+        manager.bundle().await.unwrap();
+        assert_eq!(manager.diagnostics().await.profile_tag_state, "current");
     }
 
     #[tokio::test]

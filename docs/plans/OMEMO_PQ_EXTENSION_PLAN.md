@@ -160,9 +160,9 @@ G4 remains the only discharged gate.
 1. **The missing link definition was added.**
    [`OmemoKexPolicy::permits_failed_negotiation_fallback`] was referenced in
    prose with no definition, so it rendered as literal bracket text. It now
-   resolves to `pq.rs:358`.
+   resolves to the declaration in `pq.rs`.
 2. **`OmemoKexStartup::resolve` pointed at a stale anchor.** `#L293` predated
-   the receive predicate; the function is declared at `pq.rs:415`.
+   the receive predicate; the link now targets the function declaration.
 3. **The two receive-gate comments now separate the inbound shapes.** Both said
    an inbound stanza that never claimed OMEMO "keeps whatever
    `allow_plaintext_fallback` decides". No such stanza reaches the gate: the
@@ -183,7 +183,7 @@ remains classical at every layer.
 **Status as of 2026-12-22, tenth #1240 pass:** this pass closed the one
 non-blocking item the
 [ninth-pass review](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36149)
-left — the two stale `pq.rs` anchors, now `pq.rs:358` and `pq.rs:415` — and
+left — the two stale `pq.rs` anchors — and
 then made **one runtime change, inside G5 rather than towards an open gate**.
 G5's row is *Design written*, and its point 6 records the peer's §7.7 MUST to
 serialise session access per account as "a property of a stack LunarWing does
@@ -196,7 +196,7 @@ LunarWing does have a persisted session stack, and it was **not** serialised:
 - `libsignal-protocol-c` does take a lock — `session_cipher.c:121,270,333,392,731,762`
   and `session_builder.c:211` call `signal_lock` around each operation.
 - That lock belongs to the `signal_context`, and `OmemoStore::open_signal_state`
-  builds a **fresh** `Context` per call (`omemo/store.rs:163–178`).
+  builds a **fresh** `Context` per call (`omemo/store.rs:212–217`).
 - Every store operation goes through `run_blocking`, which spawns its own
   blocking task.
 
@@ -229,6 +229,21 @@ deferred maintainer decisions; G2 and G7 remain blocked on a compatible
 session stack and a real client exchange. No PQ wire code was written and the
 shipped path remains classical at every layer.
 
+**Status as of 2026-12-23, twelfth #1240 pass:** the classical store writes
+[`pq::PROFILE_TAG`] and rejects unknown or malformed tags before changing any
+records. G5 point 4 permits replacement of retained material only for a
+reviewed source and destination pair. No earlier tagged profile has shipped,
+so the only transition exercised today is a test fixture.
+
+**No gate moved.** G5 stays **Design written**: its artefact is an upgrade path
+for sessions established before *the extension*, and there is still no second
+stack to upgrade from or to. G4 remains the only discharged gate; G3 stays
+partial; G1 and G6 remain deferred maintainer decisions
+([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555));
+G2 and G7 remain blocked on a compatible session stack and a real client
+exchange. No PQ wire code was written and the shipped path remains classical at
+every layer.
+
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
 remaining post-quantum directions after the SSH, outbound-TLS and PostgreSQL
@@ -258,10 +273,10 @@ namespace (`xmpp_parsers::legacy_omemo`, XEP-0384 experimental 0.3.0), not
 | Session agreement | X3DH over Curve25519 | `ratchet.c:1010–1055` calls `curve_calculate_agreement` for the initial agreements |
 | Double Ratchet | Sending advances the symmetric chain. Receiving reuses a known chain; a new peer ratchet key triggers a Curve25519 DH step. | `session_cipher.c:145,226–231,573–605`; `ratchet.c:318` |
 | Signal session key derivation | HKDF-SHA256 for root and message keys; HMAC-SHA256 for symmetric chain advancement | `ratchet.c:118–136,163–195,228–239,300–332`; `hkdf.c` |
-| Signal v3 encryption | AES-256-CBC with PKCS#7 padding, 32-byte cipher key | `session_cipher.c:804` selects `SG_CIPHER_AES_CBC_PKCS5`; `store.rs:168` installs `DefaultCrypto`, which uses `Pkcs7` in `ic/vendor/libsignal-protocol/src/crypto/native.rs:102–109` |
+| Signal v3 encryption | AES-256-CBC with PKCS#7 padding, 32-byte cipher key | `session_cipher.c:804` selects `SG_CIPHER_AES_CBC_PKCS5`; `store.rs:217` installs `DefaultCrypto`, which uses `Pkcs7` in `ic/vendor/libsignal-protocol/src/crypto/native.rs:102–109` |
 | Signal v3 authentication | HMAC-SHA256 over the sender and receiver identity keys followed by the serialized Signal message; 32-byte MAC key, first **8 bytes** of the MAC transmitted | `signal_protocol_types.h:84–85`; `protocol.c:10,455–507` |
 | Signed prekey | 64-byte Curvesig signature over the serialized signed prekey public key, not the entire bundle | `key_helper.c:225–237` signs and `session_builder.c:231–247` verifies via `curve.c:550,573` (`curve25519_verify` / `curve25519_sign` in `curve25519/ed25519/additions/curve_sigs.c`) |
-| Payload | AES-128-GCM with a fresh random 16-byte key, an independently random 12-byte IV as nonce and empty AAD. Each recipient's Signal session transports the key and 16-byte tag; the header carries the IV. | `omemo/mod.rs:347–361,426,476` (send), `552–568` (recover key and tag, decrypt) |
+| Payload | AES-128-GCM with a fresh random 16-byte key, an independently random 12-byte IV as nonce and empty AAD. Each recipient's Signal session transports the key and 16-byte tag; the header carries the IV. | `omemo/mod.rs:352–366,431,481` (send), `558–574` (recover key and tag, decrypt) |
 
 The path is classical at every layer. Adding a KEM to key establishment would
 still leave signed-prekey authentication classical. A PQ signature requires
@@ -328,7 +343,7 @@ Two possible peers have been identified:
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
 | G3 | Capability discovery with the downgrade rule written down | **Partial: routing and discovery both enforced, classical only** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code too: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
-| G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
+| G5 | Migration behaviour for existing sessions and persisted state | **Design written; partial implementation** | [G5](#g5-migration-of-existing-sessions-and-persisted-state) covers the classical store's tag validation, test-only migration pair (§7.6) and per-account locking (§7.7). An upgrade path for sessions predating the extension still requires a compatible second stack. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
 | G7 | Test plan with a real second implementation | **Open, blocked** | [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) records the monocles chat examples. A live exchange between LunarWing and that client is still required. |
 
@@ -783,7 +798,7 @@ implemented rather than re-derived:
 1. **The legacy stack retains control of its store.** Migration and the PQ
    stack must leave `omemo_store_dir` intact. The legacy stack continues to
    consume one-time prekeys and update or delete its sessions as usual
-   (`omemo/store.rs:621–627,717–738`).
+   (`omemo/store.rs:830–836,926–947`).
 2. **A PQ stack gets a new store directory**, with its own identity, prekeys and
    sessions, and its own device id list on its own PEP node.
 3. **Per-conversation selection is explicit.** Which stack a conversation uses
@@ -803,6 +818,35 @@ implemented rather than re-derived:
 5. **LunarWing's current `migration_state`** (exposed in `OmemoDiagnostics`)
    describes the legacy store's own initialisation, not a PQ migration. It must
    not be reused to mean the latter.
+
+**Point 4 on the classical store (2026-12-23, twelfth pass).**
+
+- `IdentityDisk.profile_tag` records [`pq::PROFILE_TAG`] (`legacy-omemo-0.3.0`).
+  [`pq::serves_profile`] compares it exactly. The compile-time checks cover
+  that literal and the rejected example `omemo-pq-1`. A unit test pins the
+  storage label and wire namespace together; each is declared separately.
+- An omitted field identifies a pre-tag store. The next normal write adds
+  the current tag. Explicit null, non-string values, empty strings and unknown
+  names fail the open before envelope repair or key replacement. The warning
+  for unsupported names contains a fixed reason and the local profile only.
+- `pq::can_migrate_profile` requires an explicit source and destination pair.
+  The production list is empty. A test-only classical predecessor exercises
+  replacement without authorising any foreign profile in deployed builds.
+- Under the account lock, `OmemoStore::migrate_profile` stages a new signed
+  prekey and a full one-time pool. It moves old sessions, caches and prekeys
+  aside, installs the new keys and renames the identity file last. The device
+  ID, identity key pair and `trusted_identities` peer pins survive. A failed
+  install reverses the moves. If rollback itself fails, the store reports an
+  error and keeps the `.profile-` directory for recovery. This handles I/O
+  errors during the operation; it provides no multi-file crash transaction.
+- [`ProfileTagState`] (`absent` / `current` / `purged`) describes one open.
+  `OmemoDiagnostics` reflects the latest metadata applied to that manager.
+  A session lookup leaves it unchanged; rebuilding a bundle can replace
+  `purged` with `current`. The bridge response omits the field.
+
+[`pq::PROFILE_TAG`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L103
+[`pq::serves_profile`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L106
+[`ProfileTagState`]: ../../ic/src/channels/xmpp/omemo/store.rs#L34
 
 Two further constraints the peer's revision 0.0.16 places on any implementation,
 recorded here because both are requirements a future design has to satisfy and
@@ -1134,13 +1178,19 @@ gate, G3 stays partial, G5 stays Design written, and G1/G6 remain deferred per
 [the maintainer's direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555).
 G2 and G7 still require a compatible session stack and a real client exchange.
 
+The 2026-12-23 twelfth pass added profile validation to the classical store.
+Only explicitly supported migrations may replace retained key material. The
+test fixture verifies rollback, refill and preservation of peer trust pins.
+**No gate moved**: G5 stays Design written, G4 remains the sole completed gate,
+G3 stays partial, and G1/G6 remain deferred.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
-[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L358
+[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L387
 [`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
-[`OmemoManager::enforce_kex_policy`]: ../../ic/src/channels/xmpp/omemo/mod.rs#L239
+[`OmemoManager::enforce_kex_policy`]: ../../ic/src/channels/xmpp/omemo/mod.rs#L244
 [`OmemoKexStartup`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoManager::new`]: ../../ic/src/channels/xmpp/omemo/mod.rs
 
@@ -1170,7 +1220,7 @@ G2 and G7 still require a compatible session stack and a real client exchange.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L415)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L444)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.
@@ -1207,6 +1257,14 @@ G2 and G7 still require a compatible session stack and a real client exchange.
      at once for distinct stores configured with the same JID.
    - `a_failed_initialisation_still_permits_a_later_retry` recovers from an
      unusable directory and a failed identity read under the lock.
+10. **Check profile validation and migration (G5's point 4).**
+    `omemo::store::tests` compares store files before and after rejecting
+    unknown and malformed tags, captures the warning and checks that the
+    rejected value is absent. The supported fixture verifies key replacement,
+    refill, peer pins and a stable second open. Blocking `identity.tmp` forces
+    rollback; removing the blocker permits retry. The untagged case checks
+    that the original records survive. `omemo::pq::tests` pins the namespace
+    and label and rejects near-misses.
 
 ## Out of scope
 

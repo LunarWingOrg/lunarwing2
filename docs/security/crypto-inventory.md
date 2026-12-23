@@ -74,7 +74,7 @@ downgrade is still visible:
   Under `hybrid-required` the provider's `kx_groups` list drops every classical
   group, so a classical-only server produces a handshake failure rather than a
   silent classical session.
-- **OMEMO:** [`OmemoManager::enforce_kex_policy`](../../ic/src/channels/xmpp/omemo/mod.rs#L239)
+- **OMEMO:** [`OmemoManager::enforce_kex_policy`](../../ic/src/channels/xmpp/omemo/mod.rs#L244)
   classifies each OMEMO encryption attempt against `LUNARWING_OMEMO_KEX_POLICY`
   before producing ciphertext. The shipped path is classical, so
   `hybrid-required` rejects encryption with `OmemoError::KexPolicyViolation`;
@@ -141,6 +141,21 @@ downgrade is still visible:
   paths to the same store) require every tested message to decrypt and the
   received texts to match the sent set. These checks cover those sends only.
   This is gate G5's §7.7 MUST in
+  [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
+- **OMEMO store profiles.** New writes use `profile_tag=legacy-omemo-0.3.0`.
+  A missing field identifies a pre-tag store. Unknown or malformed values
+  fail the open without changing records. Compile-time checks cover the
+  current literal and the rejected example `omemo-pq-1`; a unit test pins
+  the label and wire namespace together.
+  Automatic replacement requires an explicit source and destination pair.
+  No production transition is enabled. The test-only transition replaces
+  signed and one-time prekeys, retires sessions and caches, and preserves the
+  local identity, device ID and peer trust pins. If the identity rewrite
+  fails, the store reverses the file moves and retains backups if rollback
+  fails. `OmemoDiagnostics.profile_tag_state`
+  (`absent` / `current` / `purged`) reflects the latest metadata applied to
+  the manager. Session lookups leave it unchanged, and the bridge omits it.
+  See G5 point 4 in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
@@ -258,10 +273,11 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
-| OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:239`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
+| OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:244`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
 | OMEMO (startup) | `pq::log_omemo_kex_startup`, from `OmemoManager::new` | `env`, `policy`, and a fixed `reason` (`invalid-input`) for invalid settings |
 | OMEMO (namespace refusal) | `handle_message_stanza`, from `find_foreign_omemo_payload` | `from`, `namespace` — names only, no payload bytes |
 | OMEMO (plaintext fallback refusal) | `kex_policy_refuses_plaintext_fallback`, from the three lookup-failure sites and the separate empty-recipient-list branch (`no_recipients_plaintext_dm`) | `target`, `phase`, `policy` — names only, no message body |
+| OMEMO (unsupported profile) | `OmemoStore::resolve_profile_tag`, from `load_persisted_state` | Fixed `reason=unsupported-profile` and local `served=legacy-omemo-0.3.0`; the rejected value is omitted |
 
 The OMEMO row is *classification* telemetry, not negotiated telemetry:
 libsignal-protocol-c exposes a session version but no algorithm identifier, so
