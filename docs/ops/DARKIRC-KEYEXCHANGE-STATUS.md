@@ -24,8 +24,8 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Out of current scope | Keep disabled and close under separate review and acceptance gates. |
-| Stage B-D migration contract | Pinned | Every ledger state is classified settled or deferred by one production vocabulary, checked from both layers in both directions. Stage B-D themselves remain unimplemented. |
+| Stages B-D and delivery | Stage B implemented in source; C-D and delivery still disabled | Stage B transitions and their recovery are committed with coverage for healthy activation, rollback, and the blocked migration window. Live-host parity and secret-leak scans remain open. |
+| Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
 
 ## Which Transitions Permit Migration
 
@@ -34,26 +34,33 @@ all gate on one question: does this ledger contact state permit migration?
 
 A state permits migration only when an implemented path can write it **and** the
 record it describes carries no unfinished Stage B–D decision. The vocabulary has
-exactly two halves:
+exactly four classes:
 
-| Half | States | Behaviour |
+| Class | States | Behaviour |
 |---|---|---|
-| Settled | `legacy-active`, `legacy-noncompliant`, `Installed` | Permits migration. `validate_ledger` accepts them and the export preflight carries the same list. |
-| Deferred | `LocallyActivated`, `PeerVerified`, `VerificationOverdue`, `RolledBack`, `Expired`, `Cancelled`, `Revoked` | Fails closed everywhere. No implemented path writes them, so a ledger claiming one is unreadable rather than merely unexportable. |
+| Settled | `legacy-active`, `legacy-noncompliant`, `Installed`, `LocallyActivated` | Permits migration. `validate_ledger` accepts them and the export preflight carries the same list. |
+| Deferred | `RolledBack` | An implemented path writes it, but it carries an unfinished decision, so it never travels in a bundle. |
+| Unwritable | `PeerVerified`, `VerificationOverdue`, `Expired`, `Cancelled`, `Revoked` | Fails closed everywhere. No implemented path writes them, so a ledger claiming one is unreadable rather than merely unexportable. |
+| In flight | `Prepared`, `PeerReceived`, `Confirmed` | Describe an exchange still in flight and never reach a ledger contact at all. |
 
-The remaining `ExchangeState` variants — `Prepared`, `PeerReceived`,
-`Confirmed` — describe an exchange still in flight and never reach a ledger
-contact at all.
-
-This classification is owned by one production constant
+The settled half is owned by one production constant
 (`SETTLED_LEDGER_CONTACT_STATES` in `ic/src/darkirc_key_manager.rs`), which
-`validate_ledger` reads through `ledger_contact_state_permits_migration`. The
-export preflight carries its own copy, and
+`validate_ledger` reads through `ledger_contact_state_permits_migration`. Which
+states an implemented path may write at all is decided by `classify_ledger_state`,
+an exhaustive match over `ExchangeState` with no wildcard arm, so a new variant
+cannot arrive unclassified and quietly decide for itself whether a bundle may
+carry it. The export preflight carries its own copy of the settled list, and
 `ic/scripts/tests/test-darkirc-migration-safeguards.sh` asserts the two agree —
-in both directions, over all seven deferred states and all three settled ones.
-The two lists were previously independent hand-maintained copies that drifted in
-both directions at once: the shell refused `Installed` while Rust accepted it,
-and the shell admitted four Stage B–D states Rust rejects.
+in both directions, over every deferred and unwritable state and all four
+settled ones. The two lists were previously independent hand-maintained copies
+that drifted in both directions at once: the shell refused `Installed` while Rust
+accepted it, and the shell admitted four Stage B–D states Rust rejects.
+
+Migration also checks the stage-owned columns, not only the state name. An
+in-flight Stage B activation keeps the `Installed` name while its bounded
+rollback snapshot is retained, so a settled name alone no longer proves a
+contact is settled: `ensure_migration_settled` refuses the whole transition
+window.
 
 Widening the settled half is a stage decision, not a preflight fix. A state may
 move to settled only when its stage lands with the transitions, recovery, and
@@ -81,7 +88,6 @@ retirement. Do not hand-delete it: a record that stops matching its reservation
 fails closed with `RecoveryRequired`. These later surfaces remain separately
 disabled and gated:
 
-- Stage B activation and rollback.
 - Stage C peer verification.
 - Stage D rotation, revocation, and same-host pairing.
 - QR, web, and trusted-channel delivery.
