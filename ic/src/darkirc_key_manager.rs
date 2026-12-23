@@ -4932,6 +4932,32 @@ fn activation_target_contact(
     Ok((secret.contact_name.clone(), contact.clone()))
 }
 
+/// Resolve the contact a recorded activation intent belongs to.
+///
+/// The intent deliberately leaves the state name at `Installed` and moves only
+/// the stage columns, so this is the inverse of `activation_target_contact`:
+/// it requires those columns to be populated rather than empty. A contact with
+/// no recorded intent is refused, which is what stops a second transition from
+/// opening on the same contact.
+fn recorded_activation_contact(
+    ledger: &Ledger,
+    secret: &SecretExchange,
+) -> Result<(String, LedgerContact)> {
+    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    if contact.state != ExchangeState::Installed.as_str()
+        || contact.contact_id != secret.contact_id
+        || contact.generation != secret.generation
+        || contact.activation_deadline == 0
+        || contact.rollback_tx_id.is_empty()
+        || contact.rollback_contact_toml_hash.is_empty()
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok((secret.contact_name.clone(), contact.clone()))
+}
+
 /// Read and verify the bounded rollback snapshot for one activation intent.
 fn rollback_snapshot_bytes(
     workspace: &Workspace,
@@ -5063,11 +5089,9 @@ pub fn confirm_activation(
     let old_ledger = workspace.read_required(LEDGER_FILE)?;
     let old_config = workspace.read_required(CONFIG_FILE)?;
     let mut ledger = parse_ledger(&old_ledger, scope_id)?;
-    let (contact_name, contact) = activation_target_contact(&ledger, &secret)?;
+    let (contact_name, contact) = recorded_activation_contact(&ledger, &secret)?;
     let deadline = contact.activation_deadline;
-    if deadline == 0 || contact.rollback_tx_id.is_empty() {
-        return Err(KeyManagerError::InvalidExchangeState);
-    }
+    let snapshot_tx_id = contact.rollback_tx_id.clone();
     // An intent may only be confirmed inside its own window. Past the deadline
     // a healthy verdict is refused rather than silently accepted, so an
     // operator must roll back or restart the activation deliberately.
@@ -5129,6 +5153,9 @@ pub fn confirm_activation(
     if healthy {
         remove_pending(&workspace, exchange_id)?;
     }
+    // The snapshot is retired with the decision it protected. Leaving it would
+    // keep this contact's transaction unsettled for every migration caller.
+    workspace.remove_if_present(&format!("{ROLLBACK_DIR}/{}.toml", snapshot_tx_id))?;
     Ok((
         if healthy {
             ActivationOutcome::Activated
@@ -8832,7 +8859,10 @@ my_dm_chacha_secret = "{bob_private}"
                 }
                 LedgerStateClass::Deferred => {
                     assert!(!settled, "{name} is deferred, so it must not migrate");
-                    assert!(writable, "{name} is deferred, so an implemented path writes it");
+                    assert!(
+                        writable,
+                        "{name} is deferred, so an implemented path writes it"
+                    );
                 }
                 LedgerStateClass::Unwritable => {
                     assert!(!settled, "{name} is unwritable, so it must not migrate");
@@ -8939,9 +8969,12 @@ my_dm_chacha_secret = "{bob_private}"
         // Columns no implemented path writes stay unreadable, not merely
         // unexportable.
         for (column, mutate) in [
-            ("pending_offer_id", (|contact: &mut LedgerContact| {
-                contact.pending_offer_id = "d".repeat(32);
-            }) as fn(&mut LedgerContact)),
+            (
+                "pending_offer_id",
+                (|contact: &mut LedgerContact| {
+                    contact.pending_offer_id = "d".repeat(32);
+                }) as fn(&mut LedgerContact),
+            ),
             ("compromised", |contact: &mut LedgerContact| {
                 contact.compromised = true
             }),
@@ -9133,10 +9166,7 @@ my_dm_chacha_secret = "{bob_private}"
         let mut secret = read_pending_secret(&workspace, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SCOPE)
             .expect("installed pending secret");
 
-        for state in [
-            ExchangeState::LocallyActivated,
-            ExchangeState::RolledBack,
-        ] {
+        for state in [ExchangeState::LocallyActivated, ExchangeState::RolledBack] {
             secret.state = state.as_str().to_owned();
             assert!(
                 matches!(
@@ -9368,8 +9398,20 @@ my_dm_chacha_secret = "{bob_private}"
             ),
             Err(KeyManagerError::VerificationOverdue)
         ));
-        // The refusal must not have mutated the intent.
-        let ledger = read_ledger(&pair.initiator, SCOPE).expect("ledger");
+        // The refusal must not have mutated the intent. The snapshot is still
+        // held, so a read-only ledger snapshot refuses — which is the same
+        // unsettled window the migration gate refuses.
+        assert!(matches!(
+            read_ledger(&pair.initiator, SCOPE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        assert!(migration_ready(&pair.initiator, SCOPE).is_err());
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        let ledger = parse_ledger(
+            &workspace.read_required(LEDGER_FILE).expect("ledger bytes"),
+            SCOPE,
+        )
+        .expect("intent ledger");
         assert_eq!(
             ledger.contacts["bob"].state,
             ExchangeState::Installed.as_str()
@@ -9378,6 +9420,7 @@ my_dm_chacha_secret = "{bob_private}"
             ledger.contacts["bob"].activation_deadline,
             intent.activation_deadline
         );
+        assert_eq!(ledger.contacts["bob"].rollback_tx_id, intent.transaction_id);
 
         // An overdue intent may still be rolled back.
         let (outcome, _) = confirm_activation(
@@ -9463,11 +9506,7 @@ my_dm_chacha_secret = "{bob_private}"
 
         assert!(export_migration(&pair.initiator, SCOPE, &pair.attestation).is_err());
         assert!(
-            !pair
-                .initiator
-                .darkirc_dir()
-                .join(MIGRATION_FILE)
-                .exists(),
+            !pair.initiator.darkirc_dir().join(MIGRATION_FILE).exists(),
             "no manifest may be written while a snapshot is held"
         );
     }
