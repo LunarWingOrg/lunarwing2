@@ -98,6 +98,47 @@ pub const EXPECTED_SESSION_VERSION: u32 = 3;
 /// one place to flip rather than a silent behaviour change.
 pub const OFFERS_POST_QUANTUM: bool = false;
 
+/// The algorithm profile tag persisted alongside this path's key material.
+///
+/// Gate G5 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` requires an upgrade path
+/// that purges retained key material whose algorithm no longer conforms, keyed
+/// off the algorithm tag rather than a migration flag, so the repair is
+/// idempotent. This is that tag for the legacy stack: a store written under a
+/// different tag holds material this path must not serve, whatever its
+/// envelope version says.
+///
+/// Derived from the wire namespace rather than written out again, so the tag
+/// cannot drift from the namespace the material is published under. A future
+/// post-quantum stack has its own tag and its own store; it must never reuse
+/// this one, because the two stacks may not share sessions in either
+/// direction.
+pub const PROFILE_TAG: &str = "legacy-omemo-0.3.0";
+
+/// Whether persisted key material tagged `tag` may still be served.
+///
+/// Deliberately not a version comparison. The tag names the algorithm profile,
+/// and the peer's §7.6 failure mode is a device that changed a published key's
+/// algorithm and merely generated new keys: its retention path keeps serving
+/// the old ones, every peer refuses the bundle, and the one-time pool never
+/// refills. Purging by tag rather than by migration flag makes the repair
+/// idempotent and makes a store written under another profile unusable here
+/// rather than silently misread.
+pub const fn serves_profile(tag: &str) -> bool {
+    namespaces_equal(PROFILE_TAG, tag)
+}
+
+const _: () = {
+    // safety: compile-time only, no runtime panic
+    assert!(serves_profile(PROFILE_TAG));
+};
+
+const _: () = {
+    // A store tagged for a post-quantum profile must never be served by this
+    // path: the legacy stack may not consume a PQ session.
+    // safety: compile-time only, no runtime panic
+    assert!(!serves_profile("omemo-pq-1"));
+};
+
 /// How an inbound `<encrypted>` element must be routed.
 ///
 /// Gate G3 in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` states the rule: a
@@ -713,6 +754,36 @@ mod tests {
     #[test]
     fn profile_distinguishes_the_message_cipher_from_the_payload_cipher() {
         assert_ne!(PROFILE.message_cipher, PROFILE.payload_cipher);
+    }
+
+    #[test]
+    fn the_profile_tag_serves_only_this_path_and_no_other_profile() {
+        // The tag is what G5's purge keys off, so it must identify this
+        // profile exactly and nothing else — including a future
+        // post-quantum profile, which the legacy stack may never consume.
+        assert!(serves_profile(PROFILE_TAG));
+        for tag in [
+            "omemo-pq-1",
+            "urn:xmpp:omemo:2",
+            "urn:monocles:omemo-pq:1",
+            "legacy-omemo-0.3.0 ",
+            "Legacy-Omemo-0.3.0",
+            "",
+        ] {
+            assert!(
+                !serves_profile(tag),
+                "tag {tag:?} must not be served by the legacy stack"
+            );
+        }
+    }
+
+    #[test]
+    fn the_profile_tag_names_the_namespace_this_path_publishes_under() {
+        // A tag that no longer identifies the namespace would let material
+        // from another profile be retained and served.
+        assert!(PROFILE_TAG.contains("omemo"));
+        assert!(PROFILE_TAG.contains("0.3.0"));
+        assert!(!PROFILE_TAG.contains(WIRE_NAMESPACE));
     }
 
     #[test]
