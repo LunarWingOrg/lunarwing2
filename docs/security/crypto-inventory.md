@@ -120,18 +120,27 @@ downgrade is still visible:
   when reconnection creates a new manager. Blank or absent input uses
   `hybrid-first`. Invalid names and non-Unicode input warn once and use the
   same default without logging the rejected value.
-- **OMEMO session access is serialised per account.** `OmemoManager` holds one
-  `Arc<tokio::sync::Mutex<()>>` and every store operation takes it inside the
-  blocking closure of `run_blocking`, so it is the innermost lock and no
-  diagnostic `RwLock` is held while it is. This is required because the
+- **OMEMO session access is serialised per account.** The lock is one
+  `Arc<tokio::sync::Mutex<()>>` per store directory, held in a process-wide
+  registry and resolved before the first store access, so every manager over
+  that directory shares it — including one built by a second, independent
+  `XmppChannel::new` while the bridge still has an unconfigured channel.
+  Different directories keep different locks. Every store operation takes it
+  inside the blocking closure of `run_blocking`, so it is the innermost lock
+  and no diagnostic `RwLock` is held while it is. This is required because the
   library's own lock is not sufficient here: `session_cipher.c` and
   `session_builder.c` call `signal_lock`, but that lock belongs to the
   `signal_context`, and `OmemoStore::open_signal_state` builds a fresh
   `Context` per operation — so nothing serialised two operations, and each
   `encrypt`/`decrypt` loads a session record, advances the ratchet and stores
-  it back. Two interleaved calls therefore lost a ratchet step and every later
-  message failed to decrypt. `concurrent_encrypts_on_one_session_all_decrypt`
-  covers it and fails when the lock is removed. This is gate G5's §7.7 MUST in
+  it back. Two interleaved calls could therefore lose a ratchet step.
+  `concurrent_encrypts_on_one_session_all_decrypt` (six concurrent sends from
+  one manager) and `two_managers_over_one_store_serialise_concurrent_sends`
+  (six concurrent sends alternating between two independently constructed
+  managers) both require every sent message to decrypt; both fail when the
+  lock is removed. That is the scope of what they establish: that no send
+  observed in those tests loses a ratchet step, not that every later message
+  on the session is unaffected. This is gate G5's §7.7 MUST in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
