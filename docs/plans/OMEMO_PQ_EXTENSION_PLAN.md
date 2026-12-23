@@ -211,6 +211,16 @@ no diagnostic `RwLock` is ever taken while it is held, and clones of a manager
 share it. The wire format, the policy default, every refusal and the classical
 profile are unchanged.
 
+**Ownership corrected on 2026-12-23 (eleventh pass).** The tenth pass built that
+lock inside the constructor, which made it a property of the manager value
+rather than of the account. The bridge can construct two channels for one
+account before either publishes its configuration, so two managers over one
+store directory carried two mutexes and could still interleave on one session
+record. The lock is now resolved per store directory from a process-wide
+registry **before** the first store access, and four new `omemo::tests` cases
+cover overlapping initialisation, independent accounts and retry after a failed
+attempt. **No gate moved.**
+
 **No gate moved.** G5's artefact is a stated upgrade path for sessions
 established before the extension, which still does not exist; G5 stays
 **Design written**. This pass corrected a claim *inside* G5 that had been
@@ -826,15 +836,37 @@ neither is implied by the five points above:
    therefore not serialised, and a lost ratchet step was reachable on the
    legacy stack.
 
-   `OmemoManager` now holds one `Arc<tokio::sync::Mutex<()>>` per account and
-   takes it inside the blocking closure of every store operation — bundle
-   build, session probe, encrypt, decrypt, and the two remote-cache writes —
-   which satisfies all three of the peer's requirements: it is per account, it
-   is the innermost lock, and a session-record delete reached through
-   `FileSessionStore` happens inside an operation that already holds it.
+   `OmemoManager` now resolves one `Arc<tokio::sync::Mutex<()>>` per store
+   directory from a process-wide registry and takes it inside the blocking
+   closure of every store operation — bundle build, session probe, encrypt,
+   decrypt, and the two remote-cache writes — which satisfies all three of the
+   peer's requirements: it is per account, it is the innermost lock, and a
+   session-record delete reached through `FileSessionStore` happens inside an
+   operation that already holds it.
    `concurrent_encrypts_on_one_session_all_decrypt` covers it, and fails when
    the lock is removed. A future PQ stack still needs its own lock, because
    this one belongs to the legacy manager.
+
+   **Ownership corrected on 2026-12-23 (eleventh pass).** The tenth pass
+   allocated the lock inside `OmemoManager::with_kex_policy`, which made it a
+   property of the manager *value* rather than of the account. That was not
+   sufficient: `XmppChannel::new` builds one manager per channel, and the
+   bridge drops its configuration read guard before awaiting construction and
+   startup, so two initial callers can both construct a channel for one account
+   before either publishes its configuration. Two independently constructed
+   managers over one store directory resolved the same device ID and carried
+   two different mutexes, so the §7.7 failure the lock exists to prevent was
+   still reachable across them. The lock is now taken from
+   `account_session_lock`, keyed by store directory and resolved **before** the
+   first store access, so overlapping initialisation and channel replacement
+   serialise against the first manager from its first read onward. Unrelated
+   directories keep independent locks, and a failed initialisation leaves the
+   entry usable for a later retry.
+   `two_managers_over_one_store_serialise_concurrent_sends` covers the
+   overlapping case, and
+   `independently_built_managers_over_one_store_share_the_lock` pins the
+   ownership itself. A check only at publication would come too late, because
+   the constructor already reaches the store.
 
 7. **Receiver rules added at 0.0.16 that a PQ stack would inherit.** Two are
    named here because both interact with migration and neither appears in
@@ -1095,6 +1127,17 @@ an open gate: every store operation now takes a per-account lock, because the
 shipped legacy path did not satisfy the peer's §7.7 serialisation MUST either.
 **No gate moved**, and G4 remains the sole completed gate.
 
+The 2026-12-23 eleventh pass closed that pass's review, which found the lock's
+ownership did not cover the account: it belonged to the manager value, so two
+channels constructed for one account before either published its configuration
+carried two mutexes over one store directory. The lock is now resolved per store
+directory from a process-wide registry before the first store access, and four
+`omemo::tests` cases cover overlapping initialisation, independent accounts and
+retry after a failed attempt. **No gate moved**: G4 remains the sole completed
+gate, G3 stays partial, G5 stays Design written, and G1/G6 remain deferred per
+[the maintainer's direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555).
+G2 and G7 still require a compatible session stack and a real client exchange.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L358
@@ -1152,7 +1195,19 @@ shipped legacy path did not satisfy the peer's §7.7 serialisation MUST either.
    every one to decrypt on the receiver. It is a real regression test: with the
    lock removed from `run_blocking`, the same test fails — the receiver cannot
    decrypt the messages that were produced while two calls interleaved on one
-   session record.
+   session record. It covers clones of a single manager.
+9. **Check the lock's ownership across managers.** Three `omemo::tests` cases
+   cover what a per-manager lock misses. `independently_built_managers_over_one_store_share_the_lock`
+   pins that two separately constructed managers over one store directory
+   resolve the same lock; `two_managers_over_one_store_serialise_concurrent_sends`
+   constructs both before either sends, then alternates six concurrent sends
+   between them and requires every one to decrypt;
+   `unrelated_store_directories_keep_independent_locks` pins that a second
+   account never waits behind the first;
+   `a_failed_initialisation_still_permits_a_later_retry` pins that a failed
+   first attempt leaves the directory usable. Together these exercise the
+   overlapping-initialisation and replacement cases the bridge can reach, and
+   the ordinary repeat after publication is the existing constructor path.
 
 ## Out of scope
 
