@@ -97,6 +97,9 @@ reversed contact from the ledger and update the matching local and peer offer
 reservations together, preserving their transcript and fingerprints. A
 conflicting reservation blocks the update. The pending file is removed after
 the ledger commit, so recovery can safely finish an interrupted cleanup.
+Between those two steps `inspect_exchanges` reports the committed terminal
+state, not the `Installed` name the retained record still carries, so an
+operator never reads a settled exchange as one still awaiting activation.
 
 Both activation journals name the snapshot they own, so a crash between the
 commit and the cleanup is finished idempotently by recovery, and a snapshot no
@@ -120,6 +123,32 @@ settled one. `LocallyActivated` is settled and travels in a bundle;
 The operator path must require activation on the source before moving a
 contact that needs Stage B. The destination cannot activate it from the
 migrated config and ledger alone.
+
+### Supported Procedure For An Already-Migrated Contact
+
+**Leave an imported deferred Stage A contact `Installed` and unactivated.**
+It is settled for maintenance. Do not copy, synthesize or manually delete
+pending exchange records.
+
+The `darkirc-contacts-v1` manifest carries the ledger metadata and the contact
+tables. Import merges the contact's local private key (`my_dm_chacha_secret`)
+into the destination config. Treat the export as an owner-only
+[credential archive](DARKIRC_SECURE_KEY_EXCHANGE.md#existing-contact-migration)
+and stage it outside `/tmp`.
+
+The manifest excludes pending exchange records and rollback snapshots.
+`begin_activation` requires the original `Installed` pending record to verify
+the exchange against the ledger reservation and current config. Without that
+record on the destination, `begin_activation` returns `InvalidLedger` before
+creating a snapshot or recording intent. After successful validation, the
+library derives the snapshot from the current config with that contact removed.
+
+The helper cannot retire an installed contact. Cancelling the installed
+exchange returns `InvalidExchangeState`, and a fresh `prepare` for the same
+contact name returns `ContactConflict`. Retirement and re-exchange are future
+work. Any return to the source requires a controlled handback: stop the
+destination before restarting the source and keep only one host active for
+that tenant scope.
 
 Remaining before Stage B acceptance: init-agnostic restart or verified reload
 exclusively through mt-admin, strict service/adapter health plus active-config
