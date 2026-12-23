@@ -2337,6 +2337,20 @@ async fn execute_lightweight_with_tools(
                     execute_routine_tool(&ctx.tools, &ctx.safety, &job_ctx, &allowed_tools, &tc)
                         .await;
 
+                // WI#1273: a tool that just executed successfully is
+                // demonstrably not broken, so clear its accumulated failure
+                // state. Without this a recovered tool stayed eligible for
+                // self-repair until something outside the routine lane
+                // cleared it. Only an actually-executed success counts: a
+                // refusal, timeout, tool error or unexecuted call leaves the
+                // incident visible to its owner. Best-effort and off the
+                // delivery path — the routine still gets its result below.
+                super::dispatcher::note_tool_success(
+                    Some(ctx.store.clone()),
+                    &tc.name,
+                    result.is_ok(),
+                );
+
                 // Sanitize and wrap result (including errors)
                 let result_content = match result {
                     Ok(output) => {
@@ -2824,6 +2838,8 @@ fn is_content_duplicate(
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use uuid::Uuid;
 
     use crate::agent::routine::{
@@ -4155,5 +4171,289 @@ mod tests {
             pairing_diagnostics::assert_absent(sink, &text, MARKER, "tool error body");
         }
         pairing_diagnostics::assert_positive_control(&mut capture);
+    }
+
+    // ── WI#1273: lightweight routine success clears self-repair state ──
+
+    /// A lightweight-routine tool whose executions are counted, so a test can
+    /// prove the routine really ran the tool instead of only asserting on
+    /// bookkeeping.
+    struct CountingRoutineTool {
+        calls: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for CountingRoutineTool {
+        fn name(&self) -> &str {
+            "counting_routine"
+        }
+        fn description(&self) -> &str {
+            "WI#1273 lightweight routine self-repair fixture"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &crate::context::JobContext,
+        ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(crate::tools::ToolError::ExecutionFailed(
+                    "fixture failure".to_string(),
+                ));
+            }
+            Ok(crate::tools::ToolOutput::success(
+                serde_json::json!({"ok": true}),
+                Duration::ZERO,
+            ))
+        }
+    }
+
+    /// Model stub for the lightweight loop: `rounds` tool-enabled turns that
+    /// each request one call to `tool`, then a text-only turn. `counted` is
+    /// the number of tool-enabled responses actually served.
+    struct RoutineScriptLlm {
+        tool_name: String,
+        rounds: usize,
+        served: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmProvider for RoutineScriptLlm {
+        fn model_name(&self) -> &str {
+            "routine-script"
+        }
+
+        fn cost_per_token(&self) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+            (rust_decimal::Decimal::ZERO, rust_decimal::Decimal::ZERO)
+        }
+
+        async fn complete(
+            &self,
+            _request: crate::llm::CompletionRequest,
+        ) -> Result<crate::llm::CompletionResponse, crate::llm::LlmError> {
+            Ok(crate::llm::CompletionResponse {
+                content: "done".to_string(),
+                reasoning: None,
+                input_tokens: 1,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason: crate::llm::FinishReason::Stop,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: crate::llm::ToolCompletionRequest,
+        ) -> Result<crate::llm::ToolCompletionResponse, crate::llm::LlmError> {
+            let served = self.served.fetch_add(1, Ordering::SeqCst);
+            let tool_calls = if served < self.rounds {
+                vec![crate::llm::ToolCall {
+                    id: format!("call-{served}"),
+                    name: self.tool_name.clone(),
+                    arguments: serde_json::json!({}),
+                    reasoning: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(crate::llm::ToolCompletionResponse {
+                content: Some("turn".to_string()),
+                tool_calls,
+                reasoning: None,
+                input_tokens: 1,
+                output_tokens: 1,
+                reasoning_tokens: 0,
+                finish_reason: crate::llm::FinishReason::Stop,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+    }
+
+    /// Seed `count` real failures for `tool` and bump its repair budget, so the
+    /// row starts at the detector's threshold like a pre-existing incident.
+    #[cfg(feature = "libsql")]
+    async fn seed_incident(db: &Arc<dyn crate::db::Database>, tool: &str, count: i32) {
+        for _ in 0..count {
+            db.record_tool_failure(tool, "seeded failure")
+                .await
+                .expect("seed failure");
+        }
+        db.increment_repair_attempts(tool)
+            .await
+            .expect("seed repair attempt");
+    }
+
+    /// Build the `EngineContext` the lightweight tool loop runs against.
+    #[cfg(feature = "libsql")]
+    async fn lightweight_ctx(
+        db: Arc<dyn crate::db::Database>,
+        tools: Arc<crate::tools::ToolRegistry>,
+        llm: Arc<dyn crate::llm::LlmProvider>,
+    ) -> super::EngineContext {
+        let (notify_tx, _notify_rx) = tokio::sync::mpsc::channel(4);
+        super::EngineContext {
+            config: RoutineConfig::default(),
+            workspace: Arc::new(crate::workspace::Workspace::new_with_db(
+                "wi1273-owner",
+                Arc::clone(&db),
+            )),
+            store: db,
+            llm,
+            notify_tx,
+            running_count: Arc::new(AtomicUsize::new(0)),
+            scheduler: None,
+            extension_manager: None,
+            tools,
+            safety: Arc::new(crate::safety::SafetyLayer::new(
+                &crate::config::SafetyConfig {
+                    max_output_length: 100_000,
+                    injection_check_enabled: false,
+                },
+            )),
+            sandbox_readiness: Arc::new(super::SandboxReadinessProbe::fixed(
+                super::SandboxReadiness::Available,
+            )),
+        }
+    }
+
+    /// Run one lightweight routine tool loop over `rounds` tool-enabled turns.
+    #[cfg(feature = "libsql")]
+    async fn run_lightweight(
+        ctx: &super::EngineContext,
+        rounds: u32,
+    ) -> (RunStatus, Option<String>) {
+        let routine = make_routine("wi1273-owner", Trigger::Manual);
+        let budget = super::ToolRoundBudget::new(rounds, rounds);
+        let (status, summary, _tokens) =
+            super::execute_lightweight_with_tools(ctx, &routine, "system", "prompt", 256, budget)
+                .await
+                .expect("lightweight routine run");
+        (status, summary)
+    }
+
+    /// WI#1273 acceptance 1 + 3: a successful lightweight routine tool call
+    /// clears that tool's failure count and repair budget, so subsequent
+    /// detection no longer selects it, while other tools' rows and this tool's
+    /// repair history are untouched and the routine still gets its result.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn lightweight_success_clears_self_repair_incident() {
+        const TOOL: &str = "counting_routine";
+        const OTHER: &str = "untouched_tool";
+
+        let (db, _db_dir) = crate::testing::test_db().await;
+        seed_incident(&db, TOOL, 5).await;
+        seed_incident(&db, OTHER, 5).await;
+
+        let broken = db.get_broken_tools(5).await.expect("detect before");
+        assert_eq!(broken.len(), 2, "both seeded rows start at threshold");
+        let seeded = broken
+            .iter()
+            .find(|tool| tool.name == TOOL)
+            .expect("seeded tool detected");
+        assert_eq!(seeded.repair_attempts, 1, "repair budget starts spent");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools = Arc::new(crate::tools::ToolRegistry::new());
+        tools.register_sync(Arc::new(CountingRoutineTool {
+            calls: Arc::clone(&calls),
+            fail: false,
+        }));
+
+        let served = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn crate::llm::LlmProvider> = Arc::new(RoutineScriptLlm {
+            tool_name: TOOL.to_string(),
+            rounds: 1,
+            served: Arc::clone(&served),
+        });
+        let ctx = lightweight_ctx(Arc::clone(&db), tools, llm).await;
+
+        let (status, summary) = run_lightweight(&ctx, 1).await;
+        assert_eq!(status, RunStatus::Attention, "routine result delivered");
+        assert!(summary.is_some(), "routine keeps its own result");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "tool actually executed");
+
+        // The write is spawned best-effort; wait for it to land.
+        let detected = wait_for_detection(&db, TOOL).await;
+        assert!(
+            !detected,
+            "a lightweight routine success must clear the incident"
+        );
+
+        let broken = db.get_broken_tools(5).await.expect("detect after");
+        assert_eq!(broken.len(), 1, "only the untouched tool remains");
+        assert_eq!(broken[0].name, OTHER, "other tools' rows are preserved");
+        assert_eq!(
+            broken[0].repair_attempts, 1,
+            "other tools keep their repair budget"
+        );
+
+        let rows = db.get_broken_tools(0).await.expect("all rows");
+        let cleared = rows
+            .iter()
+            .find(|tool| tool.name == TOOL)
+            .expect("row still present");
+        assert_eq!(cleared.failure_count, 0, "failure count cleared");
+        assert_eq!(cleared.repair_attempts, 0, "repair budget cleared");
+        assert!(
+            cleared.last_build_result.is_none(),
+            "repair history untouched"
+        );
+    }
+
+    /// WI#1273 acceptance 2: an errored execution does not clear the incident.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn lightweight_failure_keeps_self_repair_incident() {
+        const TOOL: &str = "counting_routine";
+
+        let (db, _db_dir) = crate::testing::test_db().await;
+        seed_incident(&db, TOOL, 5).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools = Arc::new(crate::tools::ToolRegistry::new());
+        tools.register_sync(Arc::new(CountingRoutineTool {
+            calls: Arc::clone(&calls),
+            fail: true,
+        }));
+
+        let served = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn crate::llm::LlmProvider> = Arc::new(RoutineScriptLlm {
+            tool_name: TOOL.to_string(),
+            rounds: 1,
+            served: Arc::clone(&served),
+        });
+        let ctx = lightweight_ctx(Arc::clone(&db), tools, llm).await;
+
+        let (_status, _summary) = run_lightweight(&ctx, 1).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "tool actually executed");
+
+        // Give any spawned bookkeeping a chance to run before asserting.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let broken = db.get_broken_tools(5).await.expect("detect after");
+        assert_eq!(broken.len(), 1, "an errored call must not clear the row");
+        assert_eq!(broken[0].name, TOOL);
+        assert_eq!(broken[0].failure_count, 5, "incident stays visible");
+        assert_eq!(broken[0].repair_attempts, 1, "repair budget unchanged");
+    }
+
+    /// Poll detection until the spawned success write lands (or time out).
+    #[cfg(feature = "libsql")]
+    async fn wait_for_detection(db: &Arc<dyn crate::db::Database>, tool: &str) -> bool {
+        for _ in 0..50 {
+            let broken = db.get_broken_tools(5).await.expect("detect");
+            if !broken.iter().any(|row| row.name == tool) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
     }
 }
