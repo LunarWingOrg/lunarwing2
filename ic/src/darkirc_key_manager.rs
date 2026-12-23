@@ -62,17 +62,107 @@ pub const DEFAULT_OFFER_TTL_SECONDS: i64 = 30 * 60;
 pub const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 const INITIAL_EXCHANGE_GENERATION: u64 = 1;
 
-/// Ledger contact states an implemented path can write today, and therefore the
-/// only states that permit migration (export, upgrade, baseline rewrite, and
-/// adoption all gate on this).
+/// Ledger contact states that permit migration (export, upgrade, baseline
+/// rewrite, and adoption all gate on this).
 ///
-/// `validate_ledger` accepts exactly these names and the export preflight in
-/// `ic/scripts/export-tenant.sh` carries the same list. The two were
+/// `validate_ledger` accepts exactly the writable names below and the export
+/// preflight in `ic/scripts/export-tenant.sh` carries this list. The two were
 /// hand-maintained copies that drifted in both directions — the shell refused
 /// `Installed` while Rust accepted it, and the shell admitted four Stage B–D
 /// states Rust rejects. Keep one source and let the shell test read it.
-const SETTLED_LEDGER_CONTACT_STATES: [&str; 3] =
-    ["legacy-active", "legacy-noncompliant", "Installed"];
+///
+/// Stage B added `LocallyActivated`: a contact whose local activation passed
+/// the strict health gate carries no unfinished Stage B decision. It does not
+/// prove the peer installed matching keys — that stays Stage C's `PeerVerified`.
+const SETTLED_LEDGER_CONTACT_STATES: [&str; 4] = [
+    "legacy-active",
+    "legacy-noncompliant",
+    "Installed",
+    "LocallyActivated",
+];
+
+/// How a ledger contact state relates to migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedgerStateClass {
+    /// Permits migration.
+    Settled,
+    /// An implemented path writes it, but it carries an unfinished decision.
+    Deferred,
+    /// Reserved for a later stage; a ledger claiming one is unreadable.
+    Unwritable,
+    /// An exchange still in flight; it never reaches a ledger contact.
+    InFlight,
+}
+
+/// Classify an exchange state for ledger and migration purposes.
+///
+/// The match is deliberately exhaustive with no wildcard arm: a new
+/// `ExchangeState` variant must be classified here or this stops compiling,
+/// rather than silently deciding for itself whether a bundle may carry it.
+const fn classify_ledger_state(state: ExchangeState) -> LedgerStateClass {
+    match state {
+        ExchangeState::Prepared | ExchangeState::PeerReceived | ExchangeState::Confirmed => {
+            LedgerStateClass::InFlight
+        }
+        ExchangeState::Installed | ExchangeState::LocallyActivated => LedgerStateClass::Settled,
+        ExchangeState::RolledBack => LedgerStateClass::Deferred,
+        ExchangeState::PeerVerified
+        | ExchangeState::VerificationOverdue
+        | ExchangeState::Expired
+        | ExchangeState::Cancelled
+        | ExchangeState::Revoked => LedgerStateClass::Unwritable,
+    }
+}
+
+/// Every exchange state, for tests that must cover the whole vocabulary.
+#[cfg(test)]
+const ALL_EXCHANGE_STATES: [ExchangeState; 11] = [
+    ExchangeState::Prepared,
+    ExchangeState::PeerReceived,
+    ExchangeState::Confirmed,
+    ExchangeState::Installed,
+    ExchangeState::LocallyActivated,
+    ExchangeState::PeerVerified,
+    ExchangeState::VerificationOverdue,
+    ExchangeState::RolledBack,
+    ExchangeState::Expired,
+    ExchangeState::Cancelled,
+    ExchangeState::Revoked,
+];
+
+/// Ledger contact states that predate the exchange and carry no exchange ID.
+const LEGACY_LEDGER_CONTACT_STATES: [&str; 2] = ["legacy-active", "legacy-noncompliant"];
+
+/// Parse a ledger state name back into the enum it was rendered from.
+fn parse_exchange_state(value: &str) -> Option<ExchangeState> {
+    match value {
+        "Prepared" => Some(ExchangeState::Prepared),
+        "PeerReceived" => Some(ExchangeState::PeerReceived),
+        "Confirmed" => Some(ExchangeState::Confirmed),
+        "Installed" => Some(ExchangeState::Installed),
+        "LocallyActivated" => Some(ExchangeState::LocallyActivated),
+        "PeerVerified" => Some(ExchangeState::PeerVerified),
+        "VerificationOverdue" => Some(ExchangeState::VerificationOverdue),
+        "RolledBack" => Some(ExchangeState::RolledBack),
+        "Expired" => Some(ExchangeState::Expired),
+        "Cancelled" => Some(ExchangeState::Cancelled),
+        "Revoked" => Some(ExchangeState::Revoked),
+        _ => None,
+    }
+}
+
+/// Whether an implemented path can write this ledger contact state.
+fn ledger_contact_state_is_writable(state: &str) -> bool {
+    if LEGACY_LEDGER_CONTACT_STATES.contains(&state) {
+        return true;
+    }
+    parse_exchange_state(state).is_some_and(|parsed| {
+        matches!(
+            classify_ledger_state(parsed),
+            LedgerStateClass::Settled | LedgerStateClass::Deferred
+        )
+    })
+}
 
 /// Whether a ledger contact state permits migration.
 ///
@@ -83,6 +173,29 @@ const SETTLED_LEDGER_CONTACT_STATES: [&str; 3] =
 /// rollback, or revocation.
 fn ledger_contact_state_permits_migration(state: &str) -> bool {
     SETTLED_LEDGER_CONTACT_STATES.contains(&state)
+}
+
+/// Whether this contact carries no unfinished Stage B–D decision.
+///
+/// `validate_ledger` checks the state name and the shape of these columns;
+/// migration checks them again here, because an in-flight Stage B activation
+/// keeps a settled state name while recording its bounded rollback snapshot.
+fn ledger_contact_permits_migration(contact: &LedgerContact) -> bool {
+    ledger_contact_state_permits_migration(&contact.state)
+        && contact.activation_deadline == 0
+        && contact.rollback_tx_id.is_empty()
+        && contact.rollback_contact_toml_hash.is_empty()
+        && contact.pending_offer_id.is_empty()
+        && !contact.compromised
+        && contact.revocation_generation == 0
+}
+
+/// Whether every contact in this ledger may travel in a migration bundle.
+fn ledger_contacts_permit_migration(ledger: &Ledger) -> bool {
+    ledger
+        .contacts
+        .values()
+        .all(ledger_contact_permits_migration)
 }
 
 pub const EXCHANGE_V1_DOMAIN_SEPARATOR: &str = "lunarwing.darkirc.exchange.v1";
@@ -1556,6 +1669,33 @@ fn parse_ledger_unscoped(bytes: &[u8]) -> Result<Ledger> {
     Ok(ledger)
 }
 
+// Structural validation: what a ledger must satisfy to be readable at all.
+//
+// Stage B writes `LocallyActivated` and `RolledBack`, and an in-flight
+// activation keeps the `Installed` name while recording its bounded rollback
+// snapshot, so the stage-owned columns can no longer be required empty here.
+// Whether a contact may travel in a migration bundle is a separate question
+// answered by `ledger_contact_permits_migration`, which still requires both a
+// settled state name and empty stage columns.
+fn validate_ledger_contact_structure(contact: &LedgerContact) -> Result<()> {
+    if !ledger_contact_state_is_writable(contact.state.as_str())
+        || !valid_hash(&contact.peer_fingerprint)
+        || contact.activation_deadline < 0
+        || contact.rollback_tx_id.is_empty() != contact.rollback_contact_toml_hash.is_empty()
+        || (!contact.rollback_tx_id.is_empty()
+            && (validate_transaction_id(&contact.rollback_tx_id).is_err()
+                || !valid_hash(&contact.rollback_contact_toml_hash)))
+        // No implemented path writes these three columns, so a ledger claiming
+        // one stays unreadable rather than merely unexportable.
+        || !contact.pending_offer_id.is_empty()
+        || contact.compromised
+        || contact.revocation_generation != 0
+    {
+        return Err(KeyManagerError::InvalidLedger);
+    }
+    Ok(())
+}
+
 fn validate_ledger(ledger: &Ledger) -> Result<()> {
     if ledger.schema != LEDGER_SCHEMA || validate_scope_id(&ledger.scope_id).is_err() {
         return Err(KeyManagerError::InvalidLedger);
@@ -1565,17 +1705,7 @@ fn validate_ledger(ledger: &Ledger) -> Result<()> {
     let mut peer_fingerprints = HashSet::new();
     for (name, contact) in &ledger.contacts {
         validate_contact_name(name).map_err(|_| KeyManagerError::InvalidLedger)?;
-        if !ledger_contact_state_permits_migration(contact.state.as_str())
-            || !valid_hash(&contact.peer_fingerprint)
-            || contact.activation_deadline != 0
-            || !contact.rollback_tx_id.is_empty()
-            || !contact.rollback_contact_toml_hash.is_empty()
-            || !contact.pending_offer_id.is_empty()
-            || contact.compromised
-            || contact.revocation_generation != 0
-        {
-            return Err(KeyManagerError::InvalidLedger);
-        }
+        validate_ledger_contact_structure(contact)?;
         if contact.state.starts_with("legacy-") {
             if contact.generation != 0
                 || !contact.contact_id.is_empty()
@@ -1651,7 +1781,23 @@ fn validate_state_directory(workspace: &Workspace, relative: &str) -> Result<()>
 fn ensure_migration_settled(workspace: &Workspace) -> Result<()> {
     ensure_snapshot_settled(workspace)?;
     ensure_pending_directory_settled(workspace)?;
+    ensure_ledger_contacts_settled(workspace)?;
     Ok(())
+}
+
+// An in-flight Stage B activation keeps the `Installed` state name while its
+// bounded rollback snapshot is retained, so the state name alone no longer
+// proves the contact is settled. Fail closed for the whole transition window,
+// not just for the states it writes.
+fn ensure_ledger_contacts_settled(workspace: &Workspace) -> Result<()> {
+    let Some(bytes) = workspace.read_optional(LEDGER_FILE)? else {
+        return Ok(());
+    };
+    let ledger = parse_ledger_unscoped(&bytes)?;
+    if ledger_contacts_permit_migration(&ledger) {
+        return Ok(());
+    }
+    Err(KeyManagerError::RecoveryRequired)
 }
 
 // A pending directory holding only records whose Stage A exchange already
@@ -5124,7 +5270,11 @@ fn parse_journal_unbound(bytes: &[u8], path: &str) -> Result<JournalFile> {
     validate_scope_id(&journal.scope_id)?;
     if !matches!(
         journal.operation.as_str(),
-        "baseline-update" | "legacy-adopt" | "migration-import" | "exchange-complete"
+        "baseline-update"
+            | "legacy-adopt"
+            | "migration-import"
+            | "exchange-complete"
+            | "exchange-activation"
     ) || !valid_hash(&journal.new_config_hash)
         || !valid_hash(&journal.new_ledger_hash)
         || journal
@@ -5138,12 +5288,17 @@ fn parse_journal_unbound(bytes: &[u8], path: &str) -> Result<JournalFile> {
     {
         return Err(KeyManagerError::RecoveryRequired);
     }
+    // Exchange operations name their kind; every other operation must leave it
+    // empty. Stage B drives the standard commit phases, so its journals recover
+    // through the same path as a completion.
+    let expected_kind = match journal.operation.as_str() {
+        "exchange-complete" | "exchange-activation" => journal.operation.as_str(),
+        _ => "",
+    };
     if !matches!(
         journal.phase()?,
         JournalPhase::Prepared | JournalPhase::LedgerCommitted | JournalPhase::ConfigCommitted
-    ) || (journal.operation == "exchange-complete"
-        && journal.operation_kind != "exchange-complete")
-        || (journal.operation != "exchange-complete" && !journal.operation_kind.is_empty())
+    ) || journal.operation_kind != expected_kind
     {
         return Err(KeyManagerError::RecoveryRequired);
     }
