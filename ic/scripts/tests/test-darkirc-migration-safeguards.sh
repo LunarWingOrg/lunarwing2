@@ -53,6 +53,16 @@ assert_contains() {
   fi
 }
 
+assert_not_contains() {
+  local label="$1" haystack="$2" pattern="$3"
+  if printf '%s\n' "$haystack" | rg -q --pcre2 "$pattern"; then
+    fail "$label"
+    printf '%s\n' "$haystack" | rg -n --pcre2 "$pattern" || true
+  else
+    pass "$label"
+  fi
+}
+
 echo "=== shell lifecycle and archive guards ==="
 assert_file_not_matches \
   "export delegates lifecycle instead of calling init directly" \
@@ -125,10 +135,19 @@ else
 fi
 # Stage B settled LocallyActivated, so it is no longer forbidden here. Every
 # other later-stage state — including RolledBack, which an implemented path
-# writes but which still carries an unfinished decision — must stay absent.
-assert_file_not_matches \
-  "export does not accept ledger states the Rust validator rejects" \
-  "$EXPORT_SRC" 'PeerVerified|Revoked|Expired|Cancelled|VerificationOverdue|RolledBack'
+# writes but which still carries an unfinished decision — must stay absent from
+# the allowlist. Scan the jq allowlist expression itself, as the parity check
+# above does: the surrounding prose names forbidden states to explain why they
+# are refused, and documentation is not acceptance.
+export_allowlist="$(sed -n '/^darkirc_ledger_unresolved()/,/^}/p' "$EXPORT_SRC" \
+  | sed -n '/^\s*| \[/,/index(\$state)/p')"
+if [[ -z "$export_allowlist" ]]; then
+  fail "export allowlist expression was not found in $EXPORT_SRC"
+else
+  assert_not_contains \
+    "export does not accept ledger states the Rust validator rejects" \
+    "$export_allowlist" 'PeerVerified|Revoked|Expired|Cancelled|VerificationOverdue|RolledBack'
+fi
 
 echo "=== unsafe archive rejection happens before mt-admin mutation ==="
 tmp="$(mktemp -d)"
