@@ -3502,13 +3502,17 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
         // its own window passes it stays retained for an explicit retry or
         // cancellation; after that the same terminal `Expired` tombstone a
         // live exchange gets is what retires it.
-        if rolled_back_pending_matches(secret, &ledger)? {
-            if now >= secret.expires_at {
-                expired.push(entry);
-            }
-            continue;
-        }
+        let rolled_back = rolled_back_pending_matches(secret, &ledger)?;
         if let Some(tombstone) = ledger.consumed_exchange_ids.get(&secret.offer_id) {
+            // An `Installed` reservation belongs to a contact that no longer
+            // claims it, so it is superseded and gets the terminal tombstone
+            // rather than a hard refusal.
+            if rolled_back && tombstone.state == ExchangeState::Installed.as_str() {
+                if now >= secret.expires_at {
+                    expired.push(entry);
+                }
+                continue;
+            }
             let local_fingerprint = public_fingerprint(&secret.local_public)?;
             if !matches!(tombstone.state.as_str(), "Cancelled" | "Expired")
                 || tombstone.contact_name != secret.contact_name
@@ -3523,6 +3527,12 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
             settled.push(entry);
             continue;
         }
+        if rolled_back {
+            if now >= secret.expires_at {
+                expired.push(entry);
+            }
+            continue;
+        }
         if matches!(secret.state.as_str(), "Prepared" | "Confirmed") && now >= secret.expires_at {
             expired.push(entry);
         }
@@ -3534,9 +3544,15 @@ fn expire_pending_locked(workspace: &Workspace, scope_id: &str, now: i64) -> Res
         let secret = &entry.secret;
         let peer_fingerprint = secret.peer_fingerprint.as_deref().unwrap_or_default();
         let tombstone = exchange_tombstone(secret, ExchangeState::Expired, peer_fingerprint)?;
-        // An expired record that still holds an `Installed` reservation would
-        // keep failing the arm above on the next pass, so retire it first.
-        ledger.consumed_exchange_ids.remove(&secret.offer_id);
+        // A superseded `Installed` reservation would keep failing the arm
+        // above on the next pass, so retire it before the terminal tombstone.
+        let superseded = ledger
+            .consumed_exchange_ids
+            .get(&secret.offer_id)
+            .is_some_and(|existing| existing.state == ExchangeState::Installed.as_str());
+        if superseded {
+            ledger.consumed_exchange_ids.remove(&secret.offer_id);
+        }
         insert_exchange_tombstone(&mut ledger, &secret.offer_id, &tombstone)?;
         if let Some(peer_offer_id) = pending_peer_offer_id(secret)? {
             insert_exchange_tombstone(&mut ledger, &peer_offer_id, &tombstone)?;
@@ -5188,6 +5204,16 @@ pub fn begin_activation(
     exchange_id: &str,
     now: i64,
 ) -> Result<ActivationIntent> {
+    begin_activation_with_crash(paths, scope_id, exchange_id, now, None)
+}
+
+fn begin_activation_with_crash(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+    now: i64,
+    crash_point: Option<CrashPoint>,
+) -> Result<ActivationIntent> {
     validate_scope_id(scope_id)?;
     validate_offer_id(exchange_id)?;
     if now < 0 {
@@ -5256,7 +5282,7 @@ pub fn begin_activation(
             rollback_contact_toml_hash: Some(&previous_config_hash),
             confirmed_peer_fingerprint: Some(peer.public_fingerprint.as_str()),
             rollback_tx_id: Some(&transaction_id),
-            crash_point: None,
+            crash_point,
         },
     )?;
 
@@ -5333,6 +5359,17 @@ pub fn confirm_activation(
     health: ActivationHealth,
     now: i64,
 ) -> Result<(ActivationOutcome, ExchangeStatus)> {
+    confirm_activation_with_crash(paths, scope_id, exchange_id, health, now, None)
+}
+
+fn confirm_activation_with_crash(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+    health: ActivationHealth,
+    now: i64,
+    crash_point: Option<CrashPoint>,
+) -> Result<(ActivationOutcome, ExchangeStatus)> {
     validate_scope_id(scope_id)?;
     validate_offer_id(exchange_id)?;
     if now < 0 {
@@ -5400,7 +5437,7 @@ pub fn confirm_activation(
             rollback_contact_toml_hash: Some(&contact.rollback_contact_toml_hash),
             confirmed_peer_fingerprint: Some(&peer_fingerprint),
             rollback_tx_id: Some(&snapshot_tx_id),
-            crash_point: None,
+            crash_point,
         },
     )?;
 
