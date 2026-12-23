@@ -1954,6 +1954,39 @@ fn validate_manifest_ledger(
     Ok(())
 }
 
+// A rollback reverts exactly one contact against the configuration as it
+// stands when the decision is made, so every other contact must still agree
+// with the ledger. BJC-1: restoring a whole-file snapshot silently dropped an
+// intervening install while its ledger entry stayed settled.
+//
+// The invariant runs in both directions: every configured contact must have a
+// ledger entry with a matching peer fingerprint, and every ledger contact must
+// still be configured unless it is a rolled-back one, which a failed
+// activation removes from the active config by design.
+fn contacts_agree_with_ledger(config: &[u8], ledger: &Ledger) -> Result<()> {
+    let contacts = collect_contacts(config, &[0_u8; 32])?;
+    for contact in &contacts {
+        let Some(entry) = ledger.contacts.get(&contact.summary.name) else {
+            return Err(KeyManagerError::ContactConflict);
+        };
+        if entry.peer_fingerprint != contact.summary.peer_fingerprint {
+            return Err(KeyManagerError::ContactConflict);
+        }
+    }
+    for (name, entry) in &ledger.contacts {
+        if entry.state == ExchangeState::RolledBack.as_str() {
+            continue;
+        }
+        if !contacts
+            .iter()
+            .any(|contact| contact.summary.name == *name)
+        {
+            return Err(KeyManagerError::ContactConflict);
+        }
+    }
+    Ok(())
+}
+
 // Baseline regeneration must not make explicit adoption a prerequisite for
 // every future patch.  A ledger entry is authoritative once present, while a
 // contact absent from the ledger is still a legacy contact awaiting adoption.
@@ -2657,7 +2690,66 @@ fn finish_committed_journal(
     journal: &JournalFile,
 ) -> Result<()> {
     finalize_exchange_pending(workspace, journal)?;
+    finalize_activation_cleanup(workspace, journal)?;
     finish_journal(workspace, path, journal)
+}
+
+// BJC-3: an activation's post-commit cleanup belongs to the journaled
+// operation, so recovery must be able to resume it idempotently instead of
+// leaving a snapshot and a pending record behind forever.
+//
+// A committed `begin_activation` leaves its intent live — the ledger contact
+// still names this operation's snapshot — so there is nothing to retire yet.
+// A committed `confirm_activation` has already cleared the stage columns, so
+// the snapshot this journal names is retired here, and a healthy verdict also
+// retires Stage A's secret-bearing pending record.
+fn finalize_activation_cleanup(workspace: &Workspace, journal: &JournalFile) -> Result<()> {
+    if journal.operation_kind != "exchange-activation" || journal.rollback_tx_id.is_empty() {
+        return Ok(());
+    }
+    validate_transaction_id(&journal.rollback_tx_id)?;
+    let ledger = parse_ledger(&workspace.read_required(LEDGER_FILE)?, &journal.scope_id)?;
+    let Some(contact) = ledger.contacts.get(&journal.contact_name) else {
+        return Ok(());
+    };
+    if contact.rollback_tx_id == journal.rollback_tx_id && contact.activation_deadline != 0 {
+        return Ok(());
+    }
+    workspace.remove_if_present(&format!("{ROLLBACK_DIR}/{}.toml", journal.rollback_tx_id))?;
+    if contact.state == ExchangeState::LocallyActivated.as_str() {
+        remove_pending(workspace, &journal.offer_id)?;
+    }
+    Ok(())
+}
+
+// A snapshot no ledger contact references cannot belong to a live operation:
+// the intent that would have claimed it never committed, so recovery retires
+// it rather than blocking every later caller. Unknown names fail closed.
+fn remove_orphan_rollback_snapshots(workspace: &Workspace) -> Result<()> {
+    let names = secure_directory_files(workspace, ROLLBACK_DIR)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let referenced = match workspace.read_optional(LEDGER_FILE)? {
+        Some(bytes) => parse_ledger_unscoped(&bytes)?
+            .contacts
+            .values()
+            .map(|contact| contact.rollback_tx_id.clone())
+            .filter(|transaction_id| !transaction_id.is_empty())
+            .collect::<HashSet<_>>(),
+        None => HashSet::new(),
+    };
+    for name in names {
+        let Some(transaction_id) = name.strip_suffix(".toml") else {
+            return Err(KeyManagerError::RecoveryRequired);
+        };
+        validate_transaction_id(transaction_id)?;
+        if referenced.contains(transaction_id) {
+            continue;
+        }
+        workspace.remove_if_present(&format!("{ROLLBACK_DIR}/{name}"))?;
+    }
+    Ok(())
 }
 
 fn canonical_artifact_bytes(artifact: &impl serde::Serialize) -> Result<Vec<u8>> {
@@ -4881,12 +4973,22 @@ impl ActivationIntent {
     }
 }
 
-/// Render the active config without one contact.
+/// Outcome of an explicit resolution of a rolled-back activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RolledBackResolution {
+    /// The same transcript was reinstalled and the contact is `Installed` again.
+    Retried,
+    /// The exchange was cancelled and its pending record retired.
+    Cancelled,
+}
+
+/// Render the active config with exactly one contact removed.
 ///
-/// Stage A already wrote the contact into the active TOML, so the truthful
-/// previous config for a rollback is the one that never carried it. Rebuilding
-/// it by removal — rather than snapshotting the config that already contains
-/// the contact — is what makes a failed activation restore service.
+/// A rollback reverts only the contact whose activation failed, against the
+/// configuration as it stands when the decision is made. BJC-1: restoring a
+/// whole-file snapshot taken at `begin_activation` silently dropped any contact
+/// installed during the activation window while its ledger entry stayed
+/// settled.
 fn config_without_contact(config: &[u8], contact_name: &str) -> Result<Zeroizing<Vec<u8>>> {
     let mut document = parse_document(config)?;
     validate_document(&document.table)?;
@@ -4906,8 +5008,66 @@ fn config_without_contact(config: &[u8], contact_name: &str) -> Result<Zeroizing
     Ok(rendered)
 }
 
+/// Render the active config with one contact inserted.
+///
+/// A retry reinstalls exactly the contact a rollback removed, against the
+/// current configuration, so an intervening install survives it too.
+fn config_with_contact(
+    config: &[u8],
+    contact_name: &str,
+    peer_public: &str,
+    local_private: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut document = parse_document(config)?;
+    validate_document(&document.table)?;
+    let rendered = contact_toml_for_new_contact(contact_name, peer_public, local_private)?;
+    let source = parse_document(&rendered)?;
+    let contacts = document
+        .table
+        .entry("contact".to_owned())
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .ok_or(KeyManagerError::InvalidToml)?;
+    if contacts.contains_key(contact_name) {
+        return Err(KeyManagerError::ContactConflict);
+    }
+    let value = source
+        .table
+        .get("contact")
+        .and_then(Value::as_table)
+        .and_then(|table| table.get(contact_name))
+        .cloned()
+        .ok_or(KeyManagerError::InvalidContact)?;
+    contacts.insert(contact_name.to_owned(), value);
+    validate_document(&document.table)?;
+    let rendered = serialize_table(&document.table)?;
+    let check = parse_document(&rendered)?;
+    validate_document(&check.table)?;
+    validate_contact_uniqueness(&rendered)?;
+    Ok(rendered)
+}
+
 /// Read the one `Installed` pending record an activation targets.
 fn installed_pending_for_activation(
+    workspace: &Workspace,
+    scope_id: &str,
+    exchange_id: &str,
+) -> Result<SecretExchange> {
+    let secret = read_pending_secret(workspace, exchange_id, scope_id)?;
+    if secret.state != ExchangeState::Installed.as_str() {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok(secret)
+}
+
+/// Read the one `Installed` pending record a rollback left behind.
+///
+/// BJC-2: a rolled-back activation must stay resolvable. Stage A's terminal
+/// state name is what makes the record retainable, so the `RolledBack` contact
+/// is accepted here and only here — `installed_reservation_matches` keeps
+/// requiring the durable `Installed` reservation, which is what makes a
+/// rolled-back record expire rather than linger.
+fn installed_pending_for_resolution(
     workspace: &Workspace,
     scope_id: &str,
     exchange_id: &str,
@@ -5018,20 +5178,26 @@ pub fn begin_activation(
     if !installed_contact_matches(&workspace, &secret, &peer, &ledger)? {
         return Err(KeyManagerError::RecoveryRequired);
     }
+    // BJC-1: the activation window may span another contact's install, so
+    // refuse to open an intent on a configuration that already disagrees with
+    // the ledger rather than resolving it against a stale snapshot later.
+    contacts_agree_with_ledger(&old_config, &ledger)?;
 
-    // The snapshot is the config this tenant had before Stage A installed the
-    // contact, so a failed health check restores a service that never carried
-    // the unverified key.
+    // The snapshot bounds this contact's rollback: it records which contact to
+    // revert and the config hash the intent was opened against. The revert
+    // itself is recomputed from the current config, so an intervening install
+    // cannot be undone by this decision.
     let previous_config = config_without_contact(&old_config, &contact_name)?;
     let deadline = now.saturating_add(ACTIVATION_WINDOW_SECONDS);
     let transaction_id = Uuid::new_v4().simple().to_string();
     let snapshot = format!("{ROLLBACK_DIR}/{transaction_id}.toml");
     workspace.write_new(&snapshot, &previous_config)?;
+    let previous_config_hash = sha256(&previous_config);
 
     let mut intent_contact = contact;
     intent_contact.activation_deadline = deadline;
     intent_contact.rollback_tx_id = transaction_id.clone();
-    intent_contact.rollback_contact_toml_hash = sha256(&previous_config);
+    intent_contact.rollback_contact_toml_hash = previous_config_hash.clone();
     ledger.contacts.insert(contact_name.clone(), intent_contact);
 
     let new_ledger = ledger_bytes(&ledger)?;
@@ -5053,7 +5219,9 @@ pub fn begin_activation(
             new_config: &old_config,
             new_ledger: &new_ledger,
             operation_kind: "exchange-activation",
-            rollback_contact_toml_hash: None,
+            // BJC-3: name the snapshot in the journal so recovery can retire it
+            // after a crash between the commit and the cleanup.
+            rollback_contact_toml_hash: Some(&previous_config_hash),
             confirmed_peer_fingerprint: Some(peer.public_fingerprint.as_str()),
             rollback_tx_id: Some(&transaction_id),
             crash_point: None,
@@ -5094,13 +5262,38 @@ fn resolved_contact(contact: LedgerContact, state: ExchangeState) -> LedgerConta
     }
 }
 
+/// The config a resolved activation commits.
+///
+/// A healthy verdict keeps the active config untouched. A rollback reverts only
+/// this contact against the current config, and BJC-1 requires every other
+/// contact to still agree with the ledger afterwards.
+fn resolved_activation_config(
+    workspace: &Workspace,
+    old_config: &[u8],
+    contact_name: &str,
+    contact: &LedgerContact,
+    ledger: &Ledger,
+    healthy: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if healthy {
+        return Ok(Zeroizing::new(old_config.to_vec()));
+    }
+    // The bounded snapshot must still be the one this intent recorded; a
+    // mismatched or missing snapshot fails closed rather than reverting blind.
+    rollback_snapshot_bytes(workspace, &contact.rollback_tx_id, contact)?;
+    let reverted = config_without_contact(old_config, contact_name)?;
+    contacts_agree_with_ledger(&reverted, ledger)?;
+    Ok(reverted)
+}
+
 /// Resolve a recorded activation intent against the caller's health verdict.
 ///
 /// A healthy verdict retires the pending record and advances the contact to
 /// `LocallyActivated`, which is what finally releases Stage A's secret-bearing
-/// pending state. An unhealthy verdict restores the bounded previous config,
-/// drops the contact from the active config, and advances it to `RolledBack`.
-/// A rollback never retries and never loops: it reports the outcome and stops.
+/// pending state. An unhealthy verdict removes this contact from the active
+/// config — leaving every other contact exactly as it is — and advances it to
+/// `RolledBack`, which the operator must then retry or cancel explicitly. A
+/// rollback never retries and never loops: it reports the outcome and stops.
 pub fn confirm_activation(
     paths: &TenantPaths,
     scope_id: &str,
@@ -5132,16 +5325,19 @@ pub fn confirm_activation(
     }
 
     let healthy = health == ActivationHealth::Healthy;
-    let new_config = if healthy {
-        Zeroizing::new(old_config.to_vec())
-    } else {
-        rollback_snapshot_bytes(&workspace, &snapshot_tx_id, &contact)?
-    };
     let resolved_state = resolved_activation_state(health);
     ledger.contacts.insert(
         contact_name.clone(),
-        resolved_contact(contact, resolved_state),
+        resolved_contact(contact.clone(), resolved_state),
     );
+    let new_config = resolved_activation_config(
+        &workspace,
+        &old_config,
+        &contact_name,
+        &contact,
+        &ledger,
+        healthy,
+    )?;
 
     let new_ledger = ledger_bytes(&ledger)?;
     let peer_fingerprint = secret
@@ -5166,9 +5362,12 @@ pub fn confirm_activation(
             new_config: &new_config,
             new_ledger: &new_ledger,
             operation_kind: "exchange-activation",
-            rollback_contact_toml_hash: None,
+            // BJC-3: the resolving journal names the snapshot it retires, so
+            // recovery finishes the cleanup when a crash lands between the
+            // commit and the removals below.
+            rollback_contact_toml_hash: Some(&contact.rollback_contact_toml_hash),
             confirmed_peer_fingerprint: Some(&peer_fingerprint),
-            rollback_tx_id: None,
+            rollback_tx_id: Some(&snapshot_tx_id),
             crash_point: None,
         },
     )?;
@@ -5199,6 +5398,155 @@ pub fn confirm_activation(
         .status(resolved_state, &secret),
     ))
 }
+
+/// Resolve a rolled-back activation explicitly.
+///
+/// BJC-2: a rollback must leave the operator a next action. The record and its
+/// original transcript are preserved, so the same exchange can be retried —
+/// reinstalling exactly this contact against the current config and returning
+/// it to `Installed` with its durable reservation intact — or cancelled, which
+/// retires the record and leaves the exchange terminal.
+pub fn resolve_rolled_back_activation(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+    resolution: RolledBackResolution,
+    now: i64,
+) -> Result<ExchangeStatus> {
+    validate_scope_id(scope_id)?;
+    validate_offer_id(exchange_id)?;
+    if now < 0 {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let workspace = Workspace::open(paths.clone())?;
+    let _lock = workspace.lock()?;
+    recover_locked(&workspace, scope_id)?;
+
+    let secret = installed_pending_for_resolution(&workspace, scope_id, exchange_id)?;
+    let old_ledger = workspace.read_required(LEDGER_FILE)?;
+    let old_config = workspace.read_required(CONFIG_FILE)?;
+    let mut ledger = parse_ledger(&old_ledger, scope_id)?;
+    let (contact_name, contact) = rolled_back_contact(&ledger, &secret)?;
+    let peer = validate_pending_peer(&secret)?.ok_or(KeyManagerError::InvalidExchangeArtifact)?;
+    let peer_fingerprint = peer.public_fingerprint.as_str().to_owned();
+    match resolution {
+        RolledBackResolution::Retried => {
+            let reinstalled = config_with_contact(
+                &old_config,
+                &contact_name,
+                &peer.public_key,
+                secret.local_private.expose_secret(),
+            )?;
+            ledger
+                .contacts
+                .insert(contact_name.clone(), resolved_contact(contact, ExchangeState::Installed));
+            contacts_agree_with_ledger(&reinstalled, &ledger)?;
+            let new_ledger = ledger_bytes(&ledger)?;
+            exchange_journal(
+                &workspace,
+                ExchangeJournalRequest {
+                    scope_id,
+                    operation: "exchange-activation",
+                    contact_name: &contact_name,
+                    contact_id: &secret.contact_id,
+                    offer_id: &secret.offer_id,
+                    peer_contact_id: secret.peer_contact_id.as_deref(),
+                    transcript: secret.transcript.as_deref(),
+                    generation: secret.generation,
+                    peer_generation: peer.generation,
+                    peer_artifact: secret.peer_artifact.as_deref(),
+                    old_config: Some(&old_config),
+                    old_ledger: Some(&old_ledger),
+                    new_config: &reinstalled,
+                    new_ledger: &new_ledger,
+                    operation_kind: "exchange-activation",
+                    rollback_contact_toml_hash: None,
+                    confirmed_peer_fingerprint: Some(&peer_fingerprint),
+                    rollback_tx_id: None,
+                    crash_point: None,
+                },
+            )?;
+            Ok(ActivationIntent {
+                contact_name,
+                contact_id: secret.contact_id.clone(),
+                offer_id: secret.offer_id.clone(),
+                transaction_id: String::new(),
+                peer_fingerprint,
+                activation_deadline: 0,
+            }
+            .status(ExchangeState::Installed, &secret))
+        }
+        RolledBackResolution::Cancelled => {
+            let tombstone = exchange_tombstone(&secret, ExchangeState::Cancelled, &peer_fingerprint)?;
+            insert_exchange_tombstone(&mut ledger, exchange_id, &tombstone)?;
+            if let Some(peer_offer_id) = pending_peer_offer_id(&secret)? {
+                insert_exchange_tombstone(&mut ledger, &peer_offer_id, &tombstone)?;
+            }
+            let new_ledger = ledger_bytes(&ledger)?;
+            exchange_journal(
+                &workspace,
+                ExchangeJournalRequest {
+                    scope_id,
+                    operation: "exchange-activation",
+                    contact_name: &contact_name,
+                    contact_id: &secret.contact_id,
+                    offer_id: &secret.offer_id,
+                    peer_contact_id: secret.peer_contact_id.as_deref(),
+                    transcript: secret.transcript.as_deref(),
+                    generation: secret.generation,
+                    peer_generation: peer.generation,
+                    peer_artifact: secret.peer_artifact.as_deref(),
+                    old_config: Some(&old_config),
+                    old_ledger: Some(&old_ledger),
+                    new_config: &old_config,
+                    new_ledger: &new_ledger,
+                    operation_kind: "exchange-activation",
+                    rollback_contact_toml_hash: None,
+                    confirmed_peer_fingerprint: Some(&peer_fingerprint),
+                    rollback_tx_id: None,
+                    crash_point: None,
+                },
+            )?;
+            remove_pending(&workspace, exchange_id)?;
+            Ok(ActivationIntent {
+                contact_name,
+                contact_id: secret.contact_id.clone(),
+                offer_id: secret.offer_id.clone(),
+                transaction_id: String::new(),
+                peer_fingerprint,
+                activation_deadline: 0,
+            }
+            .status(ExchangeState::Cancelled, &secret))
+        }
+    }
+}
+
+/// Resolve the contact a rolled-back activation left behind.
+///
+/// A rolled-back contact has no stage columns left to key on, so identity is
+/// proven by the contact id, generation and fingerprints the record and the
+/// ledger both carry.
+fn rolled_back_contact(
+    ledger: &Ledger,
+    secret: &SecretExchange,
+) -> Result<(String, LedgerContact)> {
+    let Some(contact) = ledger.contacts.get(&secret.contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    if contact.state != ExchangeState::RolledBack.as_str()
+        || contact.contact_id != secret.contact_id
+        || contact.generation != secret.generation
+        || contact.activation_deadline != 0
+        || !contact.rollback_tx_id.is_empty()
+        || !contact.rollback_contact_toml_hash.is_empty()
+        || contact.peer_fingerprint != secret.peer_fingerprint.clone().unwrap_or_default()
+        || contact.local_fingerprint != public_fingerprint(&secret.local_public)?
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok((secret.contact_name.clone(), contact.clone()))
+}
+
 pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<ExchangeStatus>> {
     validate_scope_id(scope_id)?;
     let workspace = Workspace::open_read_only(paths.clone())?;
@@ -5288,6 +5636,7 @@ fn recover_locked(workspace: &Workspace, scope_id: &str) -> Result<()> {
         for name in candidate_names {
             workspace.remove_if_present(&format!("{CANDIDATES_DIR}/{name}"))?;
         }
+        remove_orphan_rollback_snapshots(workspace)?;
         return reconcile_installed_pending(workspace, scope_id);
     };
     let transaction_id = name
@@ -5307,6 +5656,7 @@ fn recover_locked(workspace: &Workspace, scope_id: &str) -> Result<()> {
     for path in journal_candidates {
         workspace.remove_if_present(&path)?;
     }
+    remove_orphan_rollback_snapshots(workspace)?;
     reconcile_installed_pending(workspace, scope_id)
 }
 
