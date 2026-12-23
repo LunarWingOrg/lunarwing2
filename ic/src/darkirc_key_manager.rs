@@ -10938,4 +10938,49 @@ my_dm_chacha_secret = "{bob_private}"
             "Cancelled"
         );
     }
+
+    // BJG-1: the terminal ledger update commits before the pending file is
+    // removed, so a crash in that window leaves a record that still carries
+    // Stage A's `Installed` name. Inspection must report the committed decision
+    // instead, or an operator reads a settled exchange as one still awaiting
+    // activation.
+    #[test]
+    fn inspection_reports_the_committed_terminal_state_before_cleanup() {
+        for (offset, state) in [(-1, ExchangeState::Cancelled), (0, ExchangeState::Expired)] {
+            let pair = rolled_back_pair();
+            for (paths, offer) in exchange_sides(&pair) {
+                let workspace = Workspace::open(paths.clone()).expect("workspace");
+                let retained = read_pending_secret(&workspace, &offer.offer_id, SCOPE)
+                    .expect("retained exchange");
+                let result = resolve_rolled_back_activation(
+                    paths,
+                    SCOPE,
+                    &offer.offer_id,
+                    RolledBackResolution::Cancelled,
+                    offer.expires_at + offset,
+                );
+                if state == ExchangeState::Cancelled {
+                    result.expect("cancel before expiry");
+                } else {
+                    assert!(matches!(result, Err(KeyManagerError::InvalidExchangeState)));
+                }
+                // Recreate the state just after the terminal ledger commit, before
+                // the pending file is unlinked.
+                replace_pending_secret(&workspace, &retained).expect("restore pending record");
+
+                let exchanges = inspect_exchanges(paths, SCOPE).expect("inspect retained record");
+                let status = exchanges
+                    .iter()
+                    .find(|entry| entry.offer_id == offer.offer_id)
+                    .expect("retained exchange is still listed");
+                assert_eq!(status.state, state.as_str());
+
+                // The sweep still owns the cleanup, so migration stays blocked
+                // until recovery removes the stale record.
+                assert!(migration_ready(paths, SCOPE).is_err());
+                recover(paths, SCOPE).expect("finish pending removal");
+                migration_ready(paths, SCOPE).expect("settled after cleanup");
+            }
+        }
+    }
 }
