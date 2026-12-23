@@ -440,20 +440,15 @@ pub(super) fn classify_tool_result(result: &Result<String, Error>) -> ToolFailur
 /// Whether the error was raised before the tool ran — a policy or approval
 /// refusal rather than evidence that the tool is broken.
 pub(super) fn tool_error_is_refusal(error: &Error) -> bool {
-    match error {
+    matches!(
+        error,
         Error::Tool(
             crate::error::ToolError::AutonomousUnavailable { .. }
-            | crate::error::ToolError::Disabled { .. }
-            | crate::error::ToolError::AuthRequired { .. }
-            | crate::error::ToolError::RateLimited { .. },
-        ) => true,
-        // A pre-execution rejection that was rewritten into a generic
-        // execution failure keeps its own marker so the ledger stays honest.
-        Error::Tool(crate::error::ToolError::ExecutionFailed { reason, .. }) => {
-            crate::tools::refusal::reason_marks_refusal(reason)
-        }
-        _ => false,
-    }
+                | crate::error::ToolError::Disabled { .. }
+                | crate::error::ToolError::AuthRequired { .. }
+                | crate::error::ToolError::RateLimited { .. },
+        )
+    )
 }
 
 /// Last-known-good gate for self-repair on the interactive path (WI#1266).

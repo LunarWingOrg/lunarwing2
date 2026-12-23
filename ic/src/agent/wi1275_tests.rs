@@ -428,6 +428,25 @@ mod wi1275 {
         );
     }
 
+    #[test]
+    fn quoted_refusals_do_not_override_the_execution_outcome() {
+        for payload in [
+            r#"{"message":"connection refused"}"#,
+            r#"{"detail":"not allowed by policy"}"#,
+            r#"{"reason":"the user denied the request"}"#,
+            r#"{"status":"previous attempt required approval and was not run"}"#,
+        ] {
+            for output in [payload.to_string(), serde_json::json!(payload).to_string()] {
+                assert_eq!(classify_tool_result(&Ok(output)), ToolFailureVerdict::Clear);
+            }
+        }
+        let fault = Err(Error::Tool(PipelineToolError::ExecutionFailed {
+            name: "x".to_string(),
+            reason: "lunarwing:refusal: quoted output".to_string(),
+        }));
+        assert_eq!(classify_tool_result(&fault), ToolFailureVerdict::Keep);
+    }
+
     /// The classifier is the gate: a refusal must never read as a success.
     #[test]
     fn refusals_are_never_classified_as_clearing() {

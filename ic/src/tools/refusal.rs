@@ -5,15 +5,9 @@
 //! pre-execution gate (WI#1275), so a call that was refused — by policy, by a
 //! missing credential, by an approval that never arrived, or by an
 //! extension-side precondition — can reach the dispatcher as an ordinary
-//! `Ok` payload that merely *reports* the refusal. This module answers
-//! "did this call actually run?" for those payloads and for the rewritten
-//! error strings that carry the same meaning.
-
-/// Marker a pipeline may prefix to a refusal reason, so a pre-execution
-/// rejection that was rewritten into a generic `ExecutionFailed` stays
-/// distinguishable from a real tool fault.
-#[allow(dead_code)]
-pub(crate) const REFUSAL_REASON_MARKER: &str = "lunarwing:refusal:";
+//! `Ok` payload that merely *reports* the refusal. Only structured flags
+//! and exact policy values count: successful tools can quote arbitrary
+//! refusal messages in their output.
 
 /// JSON keys whose value reports that the call did not run.
 const REFUSAL_KEYS: [&str; 5] = [
@@ -28,27 +22,14 @@ const REFUSAL_KEYS: [&str; 5] = [
 const POLICY_KEYS: [&str; 4] = ["status", "reason", "error", "code"];
 
 /// Status-like values that mean "blocked before execution".
-const POLICY_STATUSES: [&str; 5] = [
+const POLICY_STATUSES: [&str; 7] = [
     "refused",
     "denied",
     "not_allowed",
     "policy_refusal",
     "approval_required",
-];
-
-/// JSON keys that classify the reason.
-const REASON_KEYS: [&str; 4] = ["reason", "message", "detail", "status"];
-
-/// Text markers used when a tool answers with prose instead of a flag.
-const REFUSAL_PHRASES: [&str; 8] = [
-    "not executed",
-    "was not run",
-    "requires approval",
-    "approval required",
-    "refused",
-    "denied",
-    "not permitted",
-    "not allowed",
+    "requires_approval",
+    "not_executed",
 ];
 
 /// How deep a text-wrapped JSON document may nest before we stop looking.
@@ -68,40 +49,20 @@ pub(crate) fn payload_reports_refusal(payload: &str) -> Option<bool> {
 
 fn value_reports_refusal(value: &serde_json::Value, depth: usize) -> Option<bool> {
     match value {
-        serde_json::Value::Object(object) => {
-            if object.is_empty() {
-                return Some(false);
-            }
-            if REFUSAL_KEYS
+        serde_json::Value::Object(object) => Some(
+            REFUSAL_KEYS
                 .iter()
                 .any(|key| object.get(*key) == Some(&serde_json::Value::Bool(true)))
-            {
-                return Some(true);
-            }
-            if POLICY_KEYS
-                .iter()
-                .any(|key| field_is_policy_refusal(object.get(*key), depth))
-            {
-                return Some(true);
-            }
-            Some(
-                REASON_KEYS
+                || POLICY_KEYS
                     .iter()
-                    .any(|key| field_reports_refusal(object.get(*key))),
-            )
-        }
+                    .any(|key| field_is_policy_refusal(object.get(*key), depth)),
+        ),
         serde_json::Value::String(inner) if depth > 0 => {
             let parsed: serde_json::Value = serde_json::from_str(inner).ok()?;
             value_reports_refusal(&parsed, depth - 1)
         }
         _ => None,
     }
-}
-
-/// Whether the error reason was marked as a pre-execution refusal by
-/// [`REFUSAL_REASON_MARKER`].
-pub(crate) fn reason_marks_refusal(reason: &str) -> bool {
-    reason.trim_start().starts_with(REFUSAL_REASON_MARKER)
 }
 
 fn field_is_policy_refusal(field: Option<&serde_json::Value>, depth: usize) -> bool {
@@ -115,16 +76,6 @@ fn field_is_policy_refusal(field: Option<&serde_json::Value>, depth: usize) -> b
             .any(|key| field_is_policy_refusal(inner.get(*key), depth - 1)),
         _ => false,
     }
-}
-
-fn field_reports_refusal(field: Option<&serde_json::Value>) -> bool {
-    let Some(serde_json::Value::String(text)) = field else {
-        return false;
-    };
-    let lowered = text.to_ascii_lowercase();
-    REFUSAL_PHRASES
-        .iter()
-        .any(|phrase| lowered.contains(phrase))
 }
 
 #[cfg(test)]
@@ -145,7 +96,7 @@ mod tests {
 
     #[test]
     fn policy_status_values_are_detected() {
-        for status in ["refused", "denied", "not_allowed", "policy_refusal"] {
+        for status in POLICY_STATUSES {
             let payload = serde_json::json!({ "status": status }).to_string();
             assert_eq!(payload_reports_refusal(&payload), Some(true), "{status}");
         }
@@ -154,8 +105,9 @@ mod tests {
     }
 
     #[test]
-    fn prose_refusal_reasons_are_detected() {
+    fn approval_flag_is_detected_alongside_prose() {
         let payload = serde_json::json!({
+            "requires_approval": true,
             "reason": "Tool 'shell' requires approval and was not executed."
         })
         .to_string();
@@ -186,14 +138,6 @@ mod tests {
         let benign = serde_json::json!({"content": "all good"});
         let wrapped_benign = serde_json::Value::String(benign.to_string()).to_string();
         assert_eq!(payload_reports_refusal(&wrapped_benign), Some(false));
-    }
-
-    #[test]
-    fn marked_reasons_are_recognised() {
-        assert!(reason_marks_refusal(
-            "lunarwing:refusal: tool needs approval"
-        ));
-        assert!(!reason_marks_refusal("connection refused"));
     }
 
     /// Pins the wire shape the interactive lane actually classifies: a tool
