@@ -142,6 +142,26 @@ downgrade is still visible:
   received texts to match the sent set. These checks cover those sends only.
   This is gate G5's §7.7 MUST in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
+- **OMEMO retained key material is purged when its algorithm tag is not
+  served.** Persisted identity carries `profile_tag`, written as
+  `pq::PROFILE_TAG` (`legacy-omemo-0.3.0`). `pq::serves_profile` is a `const`
+  predicate over that tag, with compile-time assertions that fail the build if
+  the tag stops naming this profile or if a post-quantum profile tag ever
+  becomes servable here — the legacy stack may not consume a PQ session in
+  either direction. A load that finds an unserved tag removes every retained
+  artefact a peer could still be handed: sessions, one-time prekeys, retained
+  signed prekeys, pinned remote identities and the remote caches. It then
+  rewrites the identity under this path's tag with a freshly generated signed
+  prekey. The identity key pair and device id are kept, because they are what
+  the device has already published and dropping them would strand every peer
+  that pinned this identity. The repair is keyed off the tag rather than a
+  migration flag, so it is idempotent, and the resolved state (`absent` /
+  `current` / `purged`) is reported in `OmemoDiagnostics`. An untagged store
+  predates the tag and has only ever held this path's own profile, so nothing
+  is purged. Nothing today *writes* an unserved tag — there is no second stack
+  — so this is the upgrade mechanism a future profile inherits, not evidence of
+  a migration that happened. This is gate G5's point 4 in
+  [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
   handshake's group at `info` and appends it to the in-process observation sink,
@@ -262,6 +282,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | OMEMO (startup) | `pq::log_omemo_kex_startup`, from `OmemoManager::new` | `env`, `policy`, and a fixed `reason` (`invalid-input`) for invalid settings |
 | OMEMO (namespace refusal) | `handle_message_stanza`, from `find_foreign_omemo_payload` | `from`, `namespace` — names only, no payload bytes |
 | OMEMO (plaintext fallback refusal) | `kex_policy_refuses_plaintext_fallback`, from the three lookup-failure sites and the separate empty-recipient-list branch (`no_recipients_plaintext_dm`) | `target`, `phase`, `policy` — names only, no message body |
+| OMEMO (retained-key purge) | `OmemoStore::resolve_profile_tag`, from `load_persisted_state` | `tag`, `served` — algorithm profile names only, no key material |
 
 The OMEMO row is *classification* telemetry, not negotiated telemetry:
 libsignal-protocol-c exposes a session version but no algorithm identifier, so

@@ -229,6 +229,25 @@ deferred maintainer decisions; G2 and G7 remain blocked on a compatible
 session stack and a real client exchange. No PQ wire code was written and the
 shipped path remains classical at every layer.
 
+**Status as of 2026-12-23, twelfth #1240 pass:** this pass implemented the one
+part of G5 that was implementable on this stack rather than only stated — the
+algorithm-tag purge of retained key material, point 4 below. Persisted identity
+now carries [`pq::PROFILE_TAG`], and a load that finds a tag this path does not
+serve removes every retained artefact a peer could still be handed and rewrites
+the identity under this path's tag, keeping the published identity key pair and
+device id. The repair is keyed off the tag rather than a migration flag, so it
+is idempotent, and the [`ProfileTagState`] it records is visible in
+`OmemoDiagnostics`.
+
+**No gate moved.** G5 stays **Design written**: its artefact is an upgrade path
+for sessions established before *the extension*, and there is still no second
+stack to upgrade from or to. G4 remains the only discharged gate; G3 stays
+partial; G1 and G6 remain deferred maintainer decisions
+([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555));
+G2 and G7 remain blocked on a compatible session stack and a real client
+exchange. No PQ wire code was written and the shipped path remains classical at
+every layer.
+
 **Purpose.** The cryptographic algorithm inventory
 ([`../security/crypto-inventory.md`](../security/crypto-inventory.md)) names two
 remaining post-quantum directions after the SSH, outbound-TLS and PostgreSQL
@@ -328,7 +347,7 @@ Two possible peers have been identified:
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
 | G3 | Capability discovery with the downgrade rule written down | **Partial: routing and discovery both enforced, classical only** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code too: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
-| G5 | Migration behaviour for existing sessions and persisted state | **Design written** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. |
+| G5 | Migration behaviour for existing sessions and persisted state | **Design written; point 4 implemented** | Written in [G5](#g5-migration-of-existing-sessions-and-persisted-state), against the peer's §1.2 stack-separation rules and §7.6 retained-key purge. Point 4 — the algorithm-tag purge of retained key material — is now code on the shipped path; point 6 (the §7.7 serialisation MUST) was implemented in the tenth and eleventh passes. The gate stays **Design written** because its artefact is an upgrade path for sessions established before *the extension*, and there is no second stack to upgrade from or to. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
 | G7 | Test plan with a real second implementation | **Open, blocked** | [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) records the monocles chat examples. A live exchange between LunarWing and that client is still required. |
 
@@ -804,6 +823,48 @@ implemented rather than re-derived:
    describes the legacy store's own initialisation, not a PQ migration. It must
    not be reused to mean the latter.
 
+**Point 4 implemented on the shipped path (2026-12-23, twelfth pass).** Point 4
+was the one part of G5 that was implementable here rather than only stated, and
+it is now code rather than a requirement a future stack inherits.
+
+- **The algorithm tag exists.** [`pq::PROFILE_TAG`] is `legacy-omemo-0.3.0`,
+  and [`pq::serves_profile`] is a `const` predicate over it. Two compile-time
+  assertions fail the build if the tag ever stops naming this profile, or if a
+  post-quantum profile tag becomes servable by the legacy stack — the legacy
+  stack may not consume a PQ session in either direction.
+- **Persisted identity carries the tag.** `IdentityDisk` gained an optional
+  `profile_tag`, written by `persist_local_state`. It is optional because a
+  store written before the tag existed has only ever held this path's own
+  profile: no other stack has ever written this directory.
+- **Load time purges what it does not serve.** `OmemoStore::load_persisted_state`
+  classifies the tag, and an unserved one removes every retained artefact a
+  peer could still be handed — sessions, one-time prekeys, retained signed
+  prekeys, pinned remote identities and the remote caches — then rewrites the
+  identity under this path's tag with a freshly generated signed prekey. The
+  refusal logs the tag and the served profile name and nothing else.
+- **What is deliberately kept.** The identity key pair and device id are not
+  purged. They are what the device has already published, and dropping them
+  would strand every peer that pinned this identity. What changes is the
+  material derived from them.
+- **Idempotent by construction.** The repair is keyed off the tag rather than a
+  migration flag, so a second load of the rewritten store is a no-op. The
+  [`ProfileTagState`] (`absent` / `current` / `purged`) is exposed through
+  `StoreMetadata` and `OmemoDiagnostics` so a repaired store is visible instead
+  of having to be inferred from an empty session directory.
+
+Three `store::tests` cases cover it: an unserved tag purges the retained
+material while keeping the published identity and device id, a second load of a
+purged store reports `current`, and an untagged store is served without
+purging. `pq::tests` covers the tag predicate itself, including near-misses.
+
+What this does not do: there is still no second stack, so nothing today *writes*
+an unserved tag. The path is the upgrade mechanism a future profile inherits,
+not evidence of a migration that happened.
+
+[`pq::PROFILE_TAG`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`pq::serves_profile`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`ProfileTagState`]: ../../ic/src/channels/xmpp/omemo/store.rs
+
 Two further constraints the peer's revision 0.0.16 places on any implementation,
 recorded here because both are requirements a future design has to satisfy and
 neither is implied by the five points above:
@@ -1134,6 +1195,18 @@ gate, G3 stays partial, G5 stays Design written, and G1/G6 remain deferred per
 [the maintainer's direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555).
 G2 and G7 still require a compatible session stack and a real client exchange.
 
+The 2026-12-23 twelfth pass made one runtime change, again inside G5 rather than
+towards an open gate: G5's point 4 — purge retained key material whose algorithm
+tag this path does not serve — is now implemented rather than only stated.
+Persisted identity carries [`pq::PROFILE_TAG`]; a load that finds an unserved
+tag removes sessions, one-time prekeys, retained signed prekeys, pinned remote
+identities and the remote caches, then rewrites the identity under this path's
+tag with a freshly generated signed prekey, keeping the published identity key
+pair and device id. Keyed off the tag, the repair is idempotent, and the
+[`ProfileTagState`] it records is visible in `OmemoDiagnostics`.
+**No gate moved**: G5 stays Design written, G4 remains the sole completed gate,
+G3 stays partial, and G1/G6 remain deferred.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L358
@@ -1207,6 +1280,18 @@ G2 and G7 still require a compatible session stack and a real client exchange.
      at once for distinct stores configured with the same JID.
    - `a_failed_initialisation_still_permits_a_later_retry` recovers from an
      unusable directory and a failed identity read under the lock.
+10. **Check the algorithm-tag purge (G5's point 4).** Three `omemo::store::tests`
+    cases cover it: `an_unserved_profile_tag_purges_retained_key_material`
+    stages a store whose persisted identity carries a tag this path does not
+    serve, and requires the session record and the retained signed prekey to be
+    gone while the device id, identity fingerprint and a refilled one-time pool
+    survive; `a_purged_store_is_idempotent_on_the_next_load` requires the second
+    load to report `current`; `an_untagged_store_is_served_without_purging`
+    requires an untagged store to keep its identity untouched.
+    `omemo::pq::tests::the_profile_tag_serves_only_this_path_and_no_other_profile`
+    pins the tag predicate itself against near-misses, and two compile-time
+    assertions beside [`pq::serves_profile`] fail the build if a post-quantum
+    profile ever becomes servable here.
 
 ## Out of scope
 
