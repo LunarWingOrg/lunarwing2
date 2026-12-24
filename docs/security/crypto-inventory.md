@@ -161,11 +161,18 @@ downgrade is still visible:
   Rollback records each reversed step durably and the forward run records
   completion before cleanup, so a second interruption resumes instead of
   replaying a restored record, and a finished migration is never mistaken for
-  an unfinished rollback. A staging directory whose journal is unreadable,
-  whose journal is missing while it holds retired live material, or whose
-  retired material cannot all be restored, is retained and the open fails
-  rather than discarding material of unknown provenance. This is recovery,
-  not a multi-file transaction.
+  an unfinished rollback. The failed-rename path shares that accounting rather
+  than reversing an in-memory list, and a commit is treated as outstanding
+  only while its retired copy is still held in staging, so a restored identity
+  is never moved back out of the live store. Cleanup removes the retired
+  records first and the completion record last, on success and in recovery
+  alike, so an interrupted cleanup is never read as an ambiguous backup. A
+  rollback that cannot be verified keeps its staging directory and forgets its
+  progress. A staging directory whose journal is unreadable, whose journal is
+  missing while it holds retired live material, or whose retired material
+  cannot all be restored, is retained and the open fails rather than
+  discarding material of unknown provenance. This is recovery, not a
+  multi-file transaction.
   `OmemoDiagnostics.profile_tag_state`
   (`absent` / `current` / `purged`) reflects the latest metadata applied to
   the manager. Session lookups leave it unchanged, and the bridge omits it.
