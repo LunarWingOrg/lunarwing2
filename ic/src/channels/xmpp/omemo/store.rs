@@ -1137,8 +1137,11 @@ impl IdentityKeyStore for FileIdentityStore {
     }
 }
 
+/// A directory a profile migration moves, by its name under `v2`.
+type MigratedDir = (&'static str, fn(&OmemoStore) -> PathBuf);
+
 /// Live directories a profile migration retires, by their name under `v2`.
-const MIGRATED_DIRS: [(&str, fn(&OmemoStore) -> PathBuf); 4] = [
+const MIGRATED_DIRS: [MigratedDir; 4] = [
     ("sessions", OmemoStore::sessions_dir),
     ("cache", OmemoStore::cache_dir),
     ("prekeys", OmemoStore::prekeys_dir),
@@ -1146,7 +1149,7 @@ const MIGRATED_DIRS: [(&str, fn(&OmemoStore) -> PathBuf); 4] = [
 ];
 
 /// Directories a profile migration installs from its staging tree.
-const INSTALLED_DIRS: [(&str, fn(&OmemoStore) -> PathBuf); 2] = [
+const INSTALLED_DIRS: [MigratedDir; 2] = [
     ("prekeys", OmemoStore::prekeys_dir),
     ("signed_prekeys", OmemoStore::signed_prekeys_dir),
 ];
