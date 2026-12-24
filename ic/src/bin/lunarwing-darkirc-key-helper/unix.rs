@@ -509,12 +509,22 @@ fn confirm_verdict(
                 .expect_config_digest
                 .as_deref()
                 .ok_or(KeyManagerError::InvalidExchangeState)?;
-            if expected != active_config_digest(paths, scope_id)? {
-                return Err(KeyManagerError::ActivationFailed);
-            }
-            Ok(ActivationHealth::Healthy)
+            healthy_verdict_for(expected, &active_config_digest(paths, scope_id)?)
         }
         _ => Err(KeyManagerError::InvalidExchangeState),
+    }
+}
+
+/// The healthy-verdict comparison, independent of any tenant state.
+///
+/// A healthy service can still be running a configuration that predates the
+/// activation write, so the digest of the configuration the daemon actually
+/// loaded must equal the digest of the configuration this manager reads.
+fn healthy_verdict_for(loaded: &str, active: &str) -> Result<ActivationHealth> {
+    if loaded == active {
+        Ok(ActivationHealth::Healthy)
+    } else {
+        Err(KeyManagerError::ActivationFailed)
     }
 }
 
@@ -1828,5 +1838,113 @@ mod tests {
             .expect("execute pinned descriptor");
 
         assert!(status.success());
+    }
+
+    /// A healthy verdict never confirms on its own: it must also carry the
+    /// digest of the configuration the running daemon actually loaded, and that
+    /// digest must equal the digest of the configuration this manager reads.
+    /// A mismatch is refused outright rather than downgraded to a rollback, so
+    /// an operator rollback stays an explicit decision.
+    #[test]
+    fn healthy_verdict_requires_matching_loaded_config_digest() {
+        let active = "sha256:aaaa";
+        assert!(
+            healthy_verdict_for(active, active).expect("matching digest confirms")
+                == ActivationHealth::Healthy
+        );
+        assert!(matches!(
+            healthy_verdict_for("sha256:bbbb", active),
+            Err(KeyManagerError::ActivationFailed)
+        ));
+        assert!(matches!(
+            healthy_verdict_for("", active),
+            Err(KeyManagerError::ActivationFailed)
+        ));
+        // A healthy verdict with no configuration evidence at all is refused
+        // before any tenant state is read.
+        assert!(matches!(
+            confirm_verdict(
+                &Options {
+                    health: Some("healthy".to_owned()),
+                    ..Options::default()
+                },
+                &TenantPaths::for_tenant("nobody", Some(0), Some(0)).expect("paths"),
+                "00112233445566778899aabbccddeeff",
+            ),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+    }
+
+    /// An explicit unhealthy verdict needs no configuration evidence, and an
+    /// absent or unknown verdict is refused.
+    #[test]
+    fn only_the_two_documented_verdicts_are_accepted() {
+        let paths = TenantPaths::for_tenant("nobody", Some(0), Some(0)).expect("paths");
+        let scope = "00112233445566778899aabbccddeeff";
+        assert!(
+            confirm_verdict(
+                &Options {
+                    health: Some("unhealthy".to_owned()),
+                    ..Options::default()
+                },
+                &paths,
+                scope,
+            )
+            .expect("explicit rollback")
+                == ActivationHealth::Unhealthy
+        );
+        for rejected in [None, Some("Healthy"), Some("rolled-back"), Some("")] {
+            assert!(matches!(
+                confirm_verdict(
+                    &Options {
+                        health: rejected.map(str::to_owned),
+                        ..Options::default()
+                    },
+                    &paths,
+                    scope,
+                ),
+                Err(KeyManagerError::InvalidExchangeState)
+            ));
+        }
+    }
+
+    #[test]
+    fn rolled_back_resolution_accepts_only_the_two_documented_verbs() {
+        for (name, expected) in [
+            ("retried", RolledBackResolution::Retried),
+            ("cancelled", RolledBackResolution::Cancelled),
+        ] {
+            let options = Options {
+                resolution: Some(name.to_owned()),
+                ..Options::default()
+            };
+            assert!(rolled_back_resolution(&options).expect("documented verb") == expected);
+        }
+        for rejected in [None, Some("Retried"), Some("retry"), Some("cancelled ")] {
+            let options = Options {
+                resolution: rejected.map(str::to_owned),
+                ..Options::default()
+            };
+            assert!(matches!(
+                rolled_back_resolution(&options),
+                Err(KeyManagerError::InvalidExchangeState)
+            ));
+        }
+    }
+
+    #[test]
+    fn activation_output_carries_no_secret_material() {
+        let output = serde_json::to_string(&ActivationIntentOutput {
+            contact_name: "bob".to_owned(),
+            contact_id: "contact".to_owned(),
+            offer_id: "offer".to_owned(),
+            transaction_id: "transaction".to_owned(),
+            peer_fingerprint: "sha256:fingerprint".to_owned(),
+            activation_deadline: 1,
+        })
+        .expect("serialize activation intent");
+
+        assert!(!output.contains("my_dm_chacha_secret"));
+        assert!(!output.contains("local_private"));
     }
 }
