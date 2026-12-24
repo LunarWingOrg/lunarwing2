@@ -11540,7 +11540,8 @@ my_dm_chacha_secret = "{bob_private}"
         let (pair, _) = installed_pair();
         let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
 
-        // Before the intent there is no rollback file, so both reads agree.
+        // Before the intent there is no rollback file, so the settlement read
+        // works and the intent-scoped read has no intent to validate.
         let settled = active_config_digest(&pair.initiator, SCOPE).expect("settled digest");
         assert!(matches!(
             activation_config_digest(&pair.initiator, SCOPE, EXCHANGE),
@@ -11557,11 +11558,13 @@ my_dm_chacha_secret = "{bob_private}"
             Err(KeyManagerError::RecoveryRequired)
         ));
         // The intent-scoped read validates the recorded intent and its expected
-        // rollback snapshot, and reports the unchanged active bytes.
+        // rollback snapshot, and reports the same unchanged active bytes the
+        // settlement read saw before the intent opened.
         assert_eq!(
             activation_config_digest(&pair.initiator, SCOPE, EXCHANGE).expect("intent digest"),
             sha256(&active)
         );
+        assert_eq!(settled, sha256(&active));
 
         // An unrelated recovery file must still fail safely.
         let unrelated = format!("{ROLLBACK_DIR}/{}.toml", "b".repeat(32));
