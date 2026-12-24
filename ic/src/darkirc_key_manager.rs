@@ -5398,7 +5398,7 @@ pub fn confirm_activation(
     health: ActivationHealth,
     now: i64,
 ) -> Result<(ActivationOutcome, ExchangeStatus)> {
-    confirm_activation_verified(paths, scope_id, exchange_id, health, None, now)
+    confirm_activation_with_crash(paths, scope_id, exchange_id, health, None, now, None)
 }
 
 /// Resolve an activation intent against a verdict and its loaded-config

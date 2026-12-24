@@ -27,11 +27,12 @@ use lunarwing::darkirc_key_manager::{
     DEFAULT_OFFER_TTL_SECONDS, ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError,
     MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation,
     PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution, TenantPaths,
-    active_config_digest, adopt_contacts, begin_activation, cancel_exchange, complete_exchange,
-    confirm_activation, doctor_contacts, export_migration, import_migration, inspect_contacts,
-    inspect_exchanges, migration_ready, prepare_exchange_with_generator, read_ledger, recover,
-    resolve_rolled_back_activation, respond_exchange_with_generator, stage_migration,
-    update_baseline, validate_migration, validate_migration_unbound,
+    activation_config_digest, active_config_digest, adopt_contacts, begin_activation,
+    cancel_exchange, complete_exchange, confirm_activation_verified, doctor_contacts,
+    export_migration, import_migration, inspect_contacts, inspect_exchanges, migration_ready,
+    prepare_exchange_with_generator, read_ledger, recover, resolve_rolled_back_activation,
+    respond_exchange_with_generator, stage_migration, update_baseline, validate_migration,
+    validate_migration_unbound,
 };
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -394,9 +395,15 @@ fn run() -> Result<()> {
                 .scope_id
                 .as_deref()
                 .ok_or(KeyManagerError::InvalidScope)?;
-            print_json(&ConfigDigestOutput {
-                config_sha256: active_config_digest(&paths, scope)?,
-            })
+            // BJR-1: with an exchange ID this is the read scoped to that
+            // recorded activation intent, which validates the intent and its
+            // expected rollback snapshot. Without one it stays the full
+            // settlement read, which refuses any window that is still open.
+            let config_sha256 = match options.exchange_id.as_deref() {
+                Some(exchange_id) => activation_config_digest(&paths, scope, exchange_id)?,
+                None => active_config_digest(&paths, scope)?,
+            };
+            print_json(&ConfigDigestOutput { config_sha256 })
         }
         "activate" => {
             let scope = options
@@ -413,9 +420,21 @@ fn run() -> Result<()> {
                 .as_deref()
                 .ok_or(KeyManagerError::InvalidScope)?;
             let exchange_id = required_exchange_id(&options)?;
-            let health = confirm_verdict(&options, &paths, scope)?;
-            let (_outcome, status) =
-                confirm_activation(&paths, scope, exchange_id, health, unix_now()?)?;
+            let health = confirm_verdict(&options)?;
+            // BJR-1: the verdict travels into the key manager with its
+            // evidence, so the digest is rechecked under the confirmation lock
+            // before anything commits.
+            let (_outcome, status) = confirm_activation_verified(
+                &paths,
+                scope,
+                exchange_id,
+                health,
+                options
+                    .expect_config_digest
+                    .as_deref()
+                    .ok_or(KeyManagerError::InvalidExchangeState)?,
+                unix_now()?,
+            )?;
             print_json(&status)
         }
         "resolve-activation" => {
@@ -491,40 +510,20 @@ fn rolled_back_resolution(options: &Options) -> Result<RolledBackResolution> {
 /// Health and loaded configuration are two separate gates, deliberately not
 /// collapsed here: a healthy service can still be running a configuration that
 /// predates the activation write, so a healthy verdict alone must never promote
-/// a contact to `LocallyActivated`. The caller must also supply the digest of
-/// the configuration the running daemon actually opened, and it must equal the
-/// digest of the configuration this manager reads. Missing or mismatched
-/// evidence fails closed rather than downgrading to a rollback, so an operator
-/// rollback stays an explicit decision instead of a side effect of an
-/// unreadable file descriptor.
-fn confirm_verdict(
-    options: &Options,
-    paths: &TenantPaths,
-    scope_id: &str,
-) -> Result<ActivationHealth> {
+/// a contact to `LocallyActivated`. A healthy verdict therefore also requires
+/// the digest of the configuration the running daemon actually holds, and a
+/// healthy verdict with no evidence at all is refused before any tenant state is
+/// read. The comparison itself happens under the confirmation lock, in
+/// `confirm_activation_verified`, so a mismatch is refused rather than
+/// downgraded to a rollback — an operator rollback stays an explicit decision
+/// instead of a side effect of an unreadable descriptor.
+fn confirm_verdict(options: &Options) -> Result<ActivationHealth> {
     match options.health.as_deref() {
         Some("unhealthy") => Ok(ActivationHealth::Unhealthy),
-        Some("healthy") => {
-            let expected = options
-                .expect_config_digest
-                .as_deref()
-                .ok_or(KeyManagerError::InvalidExchangeState)?;
-            healthy_verdict_for(expected, &active_config_digest(paths, scope_id)?)
+        Some("healthy") if options.expect_config_digest.is_some() => {
+            Ok(ActivationHealth::Healthy)
         }
         _ => Err(KeyManagerError::InvalidExchangeState),
-    }
-}
-
-/// The healthy-verdict comparison, independent of any tenant state.
-///
-/// A healthy service can still be running a configuration that predates the
-/// activation write, so the digest of the configuration the daemon actually
-/// loaded must equal the digest of the configuration this manager reads.
-fn healthy_verdict_for(loaded: &str, active: &str) -> Result<ActivationHealth> {
-    if loaded == active {
-        Ok(ActivationHealth::Healthy)
-    } else {
-        Err(KeyManagerError::ActivationFailed)
     }
 }
 
@@ -1841,68 +1840,44 @@ mod tests {
     }
 
     /// A healthy verdict never confirms on its own: it must also carry the
-    /// digest of the configuration the running daemon actually loaded, and that
-    /// digest must equal the digest of the configuration this manager reads.
-    /// A mismatch is refused outright rather than downgraded to a rollback, so
-    /// an operator rollback stays an explicit decision.
+    /// digest of the configuration the running daemon actually holds, and that
+    /// digest is compared under the confirmation lock. A verdict with no
+    /// evidence at all is refused before any tenant state is read, so it can
+    /// never be downgraded into a rollback.
     #[test]
-    fn healthy_verdict_requires_matching_loaded_config_digest() {
-        let active = "sha256:aaaa";
+    fn healthy_verdict_requires_loaded_config_evidence() {
         assert!(
-            healthy_verdict_for(active, active).expect("matching digest confirms")
+            confirm_verdict(&Options {
+                health: Some("healthy".to_owned()),
+                expect_config_digest: Some("sha256:aaaa".to_owned()),
+                ..Options::default()
+            })
+            .expect("healthy verdict with evidence")
                 == ActivationHealth::Healthy
         );
         assert!(matches!(
-            healthy_verdict_for("sha256:bbbb", active),
-            Err(KeyManagerError::ActivationFailed)
-        ));
-        assert!(matches!(
-            healthy_verdict_for("", active),
-            Err(KeyManagerError::ActivationFailed)
-        ));
-        // A healthy verdict with no configuration evidence at all is refused
-        // before any tenant state is read.
-        assert!(matches!(
-            confirm_verdict(
-                &Options {
-                    health: Some("healthy".to_owned()),
-                    ..Options::default()
-                },
-                &TenantPaths::for_tenant("nobody", Some(0), Some(0)).expect("paths"),
-                "00112233445566778899aabbccddeeff",
-            ),
+            confirm_verdict(&Options {
+                health: Some("healthy".to_owned()),
+                ..Options::default()
+            }),
             Err(KeyManagerError::InvalidExchangeState)
         ));
-    }
-
-    /// An explicit unhealthy verdict needs no configuration evidence, and an
-    /// absent or unknown verdict is refused.
-    #[test]
-    fn only_the_two_documented_verdicts_are_accepted() {
-        let paths = TenantPaths::for_tenant("nobody", Some(0), Some(0)).expect("paths");
-        let scope = "00112233445566778899aabbccddeeff";
+        // An explicit unhealthy verdict needs no evidence at all.
         assert!(
-            confirm_verdict(
-                &Options {
-                    health: Some("unhealthy".to_owned()),
-                    ..Options::default()
-                },
-                &paths,
-                scope,
-            )
+            confirm_verdict(&Options {
+                health: Some("unhealthy".to_owned()),
+                ..Options::default()
+            })
             .expect("explicit rollback")
                 == ActivationHealth::Unhealthy
         );
         for rejected in [None, Some("Healthy"), Some("rolled-back"), Some("")] {
             assert!(matches!(
-                confirm_verdict(
-                    &Options {
-                        health: rejected.map(str::to_owned),
-                        ..Options::default()
-                    },
-                    &paths,
-                    scope,
-                ),
+                confirm_verdict(&Options {
+                    health: rejected.map(str::to_owned),
+                    expect_config_digest: Some("sha256:aaaa".to_owned()),
+                    ..Options::default()
+                }),
                 Err(KeyManagerError::InvalidExchangeState)
             ));
         }

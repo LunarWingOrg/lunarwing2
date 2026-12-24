@@ -2432,64 +2432,184 @@ restore_darkirc_migration_locked() {
 #    state or to the intent, never to a half-applied one.
 # 2. The restart happens through mt-admin's own init path, then BOTH gates run:
 #    strict service/adapter health, and independent evidence that the running
-#    daemon has the intended configuration open.
+#    daemon holds the intended configuration.
 # 3. Only when both succeed inside the activation window does `confirm-activation`
-#    carry the healthy verdict and the matched digest to the key manager. Any
-#    other outcome passes an explicit unhealthy verdict, which rolls back this
-#    contact alone. Missing configuration evidence is never downgraded to a
-#    rollback on its own — an operator decision stays explicit.
+#    carry the healthy verdict and the matched digest to the key manager.
+#
+# BJR-2: every helper refusal propagates immediately. Both lock wrappers disable
+# `errexit` around their callbacks, so a failing helper is tested explicitly and
+# returns BEFORE any service action and before any success message. That is why
+# every failure below ends in an explicit `return 1` rather than relying on the
+# shell to stop.
+#
+# BJR-3: a failed health check rolls this contact back on disk, and that alone
+# leaves a daemon that already loaded the contact running the old configuration.
+# The rollback is therefore applied to the running service once, through the same
+# lifecycle path, and then verified; a failure is surfaced without a restart loop.
+#
+# BJR-4: absent or ambiguous loaded-config evidence is NOT a failed health check.
+# It leaves the intent recoverable and reports the explicit rollback command,
+# which also works after the activation deadline.
+darkirc_activation_fail() {  # <message>
+  say "error: $1" >&2
+  return 1
+}
+
+# Restart the tenant's DarkIRC services exactly once for an activation step.
+#
+# BJR-3: bounded on purpose. A failed restart is surfaced, never retried in a
+# loop, so a broken unit cannot turn one activation into a restart storm.
+darkirc_activation_restart_once() {  # <tenant> <what>
+  local name="$1" what="$2"
+  darkirc_restart_services "$name" \
+    || darkirc_activation_fail "$what: DarkIRC service restart failed for '$name'"
+}
+
+# Print the active configuration digest the key manager reads, or fail.
+#
+# With an exchange ID this is the read scoped to that recorded activation
+# intent, which validates the intent and its expected rollback snapshot (BJR-1);
+# after a rollback the intent is gone, so the settlement read is the right one.
+darkirc_activation_config_digest() {  # <tenant> <scope> [exchange]
+  local name="$1" scope_id="$2" exchange_id="${3:-}"
+  local -a digest_args=(
+    config-digest --tenant "$name" --scope-id "$scope_id" --json
+  )
+  [[ -z "$exchange_id" ]] || digest_args+=(--exchange-id "$exchange_id")
+  run_darkirc_key_helper "$name" "${digest_args[@]}" \
+    | jq -er '.config_sha256' 2>/dev/null
+}
+
 darkirc_activation_activate_locked() {
   local name="$1" scope_id="$2" exchange_id="$3"
   run_darkirc_key_helper "$name" activate \
-    --tenant "$name" --scope-id "$scope_id" --exchange-id "$exchange_id" --json
-  darkirc_restart_services "$name"
+    --tenant "$name" --scope-id "$scope_id" --exchange-id "$exchange_id" --json \
+    || {
+      darkirc_activation_fail "activation intent refused for '$name'; no service was restarted"
+      return 1
+    }
+  darkirc_activation_restart_once "$name" "activation" || return 1
   say "activation intent recorded for $name; services restarted; now run confirm-activation"
+}
+
+# Resolve a recorded activation intent, then prove the running service matches.
+#
+# $4 is the verdict the helper is asked to commit; $5 the digest it must match.
+darkirc_activation_commit_locked() {  # <tenant> <scope> <exchange> <verdict> <digest>
+  local name="$1" scope_id="$2" exchange_id="$3" verdict="$4" digest="$5"
+  local -a confirm_args=(
+    confirm-activation --tenant "$name" --scope-id "$scope_id"
+    --exchange-id "$exchange_id" --json --health "$verdict"
+  )
+  if [[ "$verdict" == healthy ]]; then
+    confirm_args+=(--expect-config-digest "$digest")
+  fi
+  run_darkirc_key_helper "$name" "${confirm_args[@]}" \
+    || darkirc_activation_fail "activation confirmation refused for '$name'"
+}
+
+# BJR-3: after a rollback the reverted configuration must reach the running
+# service and be proven there, not just written to disk.
+darkirc_activation_verify_rollback_locked() {  # <tenant> <expected-digest>
+  local name="$1" expected="$2" loaded=""
+  darkirc_activation_restart_once "$name" "rollback" || return 1
+  darkirc_health_strict "$name" 10 true \
+    || {
+      darkirc_activation_fail "rollback applied but strict DarkIRC health failed for '$name'"
+      return 1
+    }
+  loaded="$(darkirc_loaded_config_digest "$name" 2>/dev/null || true)"
+  [[ -n "$loaded" ]] \
+    || {
+      darkirc_activation_fail "rollback applied but the running daemon's configuration is unverifiable for '$name'"
+      return 1
+    }
+  [[ "$loaded" == "$expected" ]] \
+    || {
+      darkirc_activation_fail "rollback applied but the running daemon does not hold the reverted configuration for '$name'"
+      return 1
+    }
+}
+
+# BJR-3: roll back, then apply and verify the reverted configuration once.
+darkirc_activation_rollback_and_verify_locked() {  # <tenant> <scope> <exchange>
+  local name="$1" scope_id="$2" exchange_id="$3" reverted=""
+  darkirc_activation_commit_locked "$name" "$scope_id" "$exchange_id" unhealthy "" || return 1
+  reverted="$(darkirc_activation_config_digest "$name" "$scope_id")" \
+    || {
+      darkirc_activation_fail "rollback committed but the reverted configuration digest is unreadable for '$name'"
+      return 1
+    }
+  [[ "$reverted" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || {
+      darkirc_activation_fail "unexpected reverted configuration digest shape for '$name'"
+      return 1
+    }
+  darkirc_activation_verify_rollback_locked "$name" "$reverted" || return 1
+  say "activation rolled back and verified in the running service for $name"
+}
+
+# BJR-3: an explicit rollback for an intent whose evidence never arrived, or
+# whose deadline has passed. It needs no digest and no health verdict.
+darkirc_activation_rollback_locked() {  # <tenant> <scope> <exchange>
+  darkirc_activation_rollback_and_verify_locked "$@"
 }
 
 darkirc_activation_confirm_locked() {
   local name="$1" scope_id="$2" exchange_id="$3"
   local expected="" loaded="" verdict="unhealthy"
-  local -a confirm_args=(
-    confirm-activation --tenant "$name" --scope-id "$scope_id"
-    --exchange-id "$exchange_id" --json
-  )
 
-  # Health first. A failed health check must reach the contact-only rollback
-  # through this same path, so nothing between the health verdict and the
-  # confirmation may refuse to continue.
+  # Health first: a failed health check reaches the contact-only rollback
+  # through this same path, so nothing between the verdict and the confirmation
+  # may refuse to continue.
   if darkirc_health_strict "$name" 10 true; then
-    # The digest the key manager reads for this tenant, from the same helper
-    # that will commit the decision.
-    expected="$(run_darkirc_key_helper "$name" config-digest \
-      --tenant "$name" --scope-id "$scope_id" --json \
-      | jq -er '.config_sha256' 2>/dev/null)" \
-      || die "cannot read the active DarkIRC configuration digest for '$name'"
+    expected="$(darkirc_activation_config_digest "$name" "$scope_id" "$exchange_id")" \
+      || {
+        darkirc_activation_fail "cannot read the active DarkIRC configuration digest for '$name'"
+        return 1
+      }
     [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] \
-      || die "unexpected DarkIRC configuration digest shape for '$name'"
+      || {
+        darkirc_activation_fail "unexpected DarkIRC configuration digest shape for '$name'"
+        return 1
+      }
     loaded="$(darkirc_loaded_config_digest "$name" 2>/dev/null || true)"
     if [[ "$loaded" == "$expected" ]]; then
       verdict="healthy"
+    elif [[ -z "$loaded" ]]; then
+      # BJR-4: nothing observable proves what the daemon loaded, and that is not
+      # a failed health check. Commit nothing and keep the intent recoverable.
+      say "DarkIRC loaded-configuration evidence is unavailable for $name; the intent is unchanged and still recoverable" >&2
+      say "run: lunarwing-mt-admin.sh darkirc-contact rollback-activation $name --exchange-id $exchange_id" >&2
+      return 1
     else
-      say "DarkIRC daemon did not load the intended configuration for $name" >&2
+      say "DarkIRC daemon holds a different configuration than the key manager for $name" >&2
     fi
   fi
 
-  confirm_args+=(--health "$verdict")
   if [[ "$verdict" == healthy ]]; then
-    confirm_args+=(--expect-config-digest "$expected")
+    darkirc_activation_commit_locked "$name" "$scope_id" "$exchange_id" healthy "$expected" \
+      || return 1
+    say "activation confirmed for $name"
+    return 0
   fi
-  run_darkirc_key_helper "$name" "${confirm_args[@]}"
+
+  darkirc_activation_rollback_and_verify_locked "$name" "$scope_id" "$exchange_id"
 }
 
 darkirc_activation_resolve_locked() {
   local name="$1" scope_id="$2" exchange_id="$3" resolution="$4"
   run_darkirc_key_helper "$name" resolve-activation \
     --tenant "$name" --scope-id "$scope_id" --exchange-id "$exchange_id" \
-    --resolution "$resolution" --json
+    --resolution "$resolution" --json \
+    || {
+      darkirc_activation_fail "$resolution activation refused for '$name'; no service was restarted"
+      return 1
+    }
   # A retry reinstalls the contact, so the daemon must reload before a later
   # activation can prove what it loaded.
   if [[ "$resolution" == retried ]]; then
-    darkirc_restart_services "$name"
+    darkirc_activation_restart_once "$name" "retry" || return 1
   fi
 }
 
@@ -2549,7 +2669,7 @@ _darkirc_contact_command_locked() {
     restore-migration)
       [[ $# -eq 0 ]] || die "restore-migration accepts no extra arguments"
       ;;
-    activate|confirm-activation|resolve-activation)
+    activate|confirm-activation|resolve-activation|rollback-activation)
       darkirc_activation_args "$operation" "$@"
       ;;
     *) die "unsupported DarkIRC contact operation '$operation'" ;;
@@ -2572,6 +2692,10 @@ _darkirc_contact_command_locked() {
     resolve-activation)
       with_darkirc_writer_lock "$name" darkirc_activation_resolve_locked \
         "$name" "$scope_id" "$DARKIRC_ACTIVATION_EXCHANGE_ID" "$DARKIRC_ACTIVATION_RESOLUTION"
+      ;;
+    rollback-activation)
+      with_darkirc_writer_lock "$name" darkirc_activation_rollback_locked \
+        "$name" "$scope_id" "$DARKIRC_ACTIVATION_EXCHANGE_ID"
       ;;
     adopt|prepare|respond|complete|cancel|recover|migration-ready|export-migration|stage-migration|import-migration)
       with_darkirc_writer_lock "$name" run_darkirc_key_helper "$name" "${helper_args[@]}"

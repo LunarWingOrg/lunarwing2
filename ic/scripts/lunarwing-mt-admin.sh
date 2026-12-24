@@ -729,7 +729,10 @@ Commands:
   darkirc-contact activate|confirm-activation|resolve-activation ...
                                    Stage B local activation: record the intent,
                                    then confirm on strict health AND the
-                                   configuration the daemon actually loaded
+                                   configuration the daemon actually holds
+  darkirc-contact rollback-activation <tenant> --exchange-id <id>
+                                   Explicit contact-only rollback for an intent
+                                   whose evidence is missing or overdue
   darkirc-contact validate-migration --in - [--unbound]
                                    Validate a manifest without tenant-state writes
   darkirc-health <tenant> --strict [--json]

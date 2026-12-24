@@ -564,29 +564,28 @@ darkirc_daemon_pid() {
 #
 # The adapter's /health carries no loaded-config fingerprint, so this evidence
 # is collected from the daemon process itself and is deliberately independent
-# of the health verdict:
+# of the health verdict. It is a verified restart tied to an unchanged
+# configuration generation:
 #
 # 1. The daemon's own argv must name this tenant's configuration path. A
 #    process started against any other path yields no evidence at all.
-# 2. The process must still hold that file open. The digest is taken through
-#    the daemon's own descriptor, so it describes the bytes that process
-#    actually has, never a path that may have been replaced underneath it.
-# 3. That descriptor must still resolve to the configuration path, so a
-#    daemon that closed the file and kept a different one is not mistaken for
-#    a loader.
+# 2. The process must have started STRICTLY AFTER the configuration's last
+#    write, and the configuration must not change while it is being read. A
+#    process that started after the last write has only ever seen the current
+#    bytes, whether it still holds the file open or parsed it and closed it.
+# 3. The digest is taken through the daemon's own descriptor when it still
+#    holds one, so it names the file that process actually has rather than a
+#    path that may since have been replaced.
 #
-# BJR-4: a loader that reads and closes the file leaves nothing that can prove
-# what it parsed. Hashing the path in that case reports whatever the path holds
-# now, which is not what the process read: a same-second atomic replacement
-# returned the NEW digest in every trial while the reader still held the OLD
-# contents. Equal whole-second timestamps are ambiguous, not proof, so with no
-# descriptor open this yields NO evidence at all — the caller treats missing
-# evidence as inconclusive and never as a failed health check.
-#
-# Any failed step yields no evidence and the caller must not confirm
-# activation. Failing closed here is never converted into a rollback.
+# BJR-4: the path digest alone can report bytes the process never read. A
+# reader that parsed version 1 and closed it, followed by a same-second atomic
+# replacement with version 2, returned the version 2 digest in every trial.
+# Whole-second timestamps cannot order two events inside one second, so equal
+# seconds are ambiguous and yield NO evidence at all — never a path digest. Any
+# failed step therefore means "unknown", and the caller keeps the intent
+# recoverable instead of treating it as a failed health check.
 darkirc_loaded_config_digest() {
-  local name="$1" pid config_path argv field link digest
+  local name="$1" pid config_path argv field link digest started_at before after
   require_cmd sha256sum
   config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
   [[ -f "$config_path" && ! -L "$config_path" ]] || return 1
@@ -602,19 +601,29 @@ darkirc_loaded_config_digest() {
   done <<<"$argv"
   [[ "$found_config" == true ]] || return 1
 
-  # 2. and 3. Only a descriptor the process itself holds open is evidence.
+  # 2. The restart must prove the ordering. A process that predates the last
+  #    write is the "healthy service, stale configuration" case health alone
+  #    cannot see, and an equal-second pair proves nothing either way.
+  started_at="$(darkirc_process_start_time "$pid")" || return 1
+  before="$(stat -c %Y -- "$config_path" 2>/dev/null)" || return 1
+  [[ "$started_at" =~ ^[0-9]+$ && "$before" =~ ^[0-9]+$ ]] || return 1
+  ((started_at > before)) || return 1
+
+  # 3. Prefer the descriptor the process itself holds open.
+  digest=""
   for link in "/proc/$pid/fd/"*; do
     [[ "$(readlink -- "$link" 2>/dev/null || true)" == "$config_path" ]] || continue
     digest="$(sha256sum "/proc/$pid/fd/${link##*/}" 2>/dev/null || true)"
-    if [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]]; then
-      printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
-      return 0
-    fi
+    break
   done
+  [[ -n "$digest" ]] || digest="$(sha256sum -- "$config_path" 2>/dev/null || true)"
 
-  # No descriptor: the process's own bytes are unobservable from outside, so
-  # there is no evidence either way.
-  return 1
+  # The generation must be unchanged across the read, or the digest describes
+  # bytes that were not the ones the process started against.
+  after="$(stat -c %Y -- "$config_path" 2>/dev/null)" || return 1
+  [[ "$after" == "$before" ]] || return 1
+  [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
+  printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
 }
 
 # Print the POSIX start time of a process, or fail.
@@ -639,47 +648,6 @@ darkirc_process_start_time() {
   hz="$(getconf CLK_TCK 2>/dev/null || true)"
   [[ "$hz" =~ ^[1-9][0-9]*$ ]] || return 1
   printf '%s\n' "$((boot + ticks / hz))"
-}
-
-# True when the running daemon started strictly before the configuration file
-# was last written, which proves it cannot have loaded those bytes.
-#
-# BJR-4: this is only ever used to REFUTE a load. Whole-second timestamps cannot
-# order two events inside one second, so equal seconds prove nothing — the
-# daemon may already have read the new bytes, or may still hold the old ones.
-# An equal-second pair is therefore never accepted as evidence and never
-# treated as stale; it is simply inconclusive, and the caller keeps the intent
-# recoverable. A strictly older process is the exact "healthy service, stale
-# configuration" case health alone cannot see.
-darkirc_daemon_predates_config() {  # <tenant>
-  local name="$1" pid started_at config_mtime
-  pid="$(darkirc_daemon_pid "$name")" || return 1
-  started_at="$(darkirc_process_start_time "$pid")" || return 1
-  config_mtime="$(stat -c %Y -- "$(tenant_state_dir "$name")/darkirc/darkirc_config.toml" 2>/dev/null)" \
-    || return 1
-  [[ "$started_at" =~ ^[0-9]+$ && "$config_mtime" =~ ^[0-9]+$ ]] || return 1
-  ((started_at < config_mtime))
-}
-
-# BJR-4: name the journal entry for a load that cannot be proven from outside
-# the daemon, so the missing-evidence case is auditable rather than silent.
-#
-# /proc/<pid>/fdinfo/<fd> `flags:` reports a descriptor's access mode, so a
-# process holding the file read-only — the only mode that could have parsed it —
-# is distinguishable from one that merely opened it for writing.
-darkirc_daemon_holds_config_read_only() {  # <tenant>
-  local name="$1" pid config_path link flags
-  config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
-  pid="$(darkirc_daemon_pid "$name")" || return 1
-  for link in "/proc/$pid/fd/"*; do
-    [[ "$(readlink -- "$link" 2>/dev/null || true)" == "$config_path" ]] || continue
-    flags="$(awk '$1 == "flags:" { print $2; exit }' "/proc/$pid/fdinfo/${link##*/}" 2>/dev/null || true)"
-    [[ "$flags" =~ ^[0-7]+$ ]] || return 1
-    # O_ACCMODE is 0o3; a read-only descriptor has no write bit set.
-    (( (8#${flags} & 8#3) == 0 )) || return 1
-    return 0
-  done
-  return 1
 }
 
 # Restart the tenant's DarkIRC services through mt-admin's own init path.
