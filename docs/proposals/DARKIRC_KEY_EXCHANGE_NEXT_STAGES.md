@@ -63,10 +63,12 @@ explicit operations rather than one opaque command:
 darkirc-contact activate <tenant> --exchange-id <id>
     records the journaled intent, then restarts the daemon and adapter
 darkirc-contact confirm-activation <tenant> --exchange-id <id>
-    runs both gates, then confirms or rolls back
+    runs both gates, then confirms or rolls back and verifies the rollback
 darkirc-contact resolve-activation <tenant> --exchange-id <id> \
     --resolution retried|cancelled
     resolves a rolled-back activation explicitly
+darkirc-contact rollback-activation <tenant> --exchange-id <id>
+    explicit contact-only rollback, including after the activation deadline
 ```
 
 `activate` records the intent **before** the restart, so a crash between the two
@@ -83,18 +85,44 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    `irc_connected == true`.
 2. The running daemon is independently shown to have loaded the intended
    configuration: its own argv names this tenant's configuration path, the
-   process is not older than that file's last write, and the digest of what it
-   holds equals `active_config_digest` from the key manager. A descriptor the
-   process still holds open is preferred; a loader that parses and closes the
-   file is normal, and the argv and freshness checks still bound what it could
-   have read.
+   process started **strictly after** that file's last write, the configuration
+   does not change while it is read, and the digest of what it holds equals the
+   key manager's digest for that recorded intent. A descriptor the process still
+   holds open is preferred, but it is read under the same ordering proof: a
+   descriptor resolves through the path, so an in-place rewrite changes what it
+   reads.
+
+The evidence is a verified restart tied to an unchanged configuration
+generation, never a path digest on its own. A reader that parsed one version and
+closed it, followed by a same-second atomic replacement, returned the new digest
+in every trial while the process still held the old contents. Whole-second
+timestamps cannot order two events inside one second, so equal seconds are
+inconclusive and yield **no** evidence.
 
 The helper enforces the second leg independently: a healthy verdict must also
-carry `--expect-config-digest`, and a missing or mismatched digest is refused
+carry `--expect-config-digest`, the digest is rechecked under the confirmation
+lock before anything commits, and a missing or mismatched digest is refused
 rather than silently downgraded to a rollback. An operator rollback stays an
-explicit decision. Any failure of either gate passes an explicit `unhealthy`
-verdict, which reverts **only** the affected contact through the same lifecycle
-path.
+explicit decision.
+
+The two refusal classes are deliberately different:
+
+- **Failed health** passes an explicit `unhealthy` verdict, which reverts
+  **only** the affected contact. Because the library only rewrites the file, the
+  reverted configuration is then applied to the running service once through the
+  same lifecycle path and verified there — strict health plus the reverted
+  configuration. A failed restart or verification is surfaced as a failed
+  command, never retried in a loop.
+- **Unavailable or ambiguous configuration evidence** commits nothing at all.
+  The intent stays recoverable, the command fails, and it names the explicit
+  `rollback-activation` command to run. That command also works after the
+  activation deadline.
+
+A helper refusal — a duplicate activation, a premature retry or cancellation, an
+unreadable digest — fails the command immediately, before any service action and
+before any success message. Both lock wrappers disable `errexit` around their
+callbacks, so every failure is tested explicitly rather than relying on the
+shell to stop.
 
 No evidence is never treated as evidence. A daemon that cannot be resolved, is
 not tenant-owned, is not the pinned release binary, or did not open this
