@@ -637,7 +637,7 @@ impl OmemoStore {
     }
 
     fn recover_one_staging_dir(&self, staging: &Path) -> Result<(), OmemoStoreError> {
-        let retained = || OmemoStoreError::InterruptedMigration(staging.to_path_buf());
+        let retained = || retained_err(staging);
         let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
         match read_journal(&journal_path)? {
             Some(journal) if journal.completed => {
@@ -676,7 +676,7 @@ impl OmemoStore {
         journal_path: &Path,
         journal: &mut MigrationJournal,
     ) -> Result<(), OmemoStoreError> {
-        let retained = || OmemoStoreError::InterruptedMigration(staging.to_path_buf());
+        let retained = || retained_err(staging);
         let backup = Self {
             root: self.root.clone(),
             v2_dir: staging.to_path_buf(),
@@ -699,57 +699,69 @@ impl OmemoStore {
 
     /// Discard the leftovers of a migration whose forward run completed.
     ///
-    /// The run is already durable, so this only removes the retired material
-    /// and the staging directory; the live identity is the migrated one and is
-    /// left alone.
+    /// The run is already durable, so this only removes the retired material;
+    /// the live records are the migrated ones and are left alone.
     fn finish_completed_migration(
         &self,
         staging: &Path,
         journal: &MigrationJournal,
     ) -> Result<(), OmemoStoreError> {
-        let retained = || OmemoStoreError::InterruptedMigration(staging.to_path_buf());
         if !self.identity_path().try_exists()? {
-            return Err(retained());
+            return Err(retained_err(staging));
         }
-        for name in retired_names(journal) {
-            let path = staging.join(name);
-            if !path.try_exists()? {
+        for (retired, _) in self.retired_pairs(staging, journal) {
+            if !retired.try_exists()? {
                 continue;
             }
-            let removed = if path.is_dir() {
-                fs::remove_dir_all(&path)
+            let removed = if retired.is_dir() {
+                fs::remove_dir_all(&retired)
             } else {
-                fs::remove_file(&path)
+                fs::remove_file(&retired)
             };
-            removed.map_err(|_| retained())?;
+            removed.map_err(|_| retained_err(staging))?;
         }
         Ok(())
     }
 
     /// Refuse to finish a rollback that did not put every record back.
     ///
-    /// Every retired record must be gone from staging with its live
-    /// counterpart in place, and the live identity must exist. A staging
-    /// directory that still holds retired material whose live path is missing
+    /// Every record the migration retired must be gone from staging with its
+    /// live counterpart in place, and the live identity must exist. Staging
+    /// that still holds retired material, or a live path that is missing,
     /// means the rollback is unfinished or the backup is gone; either way this
-    /// must not be reported as a successful recovery.
+    /// must never be reported as a successful recovery.
     fn verify_rollback_restored(
         &self,
         staging: &Path,
         journal: &MigrationJournal,
     ) -> Result<(), OmemoStoreError> {
-        let retained = || OmemoStoreError::InterruptedMigration(staging.to_path_buf());
         if !self.identity_path().try_exists()? {
-            return Err(retained());
+            return Err(retained_err(staging));
         }
-        for name in retired_names(journal) {
-            let retired = staging.join(&name);
-            let live = self.named_path(&name);
+        for (retired, live) in self.retired_pairs(staging, journal) {
             if retired.try_exists()? || !live.try_exists()? {
-                return Err(retained());
+                return Err(retained_err(staging));
             }
         }
         Ok(())
+    }
+
+    /// The staging path and live path of every record a migration retired.
+    fn retired_pairs(
+        &self,
+        staging: &Path,
+        journal: &MigrationJournal,
+    ) -> Vec<(PathBuf, PathBuf)> {
+        let mut pairs: Vec<(PathBuf, PathBuf)> = journal
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                JournalStep::Backup { name } => Some((staging.join(name), self.named_path(name))),
+                _ => None,
+            })
+            .collect();
+        pairs.push((staging.join(RETIRED_IDENTITY), self.identity_path()));
+        pairs
     }
 
     fn ensure_prekeys(
@@ -1292,13 +1304,15 @@ fn step_paths(
     }
 }
 
-/// Reverse one journalled step, distinguishing three states of its move.
+/// Reverse one journalled step, distinguishing an outstanding move from a
+/// move that is already reversed.
 ///
-/// A forward move that was journalled but never applied leaves neither side
-/// behind, and a move that has already been reversed has its source back in
-/// place with nothing at its destination. Only a move whose destination still
-/// holds the record is outstanding, and only that is reversed; replaying an
-/// already reversed step would move a restored record away again.
+/// A forward move leaves its source absent, so at most one side of a step's
+/// pair exists at any time. Nothing at the destination means the move was
+/// journalled but never applied, and a source that is back in place means the
+/// move has already been reversed — replaying it would move a restored record
+/// out of the live store again. Only a move whose destination still holds the
+/// record is outstanding.
 fn undo_step(
     live: &OmemoStore,
     backup: &OmemoStore,
@@ -1306,15 +1320,8 @@ fn undo_step(
     step: &JournalStep,
 ) -> io::Result<()> {
     let (from, to) = step_paths(live, backup, staged, step);
-    if !to.try_exists()? {
+    if !to.try_exists()? || from.try_exists()? {
         return Ok(());
-    }
-    if from.try_exists()? {
-        // Both sides hold material, so which record is which is unknown.
-        // Refuse rather than overwrite one of them.
-        return Err(io::Error::other(
-            "ambiguous OMEMO profile migration reversal",
-        ));
     }
     fs::rename(&to, &from)
 }
@@ -1378,22 +1385,9 @@ fn holds_retired_material(staging: &Path) -> Result<bool, OmemoStoreError> {
     Ok(false)
 }
 
-/// The names a migration retired into its staging directory.
-///
-/// A `Backup` step names a live directory, and the identity backup uses a
-/// fixed name, so this is the set a rollback must put back and a completed
-/// migration must clean up.
-fn retired_names(journal: &MigrationJournal) -> Vec<String> {
-    let mut names: Vec<String> = journal
-        .steps
-        .iter()
-        .filter_map(|step| match step {
-            JournalStep::Backup { name } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    names.push(RETIRED_IDENTITY.to_string());
-    names
+/// The error for a staging directory recovery could not finish.
+fn retained_err(staging: &Path) -> OmemoStoreError {
+    OmemoStoreError::InterruptedMigration(staging.to_path_buf())
 }
 
 fn choose_device_id(requested_device_id: u32, legacy_device_id: Option<u32>) -> u32 {
@@ -1643,6 +1637,14 @@ mod tests {
     /// Apply the first `applied` steps of a real migration plan against a
     /// synthetic staging tree, then abandon it as a killed process would.
     fn interrupt_migration(store: &OmemoStore, applied: usize) -> PathBuf {
+        interrupt_migration_up_to(store, 0, applied)
+    }
+
+    /// Apply steps `start..end` of a real migration plan against a synthetic
+    /// staging tree, then abandon it as a killed process would.
+    ///
+    /// Publication and moves are separate so a test can stop between the two.
+    fn interrupt_migration_up_to(store: &OmemoStore, start: usize, end: usize) -> PathBuf {
         let staging = store.v2_dir().join(".profile-interrupted");
         let next = staging.join(PROFILE_STAGING_NEXT);
         fs::create_dir_all(next.join("prekeys")).unwrap();
@@ -1660,7 +1662,9 @@ mod tests {
         };
         let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
         let mut journal = MigrationJournal::new();
-        for step in store.migration_plan().unwrap().into_iter().take(applied) {
+        let plan: Vec<JournalStep> = store.migration_plan().unwrap();
+        let end = end.min(plan.len());
+        for step in plan.into_iter().take(end).skip(start) {
             let (from, to) = step_paths(store, &backup, &staged, &step);
             journalled_move(&journal_path, &mut journal, step, &from, &to).unwrap();
         }
