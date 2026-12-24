@@ -155,11 +155,17 @@ downgrade is still visible:
   fails. Every step is journalled and `fsync`ed before it is applied, and the
   live identity is backed up rather than overwritten, so a process killed
   mid-migration is repaired on the next open: the journal is replayed
-  backwards before any account state is read. A staging directory whose
-  journal is unreadable, or whose journal is missing while it holds retired
-  live material, is retained and the open fails rather than discarding
-  material of unknown provenance. This is recovery, not a multi-file
-  transaction.
+  backwards before any account state is read. Each journal state is written
+  to a sibling snapshot and renamed over the previous one, so an interruption
+  during publication leaves a complete journal rather than an empty file.
+  Rollback records each reversed step durably and the forward run records
+  completion before cleanup, so a second interruption resumes instead of
+  replaying a restored record, and a finished migration is never mistaken for
+  an unfinished rollback. A staging directory whose journal is unreadable,
+  whose journal is missing while it holds retired live material, or whose
+  retired material cannot all be restored, is retained and the open fails
+  rather than discarding material of unknown provenance. This is recovery,
+  not a multi-file transaction.
   `OmemoDiagnostics.profile_tag_state`
   (`absent` / `current` / `purged`) reflects the latest metadata applied to
   the manager. Session lookups leave it unchanged, and the bridge omits it.
