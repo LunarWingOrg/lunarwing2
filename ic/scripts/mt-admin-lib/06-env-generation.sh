@@ -2448,18 +2448,24 @@ darkirc_activation_activate_locked() {
 
 darkirc_activation_confirm_locked() {
   local name="$1" scope_id="$2" exchange_id="$3"
-  local expected loaded verdict
-  # The digest the key manager reads for this tenant, from the same helper that
-  # will commit the decision.
-  expected="$(run_darkirc_key_helper "$name" config-digest \
-    --tenant "$name" --scope-id "$scope_id" --json \
-    | jq -er '.config_sha256' 2>/dev/null)" \
-    || die "cannot read the active DarkIRC configuration digest for '$name'"
-  [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] \
-    || die "unexpected DarkIRC configuration digest shape for '$name'"
+  local expected="" loaded="" verdict="unhealthy"
+  local -a confirm_args=(
+    confirm-activation --tenant "$name" --scope-id "$scope_id"
+    --exchange-id "$exchange_id" --json
+  )
 
-  verdict="unhealthy"
+  # Health first. A failed health check must reach the contact-only rollback
+  # through this same path, so nothing between the health verdict and the
+  # confirmation may refuse to continue.
   if darkirc_health_strict "$name" 10 true; then
+    # The digest the key manager reads for this tenant, from the same helper
+    # that will commit the decision.
+    expected="$(run_darkirc_key_helper "$name" config-digest \
+      --tenant "$name" --scope-id "$scope_id" --json \
+      | jq -er '.config_sha256' 2>/dev/null)" \
+      || die "cannot read the active DarkIRC configuration digest for '$name'"
+    [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] \
+      || die "unexpected DarkIRC configuration digest shape for '$name'"
     loaded="$(darkirc_loaded_config_digest "$name" 2>/dev/null || true)"
     if [[ "$loaded" == "$expected" ]]; then
       verdict="healthy"
@@ -2468,10 +2474,7 @@ darkirc_activation_confirm_locked() {
     fi
   fi
 
-  local -a confirm_args=(
-    confirm-activation --tenant "$name" --scope-id "$scope_id"
-    --exchange-id "$exchange_id" --health "$verdict" --json
-  )
+  confirm_args+=(--health "$verdict")
   if [[ "$verdict" == healthy ]]; then
     confirm_args+=(--expect-config-digest "$expected")
   fi
