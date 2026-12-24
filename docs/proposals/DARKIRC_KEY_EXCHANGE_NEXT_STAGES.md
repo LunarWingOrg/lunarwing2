@@ -87,7 +87,9 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    configuration: its own argv names this tenant's configuration path, the
    process started **strictly after** that file's last write, the configuration
    does not change while it is read, and the digest of what it holds equals the
-   key manager's digest for that recorded intent. A descriptor the process still
+   key manager's digest for that recorded intent. Process start is ordered
+   through a subsecond boot-relative clock (not `/proc/stat`'s whole-second
+   `btime`) against the nanosecond file mtime. A descriptor the process still
    holds open is preferred, but it is read under the same ordering proof: a
    descriptor resolves through the path, so an in-place rewrite changes what it
    reads.
@@ -95,15 +97,14 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
 The evidence is a verified restart tied to an unchanged configuration
 generation, never a path digest on its own. A reader that parsed one version and
 closed it, followed by a same-second atomic replacement, returned the new digest
-in every trial while the process still held the old contents. Whole-second
-timestamps cannot order two events inside one second, so equal seconds are
-inconclusive and yield **no** evidence.
+in every trial while the process still held the old contents. A start within
+the clock/tick resolution is inconclusive and yields **no** evidence.
 
 The helper enforces the second leg independently: a healthy verdict must also
 carry `--expect-config-digest`, the digest is rechecked under the confirmation
 lock before anything commits, and a missing or mismatched digest is refused
-rather than silently downgraded to a rollback. An operator rollback stays an
-explicit decision.
+rather than silently downgraded to a rollback. An explicit unhealthy rollback
+carries no digest requirement. An operator rollback stays an explicit decision.
 
 The two refusal classes are deliberately different:
 
@@ -143,9 +144,11 @@ Installed ──begin_activation──▶ activation intent (snapshot held)
 
 `begin_activation` records a durable activation intent under the normal
 transaction journal, sets a bounded `ACTIVATION_WINDOW_SECONDS` deadline, and
-holds one bounded rollback snapshot per contact. The snapshot is the config
-rebuilt **without** the contact: Stage A already wrote the contact into the
-active TOML, so restoring that file would restore the key whose activation
+holds one bounded rollback snapshot per contact. Only one activation intent may
+be in flight per tenant: a second contact is refused until the first resolves,
+so the intent-scoped digest read owns exactly one snapshot. The snapshot is the
+config rebuilt **without** the contact: Stage A already wrote the contact into
+the active TOML, so restoring that file would restore the key whose activation
 never passed a health check.
 
 `confirm_activation` resolves the intent against a strict health verdict

@@ -179,6 +179,13 @@ fn ledger_contact_state_permits_migration(state: &str) -> bool {
     SETTLED_LEDGER_CONTACT_STATES.contains(&state)
 }
 
+/// Whether this contact owns a recorded Stage B activation intent.
+fn contact_has_activation_intent(contact: &LedgerContact) -> bool {
+    contact.activation_deadline != 0
+        || !contact.rollback_tx_id.is_empty()
+        || !contact.rollback_contact_toml_hash.is_empty()
+}
+
 /// Whether this contact carries no unfinished Stage B–D decision.
 ///
 /// `validate_ledger` checks the state name and the shape of these columns;
@@ -186,9 +193,7 @@ fn ledger_contact_state_permits_migration(state: &str) -> bool {
 /// keeps a settled state name while recording its bounded rollback snapshot.
 fn ledger_contact_permits_migration(contact: &LedgerContact) -> bool {
     ledger_contact_state_permits_migration(&contact.state)
-        && contact.activation_deadline == 0
-        && contact.rollback_tx_id.is_empty()
-        && contact.rollback_contact_toml_hash.is_empty()
+        && !contact_has_activation_intent(contact)
         && contact.pending_offer_id.is_empty()
         && !contact.compromised
         && contact.revocation_generation == 0
@@ -5262,6 +5267,11 @@ fn begin_activation_with_crash(
     let old_ledger = workspace.read_required(LEDGER_FILE)?;
     let old_config = workspace.read_required(CONFIG_FILE)?;
     let mut ledger = parse_ledger(&old_ledger, scope_id)?;
+    // One intent per tenant keeps the intent-scoped digest read unambiguous:
+    // every live rollback snapshot belongs to the exchange being confirmed.
+    if ledger.contacts.values().any(contact_has_activation_intent) {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
     if !installed_reservation_matches(&secret, &ledger)? {
         return Err(KeyManagerError::InvalidExchangeState);
     }
@@ -10104,6 +10114,66 @@ my_dm_chacha_secret = "{bob_private}"
         ));
     }
 
+    #[test]
+    fn activation_refuses_a_second_contact_intent_until_the_first_resolves() {
+        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const SECOND: &str = "11111111111111111111111111111111";
+        let (pair, _) = installed_pair();
+        install_second_contact(&pair);
+
+        let _first = begin_activation(&pair.initiator, SCOPE, FIRST, EXCHANGE_NOW + 10)
+            .expect("first intent");
+        let first_digest = activation_config_digest(&pair.initiator, SCOPE, FIRST)
+            .expect("the only intent's digest is readable");
+        assert!(matches!(
+            begin_activation(&pair.initiator, SCOPE, SECOND, EXCHANGE_NOW + 11),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        assert_eq!(
+            secure_directory_files(&workspace, ROLLBACK_DIR)
+                .expect("rollback directory")
+                .len(),
+            1,
+            "the refused second intent must not leave a snapshot"
+        );
+        let ledger = parse_ledger(
+            &workspace.read_required(LEDGER_FILE).expect("ledger"),
+            SCOPE,
+        )
+        .expect("ledger");
+        assert_eq!(ledger.contacts["carol"].activation_deadline, 0);
+
+        let (outcome, _) = confirm_activation_verified(
+            &pair.initiator,
+            SCOPE,
+            FIRST,
+            ActivationHealth::Healthy,
+            &first_digest,
+            EXCHANGE_NOW + 20,
+        )
+        .expect("the open intent still confirms normally");
+        assert_eq!(outcome, ActivationOutcome::Activated);
+
+        begin_activation(&pair.initiator, SCOPE, SECOND, EXCHANGE_NOW + 30)
+            .expect("a second contact activates after the first intent resolves");
+        let second_digest =
+            activation_config_digest(&pair.initiator, SCOPE, SECOND).expect("second intent digest");
+        assert_eq!(
+            confirm_activation_verified(
+                &pair.initiator,
+                SCOPE,
+                SECOND,
+                ActivationHealth::Healthy,
+                &second_digest,
+                EXCHANGE_NOW + 40,
+            )
+            .expect("confirm second contact")
+            .0,
+            ActivationOutcome::Activated
+        );
+    }
+
     // The rollback snapshot is secret-bearing state: it must never appear in a
     // migration payload, and its presence must block one.
     #[test]
@@ -11619,6 +11689,24 @@ my_dm_chacha_secret = "{bob_private}"
             sha256(&active)
         );
         let _ = intent;
+    }
+
+    #[test]
+    fn verified_unhealthy_confirmation_needs_no_loaded_config_digest() {
+        const EXCHANGE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (pair, _) = installed_pair();
+        begin_activation(&pair.initiator, SCOPE, EXCHANGE, EXCHANGE_NOW + 10).expect("intent");
+        let (outcome, status) = confirm_activation_verified(
+            &pair.initiator,
+            SCOPE,
+            EXCHANGE,
+            ActivationHealth::Unhealthy,
+            "",
+            EXCHANGE_NOW + 20,
+        )
+        .expect("an unhealthy verdict needs no digest");
+        assert_eq!(outcome, ActivationOutcome::RolledBack);
+        assert_eq!(status.state, ExchangeState::RolledBack.as_str());
     }
 
     /// BJR-1: the digest is rechecked under the confirmation lock, so a healthy

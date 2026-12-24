@@ -577,15 +577,15 @@ darkirc_daemon_pid() {
 #    holds one, so it names the file that process actually has rather than a
 #    path that may since have been replaced.
 #
-# BJR-4: the path digest alone can report bytes the process never read. A
-# reader that parsed version 1 and closed it, followed by a same-second atomic
-# replacement with version 2, returned the version 2 digest in every trial.
-# Whole-second timestamps cannot order two events inside one second, so equal
-# seconds are ambiguous and yield NO evidence at all — never a path digest. Any
-# failed step therefore means "unknown", and the caller keeps the intent
-# recoverable instead of treating it as a failed health check.
+# BJR-4/BJT-2: the ordering uses subsecond boot-relative time, not /proc/stat's
+# whole-second btime (which can precede the real boot by nearly a second) or
+# file mtimes at one-second resolution. A reader that parsed version 1 and
+# closed it, followed by a same-second atomic replacement with version 2, must
+# not be accepted. Ambiguity within the clock/tick resolution yields NO
+# evidence, never a path digest; the caller keeps the intent recoverable
+# instead of treating missing evidence as a failed health check.
 darkirc_loaded_config_digest() {
-  local name="$1" pid config_path argv field link digest started_at before after
+  local name="$1" pid config_path argv field link digest started_at before before_ns after
   require_cmd sha256sum
   config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
   [[ -f "$config_path" && ! -L "$config_path" ]] || return 1
@@ -603,11 +603,12 @@ darkirc_loaded_config_digest() {
 
   # 2. The restart must prove the ordering. A process that predates the last
   #    write is the "healthy service, stale configuration" case health alone
-  #    cannot see, and an equal-second pair proves nothing either way.
-  started_at="$(darkirc_process_start_time "$pid")" || return 1
-  before="$(stat -c %Y -- "$config_path" 2>/dev/null)" || return 1
-  [[ "$started_at" =~ ^[0-9]+$ && "$before" =~ ^[0-9]+$ ]] || return 1
-  ((started_at > before)) || return 1
+  #    cannot see.
+  started_at="$(darkirc_process_start_time_ns "$pid")" || return 1
+  before="$(stat -c '%.9Y' -- "$config_path" 2>/dev/null || true)"
+  before_ns="$(darkirc_timestamp_ns "$before")" || return 1
+  [[ "$started_at" =~ ^[0-9]+$ ]] || return 1
+  ((started_at > before_ns)) || return 1
 
   # 3. Prefer the descriptor the process itself holds open.
   digest=""
@@ -620,21 +621,38 @@ darkirc_loaded_config_digest() {
 
   # The generation must be unchanged across the read, or the digest describes
   # bytes that were not the ones the process started against.
-  after="$(stat -c %Y -- "$config_path" 2>/dev/null)" || return 1
-  [[ "$after" == "$before" ]] || return 1
+  after="$(stat -c '%.9Y' -- "$config_path" 2>/dev/null || true)"
+  [[ -n "$after" && "$after" == "$before" ]] || return 1
   [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
   printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
 }
 
-# Print the POSIX start time of a process, or fail.
+# Print a POSIX timestamp as epoch nanoseconds, or fail.
+darkirc_timestamp_ns() {
+  local value="$1" seconds fraction
+  [[ "$value" =~ ^([0-9]+)(\.([0-9]{1,9}))?$ ]] || return 1
+  seconds="${BASH_REMATCH[1]}"
+  fraction="${BASH_REMATCH[3]:-}"
+  fraction="${fraction}000000000"
+  fraction="${fraction:0:9}"
+  printf '%s\n' "$((10#$seconds * 1000000000 + 10#$fraction))"
+}
+
+# Print a conservative lower bound, in epoch nanoseconds, of a process's
+# start time, or fail.
 #
 # /proc/<pid> directory timestamps track activity, not exec, so they cannot be
 # used here. Field 22 of /proc/<pid>/stat is starttime in clock ticks since
-# boot; with the boot time from /proc/stat's btime line it becomes POSIX time.
-# The comm field may contain spaces and parentheses, so everything up to the
-# last ')' is dropped before splitting.
-darkirc_process_start_time() {
-  local pid="$1" stat_line rest ticks boot hz
+# boot; the comm field may contain spaces and parentheses, so everything up to
+# the last ')' is dropped before splitting. /proc/stat's btime only has
+# whole-second precision and can land almost a second before the true boot, so
+# pair /proc/uptime (boot-relative, centisecond precision) with a realtime read
+# taken immediately before it. Reading realtime first makes the derived boot
+# epoch a conservative lower bound; flooring starttime ticks is also
+# conservative. A process started after the config write therefore proves the
+# ordering, while a start within the resolution stays inconclusive.
+darkirc_process_start_time_ns() {
+  local pid="$1" stat_line rest ticks hz realtime_ns uptime uptime_ns tick_ns
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   stat_line="$(<"/proc/$pid/stat")" || return 1
   # Drop through the last ')' so a comm containing spaces or parentheses
@@ -643,11 +661,14 @@ darkirc_process_start_time() {
   # `rest` now starts at field 3 (state); starttime is field 22, so 20 more.
   ticks="$(awk '{ print $20; exit }' <<<"$rest")"
   [[ "$ticks" =~ ^[0-9]+$ ]] || return 1
-  boot="$(awk '$1 == "btime" { print $2; exit }' /proc/stat 2>/dev/null || true)"
-  [[ "$boot" =~ ^[0-9]+$ ]] || return 1
   hz="$(getconf CLK_TCK 2>/dev/null || true)"
   [[ "$hz" =~ ^[1-9][0-9]*$ ]] || return 1
-  printf '%s\n' "$((boot + ticks / hz))"
+  realtime_ns="$(date +%s%N 2>/dev/null || true)"
+  [[ "$realtime_ns" =~ ^[0-9]+$ ]] || return 1
+  uptime="$(awk 'NR == 1 { print $1; exit }' /proc/uptime 2>/dev/null || true)"
+  uptime_ns="$(darkirc_timestamp_ns "$uptime")" || return 1
+  tick_ns=$((ticks * 1000000000 / hz))
+  printf '%s\n' "$((realtime_ns - uptime_ns + tick_ns))"
 }
 
 # Restart the tenant's DarkIRC services through mt-admin's own init path.

@@ -59,7 +59,7 @@ printf '#!/bin/sh\nsleep 30\n' >"$shim"
 chmod 0755 "$shim"
 
 spawn_holder() {
-  local argv_path="$1" hold_fd="$2"
+  local argv_path="$1" hold_fd="$2" cmdline
   python3 - "$shim" "$argv_path" "$hold_fd" <<'PYEOF' &
 import os
 import sys
@@ -72,16 +72,28 @@ os.execv(shim, ["darkirc", "--config", path, "30"])
 PYEOF
   STUB_PID=$!
   holder_pids+=("$STUB_PID")
-  sleep 1.2
+  # Wait for the real exec, not a fixed guess at Python's startup time.
+  for _ in {1..100}; do
+    cmdline="$(tr '\0' '\n' <"/proc/$STUB_PID/cmdline" 2>/dev/null || true)"
+    if grep -Fqx -- "--config" <<<"$cmdline" \
+      && grep -Fqx -- "$argv_path" <<<"$cmdline"; then
+      return 0
+    fi
+    sleep 0.02
+  done
+  fail "daemon shim did not exec"
 }
 
 expected_digest() {
   printf 'sha256:%s\n' "$(sha256sum -- "$config_path" | cut -d' ' -f1)"
 }
 
-# ── Fresh process, correct argv, configuration held open ───────────────────
+# The ordering gate measures subsecond boot-relative time, so a gap comfortably
+# above CLK_TCK's 10ms tick is enough regardless of wall-clock second edges.
 write_config
-sleep 1.2
+sleep 0.2
+
+# ── Fresh process, correct argv, configuration held open ───────────────────
 spawn_holder "$config_path" true
 got="$(darkirc_loaded_config_digest "$TENANT")" \
   || fail "a fresh daemon holding the intended config produced no evidence"
@@ -92,7 +104,7 @@ got="$(darkirc_loaded_config_digest "$TENANT")" \
 # A loader that parses and closes the file is normal; the argv and freshness
 # checks still bound what it could have read.
 write_config
-sleep 1.2
+sleep 0.2
 spawn_holder "$config_path" false
 got="$(darkirc_loaded_config_digest "$TENANT")" \
   || fail "a fresh daemon that closed the config produced no evidence"
@@ -103,9 +115,8 @@ got="$(darkirc_loaded_config_digest "$TENANT")" \
 # The exact case health alone cannot see: the daemon started before the
 # configuration was last written, so it cannot have loaded it.
 write_config
-sleep 1.2
+sleep 0.2
 spawn_holder "$config_path" true
-sleep 1.2
 printf 'irc_listen = "tcp://127.0.0.1:21002"\n' >"$config_path"
 if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
   fail "a daemon older than the configuration was accepted as having loaded it"
@@ -115,7 +126,7 @@ fi
 other_path="$fixture/other.toml"
 printf 'irc_listen = "tcp://127.0.0.1:21003"\n' >"$other_path"
 write_config
-sleep 1.2
+sleep 0.2
 spawn_holder "$other_path" true
 if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
   fail "a daemon started against another path was accepted"
@@ -129,7 +140,7 @@ fi
 
 # ── Missing configuration ──────────────────────────────────────────────────
 write_config
-sleep 1.2
+sleep 0.2
 spawn_holder "$config_path" false
 rm -f "$config_path"
 if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then

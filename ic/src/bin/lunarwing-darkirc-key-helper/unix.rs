@@ -100,41 +100,7 @@ pub(crate) fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or(KeyManagerError::InvalidTenant)?;
-    let mut options = Options::default();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--tenant" => options.tenant = Some(next_value(&mut args)?),
-            "--scope-id" => options.scope_id = Some(next_value(&mut args)?),
-            "--expected-uid" => options.expected_uid = Some(parse_u32(&next_value(&mut args)?)?),
-            "--expected-gid" => options.expected_gid = Some(parse_u32(&next_value(&mut args)?)?),
-            "--contact" => options.contact = Some(next_value(&mut args)?),
-            "--generator-profile" => options.generator_profile = Some(next_value(&mut args)?),
-            "--binary-sha256" => options.binary_sha256 = Some(next_value(&mut args)?),
-            "--binary-path" => options.binary_path = Some(next_value(&mut args)?),
-            "--helper-sha256" => options.helper_sha256 = Some(next_value(&mut args)?),
-            "--release-id" => options.release_id = Some(next_value(&mut args)?),
-            "--key-format" => options.key_format = Some(next_value(&mut args)?),
-            "--source-revision" => options.source_revision = Some(next_value(&mut args)?),
-            "--unbound" => options.unbound_validation = true,
-            "--yes" => options.yes = true,
-            "--json" => options.json = true,
-            "--out" => options.out_path = Some(next_value(&mut args)?),
-            "--in" => options.in_path = Some(next_value(&mut args)?),
-            "--expect-peer-fingerprint" => {
-                options.expect_peer_fingerprint = Some(next_value(&mut args)?)
-            }
-            "--expires" => options.expires_seconds = Some(parse_i64(&next_value(&mut args)?)?),
-            "--defer-apply" => options.defer_apply = true,
-            "--exchange-id" => options.exchange_id = Some(next_value(&mut args)?),
-            "--health" => options.health = Some(next_value(&mut args)?),
-            "--resolution" => options.resolution = Some(next_value(&mut args)?),
-            "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
-            _ => return Err(KeyManagerError::InvalidTenant),
-        }
-    }
-
+    let (command, mut options) = parse_cli(std::env::args().skip(1))?;
     let validated = if command == "validate-migration" && options.unbound_validation {
         None
     } else {
@@ -420,19 +386,16 @@ fn run() -> Result<()> {
                 .as_deref()
                 .ok_or(KeyManagerError::InvalidScope)?;
             let exchange_id = required_exchange_id(&options)?;
-            let health = confirm_verdict(&options)?;
+            let (health, expected_config_digest) = confirm_request(&options)?;
             // BJR-1: the verdict travels into the key manager with its
             // evidence, so the digest is rechecked under the confirmation lock
-            // before anything commits.
+            // before anything commits. Rollback carries no digest.
             let (_outcome, status) = confirm_activation_verified(
                 &paths,
                 scope,
                 exchange_id,
                 health,
-                options
-                    .expect_config_digest
-                    .as_deref()
-                    .ok_or(KeyManagerError::InvalidExchangeState)?,
+                expected_config_digest,
                 unix_now()?,
             )?;
             print_json(&status)
@@ -455,6 +418,44 @@ fn run() -> Result<()> {
         }
         _ => Err(KeyManagerError::InvalidTenant),
     }
+}
+
+fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<(String, Options)> {
+    let mut args = args.into_iter();
+    let command = args.next().ok_or(KeyManagerError::InvalidTenant)?;
+    let mut options = Options::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tenant" => options.tenant = Some(next_value(&mut args)?),
+            "--scope-id" => options.scope_id = Some(next_value(&mut args)?),
+            "--expected-uid" => options.expected_uid = Some(parse_u32(&next_value(&mut args)?)?),
+            "--expected-gid" => options.expected_gid = Some(parse_u32(&next_value(&mut args)?)?),
+            "--contact" => options.contact = Some(next_value(&mut args)?),
+            "--generator-profile" => options.generator_profile = Some(next_value(&mut args)?),
+            "--binary-sha256" => options.binary_sha256 = Some(next_value(&mut args)?),
+            "--binary-path" => options.binary_path = Some(next_value(&mut args)?),
+            "--helper-sha256" => options.helper_sha256 = Some(next_value(&mut args)?),
+            "--release-id" => options.release_id = Some(next_value(&mut args)?),
+            "--key-format" => options.key_format = Some(next_value(&mut args)?),
+            "--source-revision" => options.source_revision = Some(next_value(&mut args)?),
+            "--unbound" => options.unbound_validation = true,
+            "--yes" => options.yes = true,
+            "--json" => options.json = true,
+            "--out" => options.out_path = Some(next_value(&mut args)?),
+            "--in" => options.in_path = Some(next_value(&mut args)?),
+            "--expect-peer-fingerprint" => {
+                options.expect_peer_fingerprint = Some(next_value(&mut args)?)
+            }
+            "--expires" => options.expires_seconds = Some(parse_i64(&next_value(&mut args)?)?),
+            "--defer-apply" => options.defer_apply = true,
+            "--exchange-id" => options.exchange_id = Some(next_value(&mut args)?),
+            "--health" => options.health = Some(next_value(&mut args)?),
+            "--resolution" => options.resolution = Some(next_value(&mut args)?),
+            "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
+            _ => return Err(KeyManagerError::InvalidTenant),
+        }
+    }
+    Ok((command, options))
 }
 
 /// The digest the loaded-configuration gate compares against.
@@ -523,6 +524,22 @@ fn confirm_verdict(options: &Options) -> Result<ActivationHealth> {
         Some("healthy") if options.expect_config_digest.is_some() => Ok(ActivationHealth::Healthy),
         _ => Err(KeyManagerError::InvalidExchangeState),
     }
+}
+
+/// Verdict and loaded-config evidence for one confirmation request.
+///
+/// Healthy requires the digest; an unhealthy rollback never carries one, and
+/// the key manager ignores the digest on that path.
+fn confirm_request(options: &Options) -> Result<(ActivationHealth, &str)> {
+    let health = confirm_verdict(options)?;
+    let expected = match health {
+        ActivationHealth::Healthy => options
+            .expect_config_digest
+            .as_deref()
+            .ok_or(KeyManagerError::InvalidExchangeState)?,
+        ActivationHealth::Unhealthy => options.expect_config_digest.as_deref().unwrap_or_default(),
+    };
+    Ok((health, expected))
 }
 
 #[derive(Debug)]
@@ -1879,6 +1896,46 @@ mod tests {
                 Err(KeyManagerError::InvalidExchangeState)
             ));
         }
+    }
+
+    #[test]
+    fn rollback_confirmation_without_digest_survives_the_real_helper_parser() {
+        let args = [
+            "confirm-activation",
+            "--tenant",
+            "alice",
+            "--scope-id",
+            "00112233445566778899aabbccddeeff",
+            "--exchange-id",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--json",
+            "--health",
+            "unhealthy",
+        ]
+        .map(str::to_owned);
+        let (command, options) = parse_cli(args).expect("real helper rollback arguments");
+        assert_eq!(command, "confirm-activation");
+        let (health, digest) = confirm_request(&options).expect("rollback needs no digest");
+        assert_eq!(health, ActivationHealth::Unhealthy);
+        assert!(digest.is_empty());
+
+        let healthy = Options {
+            health: Some("healthy".to_owned()),
+            ..Options::default()
+        };
+        assert!(matches!(
+            confirm_request(&healthy),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        let healthy = Options {
+            health: Some("healthy".to_owned()),
+            expect_config_digest: Some("sha256:aaaa".to_owned()),
+            ..Options::default()
+        };
+        assert_eq!(
+            confirm_request(&healthy).expect("healthy evidence"),
+            (ActivationHealth::Healthy, "sha256:aaaa")
+        );
     }
 
     #[test]
