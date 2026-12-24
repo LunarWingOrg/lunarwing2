@@ -726,6 +726,10 @@ Commands:
                                    Public-only Stage A exchange; complete is deferred
   darkirc-contact export-migration|stage-migration|import-migration|migration-ready|recover ...
                                    Structured, settled-state DarkIRC migration
+  darkirc-contact activate|confirm-activation|resolve-activation ...
+                                   Stage B local activation: record the intent,
+                                   then confirm on strict health AND the
+                                   configuration the daemon actually loaded
   darkirc-contact validate-migration --in - [--unbound]
                                    Validate a manifest without tenant-state writes
   darkirc-health <tenant> --strict [--json]

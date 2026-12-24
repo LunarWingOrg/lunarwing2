@@ -521,6 +521,93 @@ darkirc_health_strict() {
   return 1
 }
 
+# ── Stage B operator activation ───────────────────────────────────────────
+# Health and loaded configuration are two separate gates. A healthy service
+# can still be running a configuration that predates the activation write, so
+# strict health alone must never promote a contact to LocallyActivated. The
+# adapter's /health carries no loaded-config fingerprint at all, so the
+# configuration evidence is collected here, independently, from the daemon
+# process itself.
+
+# Print the PID of the tenant's running DarkIRC daemon, or fail.
+#
+# On systemd this is the unit's MainPID read through the tenant user manager
+# (never the system bus). On OpenRC the pidfile holds the supervisor's PID, so
+# the daemon PID comes from supervise-daemon's own child_pid record. The PID
+# must belong to the tenant and /proc/<pid>/exe must be the pinned immutable
+# release daemon; a stale or replaced executable fails closed.
+darkirc_daemon_pid() {
+  local name="$1" svc="lunarwing-darkirc-$1" pid
+  name="$(sanitize_name "$name")"
+  tenant_exists_in_registry "$name" || return 1
+  tenant_darkirc_enabled "$name" || return 1
+  ensure_init_system
+  darkirc_resolve_release || return 1
+  [[ -x "$DARKIRC_RELEASE_DAEMON" ]] || return 1
+
+  if [[ "$INIT_SYSTEM" == openrc ]]; then
+    local record="${RC_SVCDIR:-/run/openrc}/options/${svc}/child_pid"
+    [[ -r "$record" ]] || return 1
+    pid="$(cat -- "$record" 2>/dev/null | _daemon_pid_read_record)" || return 1
+  else
+    pid="$(_systemctl_user "$name" show "${svc}.service" -p MainPID --value 2>/dev/null \
+      | _daemon_pid_read_record)" || return 1
+  fi
+
+  [[ -d "/proc/$pid" ]] || return 1
+  [[ "$(stat -c %u "/proc/$pid" 2>/dev/null || echo -1)" == "$(id -u "$name")" ]] || return 1
+  _exe_matches_path "$pid" "$DARKIRC_RELEASE_DAEMON" || return 1
+  printf '%s\n' "$pid"
+}
+
+# Print "sha256:<hex>" of the configuration file the running daemon actually
+# has open, or fail.
+#
+# This reads the daemon's own open file descriptors, so it is evidence about
+# what that process loaded rather than about what the filesystem holds now. A
+# daemon that never opened the configuration, or that opened a different path,
+# yields no evidence and the caller must not confirm activation.
+darkirc_loaded_config_digest() {
+  local name="$1" pid link target digest
+  require_cmd sha256sum
+  pid="$(darkirc_daemon_pid "$name")" || return 1
+  for link in "/proc/$pid/fd/"*; do
+    target="$(readlink -- "$link" 2>/dev/null || true)"
+    [[ "$target" == "$(tenant_state_dir "$name")/darkirc/darkirc_config.toml" ]] || continue
+    # The file is opened through /proc/<pid>/fd, so the digest is of the exact
+    # bytes this process holds open, not of a path that may since have moved.
+    digest="$(sha256sum "/proc/$pid/fd/${link##*/}" 2>/dev/null || true)"
+    [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
+    printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  done
+  return 1
+}
+
+# Restart the tenant's DarkIRC services through mt-admin's own init path.
+#
+# The key manager never restarts anything; the operator path does, and only
+# through the tenant user manager or OpenRC, so systemd and OpenRC stay
+# first-class and no bare system-bus systemctl call is introduced.
+darkirc_restart_services() {
+  local name="$1"
+  name="$(sanitize_name "$name")"
+  tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  tenant_darkirc_enabled "$name" || die "DarkIRC is disabled for tenant '$name'"
+  ensure_init_system
+  if [[ "$INIT_SYSTEM" == systemd ]]; then
+    _systemctl_user "$name" restart "lunarwing-darkirc-${name}.service" \
+      || die "DarkIRC daemon restart failed for '$name'"
+    _systemctl_user "$name" restart "lunarwing-darkirc-adapter-${name}.service" \
+      || die "DarkIRC adapter restart failed for '$name'"
+  else
+    _openrc_service "lunarwing-darkirc-${name}" restart \
+      || die "DarkIRC daemon restart failed for '$name'"
+    _openrc_service "lunarwing-darkirc-adapter-${name}" restart \
+      || die "DarkIRC adapter restart failed for '$name'"
+  fi
+}
+
 add_tenant() {
   local name="$1"
   local docker_group="${2:-false}"

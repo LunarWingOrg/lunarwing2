@@ -2425,6 +2425,71 @@ restore_darkirc_migration_locked() {
     --tenant "$name" --scope-id "$scope_id"
 }
 
+# Stage B operator activation, in three explicit steps.
+#
+# 1. `activate` records the journaled intent BEFORE any restart or reload, so a
+#    crash between the intent and the verdict recovers to the pre-activation
+#    state or to the intent, never to a half-applied one.
+# 2. The restart happens through mt-admin's own init path, then BOTH gates run:
+#    strict service/adapter health, and independent evidence that the running
+#    daemon has the intended configuration open.
+# 3. Only when both succeed inside the activation window does `confirm-activation`
+#    carry the healthy verdict and the matched digest to the key manager. Any
+#    other outcome passes an explicit unhealthy verdict, which rolls back this
+#    contact alone. Missing configuration evidence is never downgraded to a
+#    rollback on its own — an operator decision stays explicit.
+darkirc_activation_activate_locked() {
+  local name="$1" scope_id="$2" exchange_id="$3"
+  run_darkirc_key_helper "$name" activate \
+    --tenant "$name" --scope-id "$scope_id" --exchange-id "$exchange_id" --json
+  darkirc_restart_services "$name"
+  say "activation intent recorded for $name; services restarted; now run confirm-activation"
+}
+
+darkirc_activation_confirm_locked() {
+  local name="$1" scope_id="$2" exchange_id="$3"
+  local expected loaded verdict
+  # The digest the key manager reads for this tenant, from the same helper that
+  # will commit the decision.
+  expected="$(run_darkirc_key_helper "$name" config-digest \
+    --tenant "$name" --scope-id "$scope_id" --json \
+    | jq -er '.config_sha256' 2>/dev/null)" \
+    || die "cannot read the active DarkIRC configuration digest for '$name'"
+  [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] \
+    || die "unexpected DarkIRC configuration digest shape for '$name'"
+
+  verdict="unhealthy"
+  if darkirc_health_strict "$name" 10 true; then
+    loaded="$(darkirc_loaded_config_digest "$name" 2>/dev/null || true)"
+    if [[ "$loaded" == "$expected" ]]; then
+      verdict="healthy"
+    else
+      say "DarkIRC daemon did not load the intended configuration for $name" >&2
+    fi
+  fi
+
+  local -a confirm_args=(
+    confirm-activation --tenant "$name" --scope-id "$scope_id"
+    --exchange-id "$exchange_id" --health "$verdict" --json
+  )
+  if [[ "$verdict" == healthy ]]; then
+    confirm_args+=(--expect-config-digest "$expected")
+  fi
+  run_darkirc_key_helper "$name" "${confirm_args[@]}"
+}
+
+darkirc_activation_resolve_locked() {
+  local name="$1" scope_id="$2" exchange_id="$3" resolution="$4"
+  run_darkirc_key_helper "$name" resolve-activation \
+    --tenant "$name" --scope-id "$scope_id" --exchange-id "$exchange_id" \
+    --resolution "$resolution" --json
+  # A retry reinstalls the contact, so the daemon must reload before a later
+  # activation can prove what it loaded.
+  if [[ "$resolution" == retried ]]; then
+    darkirc_restart_services "$name"
+  fi
+}
+
 _darkirc_contact_command_locked() {
   local operation="$1" name="$2" contact=""
   shift 2
@@ -2481,6 +2546,9 @@ _darkirc_contact_command_locked() {
     restore-migration)
       [[ $# -eq 0 ]] || die "restore-migration accepts no extra arguments"
       ;;
+    activate|confirm-activation|resolve-activation)
+      darkirc_activation_args helper_args "$operation" "$@"
+      ;;
     *) die "unsupported DarkIRC contact operation '$operation'" ;;
   esac
 
@@ -2490,6 +2558,18 @@ _darkirc_contact_command_locked() {
   fi
 
   case "$operation" in
+    activate)
+      with_darkirc_writer_lock "$name" darkirc_activation_activate_locked \
+        "$name" "$scope_id" "$DARKIRC_ACTIVATION_EXCHANGE_ID"
+      ;;
+    confirm-activation)
+      with_darkirc_writer_lock "$name" darkirc_activation_confirm_locked \
+        "$name" "$scope_id" "$DARKIRC_ACTIVATION_EXCHANGE_ID"
+      ;;
+    resolve-activation)
+      with_darkirc_writer_lock "$name" darkirc_activation_resolve_locked \
+        "$name" "$scope_id" "$DARKIRC_ACTIVATION_EXCHANGE_ID" "$DARKIRC_ACTIVATION_RESOLUTION"
+      ;;
     adopt|prepare|respond|complete|cancel|recover|migration-ready|export-migration|stage-migration|import-migration)
       with_darkirc_writer_lock "$name" run_darkirc_key_helper "$name" "${helper_args[@]}"
       ;;
@@ -2497,6 +2577,40 @@ _darkirc_contact_command_locked() {
       run_darkirc_key_helper "$name" "${helper_args[@]}"
       ;;
   esac
+}
+
+# Stage B activation arguments.
+#
+# Every new operation must be reachable through BOTH dispatch steps: this
+# argument handler and the writer dispatch above. Adding an operation here
+# alone makes it return success with one lifecycle lock, zero writer locks and
+# zero helper calls.
+darkirc_activation_args() {
+  # shellcheck disable=SC2178  # args_ref is intentionally an array nameref.
+  local -n args_ref="$1"
+  local operation="$2" exchange_id="" resolution="" json=false
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --exchange-id) [[ $# -ge 2 && -z "$exchange_id" ]] || die "$operation requires one exchange ID"; exchange_id="$2"; shift 2 ;;
+      --resolution) [[ "$operation" == resolve-activation && $# -ge 2 && -z "$resolution" ]] \
+        || die "only resolve-activation accepts one --resolution value"; resolution="$2"; shift 2 ;;
+      --json) [[ "$json" == false ]] || die "duplicate --json"; json=true; shift ;;
+      *) die "unknown $operation argument: $1" ;;
+    esac
+  done
+  [[ -n "$exchange_id" ]] || die "$operation requires --exchange-id"
+  if [[ "$operation" == resolve-activation ]]; then
+    [[ "$resolution" == retried || "$resolution" == cancelled ]] \
+      || die "resolve-activation requires --resolution retried|cancelled"
+  elif [[ -n "$resolution" ]]; then
+    die "$operation does not accept --resolution"
+  fi
+  DARKIRC_ACTIVATION_EXCHANGE_ID="$exchange_id"
+  DARKIRC_ACTIVATION_RESOLUTION="$resolution"
+  args_ref+=(--exchange-id "$exchange_id")
+  [[ "$operation" != resolve-activation ]] || args_ref+=(--resolution "$resolution")
+  [[ "$json" == false ]] || args_ref+=(--json)
 }
 
 darkirc_exchange_prepare_args() {
