@@ -520,9 +520,7 @@ fn rolled_back_resolution(options: &Options) -> Result<RolledBackResolution> {
 fn confirm_verdict(options: &Options) -> Result<ActivationHealth> {
     match options.health.as_deref() {
         Some("unhealthy") => Ok(ActivationHealth::Unhealthy),
-        Some("healthy") if options.expect_config_digest.is_some() => {
-            Ok(ActivationHealth::Healthy)
-        }
+        Some("healthy") if options.expect_config_digest.is_some() => Ok(ActivationHealth::Healthy),
         _ => Err(KeyManagerError::InvalidExchangeState),
     }
 }
