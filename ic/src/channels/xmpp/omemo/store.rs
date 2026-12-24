@@ -1767,6 +1767,131 @@ mod tests {
         assert!(store_files(store.v2_dir()) == before);
     }
 
+    /// BJP-1: an interruption while the journal is being replaced must leave a
+    /// complete journal behind, so two successive opens still recover.
+    ///
+    /// The update is staged beside the journal, so the previous journal is
+    /// intact whether the stop lands before or after the snapshot is published.
+    #[test]
+    fn an_interrupted_journal_publication_keeps_a_complete_journal() {
+        for update in [1usize, 2, 5, 9] {
+            let dir = TempDir::new().unwrap();
+            let store = OmemoStore::new(dir.path()).unwrap();
+            store.initialize(0).unwrap();
+            store.stage_peer_records();
+            let before = store_files(store.v2_dir());
+
+            let staging = interrupt_migration(&store, update);
+            let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+            // Reproduce the writer's own window: the next snapshot is staged
+            // and the process dies before it replaces the journal.
+            let mut journal = read_journal(&journal_path).unwrap().unwrap();
+            journal.steps.push(JournalStep::StageIdentity);
+            stage_journal(&journal_path, &journal).unwrap();
+            assert!(read_journal(&journal_path).unwrap().is_some());
+
+            let first = store.initialize(0);
+            let second = store.initialize(0);
+
+            assert!(first.is_ok(), "update {update} first open: {first:?}");
+            assert!(second.is_ok(), "update {update} second open: {second:?}");
+            assert!(!staging.exists());
+            assert!(store_files(store.v2_dir()) == before);
+        }
+    }
+
+    /// BJP-2: a rollback interrupted after it restored the original identity
+    /// must resume rather than move that identity out of the live store again.
+    ///
+    /// A first open reverses the last two steps, which put the original
+    /// identity back and retire the replacement, and is killed before it
+    /// records that progress. Both later opens must complete.
+    #[test]
+    fn an_interrupted_rollback_resumes_instead_of_replaying_restored_records() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+        let before = store_files(store.v2_dir());
+
+        let staging = interrupt_migration(&store, usize::MAX);
+        let journal = read_journal(&staging.join(PROFILE_STAGING_JOURNAL))
+            .unwrap()
+            .unwrap();
+        let backup = OmemoStore {
+            root: store.root.clone(),
+            v2_dir: staging.clone(),
+        };
+        let staged = OmemoStore {
+            root: store.root.clone(),
+            v2_dir: staging.join(PROFILE_STAGING_NEXT),
+        };
+        for step in journal.steps.iter().rev().take(2) {
+            undo_step(&store, &backup, &staged, step).unwrap();
+        }
+        assert_eq!(
+            fs::read(store.identity_path()).unwrap(),
+            before[&store.identity_path()]
+        );
+
+        let first = store.initialize(0);
+        let second = store.initialize(0);
+
+        assert!(first.is_ok(), "first reopen: {first:?}");
+        assert!(second.is_ok(), "second reopen: {second:?}");
+        assert!(!staging.exists());
+        assert!(store_files(store.v2_dir()) == before);
+    }
+
+    /// A completed migration whose cleanup was interrupted is cleanup, not a
+    /// rollback: recovery discards the retired copies and keeps the migrated
+    /// records, and a second recovery is a no-op.
+    #[test]
+    fn an_interrupted_cleanup_of_a_completed_migration_is_not_rolled_back() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+
+        let staging = interrupt_migration(&store, usize::MAX);
+        let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+        let mut journal = read_journal(&journal_path).unwrap().unwrap();
+        journal.completed = true;
+        write_journal(&journal_path, &journal).unwrap();
+
+        store.recover_interrupted_migration().unwrap();
+        store.recover_interrupted_migration().unwrap();
+
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(store.identity_path()).unwrap(),
+            b"replacement-identity"
+        );
+        assert!(!store.sessions_dir().exists());
+    }
+
+    /// A rollback whose retired material has partly disappeared must never be
+    /// reported as a successful recovery: the staging tree is retained and the
+    /// open fails, so the missing record is not silently accepted.
+    #[test]
+    fn a_rollback_with_a_missing_retired_record_is_retained_and_refused() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+
+        let staging = interrupt_migration(&store, 4);
+        // The backup of the retired sessions directory is gone, so nothing can
+        // restore the live one.
+        fs::remove_dir_all(staging.join("sessions")).unwrap();
+
+        let err = store.initialize(0).unwrap_err();
+
+        assert!(matches!(err, OmemoStoreError::InterruptedMigration(_)));
+        assert!(staging.exists());
+        assert!(!store.sessions_dir().exists());
+    }
+
     /// The new tag prevents a second migration on the next open.
     #[test]
     fn a_purged_store_is_idempotent_on_the_next_load() {
