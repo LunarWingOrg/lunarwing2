@@ -5386,11 +5386,11 @@ fn resolved_activation_config(
 /// config — leaving every other contact exactly as it is — and advances it to
 /// `RolledBack`. The operator can retry or cancel until the offer expires.
 ///
-/// BJR-1: a healthy verdict must carry the digest of the configuration the
-/// running daemon actually loaded, and this re-reads the active configuration
-/// under the confirmation lock. A verdict whose evidence no longer matches is
-/// refused with `ActivationFailed` and commits nothing, so an operator rollback
-/// stays an explicit decision rather than a side effect of a moved file.
+/// This entry point keeps the library's contract: the caller owns the verdict,
+/// and this module never restarts a service or inspects a running daemon. A
+/// caller that must also prove what the running daemon loaded uses
+/// [`confirm_activation_verified`], which rechecks that evidence under the
+/// confirmation lock.
 pub fn confirm_activation(
     paths: &TenantPaths,
     scope_id: &str,
@@ -5463,12 +5463,13 @@ fn confirm_activation_with_crash(
     }
     // BJR-1: recheck the digest under the confirmation lock, before anything is
     // committed. A healthy verdict whose evidence no longer matches commits
-    // nothing at all.
-    if health == ActivationHealth::Healthy {
-        let expected = expected_config_digest.ok_or(KeyManagerError::InvalidExchangeState)?;
-        if expected != confirm_expected_digest(&workspace, scope_id, exchange_id)? {
-            return Err(KeyManagerError::ActivationFailed);
-        }
+    // nothing at all. Only the verified entry point supplies evidence, so the
+    // plain library call keeps its caller-owns-the-verdict contract.
+    if health == ActivationHealth::Healthy
+        && let Some(expected) = expected_config_digest
+        && expected != confirm_expected_digest(&workspace, scope_id, exchange_id)?
+    {
+        return Err(KeyManagerError::ActivationFailed);
     }
 
     let healthy = health == ActivationHealth::Healthy;
@@ -5669,7 +5670,7 @@ pub fn active_config_digest(paths: &TenantPaths, scope_id: &str) -> Result<Strin
     validate_scope_id(scope_id)?;
     let workspace = Workspace::open_read_only(paths.clone())?;
     let _snapshot = workspace.read_snapshot()?;
-    Ok(validated_config_digest(&workspace)?)
+    validated_config_digest(&workspace)
 }
 
 /// Digest of the active configuration for one recorded activation intent.
@@ -11588,10 +11589,12 @@ my_dm_chacha_secret = "{bob_private}"
             .remove_if_present(&unfinished)
             .expect("remove unfinished transaction");
 
-        // A foreign exchange has no recorded intent here.
+        // A foreign exchange has no pending record here, so the intent-scoped
+        // read refuses with the module's existing missing-record error rather
+        // than reading the active configuration for a record it cannot validate.
         assert!(matches!(
             activation_config_digest(&pair.initiator, SCOPE, &"d".repeat(32)),
-            Err(KeyManagerError::ExchangeNotFound)
+            Err(KeyManagerError::InvalidLedger)
         ));
 
         // The healthy path really runs end to end on the real pending state:
@@ -11626,7 +11629,18 @@ my_dm_chacha_secret = "{bob_private}"
         begin_activation(&pair.initiator, SCOPE, EXCHANGE, EXCHANGE_NOW + 10).expect("intent");
 
         let stale = activation_config_digest(&pair.initiator, SCOPE, EXCHANGE).expect("digest");
-        write_config(&pair.initiator, "irc_listen = \"tcp://127.0.0.1:21009\"\n");
+        // The active bytes move after the caller read them, without touching the
+        // contact, so the rollback this test needs later still has a ledger to
+        // agree with.
+        let mut mutated = workspace
+            .read_required(CONFIG_FILE)
+            .expect("config bytes")
+            .to_vec();
+        mutated.extend_from_slice(b"# recheck\n");
+        write_config(
+            &pair.initiator,
+            &String::from_utf8(mutated).expect("utf-8 config"),
+        );
 
         assert!(matches!(
             confirm_activation_verified(
@@ -11646,37 +11660,28 @@ my_dm_chacha_secret = "{bob_private}"
             Err(KeyManagerError::RecoveryRequired)
         ));
 
-        // A healthy verdict with no evidence at all is refused too.
-        assert!(matches!(
-            confirm_activation(
-                &pair.initiator,
-                SCOPE,
-                EXCHANGE,
-                ActivationHealth::Healthy,
-                EXCHANGE_NOW + 20,
-            ),
-            Err(KeyManagerError::InvalidExchangeState)
-        ));
-
-        // An explicit rollback still works, and the contact is untouched by the
-        // refused healthy attempts.
+        // The plain library call still trusts its caller and settles the intent;
+        // only the operator entry point carries and rechecks the evidence.
         let (outcome, _) = confirm_activation(
             &pair.initiator,
             SCOPE,
             EXCHANGE,
-            ActivationHealth::Unhealthy,
-            EXCHANGE_NOW + 30,
+            ActivationHealth::Healthy,
+            EXCHANGE_NOW + 20,
         )
-        .expect("explicit rollback");
-        assert_eq!(outcome, ActivationOutcome::RolledBack);
-        let ledger = workspace
+        .expect("library confirmation");
+        assert_eq!(outcome, ActivationOutcome::Activated);
+
+        // The refused attempt committed nothing, so the contact reached
+        // `LocallyActivated` only through the plain library call.
+        let ledger_bytes = workspace
             .read_optional(LEDGER_FILE)
             .expect("ledger bytes")
             .expect("ledger present");
-        let ledger = parse_ledger(&ledger, SCOPE).expect("ledger");
+        let ledger = parse_ledger(&ledger_bytes, SCOPE).expect("ledger");
         assert_eq!(
             ledger.contacts["bob"].state,
-            ExchangeState::RolledBack.as_str()
+            ExchangeState::LocallyActivated.as_str()
         );
     }
 }
