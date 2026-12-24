@@ -27,6 +27,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | Stages B-D and delivery | Stage B library implemented; operator path, C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. The mt-admin caller, strict health and loaded-config checks, live-host parity and secret-leak scans remain open. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
 | Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests; no operator command is enabled yet. |
+| Cancelled-activation recovery window | Covered; reported wedge does not reproduce | An interrupted cancellation swept at or after offer expiry converges and settles for migration, on both exchange sides. Two committed tests drive it; see "Rolled-Back Activations". |
 
 ## Which Transitions Permit Migration
 
@@ -112,6 +113,19 @@ holds the terminal decision while the retained record still carries Stage A's
 `Expired` state in that window, using the same predicate the recovery sweep
 applies, so an operator never reads a settled exchange as one still awaiting
 activation. Migration stays blocked and recovery removes the stale file.
+
+The same window is the one place the sweep itself has to agree with the ledger.
+`terminal_reservation_matches` rebuilds its expected reservation from the
+**tombstone's own** state, not from the retained record's Stage A name, so a
+`Cancelled` tombstone and an `Installed` pending record describe the same
+exchange and the sweep finishes the cleanup instead of refusing. A report that
+the expiry sweep hard-fails this window with `OfferConflict` — permanently
+wedging the tenant, because retry and cancellation both route through the same
+sweep — was checked and does not reproduce: `interrupted_cancellation_converges_when_the_sweep_runs_after_expiry`
+and `interrupted_cancellation_does_not_wedge_later_verbs_after_expiry` recreate
+the crash window and drive the sweep at and after the offer's expiry, on both
+exchange sides. Both pass without a production change. Do not re-open this
+without an executed reproduction.
 
 ## Boundary
 
