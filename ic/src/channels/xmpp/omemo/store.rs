@@ -568,7 +568,10 @@ impl OmemoStore {
             // Reverse through the journal's own progress accounting, the same
             // loop a later open uses, so a reversal interrupted again resumes
             // instead of replaying a record that is already back in place.
-            if self.rollback_journal(work.path(), &journal_path, &mut journal).is_err() {
+            if self
+                .rollback_journal(work.path(), &journal_path, &mut journal)
+                .is_err()
+            {
                 // Never let TempDir cleanup destroy an unrestored backup.
                 let _ = work.keep();
                 return Err(OmemoStoreError::ProfileRollback);
@@ -1529,7 +1532,11 @@ mod tests {
 
     /// Journal one more step without applying its move: the state a rename
     /// that failed *after* its journal entry reached disk leaves behind.
-    fn journal_step_without_moving(staging: &Path, journal: &mut MigrationJournal, step: JournalStep) {
+    fn journal_step_without_moving(
+        staging: &Path,
+        journal: &mut MigrationJournal,
+        step: JournalStep,
+    ) {
         journal.steps.push(step);
         write_journal(&staging.join(PROFILE_STAGING_JOURNAL), journal).unwrap();
     }
