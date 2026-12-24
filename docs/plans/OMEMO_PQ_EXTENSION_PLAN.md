@@ -838,11 +838,48 @@ implemented rather than re-derived:
   ID, identity key pair and `trusted_identities` peer pins survive. A failed
   install reverses the moves. If rollback itself fails, the store reports an
   error and keeps the `.profile-` directory for recovery. This handles I/O
-  errors during the operation; it provides no multi-file crash transaction.
+  errors during the operation; the journal described below covers an
+  interrupted process.
 - [`ProfileTagState`] (`absent` / `current` / `purged`) describes one open.
   `OmemoDiagnostics` reflects the latest metadata applied to that manager.
   A session lookup leaves it unchanged; rebuilding a bundle can replace
   `purged` with `current`. The bridge response omits the field.
+
+**Crash recovery (2026-12-24, thirteenth pass).**
+
+[Note 36641](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36641)
+approved the twelfth pass and asked for recovery after an interrupted process
+to be defined and verified across restart *before* any real profile
+transition is authorised. The in-process rollback above answers a failed
+`rename`; it does not answer a process that is killed between two of them,
+because nothing on disk then says which moves completed.
+
+- **A durable journal precedes every step.** `migrate_profile` appends a
+  `JournalStep` (`Backup`, `Install`, `StageIdentity`, `BackupIdentity`,
+  `CommitIdentity`) to `journal` inside the staging directory and `fsync`s it
+  *before* the corresponding rename is applied. An entry therefore means
+  "this move may have happened", never "this move happened after the record
+  was lost".
+- **The identity is backed up, not overwritten.** The live `identity.json`
+  is renamed into the staging directory before the staged identity replaces
+  it, so the original is recoverable even after the commit step has run.
+- **Recovery runs before any account state is read.**
+  `open_signal_state` calls `recover_interrupted_migration` first, scanning
+  `v2` for `.profile-*` directories and replaying each journal backwards.
+  A step that was journalled but never applied is a no-op, so the replay is
+  idempotent. A store is therefore never served from a half-installed
+  profile, and the original tag and records come back intact — including
+  after a kill *following* the commit, where the store would otherwise look
+  complete while carrying the replacement identity.
+- **Recovery never guesses.** A staging directory whose journal is
+  unreadable, or whose journal is missing while it still holds retired live
+  material, is retained and reported as `InterruptedMigration` /
+  `JournalUnreadable`; the open fails instead of discarding material whose
+  provenance is unknown. Only a staging directory holding neither a journal
+  nor retired records — a run that died before its first step — is removed.
+- **Still not a multi-file transaction.** The journal makes an interrupted
+  migration recoverable; it does not make the migration atomic to an
+  external observer, and the production migration list remains empty.
 
 [`pq::PROFILE_TAG`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L103
 [`pq::serves_profile`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L106
@@ -1184,6 +1221,17 @@ test fixture verifies rollback, refill and preservation of peer trust pins.
 **No gate moved**: G5 stays Design written, G4 remains the sole completed gate,
 G3 stays partial, and G1/G6 remain deferred.
 
+The 2026-12-24 thirteenth pass defined and implemented recovery after an
+interrupted profile migration, which
+[note 36641](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36641)
+required before a real transition could be authorised. Every migration step
+is journalled and `fsync`ed before it is applied, the live identity is backed
+up rather than overwritten, and the next open replays an abandoned journal
+backwards before reading any account state. A staging directory whose
+provenance cannot be established is retained and reported rather than
+discarded. **No gate moved**: G5 stays Design written, G4 remains the sole
+completed gate, G3 stays partial, and G1/G6 remain deferred.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L387
@@ -1265,6 +1313,23 @@ G3 stays partial, and G1/G6 remain deferred.
     rollback; removing the blocker permits retry. The untagged case checks
     that the original records survive. `omemo::pq::tests` pins the namespace
     and label and rejects near-misses.
+11. **Check recovery after an interrupted migration (G5's point 4).**
+    `omemo::store::tests` applies a real migration plan against a synthetic
+    staging tree and abandons it as a killed process would, then reopens the
+    store:
+    - `an_interrupted_migration_is_undone_and_the_original_store_survives`
+      stops after the four live directories were retired.
+    - `an_interrupted_migration_after_the_commit_restores_the_original_identity`
+      stops after the identity commit, where the store looks complete but
+      carries the replacement identity; the original tag and records return.
+    - `an_unreadable_migration_journal_retains_staging_and_refuses_the_open`
+      and
+      `a_journalless_staging_directory_holding_retired_material_is_retained`
+      require the staging tree to survive and the open to fail.
+    - `a_staging_directory_without_journal_or_records_is_discarded` covers a
+      run that died before its first step.
+    Each recovery case asserts the whole `v2` tree is byte-identical to the
+    pre-migration snapshot.
 
 ## Out of scope
 
