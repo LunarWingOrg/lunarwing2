@@ -747,11 +747,7 @@ impl OmemoStore {
     }
 
     /// The staging path and live path of every record a migration retired.
-    fn retired_pairs(
-        &self,
-        staging: &Path,
-        journal: &MigrationJournal,
-    ) -> Vec<(PathBuf, PathBuf)> {
+    fn retired_pairs(&self, staging: &Path, journal: &MigrationJournal) -> Vec<(PathBuf, PathBuf)> {
         let mut pairs: Vec<(PathBuf, PathBuf)> = journal
             .steps
             .iter()
