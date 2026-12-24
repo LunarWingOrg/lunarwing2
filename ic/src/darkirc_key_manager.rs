@@ -5385,6 +5385,12 @@ fn resolved_activation_config(
 /// pending state. An unhealthy verdict removes this contact from the active
 /// config — leaving every other contact exactly as it is — and advances it to
 /// `RolledBack`. The operator can retry or cancel until the offer expires.
+///
+/// BJR-1: a healthy verdict must carry the digest of the configuration the
+/// running daemon actually loaded, and this re-reads the active configuration
+/// under the confirmation lock. A verdict whose evidence no longer matches is
+/// refused with `ActivationFailed` and commits nothing, so an operator rollback
+/// stays an explicit decision rather than a side effect of a moved file.
 pub fn confirm_activation(
     paths: &TenantPaths,
     scope_id: &str,
@@ -5392,14 +5398,44 @@ pub fn confirm_activation(
     health: ActivationHealth,
     now: i64,
 ) -> Result<(ActivationOutcome, ExchangeStatus)> {
-    confirm_activation_with_crash(paths, scope_id, exchange_id, health, now, None)
+    confirm_activation_verified(paths, scope_id, exchange_id, health, None, now)
 }
 
+/// Resolve an activation intent against a verdict and its loaded-config
+/// evidence.
+///
+/// This is the entry point the operator path uses. A healthy verdict must carry
+/// the digest of the configuration the running daemon actually loaded, and the
+/// digest is rechecked under the confirmation lock before anything commits, so
+/// a verdict compared against bytes that have since moved is refused with
+/// `ActivationFailed` instead of promoting the contact. An unhealthy verdict
+/// ignores the digest and rolls this contact back.
+pub fn confirm_activation_verified(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+    health: ActivationHealth,
+    expected_config_digest: &str,
+    now: i64,
+) -> Result<(ActivationOutcome, ExchangeStatus)> {
+    confirm_activation_with_crash(
+        paths,
+        scope_id,
+        exchange_id,
+        health,
+        Some(expected_config_digest),
+        now,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn confirm_activation_with_crash(
     paths: &TenantPaths,
     scope_id: &str,
     exchange_id: &str,
     health: ActivationHealth,
+    expected_config_digest: Option<&str>,
     now: i64,
     crash_point: Option<CrashPoint>,
 ) -> Result<(ActivationOutcome, ExchangeStatus)> {
@@ -5424,6 +5460,15 @@ fn confirm_activation_with_crash(
     // operator must roll back or restart the activation deliberately.
     if health == ActivationHealth::Healthy && now > deadline {
         return Err(KeyManagerError::VerificationOverdue);
+    }
+    // BJR-1: recheck the digest under the confirmation lock, before anything is
+    // committed. A healthy verdict whose evidence no longer matches commits
+    // nothing at all.
+    if health == ActivationHealth::Healthy {
+        let expected = expected_config_digest.ok_or(KeyManagerError::InvalidExchangeState)?;
+        if expected != confirm_expected_digest(&workspace, scope_id, exchange_id)? {
+            return Err(KeyManagerError::ActivationFailed);
+        }
     }
 
     let healthy = health == ActivationHealth::Healthy;
@@ -5613,16 +5658,132 @@ pub fn resolve_rolled_back_activation(
 /// verdicts: a healthy service can still hold a configuration that predates the
 /// last activation write, so only an equal digest shows the intended contact is
 /// loaded. This never opens a connection and never inspects a process.
+///
+/// BJR-1: this is the **settlement** read, and it keeps the whole settlement
+/// guard `read_snapshot` applies — any leftover candidate, transaction or
+/// rollback file is `RecoveryRequired`. An activation intent deliberately holds
+/// its own rollback snapshot for the length of its window, so a caller inside
+/// that window must use [`activation_config_digest`] instead; this read stays
+/// exactly as strict for inspection and migration callers.
 pub fn active_config_digest(paths: &TenantPaths, scope_id: &str) -> Result<String> {
     validate_scope_id(scope_id)?;
     let workspace = Workspace::open_read_only(paths.clone())?;
     let _snapshot = workspace.read_snapshot()?;
+    Ok(validated_config_digest(&workspace)?)
+}
+
+/// Digest of the active configuration for one recorded activation intent.
+///
+/// BJR-1: an activation intent writes its bounded rollback snapshot before any
+/// restart, so the settlement guard rejects the very configuration a healthy
+/// confirmation has to compare against. This read validates that intent
+/// instead — the contact must still carry its recorded deadline and rollback
+/// reference, and that snapshot must still hash to the recorded value — while
+/// every other state directory keeps the full settlement guard. It proves the
+/// intent and its expected rollback snapshot; it never promotes, confirms or
+/// settles anything.
+pub fn activation_config_digest(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+) -> Result<String> {
+    validate_scope_id(scope_id)?;
+    validate_offer_id(exchange_id)?;
+    let workspace = Workspace::open_read_only(paths.clone())?;
+    let _lock = workspace.read_lock()?;
+    let contact = recorded_intent_contact(&workspace, scope_id, exchange_id)?;
+    validate_intent_state(&workspace, &contact)?;
+    validated_config_digest(&workspace)
+}
+
+/// Prove one recorded intent's own rollback snapshot and refuse every state
+/// directory entry the intent does not own.
+///
+/// BJR-1: the settlement guard `read_snapshot` applies rejects the rollback
+/// snapshot an intent deliberately holds, so a healthy confirmation could never
+/// read the configuration it has to compare. This keeps the intent's own
+/// snapshot under its recorded hash and leaves every other candidate,
+/// transaction, rollback or migration file failing closed, so an unrelated
+/// unfinished transaction is still refused rather than read through a narrower
+/// path.
+fn validate_intent_state(workspace: &Workspace, contact: &LedgerContact) -> Result<()> {
+    rollback_snapshot_bytes(workspace, &contact.rollback_tx_id, contact)?;
+    for relative in [CANDIDATES_DIR, TRANSACTIONS_DIR] {
+        validate_state_directory(workspace, relative)?;
+    }
+    validate_state_directory_except(
+        workspace,
+        ROLLBACK_DIR,
+        &format!("{}.toml", contact.rollback_tx_id),
+    )?;
+    for relative in [
+        STAGED_MIGRATION_FILE,
+        MIGRATION_FILE_NEXT,
+        STAGED_MIGRATION_FILE_NEXT,
+    ] {
+        if workspace.read_optional(relative)?.is_some() {
+            return Err(KeyManagerError::RecoveryRequired);
+        }
+    }
+    Ok(())
+}
+
+/// The digest of the active configuration, read under a lock the caller holds.
+fn validated_config_digest(workspace: &Workspace) -> Result<String> {
     let config = workspace.read_required(CONFIG_FILE)?;
     // Fail closed on a configuration this module cannot parse: two readers must
     // never agree on a digest of bytes neither would accept.
     let document = parse_document(&config)?;
     validate_document(&document.table)?;
     Ok(sha256(&config))
+}
+
+/// The contact one recorded activation intent owns.
+///
+/// The intent deliberately keeps the settled `Installed` name and moves only
+/// the stage columns, so `recorded_activation_contact` is what proves the
+/// contact still belongs to this exchange and still holds its deadline and
+/// rollback reference.
+fn recorded_intent_contact(
+    workspace: &Workspace,
+    scope_id: &str,
+    exchange_id: &str,
+) -> Result<LedgerContact> {
+    let secret = installed_pending_for_activation(workspace, scope_id, exchange_id)?;
+    let ledger_bytes = workspace.read_required(LEDGER_FILE)?;
+    let ledger = parse_ledger(&ledger_bytes, scope_id)?;
+    let (_contact_name, contact) = recorded_activation_contact(&ledger, &secret)?;
+    Ok(contact)
+}
+
+/// Refuse any file in a state directory other than the one an intent owns.
+fn validate_state_directory_except(
+    workspace: &Workspace,
+    relative: &str,
+    allowed: &str,
+) -> Result<()> {
+    for name in secure_directory_files(workspace, relative)? {
+        if name != allowed {
+            return Err(KeyManagerError::RecoveryRequired);
+        }
+    }
+    Ok(())
+}
+
+/// The digest the activation confirmation compares, under its own lock.
+///
+/// BJR-1: a confirmation must not commit against bytes that changed after the
+/// caller read them. This re-reads the active configuration while the writer
+/// lock is held, so the value the health gate compared is the value the
+/// decision commits against.
+fn confirm_expected_digest(
+    workspace: &Workspace,
+    scope_id: &str,
+    exchange_id: &str,
+) -> Result<String> {
+    let contact = recorded_intent_contact(workspace, scope_id, exchange_id)?;
+    validate_intent_state(workspace, &contact)?;
+    validated_config_digest(workspace)
 }
 
 pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<ExchangeStatus>> {
@@ -10741,6 +10902,7 @@ my_dm_chacha_secret = "{bob_private}"
                 SCOPE,
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 health,
+                None,
                 EXCHANGE_NOW + 20,
                 Some(CrashPoint::AfterConfig),
             )
@@ -11365,5 +11527,156 @@ my_dm_chacha_secret = "{bob_private}"
             active_config_digest(&paths, "not-a-scope"),
             Err(KeyManagerError::InvalidScope)
         ));
+    }
+
+    /// BJR-1: an activation intent holds its own rollback snapshot, so the
+    /// settlement read refuses the very configuration a healthy confirmation has
+    /// to compare against. The intent-scoped read validates that intent instead
+    /// and still refuses every unrelated recovery file.
+    #[test]
+    fn activation_config_digest_reads_through_its_own_intent_only() {
+        const EXCHANGE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (pair, _) = installed_pair();
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+
+        // Before the intent there is no rollback file, so both reads agree.
+        let settled = active_config_digest(&pair.initiator, SCOPE).expect("settled digest");
+        assert!(matches!(
+            activation_config_digest(&pair.initiator, SCOPE, EXCHANGE),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        let intent =
+            begin_activation(&pair.initiator, SCOPE, EXCHANGE, EXCHANGE_NOW + 10).expect("intent");
+        let active = workspace.read_required(CONFIG_FILE).expect("config bytes");
+
+        // The settlement read now refuses the window its own intent opened.
+        assert!(matches!(
+            active_config_digest(&pair.initiator, SCOPE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        // The intent-scoped read validates the recorded intent and its expected
+        // rollback snapshot, and reports the unchanged active bytes.
+        assert_eq!(
+            activation_config_digest(&pair.initiator, SCOPE, EXCHANGE).expect("intent digest"),
+            sha256(&active)
+        );
+
+        // An unrelated recovery file must still fail safely.
+        let unrelated = format!("{ROLLBACK_DIR}/{}.toml", "b".repeat(32));
+        workspace
+            .write_new(&unrelated, b"irc_listen = \"tcp://127.0.0.1:21009\"\n")
+            .expect("unrelated rollback file");
+        assert!(matches!(
+            activation_config_digest(&pair.initiator, SCOPE, EXCHANGE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        workspace
+            .remove_if_present(&unrelated)
+            .expect("remove unrelated rollback file");
+
+        // A snapshot that no longer matches the recorded hash fails closed.
+        let unfinished = format!("{TRANSACTIONS_DIR}/{}.toml", "c".repeat(32));
+        workspace
+            .write_new(&unfinished, b"unfinished")
+            .expect("unfinished transaction");
+        assert!(matches!(
+            activation_config_digest(&pair.initiator, SCOPE, EXCHANGE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+        workspace
+            .remove_if_present(&unfinished)
+            .expect("remove unfinished transaction");
+
+        // A foreign exchange has no recorded intent here.
+        assert!(matches!(
+            activation_config_digest(&pair.initiator, SCOPE, &"d".repeat(32)),
+            Err(KeyManagerError::ExchangeNotFound)
+        ));
+
+        // The healthy path really runs end to end on the real pending state:
+        // Installed -> activate -> healthy confirm -> LocallyActivated.
+        let loaded = activation_config_digest(&pair.initiator, SCOPE, EXCHANGE).expect("loaded");
+        let (outcome, status) = confirm_activation_verified(
+            &pair.initiator,
+            SCOPE,
+            EXCHANGE,
+            ActivationHealth::Healthy,
+            &loaded,
+            EXCHANGE_NOW + 20,
+        )
+        .expect("confirm healthy activation");
+        assert_eq!(outcome, ActivationOutcome::Activated);
+        assert_eq!(status.state, ExchangeState::LocallyActivated.as_str());
+        assert_eq!(
+            active_config_digest(&pair.initiator, SCOPE).expect("settled again"),
+            sha256(&active)
+        );
+        let _ = intent;
+    }
+
+    /// BJR-1: the digest is rechecked under the confirmation lock, so a healthy
+    /// verdict whose evidence no longer matches commits nothing at all — the
+    /// intent stays exactly as it was and the operator keeps every choice.
+    #[test]
+    fn healthy_confirmation_rechecks_the_digest_under_its_own_lock() {
+        const EXCHANGE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (pair, _) = installed_pair();
+        let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
+        begin_activation(&pair.initiator, SCOPE, EXCHANGE, EXCHANGE_NOW + 10).expect("intent");
+
+        let stale = activation_config_digest(&pair.initiator, SCOPE, EXCHANGE).expect("digest");
+        write_config(&pair.initiator, "irc_listen = \"tcp://127.0.0.1:21009\"\n");
+
+        assert!(matches!(
+            confirm_activation_verified(
+                &pair.initiator,
+                SCOPE,
+                EXCHANGE,
+                ActivationHealth::Healthy,
+                &stale,
+                EXCHANGE_NOW + 20,
+            ),
+            Err(KeyManagerError::ActivationFailed)
+        ));
+        // Nothing was committed: the intent still holds its snapshot, so the
+        // rollback decision is still available.
+        assert!(matches!(
+            active_config_digest(&pair.initiator, SCOPE),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
+
+        // A healthy verdict with no evidence at all is refused too.
+        assert!(matches!(
+            confirm_activation(
+                &pair.initiator,
+                SCOPE,
+                EXCHANGE,
+                ActivationHealth::Healthy,
+                EXCHANGE_NOW + 20,
+            ),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        // An explicit rollback still works, and the contact is untouched by the
+        // refused healthy attempts.
+        let (outcome, _) = confirm_activation(
+            &pair.initiator,
+            SCOPE,
+            EXCHANGE,
+            ActivationHealth::Unhealthy,
+            EXCHANGE_NOW + 30,
+        )
+        .expect("explicit rollback");
+        assert_eq!(outcome, ActivationOutcome::RolledBack);
+        let ledger = workspace
+            .read_optional(LEDGER_FILE)
+            .expect("ledger bytes")
+            .expect("ledger present");
+        let ledger = parse_ledger(&ledger, SCOPE).expect("ledger");
+        assert_eq!(
+            ledger.contacts["bob"].state,
+            ExchangeState::RolledBack.as_str()
+        );
     }
 }
