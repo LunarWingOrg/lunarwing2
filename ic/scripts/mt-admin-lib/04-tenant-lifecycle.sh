@@ -560,28 +560,88 @@ darkirc_daemon_pid() {
   printf '%s\n' "$pid"
 }
 
-# Print "sha256:<hex>" of the configuration file the running daemon actually
-# has open, or fail.
+# Print "sha256:<hex>" of the configuration the running daemon loaded, or fail.
 #
-# This reads the daemon's own open file descriptors, so it is evidence about
-# what that process loaded rather than about what the filesystem holds now. A
-# daemon that never opened the configuration, or that opened a different path,
-# yields no evidence and the caller must not confirm activation.
+# The adapter's /health carries no loaded-config fingerprint, so this evidence
+# is collected from the daemon process itself and is deliberately independent
+# of the health verdict:
+#
+# 1. The daemon's own argv must name this tenant's configuration path. A
+#    process started against any other path yields no evidence at all.
+# 2. The process must have started strictly after the configuration was last
+#    written. A daemon older than the file cannot have loaded it, which is the
+#    exact "healthy service, stale configuration" case health alone cannot see.
+# 3. When the daemon still holds the configuration open, the digest is taken
+#    through its own descriptor, so it describes the bytes that process holds
+#    rather than a path that may since have moved. A loader that parses and
+#    closes the file is normal; steps 1 and 2 still bound what it could have
+#    read.
+#
+# Any failed step yields no evidence and the caller must not confirm
+# activation. Failing closed here is never converted into a rollback.
 darkirc_loaded_config_digest() {
-  local name="$1" pid link target digest
+  local name="$1" pid config_path argv field started_at config_mtime link digest
   require_cmd sha256sum
+  config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
+  [[ -f "$config_path" && ! -L "$config_path" ]] || return 1
   pid="$(darkirc_daemon_pid "$name")" || return 1
+
+  # 1. argv must name this tenant's configuration path.
+  argv="$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+  [[ -n "$argv" ]] || return 1
+  local found_config=false previous=""
+  while IFS= read -r field; do
+    [[ "$previous" == --config && "$field" == "$config_path" ]] && found_config=true
+    previous="$field"
+  done <<<"$argv"
+  [[ "$found_config" == true ]] || return 1
+
+  # 2. The process must not be older than the configuration it claims to load.
+  #    Start times have one-second resolution, so a process that began in the
+  #    same second as the last write may already have read the new bytes; only
+  #    a strictly older process is provably stale.
+  started_at="$(darkirc_process_start_time "$pid")" || return 1
+  config_mtime="$(stat -c %Y -- "$config_path" 2>/dev/null)" || return 1
+  [[ "$config_mtime" =~ ^[0-9]+$ ]] || return 1
+  ((started_at >= config_mtime)) || return 1
+
+  # 3. Prefer the descriptor the process itself holds open.
   for link in "/proc/$pid/fd/"*; do
-    target="$(readlink -- "$link" 2>/dev/null || true)"
-    [[ "$target" == "$(tenant_state_dir "$name")/darkirc/darkirc_config.toml" ]] || continue
-    # The file is opened through /proc/<pid>/fd, so the digest is of the exact
-    # bytes this process holds open, not of a path that may since have moved.
+    [[ "$(readlink -- "$link" 2>/dev/null || true)" == "$config_path" ]] || continue
     digest="$(sha256sum "/proc/$pid/fd/${link##*/}" 2>/dev/null || true)"
-    [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
-    printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
-    return 0
+    if [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]]; then
+      printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
   done
-  return 1
+
+  digest="$(sha256sum -- "$config_path" 2>/dev/null || true)"
+  [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
+  printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Print the POSIX start time of a process, or fail.
+#
+# /proc/<pid> directory timestamps track activity, not exec, so they cannot be
+# used here. Field 22 of /proc/<pid>/stat is starttime in clock ticks since
+# boot; with the boot time from /proc/stat's btime line it becomes POSIX time.
+# The comm field may contain spaces and parentheses, so everything up to the
+# last ')' is dropped before splitting.
+darkirc_process_start_time() {
+  local pid="$1" stat_line rest ticks boot hz
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  stat_line="$(<"/proc/$pid/stat")" || return 1
+  # Drop through the last ')' so a comm containing spaces or parentheses
+  # cannot shift the field count.
+  rest="${stat_line##*) }"
+  # `rest` now starts at field 3 (state); starttime is field 22, so 20 more.
+  ticks="$(awk '{ print $20; exit }' <<<"$rest")"
+  [[ "$ticks" =~ ^[0-9]+$ ]] || return 1
+  boot="$(awk '$1 == "btime" { print $2; exit }' /proc/stat 2>/dev/null || true)"
+  [[ "$boot" =~ ^[0-9]+$ ]] || return 1
+  hz="$(getconf CLK_TCK 2>/dev/null || true)"
+  [[ "$hz" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$((boot + ticks / hz))"
 }
 
 # Restart the tenant's DarkIRC services through mt-admin's own init path.
