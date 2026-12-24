@@ -23,14 +23,15 @@ use cap_fs_ext::{
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use lunarwing::darkirc_key_manager::{
-    CompatibilityAttestation, CompleteExchange, ContactSummary, DEFAULT_OFFER_TTL_SECONDS,
-    ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError, MAX_BASELINE_BYTES,
-    MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation, PublicFingerprint,
-    RespondExchangeOperation, Result, TenantPaths, adopt_contacts, cancel_exchange,
-    complete_exchange, doctor_contacts, export_migration, import_migration, inspect_contacts,
+    ActivationHealth, CompatibilityAttestation, CompleteExchange, ContactSummary,
+    DEFAULT_OFFER_TTL_SECONDS, ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError,
+    MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation,
+    PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution, TenantPaths,
+    active_config_digest, adopt_contacts, begin_activation, cancel_exchange, complete_exchange,
+    confirm_activation, doctor_contacts, export_migration, import_migration, inspect_contacts,
     inspect_exchanges, migration_ready, prepare_exchange_with_generator, read_ledger, recover,
-    respond_exchange_with_generator, stage_migration, update_baseline, validate_migration,
-    validate_migration_unbound,
+    resolve_rolled_back_activation, respond_exchange_with_generator, stage_migration,
+    update_baseline, validate_migration, validate_migration_unbound,
 };
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -70,6 +71,9 @@ struct Options {
     defer_apply: bool,
     json: bool,
     exchange_id: Option<String>,
+    health: Option<String>,
+    resolution: Option<String>,
+    expect_config_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +127,9 @@ fn run() -> Result<()> {
             "--expires" => options.expires_seconds = Some(parse_i64(&next_value(&mut args)?)?),
             "--defer-apply" => options.defer_apply = true,
             "--exchange-id" => options.exchange_id = Some(next_value(&mut args)?),
+            "--health" => options.health = Some(next_value(&mut args)?),
+            "--resolution" => options.resolution = Some(next_value(&mut args)?),
+            "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
             _ => return Err(KeyManagerError::InvalidTenant),
         }
     }
@@ -382,7 +389,132 @@ fn run() -> Result<()> {
             let status: Vec<ExchangeStatus> = inspect_exchanges(&paths, &scope)?;
             print_json(&status)
         }
+        "config-digest" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            print_json(&ConfigDigestOutput {
+                config_sha256: active_config_digest(&paths, scope)?,
+            })
+        }
+        "activate" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let exchange_id = required_exchange_id(&options)?;
+            let intent = begin_activation(&paths, scope, exchange_id, unix_now()?)?;
+            print_json(&ActivationIntentOutput::from(&intent))
+        }
+        "confirm-activation" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let exchange_id = required_exchange_id(&options)?;
+            let health = confirm_verdict(&options, &paths, scope)?;
+            let (_outcome, status) =
+                confirm_activation(&paths, scope, exchange_id, health, unix_now()?)?;
+            print_json(&status)
+        }
+        "resolve-activation" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let exchange_id = required_exchange_id(&options)?;
+            let resolution = rolled_back_resolution(&options)?;
+            let status = resolve_rolled_back_activation(
+                &paths,
+                scope,
+                exchange_id,
+                resolution,
+                unix_now()?,
+            )?;
+            print_json(&status)
+        }
         _ => Err(KeyManagerError::InvalidTenant),
+    }
+}
+
+/// The digest the loaded-configuration gate compares against.
+#[derive(Debug, Serialize)]
+struct ConfigDigestOutput {
+    config_sha256: String,
+}
+
+/// What a recorded activation intent committed, for the caller's health gate.
+///
+/// `transaction_id` is the rollback snapshot's name; the deadline bounds the
+/// health verdict. None of these fields is secret-bearing.
+#[derive(Debug, Serialize)]
+struct ActivationIntentOutput {
+    contact_name: String,
+    contact_id: String,
+    offer_id: String,
+    transaction_id: String,
+    peer_fingerprint: String,
+    activation_deadline: i64,
+}
+
+impl From<&lunarwing::darkirc_key_manager::ActivationIntent> for ActivationIntentOutput {
+    fn from(intent: &lunarwing::darkirc_key_manager::ActivationIntent) -> Self {
+        Self {
+            contact_name: intent.contact_name.clone(),
+            contact_id: intent.contact_id.clone(),
+            offer_id: intent.offer_id.clone(),
+            transaction_id: intent.transaction_id.clone(),
+            peer_fingerprint: intent.peer_fingerprint.clone(),
+            activation_deadline: intent.activation_deadline,
+        }
+    }
+}
+
+fn required_exchange_id(options: &Options) -> Result<&str> {
+    options
+        .exchange_id
+        .as_deref()
+        .ok_or(KeyManagerError::InvalidExchangeArtifact)
+}
+
+fn rolled_back_resolution(options: &Options) -> Result<RolledBackResolution> {
+    match options.resolution.as_deref() {
+        Some("retried") => Ok(RolledBackResolution::Retried),
+        Some("cancelled") => Ok(RolledBackResolution::Cancelled),
+        _ => Err(KeyManagerError::InvalidExchangeState),
+    }
+}
+
+/// The verdict a confirmation may act on.
+///
+/// Health and loaded configuration are two separate gates, deliberately not
+/// collapsed here: a healthy service can still be running a configuration that
+/// predates the activation write, so a healthy verdict alone must never promote
+/// a contact to `LocallyActivated`. The caller must also supply the digest of
+/// the configuration the running daemon actually opened, and it must equal the
+/// digest of the configuration this manager reads. Missing or mismatched
+/// evidence fails closed rather than downgrading to a rollback, so an operator
+/// rollback stays an explicit decision instead of a side effect of an
+/// unreadable file descriptor.
+fn confirm_verdict(
+    options: &Options,
+    paths: &TenantPaths,
+    scope_id: &str,
+) -> Result<ActivationHealth> {
+    match options.health.as_deref() {
+        Some("unhealthy") => Ok(ActivationHealth::Unhealthy),
+        Some("healthy") => {
+            let expected = options
+                .expect_config_digest
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidExchangeState)?;
+            if expected != active_config_digest(paths, scope_id)? {
+                return Err(KeyManagerError::ActivationFailed);
+            }
+            Ok(ActivationHealth::Healthy)
+        }
+        _ => Err(KeyManagerError::InvalidExchangeState),
     }
 }
 
