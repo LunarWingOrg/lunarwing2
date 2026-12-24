@@ -558,38 +558,48 @@ impl OmemoStore {
             root: self.root.clone(),
             v2_dir: work.path().to_owned(),
         };
-        // Record each completed rename so a failed install can undo just
-        // those moves, in reverse order, before releasing the account lock.
-        let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         let result = self.migration_plan().and_then(|plan| {
             plan.into_iter().try_for_each(|step| {
                 let (from, to) = step_paths(self, &backup, &staged, &step);
-                journalled_move(&journal_path, &mut journal, step, &from, &to)?;
-                moves.push((from, to));
-                Ok(())
+                journalled_move(&journal_path, &mut journal, step, &from, &to)
             })
         });
         if result.is_err() {
-            for (from, to) in moves.into_iter().rev() {
-                if fs::rename(to, from).is_err() {
-                    // Never let TempDir cleanup destroy an unrestored backup.
-                    // The journal on disk still describes the forward run, so
-                    // the next open repairs this rather than losing it.
-                    let _ = work.keep();
-                    return Err(OmemoStoreError::ProfileRollback);
-                }
-            }
-        } else {
-            // Record completion before the staging directory is discarded, so
-            // an interruption during cleanup leaves a state the next open can
-            // tell from an unfinished rollback.
-            journal.completed = true;
-            if let Err(error) = write_journal(&journal_path, &journal) {
+            // Reverse through the journal's own progress accounting, the same
+            // loop a later open uses, so a reversal interrupted again resumes
+            // instead of replaying a record that is already back in place.
+            if self.rollback_journal(work.path(), &journal_path, &mut journal).is_err() {
+                // Never let TempDir cleanup destroy an unrestored backup.
                 let _ = work.keep();
-                return Err(OmemoStoreError::Io(error));
+                return Err(OmemoStoreError::ProfileRollback);
             }
+        } else if let Err(error) = self.complete_migration(work.path(), &journal_path, &journal) {
+            let _ = work.keep();
+            return Err(error);
         }
         result.map_err(OmemoStoreError::Io)
+    }
+
+    /// Record the finished forward run, then retire its leftovers in order.
+    ///
+    /// The completion record outlives every record it describes: the retired
+    /// copies go first and the journal is removed last, so an interruption
+    /// part-way through cleanup leaves a staging directory that a later open
+    /// still reads as "completed, finish the cleanup" rather than as an
+    /// ambiguous backup.
+    fn complete_migration(
+        &self,
+        staging: &Path,
+        journal_path: &Path,
+        journal: &MigrationJournal,
+    ) -> Result<(), OmemoStoreError> {
+        let mut completed = journal.clone();
+        completed.completed = true;
+        write_journal(journal_path, &completed).map_err(OmemoStoreError::Io)?;
+        self.finish_completed_migration(staging, &completed)?;
+        fs::remove_file(journal_path).map_err(|_| retained_err(staging))?;
+        fs::remove_dir_all(staging).map_err(|_| retained_err(staging))?;
+        Ok(())
     }
 
     /// The journalled steps a migration would apply, in order.
@@ -642,8 +652,11 @@ impl OmemoStore {
         match read_journal(&journal_path)? {
             Some(journal) if journal.completed => {
                 // The forward run finished, so this is cleanup rather than a
-                // rollback: the live records are the migrated ones.
+                // rollback: the live records are the migrated ones. The
+                // completion record is dropped last, after every retired
+                // copy, so an interruption here is never read as a rollback.
                 self.finish_completed_migration(staging, &journal)?;
+                fs::remove_file(&journal_path).map_err(|_| retained())?;
             }
             Some(mut journal) => {
                 self.rollback_journal(staging, &journal_path, &mut journal)?;
@@ -697,10 +710,12 @@ impl OmemoStore {
         self.verify_rollback_restored(staging, journal)
     }
 
-    /// Discard the leftovers of a migration whose forward run completed.
+    /// Discard the retired leftovers of a migration whose forward run completed.
     ///
     /// The run is already durable, so this only removes the retired material;
-    /// the live records are the migrated ones and are left alone.
+    /// the live records are the migrated ones and are left alone. The journal
+    /// that records the completion is not among the records removed here: its
+    /// caller drops it only once every retired copy is gone.
     fn finish_completed_migration(
         &self,
         staging: &Path,
@@ -1469,6 +1484,79 @@ mod tests {
         files
     }
 
+    /// The live records only: the staging directories an interrupted
+    /// migration leaves behind are not part of the tree a recovery preserves.
+    fn live_files(store: &OmemoStore) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(store.v2_dir()).unwrap() {
+            let path = entry.unwrap().path();
+            let is_staging = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(PROFILE_STAGING_PREFIX));
+            if is_staging {
+                continue;
+            }
+            if path.is_dir() {
+                files.extend(store_files(&path));
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+        files
+    }
+
+    fn remove_path(path: &Path) {
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// The backup and staged views a rollback of `staging` operates on.
+    fn staging_views(store: &OmemoStore, staging: &Path) -> (OmemoStore, OmemoStore) {
+        let backup = OmemoStore {
+            root: store.root.clone(),
+            v2_dir: staging.to_path_buf(),
+        };
+        let staged = OmemoStore {
+            root: store.root.clone(),
+            v2_dir: staging.join(PROFILE_STAGING_NEXT),
+        };
+        (backup, staged)
+    }
+
+    /// Journal one more step without applying its move: the state a rename
+    /// that failed *after* its journal entry reached disk leaves behind.
+    fn journal_step_without_moving(staging: &Path, journal: &mut MigrationJournal, step: JournalStep) {
+        journal.steps.push(step);
+        write_journal(&staging.join(PROFILE_STAGING_JOURNAL), journal).unwrap();
+    }
+
+    /// Apply the first `applied` steps of a real plan, then journal the next
+    /// one without moving it — a rename that failed after publication.
+    fn interrupt_migration_with_pending_step(store: &OmemoStore, applied: usize) -> PathBuf {
+        let staging = interrupt_migration(store, applied);
+        let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+        let mut journal = read_journal(&journal_path).unwrap().unwrap();
+        let plan = store.migration_plan().unwrap();
+        let pending = plan.get(applied).cloned().expect("a pending step");
+        journal_step_without_moving(&staging, &mut journal, pending);
+        staging
+    }
+
+    /// A fully applied migration whose journal records completion, abandoned
+    /// as a killed process would leave it before cleanup finished.
+    fn completed_interrupted_migration(store: &OmemoStore) -> PathBuf {
+        let staging = interrupt_migration(store, usize::MAX);
+        let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+        let mut journal = read_journal(&journal_path).unwrap().unwrap();
+        journal.completed = true;
+        write_journal(&journal_path, &journal).unwrap();
+        staging
+    }
+
     #[test]
     fn initialize_creates_v2_store_and_prekeys() {
         let dir = TempDir::new().unwrap();
@@ -1873,6 +1961,168 @@ mod tests {
         assert!(second.is_ok(), "second reopen: {second:?}");
         assert!(!staging.exists());
         assert!(store_files(store.v2_dir()) == before);
+    }
+
+    /// BJS-1: an inline reversal interrupted part-way must resume from the
+    /// progress it recorded, not replay every journalled forward step.
+    ///
+    /// Step 9 is journalled and then fails, so the journal describes a move
+    /// that never happened. Each cut reverses the first `cut` steps of the
+    /// inline undo and abandons the process before it records that progress.
+    /// Both later opens must complete, restore the original tree byte for
+    /// byte — no restored identity moved back to `identity.tmp` — and leave a
+    /// store that still accepts the test-only transition.
+    #[test]
+    fn an_interrupted_inline_undo_resumes_from_its_recorded_progress() {
+        for cut in 2..=8usize {
+            let dir = TempDir::new().unwrap();
+            let store = OmemoStore::new(dir.path()).unwrap();
+            store.initialize(0).unwrap();
+            store.stage_peer_records();
+            let before = store_files(store.v2_dir());
+
+            let staging = interrupt_migration_with_pending_step(&store, 8);
+            let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+            let journal = read_journal(&journal_path).unwrap().unwrap();
+            assert_eq!(journal.steps.len(), 9, "cut {cut}");
+            let (backup, staged) = staging_views(&store, &staging);
+            for step in journal.steps.iter().rev().take(cut) {
+                undo_step(&store, &backup, &staged, step).unwrap();
+            }
+            // The killed process recorded none of that progress.
+            assert_eq!(read_journal(&journal_path).unwrap().unwrap().undone, 0);
+
+            let first = store.initialize(0);
+            let second = store.initialize(0);
+
+            assert!(first.is_ok(), "cut {cut} first reopen: {first:?}");
+            assert!(second.is_ok(), "cut {cut} second reopen: {second:?}");
+            assert!(!staging.exists(), "cut {cut} retained staging");
+            assert!(store_files(store.v2_dir()) == before, "cut {cut}");
+            assert!(!store.identity_tmp_path().exists(), "cut {cut}");
+        }
+
+        // The recovered store must still accept the test-only transition.
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+        let staging = interrupt_migration_with_pending_step(&store, 8);
+        let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+        let journal = read_journal(&journal_path).unwrap().unwrap();
+        let (backup, staged) = staging_views(&store, &staging);
+        for step in journal.steps.iter().rev().take(8) {
+            undo_step(&store, &backup, &staged, step).unwrap();
+        }
+        assert!(store.initialize(0).is_ok());
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
+        let retried = store.initialize(0).unwrap();
+        assert_eq!(retried.profile_tag_state, Some(ProfileTagState::Purged));
+        assert_eq!(retried.prekeys_available, TARGET_PRE_KEY_COUNT as usize);
+    }
+
+    /// BJS-1: a rollback that cannot put a retired record back retains its
+    /// staging directory instead of reporting a partial reversal as success.
+    ///
+    /// `migrate_profile` routes its inline undo through this same loop, so a
+    /// reversal failure there keeps the staging tree for a later open.
+    #[test]
+    fn a_rollback_that_cannot_restore_a_record_retains_staging() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+
+        let staging = interrupt_migration(&store, 4);
+        let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+        let mut journal = read_journal(&journal_path).unwrap().unwrap();
+        // A non-empty directory squatting on the live sessions path makes the
+        // last reversal fail without destroying the retired backup.
+        fs::create_dir_all(store.sessions_dir()).unwrap();
+        fs::write(store.sessions_dir().join("squatter"), b"x").unwrap();
+
+        let err = store
+            .rollback_journal(&staging, &journal_path, &mut journal)
+            .unwrap_err();
+        assert!(matches!(err, OmemoStoreError::InterruptedMigration(_)));
+        assert!(staging.exists());
+        assert!(staging.join("sessions").exists());
+
+        fs::remove_dir_all(store.sessions_dir()).unwrap();
+        let first = store.initialize(0);
+        let second = store.initialize(0);
+        assert!(first.is_ok(), "first reopen: {first:?}");
+        assert!(second.is_ok(), "second reopen: {second:?}");
+        assert!(!staging.exists());
+    }
+
+    /// BJS-2: cleanup must remove the retired records before the completion
+    /// record, so an interruption leaves a staging directory a later open can
+    /// still read as "finished, complete the cleanup".
+    #[test]
+    fn an_interrupted_cleanup_keeps_the_migrated_tree_and_never_loses_the_marker() {
+        // The retired sessions backup is gone but the completion record
+        // survives: both opens finish the cleanup and keep the migrated tree.
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+        let staging = completed_interrupted_migration(&store);
+        remove_path(&staging.join("sessions"));
+
+        let first = store.initialize(0);
+        let second = store.initialize(0);
+        assert!(first.is_ok(), "first reopen: {first:?}");
+        assert!(second.is_ok(), "second reopen: {second:?}");
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(store.identity_path()).unwrap(),
+            b"replacement-identity"
+        );
+        assert!(!store.sessions_dir().exists());
+
+        // The last retired record is gone and only the marker is left.
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+        let staging = completed_interrupted_migration(&store);
+        let journal = read_journal(&staging.join(PROFILE_STAGING_JOURNAL))
+            .unwrap()
+            .unwrap();
+        for (retired, _) in store.retired_pairs(&staging, &journal) {
+            remove_path(&retired);
+        }
+        let first = store.initialize(0);
+        let second = store.initialize(0);
+        assert!(first.is_ok(), "first reopen: {first:?}");
+        assert!(second.is_ok(), "second reopen: {second:?}");
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(store.identity_path()).unwrap(),
+            b"replacement-identity"
+        );
+    }
+
+    /// BJS-2: a completed migration whose journal is gone while retired
+    /// material survives is genuinely ambiguous, so both opens still refuse
+    /// and retain the staging directory.
+    #[test]
+    fn a_completed_cleanup_that_lost_its_journal_first_is_still_refused() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+        let staging = completed_interrupted_migration(&store);
+        // The order this change forbids: the completion record goes first.
+        fs::remove_file(staging.join(PROFILE_STAGING_JOURNAL)).unwrap();
+        assert!(staging.join("sessions").exists());
+
+        for _ in 0..2 {
+            let err = store.initialize(0).unwrap_err();
+            assert!(matches!(err, OmemoStoreError::InterruptedMigration(_)));
+            assert!(staging.exists());
+        }
     }
 
     /// A completed migration whose cleanup was interrupted is cleanup, not a
