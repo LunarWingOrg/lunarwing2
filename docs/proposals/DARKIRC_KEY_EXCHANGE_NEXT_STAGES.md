@@ -1,8 +1,9 @@
 # DarkIRC Key Exchange Next Stages
 
-**Status (2026-12-23):** Phase 0/1, Stage A and the Stage B library are
-implemented. Stage A live-host acceptance remains pending. Stage B operator
-commands and later stages remain disabled.
+**Status (2026-12-24):** Phase 0/1, Stage A and the Stage B library are
+implemented, and the Stage B operator path is now wired through mt-admin and the
+attested helper. Stage A live-host acceptance remains pending, and Stage B has
+not been validated on a real host. Later stages remain disabled.
 
 This document is the sequencing boundary for
 [`DARKIRC_SECURE_KEY_EXCHANGE.md`](DARKIRC_SECURE_KEY_EXCHANGE.md). A later stage
@@ -51,6 +52,54 @@ promotion still requires `ic/scripts/live-tests/darkirc-stage-a-h3.sh` to pass
 on dedicated real systemd-user and OpenRC hosts.
 
 ## Stage B: Local Activation — Implemented In Source
+
+### Operator Path
+
+The key manager still never restarts a service or opens an authenticated adapter
+connection. mt-admin owns every lifecycle step, and it does so through three
+explicit operations rather than one opaque command:
+
+```text
+darkirc-contact activate <tenant> --exchange-id <id>
+    records the journaled intent, then restarts the daemon and adapter
+darkirc-contact confirm-activation <tenant> --exchange-id <id>
+    runs both gates, then confirms or rolls back
+darkirc-contact resolve-activation <tenant> --exchange-id <id> \
+    --resolution retried|cancelled
+    resolves a rolled-back activation explicitly
+```
+
+`activate` records the intent **before** the restart, so a crash between the two
+recovers to the pre-activation state or to the intent, never to a half-applied
+one. Restarts go through the tenant user manager or OpenRC only.
+
+**Health and loaded configuration are two separate gates.** A healthy service
+can still be running a configuration that predates the activation write, and the
+adapter's `/health` carries no loaded-config fingerprint at all. `confirm-activation`
+therefore promotes a contact to `LocallyActivated` only when both hold:
+
+1. `darkirc_health_strict` passes — both init-managed units active and an
+   authenticated adapter `/health` with `status == "ok"` and
+   `irc_connected == true`.
+2. The running daemon is independently shown to have loaded the intended
+   configuration: its own argv names this tenant's configuration path, the
+   process is not older than that file's last write, and the digest of what it
+   holds equals `active_config_digest` from the key manager. A descriptor the
+   process still holds open is preferred; a loader that parses and closes the
+   file is normal, and the argv and freshness checks still bound what it could
+   have read.
+
+The helper enforces the second leg independently: a healthy verdict must also
+carry `--expect-config-digest`, and a missing or mismatched digest is refused
+rather than silently downgraded to a rollback. An operator rollback stays an
+explicit decision. Any failure of either gate passes an explicit `unhealthy`
+verdict, which reverts **only** the affected contact through the same lifecycle
+path.
+
+No evidence is never treated as evidence. A daemon that cannot be resolved, is
+not tenant-owned, is not the pinned release binary, or did not open this
+tenant's configuration yields no evidence, and the confirmation does not
+promote.
 
 Stage B drives exactly two transitions out of Stage A's terminal `Installed`
 state, and only these two:
@@ -150,10 +199,12 @@ work. Any return to the source requires a controlled handback: stop the
 destination before restarting the source and keep only one host active for
 that tenant scope.
 
-Remaining before Stage B acceptance: init-agnostic restart or verified reload
-exclusively through mt-admin, strict service/adapter health plus active-config
-fingerprint verification at the call site, and exact systemd-user/OpenRC parity
-tests and secret-leak scans on a real host.
+Remaining before Stage B acceptance: **real-host validation**. The operator
+path, strict health and loaded-configuration gates are implemented and covered
+by committed harnesses, but they have not been exercised on a real host, on
+either init system, and no secret-leak scan has been run against them. The
+gates must be re-verified there before an operator relies on them, including
+timeout, interruption and expiry behaviour and crash recovery across a restart.
 
 Stage B may advance `Installed` to `LocallyActivated`. It must not infer peer
 installation or encrypted-message success from local health.
