@@ -2547,7 +2547,7 @@ _darkirc_contact_command_locked() {
       [[ $# -eq 0 ]] || die "restore-migration accepts no extra arguments"
       ;;
     activate|confirm-activation|resolve-activation)
-      darkirc_activation_args helper_args "$operation" "$@"
+      darkirc_activation_args "$operation" "$@"
       ;;
     *) die "unsupported DarkIRC contact operation '$operation'" ;;
   esac
@@ -2586,10 +2586,8 @@ _darkirc_contact_command_locked() {
 # alone makes it return success with one lifecycle lock, zero writer locks and
 # zero helper calls.
 darkirc_activation_args() {
-  # shellcheck disable=SC2178  # args_ref is intentionally an array nameref.
-  local -n args_ref="$1"
-  local operation="$2" exchange_id="" resolution="" json=false
-  shift 2
+  local operation="$1" exchange_id="" resolution="" json=false
+  shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --exchange-id) [[ $# -ge 2 && -z "$exchange_id" ]] || die "$operation requires one exchange ID"; exchange_id="$2"; shift 2 ;;
@@ -2606,11 +2604,10 @@ darkirc_activation_args() {
   elif [[ -n "$resolution" ]]; then
     die "$operation does not accept --resolution"
   fi
+  # The activation operations build their own helper arguments after the
+  # lifecycle and health gates, so only the parsed values are handed forward.
   DARKIRC_ACTIVATION_EXCHANGE_ID="$exchange_id"
   DARKIRC_ACTIVATION_RESOLUTION="$resolution"
-  args_ref+=(--exchange-id "$exchange_id")
-  [[ "$operation" != resolve-activation ]] || args_ref+=(--resolution "$resolution")
-  [[ "$json" == false ]] || args_ref+=(--json)
 }
 
 darkirc_exchange_prepare_args() {
