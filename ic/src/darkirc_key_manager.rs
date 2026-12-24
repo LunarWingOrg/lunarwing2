@@ -10485,6 +10485,75 @@ my_dm_chacha_secret = "{bob_private}"
         }
     }
 
+    /// Cancel a rolled-back activation inside its offer window, then recreate the
+    /// state a crash leaves behind: the terminal ledger commit has landed and the
+    /// pending record has not been unlinked yet.
+    fn interrupted_cancellation(paths: &TenantPaths, offer: &PreparedResult) {
+        let workspace = Workspace::open(paths.clone()).expect("workspace");
+        let pending =
+            read_pending_secret(&workspace, &offer.offer_id, SCOPE).expect("retained exchange");
+        resolve_rolled_back_activation(
+            paths,
+            SCOPE,
+            &offer.offer_id,
+            RolledBackResolution::Cancelled,
+            EXCHANGE_NOW + 30,
+        )
+        .expect("cancel inside the offer window");
+        replace_pending_secret(&workspace, &pending).expect("restore pending record");
+    }
+
+    // A cancellation commits its terminal reservation and then unlinks the
+    // pending record. If the process dies between those two steps, the retained
+    // record still carries Stage A's `Installed` name while the ledger already
+    // holds the cancelled outcome. The expiry sweep must treat the tombstone as
+    // that record's terminal decision and finish the cleanup — at or after the
+    // offer's own expiry, which is when the wall-clock sweep actually runs.
+    #[test]
+    fn interrupted_cancellation_converges_when_the_sweep_runs_after_expiry() {
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            let before = read_ledger(paths, SCOPE).expect("rollback ledger");
+            interrupted_cancellation(paths, offer);
+            let workspace = Workspace::open(paths.clone()).expect("workspace");
+            for now in [offer.expires_at, offer.expires_at + 1] {
+                expire_pending_locked(&workspace, SCOPE, now)
+                    .expect("sweep after expiry finishes the cleanup");
+            }
+            assert_rollback_retired(
+                paths,
+                offer,
+                before,
+                ExchangeState::Cancelled,
+                &pair.attestation,
+            );
+        }
+    }
+
+    // Every Stage A verb runs the expiry sweep before it does anything else, so
+    // none of them may turn an interrupted cancellation into a refusal. A hard
+    // `OfferConflict` here would wedge the tenant with no operator remedy,
+    // because retry and cancellation both route through the same sweep.
+    #[test]
+    fn interrupted_cancellation_does_not_wedge_later_verbs_after_expiry() {
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            interrupted_cancellation(paths, offer);
+            let now = offer.expires_at + 1;
+            let activation = begin_activation(paths, SCOPE, &offer.offer_id, now);
+            assert!(!matches!(activation, Err(KeyManagerError::OfferConflict)));
+            migration_ready(paths, SCOPE).expect("settled after the activation attempt");
+        }
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            interrupted_cancellation(paths, offer);
+            let now = offer.expires_at + 1;
+            let cancelled = cancel_exchange_at(paths, SCOPE, &offer.offer_id, now);
+            assert!(!matches!(cancelled, Err(KeyManagerError::OfferConflict)));
+            migration_ready(paths, SCOPE).expect("settled after the cancellation attempt");
+        }
+    }
+
     #[test]
     fn rolled_back_resolution_preserves_conflicting_reservations() {
         let pair = rolled_back_pair();
