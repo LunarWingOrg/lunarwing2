@@ -884,6 +884,31 @@ because nothing on disk then says which moves completed.
   The forward run records completion before its staging directory is
   discarded, so a later open can tell a finished migration whose cleanup was
   interrupted from an unfinished rollback, and cleans up rather than undoing.
+- **The inline undo shares that accounting (2026-12-24, fourteenth pass).** A
+  failed rename inside `migrate_profile` used to reverse an in-memory move
+  list and never touch the journal, so an interruption during that reversal
+  left every forward step outstanding and the next open replayed the commit.
+  The error path now runs the same `rollback_journal` loop recovery uses.
+- **An already reversed commit is recognised by its retired copy.** Reversing
+  `CommitIdentity` and `BackupIdentity` puts the original identity back and
+  takes `identity.tmp` away, which is exactly the shape an applied commit
+  leaves behind. `undo_step` therefore treats a commit as outstanding only
+  while `identity.retired` is still held in staging; without it the restored
+  identity is never moved back out of the live store.
+- **A rollback that cannot be verified is refused, not trusted.** The
+  verification also requires the staged replacement to be back in staging
+  whenever the journal staged one, so a skipped step is refused instead of
+  served with the replacement identity live. A refused rollback keeps its
+  staging directory and forgets its recorded progress, so a later open
+  re-derives every step from the journal rather than trusting a count that
+  describes a reversal which never finished.
+- **The completion record outlives the records it describes (2026-12-24,
+  fourteenth pass).** Cleanup now removes the retired copies first and the
+  journal last, on a successful run and in recovery alike. Leaving cleanup to
+  `TempDir` drop could delete the journal first, after which a staging
+  directory still holding retired material was read as an ambiguous backup
+  and both opens were refused with the migrated records intact. On a cleanup
+  failure the marker and the remaining backups are retained.
 - **Recovery never guesses.** A staging directory whose journal is
   unreadable, or whose journal is missing while it still holds retired live
   material, is retained and reported as `InterruptedMigration` /
@@ -1355,9 +1380,34 @@ completed gate, G3 stays partial, and G1/G6 remain deferred.
       requires a refused open when a retired backup has disappeared.
     - `a_staging_directory_without_journal_or_records_is_discarded` covers a
       run that died before its first step.
-    Each successful recovery case asserts the whole `v2` tree is
-    byte-identical to the pre-migration snapshot; the refusal cases assert
-    only the error and that the staging directory was retained.
+    - `every_forward_and_recovery_interruption_recovers_and_permits_a_retry`
+      sweeps 36 forward stops — each of the nine journalled steps from four
+      windows: before the entry, while its snapshot is staged, after
+      publication, and after the rename — and 27 recovery stops, one per
+      reversal at each of three points (before progress is written, while it
+      is staged, and after it replaces the journal), then retries the
+      test-only transition.
+    - `an_interrupted_inline_undo_resumes_from_its_recorded_progress` fails the
+      ninth rename after its journal entry reached disk and interrupts the
+      inline undo after reverse moves 2 to 8.
+    - `a_missing_retired_record_is_refused_across_every_interruption_point`
+      covers the five missing-backup refusals.
+    - `a_rollback_that_cannot_restore_a_record_retains_staging` and
+      `an_unverifiable_rollback_forgets_its_progress_and_is_refused` cover a
+      reversal that fails and one that skips a step.
+    - `an_interrupted_cleanup_keeps_the_migrated_tree_and_never_loses_the_marker`
+      stops cleanup while `sessions` remains and again after the last retired
+      record is removed; `a_completed_cleanup_that_lost_its_journal_first_is_still_refused`
+      keeps the refusal for a genuinely ambiguous backup.
+    **The two comparisons are different.** A rollback case asserts the whole
+    `v2` tree is byte-identical to the *pre-migration* snapshot, and that no
+    restored identity was moved back to `identity.tmp`. A completed-cleanup
+    case asserts the *migrated* tree survives: recovery serves the migrated
+    records, the retired copies stay gone, and the second open changes
+    nothing. That case is deliberately excluded from the original-tree
+    comparison claim. The refusal cases assert only the error, the retained
+    staging directory, and that a second open changes the live tree no
+    further.
 
 ## Out of scope
 
