@@ -860,30 +860,46 @@ because nothing on disk then says which moves completed.
   *before* the corresponding rename is applied. An entry therefore means
   "this move may have happened", never "this move happened after the record
   was lost".
+- **The journal is replaced atomically.** Each new state is written and
+  `fsync`ed to a sibling snapshot and only then renamed over the journal, so
+  the previous complete journal survives until its replacement is durable. An
+  interruption during publication therefore never leaves the zero-byte
+  journal that made two later opens fail with `JournalUnreadable`.
 - **The identity is backed up, not overwritten.** The live `identity.json`
   is renamed into the staging directory before the staged identity replaces
   it, so the original is recoverable even after the commit step has run.
 - **Recovery runs before any account state is read.**
   `open_signal_state` calls `recover_interrupted_migration` first, scanning
   `v2` for `.profile-*` directories and replaying each journal backwards.
-  A step that was journalled but never applied is a no-op, so the replay is
-  idempotent. A store is therefore never served from a half-installed
-  profile, and the original tag and records come back intact — including
-  after a kill *following* the commit, where the store would otherwise look
-  complete while carrying the replacement identity.
+  A step that was journalled but never applied, or that a previous open has
+  already reversed, is a no-op, so the replay is idempotent. A store is
+  therefore never served from a half-installed profile, and the original tag
+  and records come back intact — including after a kill *following* the
+  commit, where the store would otherwise look complete while carrying the
+  replacement identity.
+- **Rollback progress is durable, and completion is recorded.** Each
+  reversed step is written back to the journal before the next one is
+  attempted, so a rollback interrupted a second time resumes from that
+  progress instead of replaying a move whose record is already back in place.
+  The forward run records completion before its staging directory is
+  discarded, so a later open can tell a finished migration whose cleanup was
+  interrupted from an unfinished rollback, and cleans up rather than undoing.
 - **Recovery never guesses.** A staging directory whose journal is
   unreadable, or whose journal is missing while it still holds retired live
   material, is retained and reported as `InterruptedMigration` /
   `JournalUnreadable`; the open fails instead of discarding material whose
-  provenance is unknown. Only a staging directory holding neither a journal
-  nor retired records — a run that died before its first step — is removed.
+  provenance is unknown. A rollback that cannot put every retired record back
+  is retained and refused for the same reason: a record that has disappeared
+  is never reported as a successful recovery. Only a staging directory
+  holding neither a journal nor retired records — a run that died before its
+  first step — is removed.
 - **Still not a multi-file transaction.** The journal makes an interrupted
   migration recoverable; it does not make the migration atomic to an
   external observer, and the production migration list remains empty.
 
 [`pq::PROFILE_TAG`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L103
 [`pq::serves_profile`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L106
-[`ProfileTagState`]: ../../ic/src/channels/xmpp/omemo/store.rs#L34
+[`ProfileTagState`]: ../../ic/src/channels/xmpp/omemo/store.rs#L42
 
 Two further constraints the peer's revision 0.0.16 places on any implementation,
 recorded here because both are requirements a future design has to satisfy and
@@ -1322,14 +1338,26 @@ completed gate, G3 stays partial, and G1/G6 remain deferred.
     - `an_interrupted_migration_after_the_commit_restores_the_original_identity`
       stops after the identity commit, where the store looks complete but
       carries the replacement identity; the original tag and records return.
+    - `an_interrupted_journal_publication_keeps_a_complete_journal` stops
+      while the next journal state is staged on updates 1, 2, 5 and 9, and
+      requires two successive opens to recover.
+    - `an_interrupted_rollback_resumes_instead_of_replaying_restored_records`
+      stops a rollback after it put the original identity back and requires
+      two successive opens to complete.
+    - `an_interrupted_cleanup_of_a_completed_migration_is_not_rolled_back`
+      covers a finished migration whose staging directory survived; the
+      migrated records stay and the retired copies are discarded.
     - `an_unreadable_migration_journal_retains_staging_and_refuses_the_open`
       and
       `a_journalless_staging_directory_holding_retired_material_is_retained`
       require the staging tree to survive and the open to fail.
+    - `a_rollback_with_a_missing_retired_record_is_retained_and_refused`
+      requires a refused open when a retired backup has disappeared.
     - `a_staging_directory_without_journal_or_records_is_discarded` covers a
       run that died before its first step.
-    Each recovery case asserts the whole `v2` tree is byte-identical to the
-    pre-migration snapshot.
+    Each successful recovery case asserts the whole `v2` tree is
+    byte-identical to the pre-migration snapshot; the refusal cases assert
+    only the error and that the staging directory was retained.
 
 ## Out of scope
 
