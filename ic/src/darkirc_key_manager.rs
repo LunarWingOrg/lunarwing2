@@ -11332,4 +11332,38 @@ my_dm_chacha_secret = "{bob_private}"
             }
         }
     }
+
+    /// The digest the loaded-configuration gate compares against.
+    ///
+    /// It must track the configuration this manager reads, and it must refuse a
+    /// configuration this module would not accept, so two readers can never
+    /// agree on a digest of bytes neither would take.
+    #[test]
+    fn active_config_digest_tracks_the_active_configuration() {
+        let (_temp, paths) = fixture();
+        write_config(&paths, "irc_listen = \"tcp://127.0.0.1:21001\"\n");
+
+        let first = active_config_digest(&paths, SCOPE).expect("first digest");
+        assert_eq!(first, sha256(b"irc_listen = \"tcp://127.0.0.1:21001\"\n"));
+        assert_eq!(
+            active_config_digest(&paths, SCOPE).expect("stable digest"),
+            first
+        );
+
+        write_config(&paths, "irc_listen = \"tcp://127.0.0.1:21002\"\n");
+        assert_ne!(
+            active_config_digest(&paths, SCOPE).expect("changed digest"),
+            first
+        );
+
+        write_config(&paths, "this is not toml");
+        assert!(matches!(
+            active_config_digest(&paths, SCOPE),
+            Err(KeyManagerError::InvalidToml)
+        ));
+        assert!(matches!(
+            active_config_digest(&paths, "not-a-scope"),
+            Err(KeyManagerError::InvalidScope)
+        ));
+    }
 }
