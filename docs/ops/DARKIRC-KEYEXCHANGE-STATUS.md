@@ -5,7 +5,7 @@
 - **Stage A implementation baseline:** `cae4770` (`fix(darkirc): harden Stage A exchange recovery`).
 - **Acceptance-hardening baseline:** `fb548a6` (`fix(darkirc): harden Stage A acceptance gates`).
 - **Current integration branch:** `rarity/kimi-7-20260805-1803`.
-- **Last updated:** 2026-12-23.
+- **Last updated:** 2026-12-24.
 - **Historical live evidence:** OpenRC run on 2026-08-05, before immutable release v2.
 
 ## Current Decision
@@ -24,7 +24,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Stage B library implemented; operator path, C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. The mt-admin caller, strict health and loaded-config checks, live-host parity and secret-leak scans remain open. |
+| Stages B-D and delivery | Stage B library and operator path implemented; C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. mt-admin now exposes `activate`, `confirm-activation` and `resolve-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence. Real-host parity and secret-leak scans remain open. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
 | Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests; no operator command is enabled yet. |
 | Cancelled-activation recovery window | Covered; reported wedge does not reproduce | An interrupted cancellation swept at or after offer expiry converges and settles for migration, on both exchange sides. Two committed tests drive it; see "Rolled-Back Activations". |
@@ -155,7 +155,19 @@ maintenance. Without the pending record, `begin_activation` returns
 `InvalidLedger` before recording intent. Do not copy, fabricate or manually
 delete pending records. Retirement and re-exchange are future work. If local
 activation is required, defer migration until activation can be completed on
-the source. The Stage B operator command remains disabled.
+the source.
+
+**Stage B operator activation is implemented but not host-validated.**
+`darkirc-contact activate`, `confirm-activation` and `resolve-activation` drive
+the transitions through mt-admin's own init path on both systemd user services
+and OpenRC. A contact reaches `LocallyActivated` only when strict health passes
+**and** the running daemon is independently shown to have loaded the intended
+configuration; the two are separate verdicts, because a healthy service can
+still hold a configuration that predates the activation write and the adapter's
+`/health` exposes no loaded-config fingerprint. Missing configuration evidence
+is refused, never silently converted into a rollback. Neither init system has
+been exercised on a real host, and no secret-leak scan has been run against this
+path, so it must not be relied on for a live activation yet.
 
 These later surfaces remain separately disabled and gated:
 
@@ -251,6 +263,10 @@ used.
 - `ic/src/darkirc_key_manager.rs`
 - `ic/src/bin/lunarwing-darkirc-key-helper/unix.rs`
 - `ic/scripts/lunarwing-mt-admin.sh`
+- `ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh`
+- `ic/scripts/mt-admin-lib/06-env-generation.sh`
+- `ic/scripts/tests/test-darkirc-stage-b-activation.sh`
+- `ic/scripts/tests/test-darkirc-loaded-config.sh`
 - `ic/scripts/live-tests/darkirc-stage-a-h3.sh`
 - `ic/scripts/live-tests/darkirc_h3_analyzer.py`
 - `ic/scripts/tests/test-darkirc-live-isolation.sh`
