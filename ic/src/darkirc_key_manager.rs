@@ -5604,6 +5604,27 @@ pub fn resolve_rolled_back_activation(
     .status(state, &secret))
 }
 
+/// Digest of the active configuration exactly as this tenant's key manager
+/// reads it.
+///
+/// A caller that must prove the **running** daemon loaded the intended
+/// configuration compares this value against the configuration file that
+/// daemon actually opened. Health and configuration are deliberately separate
+/// verdicts: a healthy service can still hold a configuration that predates the
+/// last activation write, so only an equal digest shows the intended contact is
+/// loaded. This never opens a connection and never inspects a process.
+pub fn active_config_digest(paths: &TenantPaths, scope_id: &str) -> Result<String> {
+    validate_scope_id(scope_id)?;
+    let workspace = Workspace::open_read_only(paths.clone())?;
+    let _snapshot = workspace.read_snapshot()?;
+    let config = workspace.read_required(CONFIG_FILE)?;
+    // Fail closed on a configuration this module cannot parse: two readers must
+    // never agree on a digest of bytes neither would accept.
+    let document = parse_document(&config)?;
+    validate_document(&document.table)?;
+    Ok(sha256(&config))
+}
+
 pub fn inspect_exchanges(paths: &TenantPaths, scope_id: &str) -> Result<Vec<ExchangeStatus>> {
     validate_scope_id(scope_id)?;
     let workspace = Workspace::open_read_only(paths.clone())?;
