@@ -11052,4 +11052,263 @@ my_dm_chacha_secret = "{bob_private}"
             }
         }
     }
+
+    // WI#1276: cancelling a rolled-back activation retires the contact and
+    // rewrites BOTH reservations to `Cancelled` before the pending record is
+    // unlinked. A crash in that window — or any path that restores the record —
+    // leaves a retained `Installed` secret whose tombstones are already terminal,
+    // and the wall-clock sweep then runs at or after offer expiry.
+    //
+    // The retained record must settle rather than wedge: the committed terminal
+    // tombstone is authoritative over the record's Stage A state name, so recovery
+    // removes the stale file and every Stage A verb converges. These lock in the
+    // exact shape the cancellation arm produces, for both roles and every verb.
+    fn cancelled_wedge_shape(
+        paths: &TenantPaths,
+        offer: &PreparedResult,
+    ) -> (Workspace, SecretExchange, Ledger) {
+        let workspace = Workspace::open(paths.clone()).expect("workspace");
+        let retained =
+            read_pending_secret(&workspace, &offer.offer_id, SCOPE).expect("retained exchange");
+        let before = read_ledger(paths, SCOPE).expect("rollback ledger");
+        resolve_rolled_back_activation(
+            paths,
+            SCOPE,
+            &offer.offer_id,
+            RolledBackResolution::Cancelled,
+            EXCHANGE_NOW + 30,
+        )
+        .expect("cancel the rolled-back activation");
+        // Recreate the state just after the terminal ledger commit, before unlink.
+        replace_pending_secret(&workspace, &retained).expect("restore pending record");
+
+        let ledger = read_ledger(paths, SCOPE).expect("terminal ledger");
+        let tombstone = &ledger.consumed_exchange_ids[&offer.offer_id];
+        assert_eq!(tombstone.state, ExchangeState::Cancelled.as_str());
+        assert!(!ledger.contacts.contains_key(&retained.contact_name));
+        assert_eq!(retained.state, ExchangeState::Installed.as_str());
+        assert!(!tombstone.peer_offer_id.is_empty());
+        (workspace, retained, before)
+    }
+
+    /// The cancelled record itself must be gone once a verb has swept it.
+    fn assert_record_settled(paths: &TenantPaths, offer: &PreparedResult) {
+        assert!(
+            !paths
+                .darkirc_dir()
+                .join(PENDING_DIR)
+                .join(format!("{}.json", offer.offer_id))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn cancelled_rolled_back_activation_settles_at_offer_expiry() {
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            let (_workspace, _retained, before) = cancelled_wedge_shape(paths, offer);
+
+            // Wall-clock public recovery: this fixture's offer window is in the
+            // past, so the sweep runs at or after expiry — past the point the
+            // pre-expiry short-circuit would have covered.
+            recover(paths, SCOPE).expect("recover converges on the cancelled shape");
+            assert_record_settled(paths, offer);
+            migration_ready(paths, SCOPE).expect("settled after recovery");
+            assert_rollback_retired(
+                paths,
+                offer,
+                before,
+                ExchangeState::Cancelled,
+                &pair.attestation,
+            );
+        }
+    }
+
+    // Row 3 of the WI#1276 verification table: no Stage A verb may return a bare
+    // `OfferConflict` forever against the retained cancelled shape. Every verb
+    // runs the expiry pass first, so each must converge or settle the record.
+    // A fresh pair per case, because the first sweep settles the record.
+    //
+    // `prepare_exchange` and `respond_exchange` deliberately open a new live
+    // exchange, which keeps migration gated on its own merits; only the cancelled
+    // record's removal and the absence of `OfferConflict` are asserted there.
+    #[test]
+    fn cancelled_rolled_back_activation_does_not_wedge_any_stage_a_verb() {
+        fn wedged<R>(
+            side: usize,
+            run: impl FnOnce(&PairFixture, &TenantPaths, &PreparedResult) -> R,
+        ) -> R {
+            let pair = rolled_back_pair();
+            let (paths, offer) = exchange_sides(&pair)[side];
+            let _ = cancelled_wedge_shape(paths, offer);
+            run(&pair, paths, offer)
+        }
+
+        for side in 0..2 {
+            wedged(side, |_pair, paths, offer| {
+                let workspace = Workspace::open(paths.clone()).expect("workspace");
+                let swept = expire_pending_locked(&workspace, SCOPE, offer.expires_at + 100);
+                assert!(!matches!(swept, Err(KeyManagerError::OfferConflict)));
+                assert_record_settled(paths, offer);
+                migration_ready(paths, SCOPE).expect("settled after the sweep");
+            });
+
+            wedged(side, |_pair, paths, offer| {
+                let recovered = recover(paths, SCOPE);
+                assert!(!matches!(recovered, Err(KeyManagerError::OfferConflict)));
+                assert_record_settled(paths, offer);
+                migration_ready(paths, SCOPE).expect("settled after recovery");
+            });
+
+            wedged(side, |_pair, paths, offer| {
+                let now = offer.expires_at + 100;
+                let cancelled = cancel_exchange_at(paths, SCOPE, &offer.offer_id, now);
+                assert!(!matches!(cancelled, Err(KeyManagerError::OfferConflict)));
+                assert_record_settled(paths, offer);
+                migration_ready(paths, SCOPE).expect("settled after cancellation");
+            });
+
+            wedged(side, |_pair, paths, offer| {
+                let now = offer.expires_at + 100;
+                let activated = begin_activation(paths, SCOPE, &offer.offer_id, now);
+                assert!(!matches!(activated, Err(KeyManagerError::OfferConflict)));
+                assert_record_settled(paths, offer);
+                migration_ready(paths, SCOPE).expect("settled after the activation attempt");
+            });
+
+            wedged(side, |pair, paths, offer| {
+                let now = offer.expires_at + 100;
+                let workspace = Workspace::open(paths.clone()).expect("workspace");
+                let retained =
+                    read_pending_secret(&workspace, &offer.offer_id, SCOPE).expect("retained");
+                let peer = retained.peer_artifact.as_deref().expect("peer artifact");
+                let peer_fingerprint =
+                    PublicFingerprint::from_encoded_public_key(&pair.initiator_public)
+                        .expect("initiator fingerprint");
+                let completed = complete_exchange(
+                    paths,
+                    SCOPE,
+                    peer.as_bytes(),
+                    &CompleteExchange {
+                        exchange_id: &offer.offer_id,
+                        contact_name: &retained.contact_name,
+                        expected_peer_fingerprint: &peer_fingerprint,
+                        defer_apply: true,
+                        now,
+                        attestation: &pair.attestation,
+                    },
+                );
+                assert!(!matches!(completed, Err(KeyManagerError::OfferConflict)));
+                assert_record_settled(paths, offer);
+                migration_ready(paths, SCOPE).expect("settled after completion");
+            });
+
+            wedged(side, |_pair, paths, offer| {
+                let now = offer.expires_at + 100;
+                let attestation = exchange_attestation();
+                let public = valid_public(31);
+                let private = valid_private(32);
+                let mut prepare = exchange_request(
+                    &attestation,
+                    "zed",
+                    "99999999999999999999999999999999",
+                    "88888888888888888888888888888888",
+                    &public,
+                    &private,
+                );
+                prepare.created_at = now;
+                prepare.now = now;
+                prepare.expires_at = now + DEFAULT_OFFER_TTL_SECONDS;
+                let prepared = prepare_exchange(paths, SCOPE, &prepare);
+                assert!(!matches!(prepared, Err(KeyManagerError::OfferConflict)));
+                assert_record_settled(paths, offer);
+            });
+
+            // The responder verb validates its peer offer against `now` before it
+            // reaches the sweep, so the driving offer must still be live at a
+            // `now` that is already past the cancelled record's expiry.
+            wedged(side, |_pair, paths, offer| {
+                let now = offer.expires_at + 100;
+                let (_peer_temp, peer_paths) = fixture();
+                let attestation = exchange_attestation();
+                let peer_public = valid_public(41);
+                let peer_private = valid_private(42);
+                let mut peer_prepare = exchange_request(
+                    &attestation,
+                    "quux",
+                    "55555555555555555555555555555555",
+                    "66666666666666666666666666666666",
+                    &peer_public,
+                    &peer_private,
+                );
+                peer_prepare.created_at = now;
+                peer_prepare.now = now;
+                peer_prepare.expires_at = now + DEFAULT_OFFER_TTL_SECONDS;
+                let peer_offer =
+                    prepare_exchange(&peer_paths, SCOPE, &peer_prepare).expect("live peer offer");
+
+                let public = valid_public(31);
+                let private = valid_private(32);
+                let responded = respond_exchange(
+                    paths,
+                    SCOPE,
+                    peer_offer.public_artifact.as_bytes(),
+                    &RespondExchange {
+                        contact_name: "zed",
+                        offer_id: "99999999999999999999999999999999",
+                        contact_id: "88888888888888888888888888888888",
+                        local_public: &public,
+                        local_private: &private,
+                        initiator_offer_id: &peer_offer.offer_id,
+                        expected_initiator_fingerprint: &PublicFingerprint::parse(
+                            &peer_offer.public_fingerprint,
+                        )
+                        .expect("peer fingerprint"),
+                        label: None,
+                        created_at: now,
+                        expires_at: now + DEFAULT_OFFER_TTL_SECONDS,
+                        now,
+                        attestation: &attestation,
+                    },
+                );
+                assert!(!matches!(responded, Err(KeyManagerError::OfferConflict)));
+                assert_record_settled(paths, offer);
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_rolled_back_activation_keeps_both_reservations_terminal() {
+        let pair = rolled_back_pair();
+        for (paths, offer) in exchange_sides(&pair) {
+            let (_workspace, retained, _before) = cancelled_wedge_shape(paths, offer);
+            let ledger = read_ledger(paths, SCOPE).expect("terminal ledger");
+            let local = &ledger.consumed_exchange_ids[&offer.offer_id];
+
+            // The retained record's binding fields must still equal the committed
+            // terminal decision on BOTH reservations, so the terminal tombstone —
+            // not the record's Stage A state name — is what recovery trusts.
+            for id in [&local.local_offer_id, &local.peer_offer_id] {
+                let tombstone = &ledger.consumed_exchange_ids[id];
+                assert_eq!(tombstone.state, ExchangeState::Cancelled.as_str());
+                assert_eq!(tombstone, local);
+                assert_eq!(tombstone.contact_id, retained.contact_id);
+                assert_eq!(tombstone.contact_name, retained.contact_name);
+                assert_eq!(tombstone.created_at, retained.created_at);
+                assert_eq!(tombstone.expires_at, retained.expires_at);
+                assert_eq!(
+                    tombstone.transcript,
+                    retained.transcript.clone().unwrap_or_default()
+                );
+                assert_eq!(
+                    tombstone.peer_fingerprint,
+                    retained.peer_fingerprint.clone().unwrap_or_default()
+                );
+                assert!(
+                    terminal_reservation_matches(&retained, &ledger, tombstone)
+                        .expect("terminal match")
+                );
+            }
+        }
+    }
 }
