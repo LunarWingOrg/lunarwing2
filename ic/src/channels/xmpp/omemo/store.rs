@@ -1779,12 +1779,18 @@ mod tests {
 
             let staging = interrupt_migration(&store, update);
             let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
+            let published = read_journal(&journal_path).unwrap().unwrap();
             // Reproduce the writer's own window: the next snapshot is staged
             // and the process dies before it replaces the journal.
-            let mut journal = read_journal(&journal_path).unwrap().unwrap();
+            let mut journal = published.clone();
             journal.steps.push(JournalStep::StageIdentity);
-            stage_journal(&journal_path, &journal).unwrap();
-            assert!(read_journal(&journal_path).unwrap().is_some());
+            let snapshot = stage_journal(&journal_path, &journal).unwrap();
+            assert!(snapshot.exists());
+            // The published journal is untouched until the snapshot replaces
+            // it, so it still parses to the state the last open left behind.
+            let still_published = read_journal(&journal_path).unwrap().unwrap();
+            assert_eq!(still_published.steps, published.steps);
+            assert!(!still_published.completed);
 
             let first = store.initialize(0);
             let second = store.initialize(0);
@@ -1794,6 +1800,36 @@ mod tests {
             assert!(!staging.exists());
             assert!(store_files(store.v2_dir()) == before);
         }
+    }
+
+    /// Every interruption control: a stop after each journal sync and after
+    /// each corresponding move must recover the original records byte for byte
+    /// across two reopens, and the test transition must then still succeed.
+    #[test]
+    fn every_interrupted_migration_step_recovers_and_permits_a_retry() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store.stage_peer_records();
+        let before = store_files(store.v2_dir());
+        let steps = store.migration_plan().unwrap().len();
+
+        for applied in 0..=steps {
+            let staging = interrupt_migration(&store, applied);
+            let first = store.initialize(0);
+            let second = store.initialize(0);
+
+            assert!(first.is_ok(), "after {applied} steps, first: {first:?}");
+            assert!(second.is_ok(), "after {applied} steps, second: {second:?}");
+            assert!(!staging.exists());
+            assert!(store_files(store.v2_dir()) == before);
+        }
+
+        // The recovered store must still accept the test-only transition.
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
+        let retried = store.initialize(0).unwrap();
+        assert_eq!(retried.profile_tag_state, Some(ProfileTagState::Purged));
+        assert_eq!(retried.prekeys_available, TARGET_PRE_KEY_COUNT as usize);
     }
 
     /// BJP-2: a rollback interrupted after it restored the original identity
