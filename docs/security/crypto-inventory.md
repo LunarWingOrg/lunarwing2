@@ -115,7 +115,10 @@ downgrade is still visible:
   `advertises_post_quantum_omemo` returns `OFFERS_POST_QUANTUM`, which is
   `false`, so no post-quantum feature and no post-quantum PEP node is
   published. The advertised names are namespace strings only — no key
-  material, no session state.
+  material, no session state. `OmemoManager::new` resolves and reports the KEX
+  policy once per manager, including when reconnection creates a new manager.
+  Blank or absent input uses `hybrid-first`. Invalid names and non-Unicode
+  input warn once and use the same default without logging the rejected value.
 - **OMEMO peer capability discovery (inbound).** `PeerOmemoCapabilities`
   (`ic/src/channels/xmpp/omemo/pq.rs`) reads a **peer's** advertised
   `disco#info` features and records two separate facts: whether the peer
@@ -128,11 +131,10 @@ downgrade is still visible:
   diagnostics that cannot establish protection or authorize a downgrade. A
   classical session therefore stays `Downgraded` under `hybrid-required`
   whatever a peer advertised, and reading a claim never causes one to be
-  advertised back or routed. No key material, no session state.
-  `OmemoManager::new` resolves and reports it once per manager, including
-  when reconnection creates a new manager. Blank or absent input uses
-  `hybrid-first`. Invalid names and non-Unicode input warn once and use the
-  same default without logging the rejected value.
+  advertised back or routed. No key material, no session state. This reader has
+  no production caller yet: `from_features` is exercised only by the module's
+  own tests, and neither `lunarwing_disco_info` nor the receive path invokes
+  it. Wiring it to a live peer's features waits on the G2/G6 stack decision.
 - **OMEMO session access is serialised per account within one process.**
   `OmemoStore::new` creates missing directories and resolves the configured
   root and its `v2` directory. The process-wide registry keys one
