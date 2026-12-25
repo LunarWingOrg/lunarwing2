@@ -353,11 +353,7 @@ impl PeerOmemoCapabilities {
     /// the classification. Reading it as an offer would let an unauthenticated
     /// `disco#info` advertise a protection this session cannot provide, which
     /// is the exact failure G4 forbids.
-    pub fn downgrade_verdict(
-        self,
-        policy: OmemoKexPolicy,
-        post_quantum: bool,
-    ) -> OmemoKexVerdict {
+    pub fn downgrade_verdict(self, policy: OmemoKexPolicy, post_quantum: bool) -> OmemoKexVerdict {
         classify_omemo_kex(policy, post_quantum)
     }
 
