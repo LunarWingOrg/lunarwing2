@@ -830,6 +830,17 @@ about what this daemon publishes or accepts — [`advertises_namespace`] still
 excludes the PQ namespace at compile time and [`route_encrypted_namespace`]
 still refuses it, both asserted by tests.
 
+A third boundary is about where the reader sits, and it is stated here rather
+than left to be discovered: **nothing in production calls
+[`PeerOmemoCapabilities::from_features`].** It is a library capability with no
+runtime path — `lunarwing_disco_info` answers *our* `disco#info`, and the
+receive path routes by container namespace, so neither one reads a peer's
+feature set. Its seven tests are the only callers. Wiring it to a live peer's
+`disco#info` result is deliberately deferred to the G2/G6 stack decision,
+because the only thing a caller could do with the value today is log a claim
+this daemon cannot act on, and a logged claim reads like an authenticated one.
+This is why G3's row says the inbound half is *implemented*, not *in use*.
+
 [`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`PeerOmemoCapabilities`]: ../../ic/src/channels/xmpp/omemo/pq.rs
