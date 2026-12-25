@@ -570,12 +570,13 @@ darkirc_daemon_pid() {
 # 1. The daemon's own argv must name this tenant's configuration path. A
 #    process started against any other path yields no evidence at all.
 # 2. The process must have started STRICTLY AFTER the configuration's last
-#    write, and the configuration must not change while it is being read. A
-#    process that started after the last write has only ever seen the current
-#    bytes, whether it still holds the file open or parsed it and closed it.
+#    inode change, and the configuration must not change while it is being
+#    read. A process that started after the last change has only ever seen the
+#    current bytes, whether it still holds the file open or parsed it and
+#    closed it.
 # 3. The digest is taken through the daemon's own descriptor when it still
-#    holds one, so it names the file that process actually has rather than a
-#    path that may since have been replaced.
+#    holds one on the configuration's inode, so it names the file that process
+#    actually has rather than a path that may since have been replaced.
 #
 # BJR-4/BJT-2: the ordering uses subsecond boot-relative time, not /proc/stat's
 # whole-second btime (which can precede the real boot by nearly a second) or
@@ -584,8 +585,28 @@ darkirc_daemon_pid() {
 # not be accepted. Ambiguity within the clock/tick resolution yields NO
 # evidence, never a path digest; the caller keeps the intent recoverable
 # instead of treating missing evidence as a failed health check.
+#
+# Security-hunter 36931: neither remaining evidence source may be
+# attacker-writable. Two changes close that:
+#
+#   * The ordering leg compares against the inode's ctime, not its mtime. ctime
+#     is maintained by the kernel and cannot be backdated with `touch -d`,
+#     whereas mtime can; every content write, replacement, rename and chmod
+#     moves it forward. Reading the file — through the path or through
+#     /proc/<pid>/fd — does not move it, so a legitimate confirm is unaffected.
+#   * The descriptor leg selects the daemon's fd by INODE IDENTITY, not by
+#     readlink's path string. After an atomic replacement the held fd renders
+#     as "<path> (deleted)", so a path-string match silently misses and the
+#     gate falls back to hashing whatever bytes now sit at the path. An fd is
+#     only usable when it resolves to the same device:inode as the path.
+#
+# Both legs are required: an in-place overwrite keeps the inode and is caught
+# only by the ctime ordering, while a backdated atomic replacement is caught by
+# the ctime ordering and by the inode mismatch. Unverifiable evidence yields no
+# digest at all, never a path digest.
 darkirc_loaded_config_digest() {
-  local name="$1" pid config_path argv field link digest started_at before before_ns after
+  local name="$1" pid config_path argv field digest started_at before_id before_ns after_id
+  local before_inode before_ctime
   require_cmd sha256sum
   config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
   [[ -f "$config_path" && ! -L "$config_path" ]] || return 1
@@ -601,30 +622,63 @@ darkirc_loaded_config_digest() {
   done <<<"$argv"
   [[ "$found_config" == true ]] || return 1
 
-  # 2. The restart must prove the ordering. A process that predates the last
-  #    write is the "healthy service, stale configuration" case health alone
-  #    cannot see.
+  # 2. The restart must prove the ordering against the inode's ctime. A process
+  #    that predates the last inode change is the "healthy service, stale
+  #    configuration" case health alone cannot see.
   started_at="$(darkirc_process_start_time_ns "$pid")" || return 1
-  before="$(stat -c '%.9Y' -- "$config_path" 2>/dev/null || true)"
-  before_ns="$(darkirc_timestamp_ns "$before")" || return 1
   [[ "$started_at" =~ ^[0-9]+$ ]] || return 1
+  before_id="$(darkirc_config_identity "$config_path")" || return 1
+  before_inode="${before_id%% *}"
+  before_ctime="${before_id##* }"
+  before_ns="$(darkirc_timestamp_ns "$before_ctime")" || return 1
   ((started_at > before_ns)) || return 1
 
-  # 3. Prefer the descriptor the process itself holds open.
-  digest=""
-  for link in "/proc/$pid/fd/"*; do
-    [[ "$(readlink -- "$link" 2>/dev/null || true)" == "$config_path" ]] || continue
-    digest="$(sha256sum "/proc/$pid/fd/${link##*/}" 2>/dev/null || true)"
-    break
-  done
+  # 3. Prefer the descriptor the process itself holds open on this inode.
+  digest="$(darkirc_daemon_config_fd_digest "$pid" "$before_inode" 2>/dev/null || true)"
   [[ -n "$digest" ]] || digest="$(sha256sum -- "$config_path" 2>/dev/null || true)"
 
-  # The generation must be unchanged across the read, or the digest describes
-  # bytes that were not the ones the process started against.
-  after="$(stat -c '%.9Y' -- "$config_path" 2>/dev/null || true)"
-  [[ -n "$after" && "$after" == "$before" ]] || return 1
+  # 4. The generation must be unchanged across the read, or the digest
+  #    describes bytes that were not the ones the process started against. The
+  #    inode identity is compared as well as the ctime, so a replacement that
+  #    happens to land in the same clock tick is still refused.
+  after_id="$(darkirc_config_identity "$config_path")" || return 1
+  [[ "$after_id" == "$before_id" ]] || return 1
   [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
   printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Print "<device>:<inode> <ctime>" for a path, or fail.
+#
+# Both fields come from a single stat buffer, so they describe one observed
+# generation. ctime is the unforgeable half: unlike mtime it cannot be set
+# backwards by an unprivileged or root caller with `touch -d`.
+darkirc_config_identity() {  # <path>
+  local path="$1" identity
+  identity="$(stat -c '%d:%i %.9Z' -- "$path" 2>/dev/null)" || return 1
+  [[ "$identity" =~ ^[0-9]+:[0-9]+[[:space:]][0-9]+(\.[0-9]{1,9})?$ ]] || return 1
+  printf '%s\n' "$identity"
+}
+
+# Print the sha256sum line for the descriptor <pid> holds on <device:inode>.
+#
+# Selection is by inode identity, never by readlink's path string: once the
+# configuration has been atomically replaced, the daemon's surviving descriptor
+# renders as "<path> (deleted)", which a path-string match would miss, and the
+# caller would then hash the replacement's bytes as if the daemon loaded them.
+# /proc/<pid>/fd/<n> still resolves to the unlinked inode, so identity is the
+# only sound discriminator. Descriptors that cannot be stat'd (sockets, pipes,
+# anonymous inodes) simply do not match.
+darkirc_daemon_config_fd_digest() {  # <pid> <device:inode>
+  local pid="$1" wanted="$2" link candidate
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$wanted" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  for link in "/proc/$pid/fd/"*; do
+    candidate="$(stat -Lc '%d:%i' -- "$link" 2>/dev/null || true)"
+    [[ "$candidate" == "$wanted" ]] || continue
+    sha256sum -- "$link" 2>/dev/null || return 1
+    return 0
+  done
+  return 1
 }
 
 # Print a POSIX timestamp as epoch nanoseconds, or fail.
