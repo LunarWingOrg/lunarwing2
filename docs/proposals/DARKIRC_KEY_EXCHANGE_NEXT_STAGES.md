@@ -85,14 +85,25 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    `irc_connected == true`.
 2. The running daemon is independently shown to have loaded the intended
    configuration: its own argv names this tenant's configuration path, the
-   process started **strictly after** that file's last write, the configuration
-   does not change while it is read, and the digest of what it holds equals the
-   key manager's digest for that recorded intent. Process start is ordered
-   through a subsecond boot-relative clock (not `/proc/stat`'s whole-second
-   `btime`) against the nanosecond file mtime. A descriptor the process still
-   holds open is preferred, but it is read under the same ordering proof: a
-   descriptor resolves through the path, so an in-place rewrite changes what it
-   reads.
+   process started **strictly after** that file's last inode change, the
+   configuration does not change while it is read, and the digest of what it
+   holds equals the key manager's digest for that recorded intent. Process start
+   is ordered through a subsecond boot-relative clock (not `/proc/stat`'s
+   whole-second `btime`) against the nanosecond inode **ctime**. A descriptor
+   the process still holds open is preferred, but it is selected by **inode
+   identity** and read under the same ordering proof: an atomic replacement
+   leaves the held descriptor rendering as `<path> (deleted)`, so a path-string
+   match would miss it and the gate would hash the replacement's bytes instead.
+
+   Neither evidence source is host-writable. `ctime` is maintained by the
+   kernel and cannot be backdated with `touch -d`, unlike `mtime`; every content
+   write, replacement, rename and chmod moves it forward, while reading the file
+   — through the path or through `/proc/<pid>/fd` — does not. Identity selection
+   uses `stat -Lc '%d:%i'`, which still resolves for an unlinked inode. Both
+   legs are required: an in-place overwrite keeps the inode and is caught only
+   by the `ctime` ordering, while a backdated atomic replacement is caught by
+   the ordering and by the inode mismatch. Unverifiable evidence yields **no**
+   digest, never a path digest.
 
 The evidence is a verified restart tied to an unchanged configuration
 generation, never a path digest on its own. A reader that parsed one version and

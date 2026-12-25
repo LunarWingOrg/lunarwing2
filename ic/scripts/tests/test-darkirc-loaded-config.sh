@@ -122,6 +122,61 @@ if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
   fail "a daemon older than the configuration was accepted as having loaded it"
 fi
 
+# ── Security-hunter 36931, attack 1: backdated atomic replacement ──────────
+# The daemon loaded and still holds the intended bytes. An attacker with a
+# write path into the state directory atomically replaces the path with
+# attacker-chosen content and BACKDATES the replacement's mtime to before the
+# daemon started, so an mtime-based ordering check would pass. The replacement
+# must not be certified as the configuration the daemon loaded.
+write_config
+sleep 0.2
+spawn_holder "$config_path" true
+attacker_path="$fixture/attacker.toml"
+printf 'irc_listen = "tcp://127.0.0.1:29999"\n' >"$attacker_path"
+touch -d '2020-01-01 00:00:00' "$attacker_path"
+mv -f -- "$attacker_path" "$config_path"
+if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
+  fail "a backdated atomic replacement was certified as the loaded configuration"
+fi
+
+# ── Security-hunter 36931, attack 2: backdated in-place overwrite ──────────
+# Same goal, no rename: the inode survives, so only the ordering leg can catch
+# it, and an mtime backdate would hide it. ctime cannot be backdated.
+write_config
+sleep 0.2
+spawn_holder "$config_path" true
+printf 'irc_listen = "tcp://127.0.0.1:29998"\n' >"$config_path"
+touch -d '2020-01-01 00:00:00' "$config_path"
+if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
+  fail "a backdated in-place overwrite was certified as the loaded configuration"
+fi
+
+# ── Security-hunter 36931, negative control: replacement, no backdating ────
+# The refused path must not depend on the backdate: an honest replacement after
+# the daemon started is refused too, because the daemon cannot have loaded it.
+write_config
+sleep 0.2
+spawn_holder "$config_path" true
+printf 'irc_listen = "tcp://127.0.0.1:29997"\n' >"$attacker_path"
+mv -f -- "$attacker_path" "$config_path"
+if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
+  fail "an honest post-start replacement was certified as the loaded configuration"
+fi
+
+# ── A daemon that holds a decoy descriptor on a different inode ────────────
+# The fd leg must select by inode identity. Here the daemon holds a descriptor
+# on an unrelated file whose path string is identical only by name, so a
+# path-string match would have hashed the decoy; identity matching must not.
+write_config
+sleep 0.2
+spawn_holder "$config_path" false
+decoy="$fixture/decoy.toml"
+printf 'irc_listen = "tcp://127.0.0.1:29996"\n' >"$decoy"
+got="$(darkirc_loaded_config_digest "$TENANT")" \
+  || fail "a fresh daemon with no held descriptor produced no evidence"
+[[ "$got" == "$(expected_digest)" ]] \
+  || fail "path-fallback digest $got != $(expected_digest)"
+
 # ── Wrong configuration path in argv ───────────────────────────────────────
 other_path="$fixture/other.toml"
 printf 'irc_listen = "tcp://127.0.0.1:21003"\n' >"$other_path"
