@@ -116,6 +116,19 @@ downgrade is still visible:
   `false`, so no post-quantum feature and no post-quantum PEP node is
   published. The advertised names are namespace strings only — no key
   material, no session state.
+- **OMEMO peer capability discovery (inbound).** `PeerOmemoCapabilities`
+  (`ic/src/channels/xmpp/omemo/pq.rs`) reads a **peer's** advertised
+  `disco#info` features and records two separate facts: whether the peer
+  advertises the legacy namespace, and whether it claims a post-quantum
+  profile by publishing `urn:monocles:omemo-pq:1` or one of the four suffixed
+  diagnostics from the peer's §11. Matching is exact and case-sensitive.
+  `downgrade_verdict` states the downgrade rule against that signal and returns
+  exactly what `classify_omemo_kex` returns; a peer's claim deliberately does
+  **not** enter the classification, because those features are unauthenticated
+  diagnostics that cannot establish protection or authorize a downgrade. A
+  classical session therefore stays `Downgraded` under `hybrid-required`
+  whatever a peer advertised, and reading a claim never causes one to be
+  advertised back or routed. No key material, no session state.
   `OmemoManager::new` resolves and reports it once per manager, including
   when reconnection creates a new manager. Blank or absent input uses
   `hybrid-first`. Invalid names and non-Unicode input warn once and use the
