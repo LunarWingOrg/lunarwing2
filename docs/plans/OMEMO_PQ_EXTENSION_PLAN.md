@@ -229,6 +229,39 @@ deferred maintainer decisions; G2 and G7 remain blocked on a compatible
 session stack and a real client exchange. No PQ wire code was written and the
 shipped path remains classical at every layer.
 
+**Status as of 2026-12-25, fifteenth #1240 pass:** the *inbound* half of G3's
+discovery signal is now code. Every earlier pass recorded G3's discovery as
+something this daemon publishes; nothing in the tree read a **peer's** OMEMO
+signal at all, so the gate's "explicit disco signal with the downgrade rule
+written down" had no reader to be explicit to.
+[`PeerOmemoCapabilities::from_features`] parses a peer's `disco#info` feature
+set, matching exactly and case-sensitively on the same terms
+[`advertises_namespace`] uses, and records two separate facts: whether the peer
+advertises the legacy namespace, and whether it claims a post-quantum profile.
+The downgrade rule is stated against that signal by
+[`PeerOmemoCapabilities::downgrade_verdict`], which returns the same
+classification [`classify_omemo_kex`] produces and deliberately does **not**
+let a peer's claim enter it. A peer advertising `urn:monocles:omemo-pq:1`
+therefore does not turn this path's classical session into a fallback: under
+`hybrid-required` it stays `Downgraded`, whatever the peer advertised. That is
+the property G4 names — a failed post-quantum expectation is never reported as
+a successful negotiation — now tested against a real signal rather than only
+against this path's own offer. Seven tests cover it, including the exact-match
+cases and the assertion that reading a claim never causes one to be advertised
+back or routed.
+
+**No gate moved.** G3 stays **partial**: the signal this daemon reads is
+unauthenticated diagnostics in the peer's own specification, whose presence
+cannot establish protection or authorize a downgrade, and the authenticated
+decision still needs a valid bundle with a hybrid identity — G2 and G6. The
+published side remains classical only. G4 remains the only discharged gate; G5
+stays partial with crash recovery merged; G1 and G6 remain deferred maintainer
+decisions
+([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555));
+G2 and G7 remain blocked on a compatible session stack and a real client
+exchange. No PQ wire code was written, `OFFERS_POST_QUANTUM` is unchanged, and
+the shipped path remains classical at every layer.
+
 **Status as of 2026-12-23, twelfth #1240 pass:** the classical store writes
 [`pq::PROFILE_TAG`] and rejects unknown or malformed tags before changing any
 records. G5 point 4 permits replacement of retained material only for a
@@ -341,7 +374,7 @@ Two possible peers have been identified:
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
-| G3 | Capability discovery with the downgrade rule written down | **Partial: routing and discovery both enforced, classical only** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code too: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about. |
+| G3 | Capability discovery with the downgrade rule written down | **Partial: routing, published discovery and inbound discovery all enforced, classical only** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code on both sides: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list, and [`PeerOmemoCapabilities`] reads a **peer's** advertised features and states the downgrade rule against them. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about, and because the features it reads are unauthenticated diagnostics that cannot authorize a downgrade. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written; partial implementation** | [G5](#g5-migration-of-existing-sessions-and-persisted-state) covers the classical store's tag validation, test-only migration pair (§7.6) and per-account locking (§7.7). An upgrade path for sessions predating the extension still requires a compatible second stack. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
@@ -769,8 +802,40 @@ node under a namespace this daemon cannot receive would tell a peer to start a
 session that cannot complete. G3 therefore stays **partial**: routing half and
 discovery half are both code, and what discovery advertises is classical.
 
+**The inbound half of the signal is now code too (2026-12-25).** Publishing a
+signal is only half of discovery: a peer has to be able to read one, and until
+this pass nothing in the tree read a peer's OMEMO features at all.
+[`PeerOmemoCapabilities::from_features`] takes a peer's `disco#info` feature
+set and records two *separate* facts — whether the peer advertises
+[`WIRE_NAMESPACE`], and whether it claims a post-quantum profile by publishing
+`urn:monocles:omemo-pq:1` or one of the four suffixed diagnostics from the
+peer's §11. Matching is exact and case-sensitive, so a near-miss is not a claim
+in either direction.
+
+The downgrade rule is then stated *against that signal*, which is what the
+gate's row asks for: [`PeerOmemoCapabilities::downgrade_verdict`] returns
+exactly what [`classify_omemo_kex`] returns, and a peer's
+`claims_post_quantum` deliberately does **not** enter the classification. The
+reason is the same one the peer gives for its own features: they are
+unauthenticated, so letting one turn this path's classical session into a
+"fallback" would let anyone who can influence a `disco#info` result advertise
+a protection this session cannot provide. Under `hybrid-required` a classical
+session stays `Downgraded` whatever the peer advertised, and a failed
+post-quantum expectation is never reported as success.
+
+Two boundaries keep this from being more than it is. The features are
+diagnostics, not a bundle: the authenticated decision still requires a valid
+bundle with a hybrid identity (G2, G6). And reading a claim changes nothing
+about what this daemon publishes or accepts — [`advertises_namespace`] still
+excludes the PQ namespace at compile time and [`route_encrypted_namespace`]
+still refuses it, both asserted by tests.
+
 [`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`PeerOmemoCapabilities`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`PeerOmemoCapabilities::from_features`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`PeerOmemoCapabilities::downgrade_verdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`WIRE_NAMESPACE`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`advertised_omemo_features`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`advertises_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`advertises_post_quantum_omemo`]: ../../ic/src/channels/xmpp/omemo/pq.rs

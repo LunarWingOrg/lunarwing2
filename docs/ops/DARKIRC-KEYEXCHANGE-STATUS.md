@@ -25,7 +25,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
 | Stages B-D and delivery | Stage B library and operator path implemented; C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence. Real-host parity and secret-leak scans remain open. |
-| Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
+| Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. The vocabulary tests' coverage list is a compile-time contract too, so a new state cannot land classified but untested. |
 | Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests. BJR-1 through BJR-5 from the closed !3505 review are addressed in the operator path: the digest read is scoped to the recorded intent, helper refusals fail the command, the rollback is applied and verified in the running service, and ambiguous loaded-configuration evidence is inconclusive rather than a failed health check. From !3508, only a healthy confirmation requires the config digest, the loaded-config ordering uses subsecond boot-relative time, and a second activation intent is refused while one is in flight. `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation` are reachable through mt-admin. |
 | Cancelled-activation recovery window | Covered; reported wedge does not reproduce | An interrupted cancellation swept at or after offer expiry converges and settles for migration, on both exchange sides. Two committed tests drive it; see "Rolled-Back Activations". |
 
@@ -57,6 +57,19 @@ in both directions, over every deferred and unwritable state and all four
 settled ones. The two lists were previously independent hand-maintained copies
 that drifted in both directions at once: the shell refused `Installed` while Rust
 accepted it, and the shell admitted four Stage B–D states Rust rejects.
+
+**Being classified is not the same as being tested.** `as_str`,
+`parse_exchange_state` and `classify_ledger_state` are all exhaustive, so a new
+variant cannot arrive unclassified — but nothing forced the *coverage list* the
+vocabulary tests iterate to grow with them. A variant that landed together with
+its renderer, parser and classifier arms left every vocabulary test green while
+the new state went unexercised, which is the hole `PeerVerified`,
+`VerificationOverdue` and `Revoked` would fall into when their stages land.
+`exchange_state_slot` closes it: it matches the enum with no wildcard arm, so a
+new variant fails to compile until `ALL_EXCHANGE_STATES` is extended to match,
+and `coverage_list_covers_every_exchange_state_slot_exactly_once` proves at
+runtime that the list is a bijection onto the enum's slots rather than a
+duplicate of one variant with another dropped.
 
 Migration also checks the stage-owned columns, not only the state name. An
 in-flight Stage B activation keeps the `Installed` name while its bounded

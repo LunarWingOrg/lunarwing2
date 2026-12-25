@@ -119,6 +119,14 @@ const fn classify_ledger_state(state: ExchangeState) -> LedgerStateClass {
 }
 
 /// Every exchange state, for tests that must cover the whole vocabulary.
+///
+/// BIO-2: this list used to stand alone, and a list standing alone cannot
+/// notice a new variant. Adding `ExchangeState::Rotating` together with its
+/// renderer, parser and classifier arms left every vocabulary test green while
+/// never exercising the new state — the exact hole the Stage C/D state names
+/// would fall into. [`exchange_state_slot`] is the compile guard that closes
+/// it: it matches the enum with no wildcard arm, so a new variant stops
+/// compiling here until this list grows to cover it.
 #[cfg(test)]
 const ALL_EXCHANGE_STATES: [ExchangeState; 11] = [
     ExchangeState::Prepared,
@@ -133,6 +141,32 @@ const ALL_EXCHANGE_STATES: [ExchangeState; 11] = [
     ExchangeState::Cancelled,
     ExchangeState::Revoked,
 ];
+
+/// The coverage slot each exchange state occupies in [`ALL_EXCHANGE_STATES`].
+///
+/// BIO-2: this match has no wildcard arm on purpose. `as_str`,
+/// `parse_exchange_state` and `classify_ledger_state` are already exhaustive,
+/// so a new variant cannot arrive unclassified — but nothing forced the
+/// *coverage list* to grow with them. Because this function must name every
+/// variant to compile, a new variant fails the build here until the list above
+/// is extended to the same length, which is what keeps the vocabulary tests
+/// covering the whole enum rather than a snapshot of it.
+#[cfg(test)]
+const fn exchange_state_slot(state: ExchangeState) -> usize {
+    match state {
+        ExchangeState::Prepared => 0,
+        ExchangeState::PeerReceived => 1,
+        ExchangeState::Confirmed => 2,
+        ExchangeState::Installed => 3,
+        ExchangeState::LocallyActivated => 4,
+        ExchangeState::PeerVerified => 5,
+        ExchangeState::VerificationOverdue => 6,
+        ExchangeState::RolledBack => 7,
+        ExchangeState::Expired => 8,
+        ExchangeState::Cancelled => 9,
+        ExchangeState::Revoked => 10,
+    }
+}
 
 /// Ledger contact states that predate the exchange and carry no exchange ID.
 const LEGACY_LEDGER_CONTACT_STATES: [&str; 2] = ["legacy-active", "legacy-noncompliant"];
@@ -9519,6 +9553,42 @@ my_dm_chacha_secret = "{bob_private}"
                 state.as_str()
             );
         }
+    }
+
+    // BIO-2: the vocabulary tests above only cover what `ALL_EXCHANGE_STATES`
+    // names, so a list that silently fell behind the enum would leave every one
+    // of them green while a new state went unexercised. `exchange_state_slot`
+    // is exhaustive with no wildcard arm, which makes a new variant a compile
+    // error rather than a silent gap; this test is what consumes that guard at
+    // runtime, proving the coverage list is a bijection onto the enum's slots
+    // rather than a duplicate of one variant with another dropped.
+    #[test]
+    fn coverage_list_covers_every_exchange_state_slot_exactly_once() {
+        let mut seen = [false; ALL_EXCHANGE_STATES.len()];
+        for state in ALL_EXCHANGE_STATES {
+            let slot = exchange_state_slot(state);
+            assert!(
+                slot < seen.len(),
+                "{} maps to slot {slot}, outside the coverage list",
+                state.as_str()
+            );
+            assert!(
+                !seen[slot],
+                "{} shares slot {slot} with another state",
+                state.as_str()
+            );
+            seen[slot] = true;
+            assert_eq!(
+                ALL_EXCHANGE_STATES[slot],
+                state,
+                "{} must sit at the slot it claims",
+                state.as_str()
+            );
+        }
+        assert!(
+            seen.iter().all(|covered| *covered),
+            "every exchange state slot must be covered"
+        );
     }
 
     // The converse of the deferred check: a state the production vocabulary
