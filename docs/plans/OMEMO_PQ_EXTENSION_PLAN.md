@@ -838,15 +838,93 @@ implemented rather than re-derived:
   ID, identity key pair and `trusted_identities` peer pins survive. A failed
   install reverses the moves. If rollback itself fails, the store reports an
   error and keeps the `.profile-` directory for recovery. This handles I/O
-  errors during the operation; it provides no multi-file crash transaction.
+  errors during the operation; the journal described below covers an
+  interrupted process.
 - [`ProfileTagState`] (`absent` / `current` / `purged`) describes one open.
   `OmemoDiagnostics` reflects the latest metadata applied to that manager.
   A session lookup leaves it unchanged; rebuilding a bundle can replace
   `purged` with `current`. The bridge response omits the field.
 
+**Crash recovery (2026-12-24, thirteenth pass).**
+
+[Note 36641](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36641)
+approved the twelfth pass and asked for recovery after an interrupted process
+to be defined and verified across restart *before* any real profile
+transition is authorised. The in-process rollback above answers a failed
+`rename`; it does not answer a process that is killed between two of them,
+because nothing on disk then says which moves completed.
+
+- **A durable journal precedes every step.** `migrate_profile` appends a
+  `JournalStep` (`Backup`, `Install`, `StageIdentity`, `BackupIdentity`,
+  `CommitIdentity`) to `journal` inside the staging directory and `fsync`s it
+  *before* the corresponding rename is applied. An entry therefore means
+  "this move may have happened", never "this move happened after the record
+  was lost".
+- **The journal is replaced atomically.** Each new state is written and
+  `fsync`ed to a sibling snapshot and only then renamed over the journal, so
+  the previous complete journal survives until its replacement is durable. An
+  interruption during publication therefore never leaves the zero-byte
+  journal that made two later opens fail with `JournalUnreadable`.
+- **The identity is backed up, not overwritten.** The live `identity.json`
+  is renamed into the staging directory before the staged identity replaces
+  it, so the original is recoverable even after the commit step has run.
+- **Recovery runs before any account state is read.**
+  `open_signal_state` calls `recover_interrupted_migration` first, scanning
+  `v2` for `.profile-*` directories and replaying each journal backwards.
+  A step that was journalled but never applied, or that a previous open has
+  already reversed, is a no-op, so the replay is idempotent. A store is
+  therefore never served from a half-installed profile, and the original tag
+  and records come back intact — including after a kill *following* the
+  commit, where the store would otherwise look complete while carrying the
+  replacement identity.
+- **Rollback progress is durable, and completion is recorded.** Each
+  reversed step is written back to the journal before the next one is
+  attempted, so a rollback interrupted a second time resumes from that
+  progress instead of replaying a move whose record is already back in place.
+  The forward run records completion before its staging directory is
+  discarded, so a later open can tell a finished migration whose cleanup was
+  interrupted from an unfinished rollback, and cleans up rather than undoing.
+- **The inline undo shares that accounting (2026-12-24, fourteenth pass).** A
+  failed rename inside `migrate_profile` used to reverse an in-memory move
+  list and never touch the journal, so an interruption during that reversal
+  left every forward step outstanding and the next open replayed the commit.
+  The error path now runs the same `rollback_journal` loop recovery uses.
+- **An already reversed commit is recognised by its retired copy.** Reversing
+  `CommitIdentity` and `BackupIdentity` puts the original identity back and
+  takes `identity.tmp` away, which is exactly the shape an applied commit
+  leaves behind. `undo_step` therefore treats a commit as outstanding only
+  while `identity.retired` is still held in staging; without it the restored
+  identity is never moved back out of the live store.
+- **A rollback that cannot be verified is refused, not trusted.** The
+  verification also requires the staged replacement to be back in staging
+  whenever the journal staged one, so a skipped step is refused instead of
+  served with the replacement identity live. A refused rollback keeps its
+  staging directory and forgets its recorded progress, so a later open
+  re-derives every step from the journal rather than trusting a count that
+  describes a reversal which never finished.
+- **The completion record outlives the records it describes (2026-12-24,
+  fourteenth pass).** Cleanup now removes the retired copies first and the
+  journal last, on a successful run and in recovery alike. Leaving cleanup to
+  `TempDir` drop could delete the journal first, after which a staging
+  directory still holding retired material was read as an ambiguous backup
+  and both opens were refused with the migrated records intact. On a cleanup
+  failure the marker and the remaining backups are retained.
+- **Recovery never guesses.** A staging directory whose journal is
+  unreadable, or whose journal is missing while it still holds retired live
+  material, is retained and reported as `InterruptedMigration` /
+  `JournalUnreadable`; the open fails instead of discarding material whose
+  provenance is unknown. A rollback that cannot put every retired record back
+  is retained and refused for the same reason: a record that has disappeared
+  is never reported as a successful recovery. Only a staging directory
+  holding neither a journal nor retired records — a run that died before its
+  first step — is removed.
+- **Still not a multi-file transaction.** The journal makes an interrupted
+  migration recoverable; it does not make the migration atomic to an
+  external observer, and the production migration list remains empty.
+
 [`pq::PROFILE_TAG`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L103
 [`pq::serves_profile`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L106
-[`ProfileTagState`]: ../../ic/src/channels/xmpp/omemo/store.rs#L34
+[`ProfileTagState`]: ../../ic/src/channels/xmpp/omemo/store.rs#L42
 
 Two further constraints the peer's revision 0.0.16 places on any implementation,
 recorded here because both are requirements a future design has to satisfy and
@@ -1184,6 +1262,17 @@ test fixture verifies rollback, refill and preservation of peer trust pins.
 **No gate moved**: G5 stays Design written, G4 remains the sole completed gate,
 G3 stays partial, and G1/G6 remain deferred.
 
+The 2026-12-24 thirteenth pass defined and implemented recovery after an
+interrupted profile migration, which
+[note 36641](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_36641)
+required before a real transition could be authorised. Every migration step
+is journalled and `fsync`ed before it is applied, the live identity is backed
+up rather than overwritten, and the next open replays an abandoned journal
+backwards before reading any account state. A staging directory whose
+provenance cannot be established is retained and reported rather than
+discarded. **No gate moved**: G5 stays Design written, G4 remains the sole
+completed gate, G3 stays partial, and G1/G6 remain deferred.
+
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L387
@@ -1265,6 +1354,60 @@ G3 stays partial, and G1/G6 remain deferred.
     rollback; removing the blocker permits retry. The untagged case checks
     that the original records survive. `omemo::pq::tests` pins the namespace
     and label and rejects near-misses.
+11. **Check recovery after an interrupted migration (G5's point 4).**
+    `omemo::store::tests` applies a real migration plan against a synthetic
+    staging tree and abandons it as a killed process would, then reopens the
+    store:
+    - `an_interrupted_migration_is_undone_and_the_original_store_survives`
+      stops after the four live directories were retired.
+    - `an_interrupted_migration_after_the_commit_restores_the_original_identity`
+      stops after the identity commit, where the store looks complete but
+      carries the replacement identity; the original tag and records return.
+    - `an_interrupted_journal_publication_keeps_a_complete_journal` stops
+      while the next journal state is staged on updates 1, 2, 5 and 9, and
+      requires two successive opens to recover.
+    - `an_interrupted_rollback_resumes_instead_of_replaying_restored_records`
+      stops a rollback after it put the original identity back and requires
+      two successive opens to complete.
+    - `an_interrupted_cleanup_of_a_completed_migration_is_not_rolled_back`
+      covers a finished migration whose staging directory survived; the
+      migrated records stay and the retired copies are discarded.
+    - `an_unreadable_migration_journal_retains_staging_and_refuses_the_open`
+      and
+      `a_journalless_staging_directory_holding_retired_material_is_retained`
+      require the staging tree to survive and the open to fail.
+    - `a_rollback_with_a_missing_retired_record_is_retained_and_refused`
+      requires a refused open when a retired backup has disappeared.
+    - `a_staging_directory_without_journal_or_records_is_discarded` covers a
+      run that died before its first step.
+    - `every_forward_and_recovery_interruption_recovers_and_permits_a_retry`
+      sweeps 36 forward stops — each of the nine journalled steps from four
+      windows: before the entry, while its snapshot is staged, after
+      publication, and after the rename — and 27 recovery stops, one per
+      reversal at each of three points (before progress is written, while it
+      is staged, and after it replaces the journal), then retries the
+      test-only transition.
+    - `an_interrupted_inline_undo_resumes_from_its_recorded_progress` fails the
+      ninth rename after its journal entry reached disk and interrupts the
+      inline undo after reverse moves 2 to 8.
+    - `a_missing_retired_record_is_refused_across_every_interruption_point`
+      covers the five missing-backup refusals.
+    - `a_rollback_that_cannot_restore_a_record_retains_staging` and
+      `an_unverifiable_rollback_forgets_its_progress_and_is_refused` cover a
+      reversal that fails and one that skips a step.
+    - `an_interrupted_cleanup_keeps_the_migrated_tree_and_never_loses_the_marker`
+      stops cleanup while `sessions` remains and again after the last retired
+      record is removed; `a_completed_cleanup_that_lost_its_journal_first_is_still_refused`
+      keeps the refusal for a genuinely ambiguous backup.
+    **The two comparisons are different.** A rollback case asserts the whole
+    `v2` tree is byte-identical to the *pre-migration* snapshot, and that no
+    restored identity was moved back to `identity.tmp`. A completed-cleanup
+    case asserts the *migrated* tree survives: recovery serves the migrated
+    records, the retired copies stay gone, and the second open changes
+    nothing. That case is deliberately excluded from the original-tree
+    comparison claim. The refusal cases assert only the error, the retained
+    staging directory, and that a second open changes the live tree no
+    further.
 
 ## Out of scope
 
