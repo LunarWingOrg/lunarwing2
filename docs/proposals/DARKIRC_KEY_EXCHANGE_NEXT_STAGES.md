@@ -1,8 +1,9 @@
 # DarkIRC Key Exchange Next Stages
 
-**Status (2026-12-23):** Phase 0/1, Stage A and the Stage B library are
-implemented. Stage A live-host acceptance remains pending. Stage B operator
-commands and later stages remain disabled.
+**Status (2026-12-24):** Phase 0/1, Stage A and the Stage B library are
+implemented, and the Stage B operator path is now wired through mt-admin and the
+attested helper. Stage A live-host acceptance remains pending, and Stage B has
+not been validated on a real host. Later stages remain disabled.
 
 This document is the sequencing boundary for
 [`DARKIRC_SECURE_KEY_EXCHANGE.md`](DARKIRC_SECURE_KEY_EXCHANGE.md). A later stage
@@ -52,6 +53,83 @@ on dedicated real systemd-user and OpenRC hosts.
 
 ## Stage B: Local Activation — Implemented In Source
 
+### Operator Path
+
+The key manager still never restarts a service or opens an authenticated adapter
+connection. mt-admin owns every lifecycle step, and it does so through three
+explicit operations rather than one opaque command:
+
+```text
+darkirc-contact activate <tenant> --exchange-id <id>
+    records the journaled intent, then restarts the daemon and adapter
+darkirc-contact confirm-activation <tenant> --exchange-id <id>
+    runs both gates, then confirms or rolls back and verifies the rollback
+darkirc-contact resolve-activation <tenant> --exchange-id <id> \
+    --resolution retried|cancelled
+    resolves a rolled-back activation explicitly
+darkirc-contact rollback-activation <tenant> --exchange-id <id>
+    explicit contact-only rollback, including after the activation deadline
+```
+
+`activate` records the intent **before** the restart, so a crash between the two
+recovers to the pre-activation state or to the intent, never to a half-applied
+one. Restarts go through the tenant user manager or OpenRC only.
+
+**Health and loaded configuration are two separate gates.** A healthy service
+can still be running a configuration that predates the activation write, and the
+adapter's `/health` carries no loaded-config fingerprint at all. `confirm-activation`
+therefore promotes a contact to `LocallyActivated` only when both hold:
+
+1. `darkirc_health_strict` passes — both init-managed units active and an
+   authenticated adapter `/health` with `status == "ok"` and
+   `irc_connected == true`.
+2. The running daemon is independently shown to have loaded the intended
+   configuration: its own argv names this tenant's configuration path, the
+   process started **strictly after** that file's last write, the configuration
+   does not change while it is read, and the digest of what it holds equals the
+   key manager's digest for that recorded intent. Process start is ordered
+   through a subsecond boot-relative clock (not `/proc/stat`'s whole-second
+   `btime`) against the nanosecond file mtime. A descriptor the process still
+   holds open is preferred, but it is read under the same ordering proof: a
+   descriptor resolves through the path, so an in-place rewrite changes what it
+   reads.
+
+The evidence is a verified restart tied to an unchanged configuration
+generation, never a path digest on its own. A reader that parsed one version and
+closed it, followed by a same-second atomic replacement, returned the new digest
+in every trial while the process still held the old contents. A start within
+the clock/tick resolution is inconclusive and yields **no** evidence.
+
+The helper enforces the second leg independently: a healthy verdict must also
+carry `--expect-config-digest`, the digest is rechecked under the confirmation
+lock before anything commits, and a missing or mismatched digest is refused
+rather than silently downgraded to a rollback. An explicit unhealthy rollback
+carries no digest requirement. An operator rollback stays an explicit decision.
+
+The two refusal classes are deliberately different:
+
+- **Failed health** passes an explicit `unhealthy` verdict, which reverts
+  **only** the affected contact. Because the library only rewrites the file, the
+  reverted configuration is then applied to the running service once through the
+  same lifecycle path and verified there — strict health plus the reverted
+  configuration. A failed restart or verification is surfaced as a failed
+  command, never retried in a loop.
+- **Unavailable or ambiguous configuration evidence** commits nothing at all.
+  The intent stays recoverable, the command fails, and it names the explicit
+  `rollback-activation` command to run. That command also works after the
+  activation deadline.
+
+A helper refusal — a duplicate activation, a premature retry or cancellation, an
+unreadable digest — fails the command immediately, before any service action and
+before any success message. Both lock wrappers disable `errexit` around their
+callbacks, so every failure is tested explicitly rather than relying on the
+shell to stop.
+
+No evidence is never treated as evidence. A daemon that cannot be resolved, is
+not tenant-owned, is not the pinned release binary, or did not open this
+tenant's configuration yields no evidence, and the confirmation does not
+promote.
+
 Stage B drives exactly two transitions out of Stage A's terminal `Installed`
 state, and only these two:
 
@@ -66,9 +144,11 @@ Installed ──begin_activation──▶ activation intent (snapshot held)
 
 `begin_activation` records a durable activation intent under the normal
 transaction journal, sets a bounded `ACTIVATION_WINDOW_SECONDS` deadline, and
-holds one bounded rollback snapshot per contact. The snapshot is the config
-rebuilt **without** the contact: Stage A already wrote the contact into the
-active TOML, so restoring that file would restore the key whose activation
+holds one bounded rollback snapshot per contact. Only one activation intent may
+be in flight per tenant: a second contact is refused until the first resolves,
+so the intent-scoped digest read owns exactly one snapshot. The snapshot is the
+config rebuilt **without** the contact: Stage A already wrote the contact into
+the active TOML, so restoring that file would restore the key whose activation
 never passed a health check.
 
 `confirm_activation` resolves the intent against a strict health verdict
@@ -150,10 +230,12 @@ work. Any return to the source requires a controlled handback: stop the
 destination before restarting the source and keep only one host active for
 that tenant scope.
 
-Remaining before Stage B acceptance: init-agnostic restart or verified reload
-exclusively through mt-admin, strict service/adapter health plus active-config
-fingerprint verification at the call site, and exact systemd-user/OpenRC parity
-tests and secret-leak scans on a real host.
+Remaining before Stage B acceptance: **real-host validation**. The operator
+path, strict health and loaded-configuration gates are implemented and covered
+by committed harnesses, but they have not been exercised on a real host, on
+either init system, and no secret-leak scan has been run against them. The
+gates must be re-verified there before an operator relies on them, including
+timeout, interruption and expiry behaviour and crash recovery across a restart.
 
 Stage B may advance `Installed` to `LocallyActivated`. It must not infer peer
 installation or encrypted-message success from local health.

@@ -152,7 +152,28 @@ downgrade is still visible:
   signed and one-time prekeys, retires sessions and caches, and preserves the
   local identity, device ID and peer trust pins. If the identity rewrite
   fails, the store reverses the file moves and retains backups if rollback
-  fails. `OmemoDiagnostics.profile_tag_state`
+  fails. Every step is journalled and `fsync`ed before it is applied, and the
+  live identity is backed up rather than overwritten, so a process killed
+  mid-migration is repaired on the next open: the journal is replayed
+  backwards before any account state is read. Each journal state is written
+  to a sibling snapshot and renamed over the previous one, so an interruption
+  during publication leaves a complete journal rather than an empty file.
+  Rollback records each reversed step durably and the forward run records
+  completion before cleanup, so a second interruption resumes instead of
+  replaying a restored record, and a finished migration is never mistaken for
+  an unfinished rollback. The failed-rename path shares that accounting rather
+  than reversing an in-memory list, and a commit is treated as outstanding
+  only while its retired copy is still held in staging, so a restored identity
+  is never moved back out of the live store. Cleanup removes the retired
+  records first and the completion record last, on success and in recovery
+  alike, so an interrupted cleanup is never read as an ambiguous backup. A
+  rollback that cannot be verified keeps its staging directory and forgets its
+  progress. A staging directory whose journal is unreadable, whose journal is
+  missing while it holds retired live material, or whose retired material
+  cannot all be restored, is retained and the open fails rather than
+  discarding material of unknown provenance. This is recovery, not a
+  multi-file transaction.
+  `OmemoDiagnostics.profile_tag_state`
   (`absent` / `current` / `purged`) reflects the latest metadata applied to
   the manager. Session lookups leave it unchanged, and the bridge omits it.
   See G5 point 4 in
@@ -278,6 +299,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | OMEMO (namespace refusal) | `handle_message_stanza`, from `find_foreign_omemo_payload` | `from`, `namespace` — names only, no payload bytes |
 | OMEMO (plaintext fallback refusal) | `kex_policy_refuses_plaintext_fallback`, from the three lookup-failure sites and the separate empty-recipient-list branch (`no_recipients_plaintext_dm`) | `target`, `phase`, `policy` — names only, no message body |
 | OMEMO (unsupported profile) | `OmemoStore::resolve_profile_tag`, from `load_persisted_state` | Fixed `reason=unsupported-profile` and local `served=legacy-omemo-0.3.0`; the rejected value is omitted |
+| OMEMO (migration recovery) | `OmemoStore::recover_one_staging_dir`, from `open_signal_state` | Fixed `reason=interrupted-profile-migration`; no path, tag or key material |
 
 The OMEMO row is *classification* telemetry, not negotiated telemetry:
 libsignal-protocol-c exposes a session version but no algorithm identifier, so

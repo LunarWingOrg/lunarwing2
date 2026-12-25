@@ -23,12 +23,14 @@ use cap_fs_ext::{
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use lunarwing::darkirc_key_manager::{
-    CompatibilityAttestation, CompleteExchange, ContactSummary, DEFAULT_OFFER_TTL_SECONDS,
-    ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError, MAX_BASELINE_BYTES,
-    MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation, PublicFingerprint,
-    RespondExchangeOperation, Result, TenantPaths, adopt_contacts, cancel_exchange,
-    complete_exchange, doctor_contacts, export_migration, import_migration, inspect_contacts,
-    inspect_exchanges, migration_ready, prepare_exchange_with_generator, read_ledger, recover,
+    ActivationHealth, CompatibilityAttestation, CompleteExchange, ContactSummary,
+    DEFAULT_OFFER_TTL_SECONDS, ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError,
+    MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation,
+    PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution, TenantPaths,
+    activation_config_digest, active_config_digest, adopt_contacts, begin_activation,
+    cancel_exchange, complete_exchange, confirm_activation_verified, doctor_contacts,
+    export_migration, import_migration, inspect_contacts, inspect_exchanges, migration_ready,
+    prepare_exchange_with_generator, read_ledger, recover, resolve_rolled_back_activation,
     respond_exchange_with_generator, stage_migration, update_baseline, validate_migration,
     validate_migration_unbound,
 };
@@ -70,6 +72,9 @@ struct Options {
     defer_apply: bool,
     json: bool,
     exchange_id: Option<String>,
+    health: Option<String>,
+    resolution: Option<String>,
+    expect_config_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,38 +100,7 @@ pub(crate) fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or(KeyManagerError::InvalidTenant)?;
-    let mut options = Options::default();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--tenant" => options.tenant = Some(next_value(&mut args)?),
-            "--scope-id" => options.scope_id = Some(next_value(&mut args)?),
-            "--expected-uid" => options.expected_uid = Some(parse_u32(&next_value(&mut args)?)?),
-            "--expected-gid" => options.expected_gid = Some(parse_u32(&next_value(&mut args)?)?),
-            "--contact" => options.contact = Some(next_value(&mut args)?),
-            "--generator-profile" => options.generator_profile = Some(next_value(&mut args)?),
-            "--binary-sha256" => options.binary_sha256 = Some(next_value(&mut args)?),
-            "--binary-path" => options.binary_path = Some(next_value(&mut args)?),
-            "--helper-sha256" => options.helper_sha256 = Some(next_value(&mut args)?),
-            "--release-id" => options.release_id = Some(next_value(&mut args)?),
-            "--key-format" => options.key_format = Some(next_value(&mut args)?),
-            "--source-revision" => options.source_revision = Some(next_value(&mut args)?),
-            "--unbound" => options.unbound_validation = true,
-            "--yes" => options.yes = true,
-            "--json" => options.json = true,
-            "--out" => options.out_path = Some(next_value(&mut args)?),
-            "--in" => options.in_path = Some(next_value(&mut args)?),
-            "--expect-peer-fingerprint" => {
-                options.expect_peer_fingerprint = Some(next_value(&mut args)?)
-            }
-            "--expires" => options.expires_seconds = Some(parse_i64(&next_value(&mut args)?)?),
-            "--defer-apply" => options.defer_apply = true,
-            "--exchange-id" => options.exchange_id = Some(next_value(&mut args)?),
-            _ => return Err(KeyManagerError::InvalidTenant),
-        }
-    }
-
+    let (command, mut options) = parse_cli(std::env::args().skip(1))?;
     let validated = if command == "validate-migration" && options.unbound_validation {
         None
     } else {
@@ -382,8 +356,190 @@ fn run() -> Result<()> {
             let status: Vec<ExchangeStatus> = inspect_exchanges(&paths, &scope)?;
             print_json(&status)
         }
+        "config-digest" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            // BJR-1: with an exchange ID this is the read scoped to that
+            // recorded activation intent, which validates the intent and its
+            // expected rollback snapshot. Without one it stays the full
+            // settlement read, which refuses any window that is still open.
+            let config_sha256 = match options.exchange_id.as_deref() {
+                Some(exchange_id) => activation_config_digest(&paths, scope, exchange_id)?,
+                None => active_config_digest(&paths, scope)?,
+            };
+            print_json(&ConfigDigestOutput { config_sha256 })
+        }
+        "activate" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let exchange_id = required_exchange_id(&options)?;
+            let intent = begin_activation(&paths, scope, exchange_id, unix_now()?)?;
+            print_json(&ActivationIntentOutput::from(&intent))
+        }
+        "confirm-activation" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let exchange_id = required_exchange_id(&options)?;
+            let (health, expected_config_digest) = confirm_request(&options)?;
+            // BJR-1: the verdict travels into the key manager with its
+            // evidence, so the digest is rechecked under the confirmation lock
+            // before anything commits. Rollback carries no digest.
+            let (_outcome, status) = confirm_activation_verified(
+                &paths,
+                scope,
+                exchange_id,
+                health,
+                expected_config_digest,
+                unix_now()?,
+            )?;
+            print_json(&status)
+        }
+        "resolve-activation" => {
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let exchange_id = required_exchange_id(&options)?;
+            let resolution = rolled_back_resolution(&options)?;
+            let status = resolve_rolled_back_activation(
+                &paths,
+                scope,
+                exchange_id,
+                resolution,
+                unix_now()?,
+            )?;
+            print_json(&status)
+        }
         _ => Err(KeyManagerError::InvalidTenant),
     }
+}
+
+fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<(String, Options)> {
+    let mut args = args.into_iter();
+    let command = args.next().ok_or(KeyManagerError::InvalidTenant)?;
+    let mut options = Options::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tenant" => options.tenant = Some(next_value(&mut args)?),
+            "--scope-id" => options.scope_id = Some(next_value(&mut args)?),
+            "--expected-uid" => options.expected_uid = Some(parse_u32(&next_value(&mut args)?)?),
+            "--expected-gid" => options.expected_gid = Some(parse_u32(&next_value(&mut args)?)?),
+            "--contact" => options.contact = Some(next_value(&mut args)?),
+            "--generator-profile" => options.generator_profile = Some(next_value(&mut args)?),
+            "--binary-sha256" => options.binary_sha256 = Some(next_value(&mut args)?),
+            "--binary-path" => options.binary_path = Some(next_value(&mut args)?),
+            "--helper-sha256" => options.helper_sha256 = Some(next_value(&mut args)?),
+            "--release-id" => options.release_id = Some(next_value(&mut args)?),
+            "--key-format" => options.key_format = Some(next_value(&mut args)?),
+            "--source-revision" => options.source_revision = Some(next_value(&mut args)?),
+            "--unbound" => options.unbound_validation = true,
+            "--yes" => options.yes = true,
+            "--json" => options.json = true,
+            "--out" => options.out_path = Some(next_value(&mut args)?),
+            "--in" => options.in_path = Some(next_value(&mut args)?),
+            "--expect-peer-fingerprint" => {
+                options.expect_peer_fingerprint = Some(next_value(&mut args)?)
+            }
+            "--expires" => options.expires_seconds = Some(parse_i64(&next_value(&mut args)?)?),
+            "--defer-apply" => options.defer_apply = true,
+            "--exchange-id" => options.exchange_id = Some(next_value(&mut args)?),
+            "--health" => options.health = Some(next_value(&mut args)?),
+            "--resolution" => options.resolution = Some(next_value(&mut args)?),
+            "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
+            _ => return Err(KeyManagerError::InvalidTenant),
+        }
+    }
+    Ok((command, options))
+}
+
+/// The digest the loaded-configuration gate compares against.
+#[derive(Debug, Serialize)]
+struct ConfigDigestOutput {
+    config_sha256: String,
+}
+
+/// What a recorded activation intent committed, for the caller's health gate.
+///
+/// `transaction_id` is the rollback snapshot's name; the deadline bounds the
+/// health verdict. None of these fields is secret-bearing.
+#[derive(Debug, Serialize)]
+struct ActivationIntentOutput {
+    contact_name: String,
+    contact_id: String,
+    offer_id: String,
+    transaction_id: String,
+    peer_fingerprint: String,
+    activation_deadline: i64,
+}
+
+impl From<&lunarwing::darkirc_key_manager::ActivationIntent> for ActivationIntentOutput {
+    fn from(intent: &lunarwing::darkirc_key_manager::ActivationIntent) -> Self {
+        Self {
+            contact_name: intent.contact_name.clone(),
+            contact_id: intent.contact_id.clone(),
+            offer_id: intent.offer_id.clone(),
+            transaction_id: intent.transaction_id.clone(),
+            peer_fingerprint: intent.peer_fingerprint.clone(),
+            activation_deadline: intent.activation_deadline,
+        }
+    }
+}
+
+fn required_exchange_id(options: &Options) -> Result<&str> {
+    options
+        .exchange_id
+        .as_deref()
+        .ok_or(KeyManagerError::InvalidExchangeArtifact)
+}
+
+fn rolled_back_resolution(options: &Options) -> Result<RolledBackResolution> {
+    match options.resolution.as_deref() {
+        Some("retried") => Ok(RolledBackResolution::Retried),
+        Some("cancelled") => Ok(RolledBackResolution::Cancelled),
+        _ => Err(KeyManagerError::InvalidExchangeState),
+    }
+}
+
+/// The verdict a confirmation may act on.
+///
+/// Health and loaded configuration are two separate gates, deliberately not
+/// collapsed here: a healthy service can still be running a configuration that
+/// predates the activation write, so a healthy verdict alone must never promote
+/// a contact to `LocallyActivated`. A healthy verdict therefore also requires
+/// the digest of the configuration the running daemon actually holds, and a
+/// healthy verdict with no evidence at all is refused before any tenant state is
+/// read. The comparison itself happens under the confirmation lock, in
+/// `confirm_activation_verified`, so a mismatch is refused rather than
+/// downgraded to a rollback — an operator rollback stays an explicit decision
+/// instead of a side effect of an unreadable descriptor.
+fn confirm_verdict(options: &Options) -> Result<ActivationHealth> {
+    match options.health.as_deref() {
+        Some("unhealthy") => Ok(ActivationHealth::Unhealthy),
+        Some("healthy") if options.expect_config_digest.is_some() => Ok(ActivationHealth::Healthy),
+        _ => Err(KeyManagerError::InvalidExchangeState),
+    }
+}
+
+/// Verdict and loaded-config evidence for one confirmation request.
+///
+/// Healthy requires the digest; an unhealthy rollback never carries one, and
+/// the key manager ignores the digest on that path.
+fn confirm_request(options: &Options) -> Result<(ActivationHealth, &str)> {
+    let health = confirm_verdict(options)?;
+    let expected = match health {
+        ActivationHealth::Healthy => options
+            .expect_config_digest
+            .as_deref()
+            .ok_or(KeyManagerError::InvalidExchangeState)?,
+        ActivationHealth::Unhealthy => options.expect_config_digest.as_deref().unwrap_or_default(),
+    };
+    Ok((health, expected))
 }
 
 #[derive(Debug)]
@@ -1696,5 +1852,129 @@ mod tests {
             .expect("execute pinned descriptor");
 
         assert!(status.success());
+    }
+
+    /// A healthy verdict never confirms on its own: it must also carry the
+    /// digest of the configuration the running daemon actually holds, and that
+    /// digest is compared under the confirmation lock. A verdict with no
+    /// evidence at all is refused before any tenant state is read, so it can
+    /// never be downgraded into a rollback.
+    #[test]
+    fn healthy_verdict_requires_loaded_config_evidence() {
+        assert!(
+            confirm_verdict(&Options {
+                health: Some("healthy".to_owned()),
+                expect_config_digest: Some("sha256:aaaa".to_owned()),
+                ..Options::default()
+            })
+            .expect("healthy verdict with evidence")
+                == ActivationHealth::Healthy
+        );
+        assert!(matches!(
+            confirm_verdict(&Options {
+                health: Some("healthy".to_owned()),
+                ..Options::default()
+            }),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        // An explicit unhealthy verdict needs no evidence at all.
+        assert!(
+            confirm_verdict(&Options {
+                health: Some("unhealthy".to_owned()),
+                ..Options::default()
+            })
+            .expect("explicit rollback")
+                == ActivationHealth::Unhealthy
+        );
+        for rejected in [None, Some("Healthy"), Some("rolled-back"), Some("")] {
+            assert!(matches!(
+                confirm_verdict(&Options {
+                    health: rejected.map(str::to_owned),
+                    expect_config_digest: Some("sha256:aaaa".to_owned()),
+                    ..Options::default()
+                }),
+                Err(KeyManagerError::InvalidExchangeState)
+            ));
+        }
+    }
+
+    #[test]
+    fn rollback_confirmation_without_digest_survives_the_real_helper_parser() {
+        let args = [
+            "confirm-activation",
+            "--tenant",
+            "alice",
+            "--scope-id",
+            "00112233445566778899aabbccddeeff",
+            "--exchange-id",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--json",
+            "--health",
+            "unhealthy",
+        ]
+        .map(str::to_owned);
+        let (command, options) = parse_cli(args).expect("real helper rollback arguments");
+        assert_eq!(command, "confirm-activation");
+        let (health, digest) = confirm_request(&options).expect("rollback needs no digest");
+        assert_eq!(health, ActivationHealth::Unhealthy);
+        assert!(digest.is_empty());
+
+        let healthy = Options {
+            health: Some("healthy".to_owned()),
+            ..Options::default()
+        };
+        assert!(matches!(
+            confirm_request(&healthy),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        let healthy = Options {
+            health: Some("healthy".to_owned()),
+            expect_config_digest: Some("sha256:aaaa".to_owned()),
+            ..Options::default()
+        };
+        assert_eq!(
+            confirm_request(&healthy).expect("healthy evidence"),
+            (ActivationHealth::Healthy, "sha256:aaaa")
+        );
+    }
+
+    #[test]
+    fn rolled_back_resolution_accepts_only_the_two_documented_verbs() {
+        for (name, expected) in [
+            ("retried", RolledBackResolution::Retried),
+            ("cancelled", RolledBackResolution::Cancelled),
+        ] {
+            let options = Options {
+                resolution: Some(name.to_owned()),
+                ..Options::default()
+            };
+            assert!(rolled_back_resolution(&options).expect("documented verb") == expected);
+        }
+        for rejected in [None, Some("Retried"), Some("retry"), Some("cancelled ")] {
+            let options = Options {
+                resolution: rejected.map(str::to_owned),
+                ..Options::default()
+            };
+            assert!(matches!(
+                rolled_back_resolution(&options),
+                Err(KeyManagerError::InvalidExchangeState)
+            ));
+        }
+    }
+
+    #[test]
+    fn activation_output_carries_no_secret_material() {
+        let output = serde_json::to_string(&ActivationIntentOutput {
+            contact_name: "bob".to_owned(),
+            contact_id: "contact".to_owned(),
+            offer_id: "offer".to_owned(),
+            transaction_id: "transaction".to_owned(),
+            peer_fingerprint: "sha256:fingerprint".to_owned(),
+            activation_deadline: 1,
+        })
+        .expect("serialize activation intent");
+
+        assert!(!output.contains("my_dm_chacha_secret"));
+        assert!(!output.contains("local_private"));
     }
 }
