@@ -5,7 +5,7 @@
 - **Stage A implementation baseline:** `cae4770` (`fix(darkirc): harden Stage A exchange recovery`).
 - **Acceptance-hardening baseline:** `fb548a6` (`fix(darkirc): harden Stage A acceptance gates`).
 - **Current integration branch:** `rarity/kimi-7-20260805-1803`.
-- **Last updated:** 2026-12-23.
+- **Last updated:** 2026-12-24.
 - **Historical live evidence:** OpenRC run on 2026-08-05, before immutable release v2.
 
 ## Current Decision
@@ -24,9 +24,9 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Stage B library implemented; operator path, C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. The mt-admin caller, strict health and loaded-config checks, live-host parity and secret-leak scans remain open. |
+| Stages B-D and delivery | Stage B library and operator path implemented; C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence. Real-host parity and secret-leak scans remain open. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. |
-| Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests; no operator command is enabled yet. |
+| Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests. BJR-1 through BJR-5 from the closed !3505 review are addressed in the operator path: the digest read is scoped to the recorded intent, helper refusals fail the command, the rollback is applied and verified in the running service, and ambiguous loaded-configuration evidence is inconclusive rather than a failed health check. From !3508, only a healthy confirmation requires the config digest, the loaded-config ordering uses subsecond boot-relative time, and a second activation intent is refused while one is in flight. `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation` are reachable through mt-admin. |
 | Cancelled-activation recovery window | Covered; reported wedge does not reproduce | An interrupted cancellation swept at or after offer expiry converges and settles for migration, on both exchange sides. Two committed tests drive it; see "Rolled-Back Activations". |
 
 ## Which Transitions Permit Migration
@@ -155,7 +155,57 @@ maintenance. Without the pending record, `begin_activation` returns
 `InvalidLedger` before recording intent. Do not copy, fabricate or manually
 delete pending records. Retirement and re-exchange are future work. If local
 activation is required, defer migration until activation can be completed on
-the source. The Stage B operator command remains disabled.
+the source.
+
+**Stage B operator activation is implemented but not host-validated.**
+`darkirc-contact activate`, `confirm-activation`, `resolve-activation` and
+`rollback-activation` drive the transitions through mt-admin's own init path on
+both systemd user services and OpenRC. A contact reaches `LocallyActivated` only
+when strict health passes **and** the running daemon is independently shown to
+have loaded the intended configuration; the two are separate verdicts, because a
+healthy service can still hold a configuration that predates the activation
+write and the adapter's `/health` exposes no loaded-config fingerprint.
+
+What each command does, and what a refusal means:
+
+- `activate` records the journaled intent **before** any restart, then restarts
+  the daemon and adapter once. A refused intent fails the command, restarts
+  nothing and prints no success message. Only one activation intent may be in
+  flight per tenant; a second contact is refused until the first resolves.
+- `confirm-activation` runs strict health, then compares the digest of the
+  configuration the running daemon holds against the digest the key manager
+  reads for that recorded intent. Only both gates succeeding inside the
+  activation window commits `LocallyActivated`. The digest is rechecked under
+  the confirmation lock, so evidence that no longer matches commits nothing.
+- A **failed health check** rolls this contact alone back, then applies the
+  reverted configuration to the running service once through the same lifecycle
+  path and verifies strict health and the reverted configuration there. A failed
+  restart or verification is surfaced as a failed command, never retried in a
+  loop.
+- **Unavailable or ambiguous configuration evidence is not a failed health
+  check.** Nothing is committed, the intent stays recoverable, and the command
+  fails with the explicit rollback command to run. `rollback-activation` performs
+  that contact-only rollback deliberately and also works after the activation
+  deadline.
+- `resolve-activation --resolution retried|cancelled` resolves a rolled-back
+  activation. A retry reinstalls the contact and restarts the services; a
+  cancellation retires the exchange and restarts nothing. A refusal fails the
+  command before any service action.
+
+Loaded-configuration evidence is a verified restart tied to an unchanged
+configuration generation: the daemon's argv must name this tenant's
+configuration path, the process must have started strictly after the
+configuration's last write, and the configuration must not change while it is
+read. Ordering uses subsecond boot-relative process start time against the
+nanosecond file mtime, not `/proc/stat`'s whole-second `btime` or one-second
+mtime comparisons. A path digest on its own can report bytes the process never
+read — a reader that parsed one version and closed it, followed by a same-second
+atomic replacement, returned the new digest in every trial — and a start within
+the clock/tick resolution is still inconclusive and yields no evidence at all.
+
+Neither init system has been exercised on a real host, and no secret-leak scan
+has been run against this path, so it must not be relied on for a live
+activation yet.
 
 These later surfaces remain separately disabled and gated:
 
@@ -251,6 +301,10 @@ used.
 - `ic/src/darkirc_key_manager.rs`
 - `ic/src/bin/lunarwing-darkirc-key-helper/unix.rs`
 - `ic/scripts/lunarwing-mt-admin.sh`
+- `ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh`
+- `ic/scripts/mt-admin-lib/06-env-generation.sh`
+- `ic/scripts/tests/test-darkirc-stage-b-activation.sh`
+- `ic/scripts/tests/test-darkirc-loaded-config.sh`
 - `ic/scripts/live-tests/darkirc-stage-a-h3.sh`
 - `ic/scripts/live-tests/darkirc_h3_analyzer.py`
 - `ic/scripts/tests/test-darkirc-live-isolation.sh`

@@ -521,6 +521,180 @@ darkirc_health_strict() {
   return 1
 }
 
+# ── Stage B operator activation ───────────────────────────────────────────
+# Health and loaded configuration are two separate gates. A healthy service
+# can still be running a configuration that predates the activation write, so
+# strict health alone must never promote a contact to LocallyActivated. The
+# adapter's /health carries no loaded-config fingerprint at all, so the
+# configuration evidence is collected here, independently, from the daemon
+# process itself.
+
+# Print the PID of the tenant's running DarkIRC daemon, or fail.
+#
+# On systemd this is the unit's MainPID read through the tenant user manager
+# (never the system bus). On OpenRC the pidfile holds the supervisor's PID, so
+# the daemon PID comes from supervise-daemon's own child_pid record. The PID
+# must belong to the tenant and /proc/<pid>/exe must be the pinned immutable
+# release daemon; a stale or replaced executable fails closed.
+darkirc_daemon_pid() {
+  local name="$1" svc="lunarwing-darkirc-$1" pid
+  name="$(sanitize_name "$name")"
+  tenant_exists_in_registry "$name" || return 1
+  tenant_darkirc_enabled "$name" || return 1
+  ensure_init_system
+  darkirc_resolve_release || return 1
+  [[ -x "$DARKIRC_RELEASE_DAEMON" ]] || return 1
+
+  if [[ "$INIT_SYSTEM" == openrc ]]; then
+    local record="${RC_SVCDIR:-/run/openrc}/options/${svc}/child_pid"
+    [[ -r "$record" ]] || return 1
+    pid="$(cat -- "$record" 2>/dev/null | _daemon_pid_read_record)" || return 1
+  else
+    pid="$(_systemctl_user "$name" show "${svc}.service" -p MainPID --value 2>/dev/null \
+      | _daemon_pid_read_record)" || return 1
+  fi
+
+  [[ -d "/proc/$pid" ]] || return 1
+  [[ "$(stat -c %u "/proc/$pid" 2>/dev/null || echo -1)" == "$(id -u "$name")" ]] || return 1
+  _exe_matches_path "$pid" "$DARKIRC_RELEASE_DAEMON" || return 1
+  printf '%s\n' "$pid"
+}
+
+# Print "sha256:<hex>" of the configuration the running daemon loaded, or fail.
+#
+# The adapter's /health carries no loaded-config fingerprint, so this evidence
+# is collected from the daemon process itself and is deliberately independent
+# of the health verdict. It is a verified restart tied to an unchanged
+# configuration generation:
+#
+# 1. The daemon's own argv must name this tenant's configuration path. A
+#    process started against any other path yields no evidence at all.
+# 2. The process must have started STRICTLY AFTER the configuration's last
+#    write, and the configuration must not change while it is being read. A
+#    process that started after the last write has only ever seen the current
+#    bytes, whether it still holds the file open or parsed it and closed it.
+# 3. The digest is taken through the daemon's own descriptor when it still
+#    holds one, so it names the file that process actually has rather than a
+#    path that may since have been replaced.
+#
+# BJR-4/BJT-2: the ordering uses subsecond boot-relative time, not /proc/stat's
+# whole-second btime (which can precede the real boot by nearly a second) or
+# file mtimes at one-second resolution. A reader that parsed version 1 and
+# closed it, followed by a same-second atomic replacement with version 2, must
+# not be accepted. Ambiguity within the clock/tick resolution yields NO
+# evidence, never a path digest; the caller keeps the intent recoverable
+# instead of treating missing evidence as a failed health check.
+darkirc_loaded_config_digest() {
+  local name="$1" pid config_path argv field link digest started_at before before_ns after
+  require_cmd sha256sum
+  config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
+  [[ -f "$config_path" && ! -L "$config_path" ]] || return 1
+  pid="$(darkirc_daemon_pid "$name")" || return 1
+
+  # 1. argv must name this tenant's configuration path.
+  argv="$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+  [[ -n "$argv" ]] || return 1
+  local found_config=false previous=""
+  while IFS= read -r field; do
+    [[ "$previous" == --config && "$field" == "$config_path" ]] && found_config=true
+    previous="$field"
+  done <<<"$argv"
+  [[ "$found_config" == true ]] || return 1
+
+  # 2. The restart must prove the ordering. A process that predates the last
+  #    write is the "healthy service, stale configuration" case health alone
+  #    cannot see.
+  started_at="$(darkirc_process_start_time_ns "$pid")" || return 1
+  before="$(stat -c '%.9Y' -- "$config_path" 2>/dev/null || true)"
+  before_ns="$(darkirc_timestamp_ns "$before")" || return 1
+  [[ "$started_at" =~ ^[0-9]+$ ]] || return 1
+  ((started_at > before_ns)) || return 1
+
+  # 3. Prefer the descriptor the process itself holds open.
+  digest=""
+  for link in "/proc/$pid/fd/"*; do
+    [[ "$(readlink -- "$link" 2>/dev/null || true)" == "$config_path" ]] || continue
+    digest="$(sha256sum "/proc/$pid/fd/${link##*/}" 2>/dev/null || true)"
+    break
+  done
+  [[ -n "$digest" ]] || digest="$(sha256sum -- "$config_path" 2>/dev/null || true)"
+
+  # The generation must be unchanged across the read, or the digest describes
+  # bytes that were not the ones the process started against.
+  after="$(stat -c '%.9Y' -- "$config_path" 2>/dev/null || true)"
+  [[ -n "$after" && "$after" == "$before" ]] || return 1
+  [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
+  printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Print a POSIX timestamp as epoch nanoseconds, or fail.
+darkirc_timestamp_ns() {
+  local value="$1" seconds fraction
+  [[ "$value" =~ ^([0-9]+)(\.([0-9]{1,9}))?$ ]] || return 1
+  seconds="${BASH_REMATCH[1]}"
+  fraction="${BASH_REMATCH[3]:-}"
+  fraction="${fraction}000000000"
+  fraction="${fraction:0:9}"
+  printf '%s\n' "$((10#$seconds * 1000000000 + 10#$fraction))"
+}
+
+# Print a conservative lower bound, in epoch nanoseconds, of a process's
+# start time, or fail.
+#
+# /proc/<pid> directory timestamps track activity, not exec, so they cannot be
+# used here. Field 22 of /proc/<pid>/stat is starttime in clock ticks since
+# boot; the comm field may contain spaces and parentheses, so everything up to
+# the last ')' is dropped before splitting. /proc/stat's btime only has
+# whole-second precision and can land almost a second before the true boot, so
+# pair /proc/uptime (boot-relative, centisecond precision) with a realtime read
+# taken immediately before it. Reading realtime first makes the derived boot
+# epoch a conservative lower bound; flooring starttime ticks is also
+# conservative. A process started after the config write therefore proves the
+# ordering, while a start within the resolution stays inconclusive.
+darkirc_process_start_time_ns() {
+  local pid="$1" stat_line rest ticks hz realtime_ns uptime uptime_ns tick_ns
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  stat_line="$(<"/proc/$pid/stat")" || return 1
+  # Drop through the last ')' so a comm containing spaces or parentheses
+  # cannot shift the field count.
+  rest="${stat_line##*) }"
+  # `rest` now starts at field 3 (state); starttime is field 22, so 20 more.
+  ticks="$(awk '{ print $20; exit }' <<<"$rest")"
+  [[ "$ticks" =~ ^[0-9]+$ ]] || return 1
+  hz="$(getconf CLK_TCK 2>/dev/null || true)"
+  [[ "$hz" =~ ^[1-9][0-9]*$ ]] || return 1
+  realtime_ns="$(date +%s%N 2>/dev/null || true)"
+  [[ "$realtime_ns" =~ ^[0-9]+$ ]] || return 1
+  uptime="$(awk 'NR == 1 { print $1; exit }' /proc/uptime 2>/dev/null || true)"
+  uptime_ns="$(darkirc_timestamp_ns "$uptime")" || return 1
+  tick_ns=$((ticks * 1000000000 / hz))
+  printf '%s\n' "$((realtime_ns - uptime_ns + tick_ns))"
+}
+
+# Restart the tenant's DarkIRC services through mt-admin's own init path.
+#
+# The key manager never restarts anything; the operator path does, and only
+# through the tenant user manager or OpenRC, so systemd and OpenRC stay
+# first-class and no bare system-bus systemctl call is introduced.
+darkirc_restart_services() {
+  local name="$1"
+  name="$(sanitize_name "$name")"
+  tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  tenant_darkirc_enabled "$name" || die "DarkIRC is disabled for tenant '$name'"
+  ensure_init_system
+  if [[ "$INIT_SYSTEM" == systemd ]]; then
+    _systemctl_user "$name" restart "lunarwing-darkirc-${name}.service" \
+      || die "DarkIRC daemon restart failed for '$name'"
+    _systemctl_user "$name" restart "lunarwing-darkirc-adapter-${name}.service" \
+      || die "DarkIRC adapter restart failed for '$name'"
+  else
+    _openrc_service "lunarwing-darkirc-${name}" restart \
+      || die "DarkIRC daemon restart failed for '$name'"
+    _openrc_service "lunarwing-darkirc-adapter-${name}" restart \
+      || die "DarkIRC adapter restart failed for '$name'"
+  fi
+}
+
 add_tenant() {
   local name="$1"
   local docker_group="${2:-false}"
