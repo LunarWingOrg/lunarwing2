@@ -257,6 +257,121 @@ pub fn advertised_omemo_features() -> Vec<String> {
 /// convention invented at the point of use.
 pub const PQ_CAPABILITY_FEATURE: &str = "urn:lunarwing:omemo-pq:1";
 
+/// The post-quantum OMEMO namespace a peer may advertise.
+///
+/// Named here only so the *reading* side of discovery has one name to test
+/// against. This path never routes or advertises it: [`route_encrypted_namespace`]
+/// refuses it and [`advertises_namespace`] excludes it at compile time. See
+/// [`PeerOmemoCapabilities`] for why a peer's claim about it is still read.
+pub const PEER_PQ_NAMESPACE: &str = "urn:monocles:omemo-pq:1";
+
+/// The `disco#info` features a peer's post-quantum OMEMO profile may publish.
+///
+/// The peer's specification (§11, point 3) lists `urn:monocles:omemo-pq:1`
+/// plus four suffixed diagnostics. They are **unauthenticated** in the peer's
+/// own words: presence or absence can neither establish protection nor
+/// authorize a downgrade. They are recognised so a reader can name what a peer
+/// claimed, never so a send can act on the claim.
+pub const PEER_PQ_DIAGNOSTIC_FEATURES: [&str; 5] = [
+    PEER_PQ_NAMESPACE,
+    "urn:monocles:omemo-pq:1:pqxdh",
+    "urn:monocles:omemo-pq:1:spqr",
+    "urn:monocles:omemo-pq:1:bundle-v4",
+    "urn:monocles:omemo-pq:1:kex-auth",
+];
+
+/// What a peer's `disco#info` claims about OMEMO support.
+///
+/// The G3 gate asks for an explicit discovery signal with a written downgrade
+/// rule. [`advertised_omemo_features`] is the half that answers *our* claims;
+/// this is the half that reads a *peer's*. It exists so the rule can be stated
+/// and tested against a real signal rather than left implied.
+///
+/// What it is not is a capability negotiation. Two facts keep it from being
+/// one, and both are properties of the peer rather than of this code:
+///
+/// - **The features are unauthenticated diagnostics.** The peer's own
+///   specification says their presence or absence cannot determine protection
+///   or authorize a downgrade; the authenticated decision requires a valid
+///   bundle with a hybrid identity, which needs G2 and G6.
+/// - **This path can complete neither outcome.** It offers no post-quantum
+///   session, and [`route_encrypted_namespace`] refuses a container in the
+///   peer's PQ namespace, so a peer that claims one is still served — or
+///   refused — by the classical rules alone.
+///
+/// The consequence, which [`Self::downgrade_verdict`] makes explicit: a peer
+/// claiming post-quantum support does not make a classical session a
+/// *fallback*. Under `hybrid-required` it stays [`OmemoKexVerdict::Downgraded`]
+/// whatever the peer advertised, so a failed post-quantum expectation can never
+/// be reported as a successful negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerOmemoCapabilities {
+    /// Whether the peer advertises the namespace this path speaks.
+    pub legacy_namespace: bool,
+    /// Whether the peer advertises a post-quantum OMEMO namespace or one of
+    /// its diagnostic features. A claim only; never a capability here.
+    pub claims_post_quantum: bool,
+}
+
+impl PeerOmemoCapabilities {
+    /// Read a peer's advertised features for OMEMO support.
+    ///
+    /// Matching is exact and case-sensitive, on the same terms as
+    /// [`advertises_namespace`]: a near-miss namespace is not a claim, and an
+    /// unrelated feature cannot become one by containing a name.
+    pub fn from_features<I, S>(features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut capabilities = Self::default();
+        for feature in features {
+            let feature = feature.as_ref();
+            if feature == WIRE_NAMESPACE {
+                capabilities.legacy_namespace = true;
+            }
+            if PEER_PQ_DIAGNOSTIC_FEATURES.contains(&feature) {
+                capabilities.claims_post_quantum = true;
+            }
+        }
+        capabilities
+    }
+
+    /// Whether a peer advertised nothing this path recognises.
+    pub fn is_empty(self) -> bool {
+        !self.legacy_namespace && !self.claims_post_quantum
+    }
+
+    /// Classify what this path can actually establish with `peer`.
+    ///
+    /// The `post_quantum` argument is this path's own
+    /// [`OFFERS_POST_QUANTUM`], passed explicitly for the same reason
+    /// [`classify_omemo_kex`] takes it: so the rule stays testable for the
+    /// post-quantum-true case this path cannot produce.
+    ///
+    /// A peer's [`Self::claims_post_quantum`] deliberately does **not** enter
+    /// the classification. Reading it as an offer would let an unauthenticated
+    /// `disco#info` advertise a protection this session cannot provide, which
+    /// is the exact failure G4 forbids.
+    pub fn downgrade_verdict(
+        self,
+        policy: OmemoKexPolicy,
+        post_quantum: bool,
+    ) -> OmemoKexVerdict {
+        classify_omemo_kex(policy, post_quantum)
+    }
+
+    /// Whether a send to this peer must be refused before any ciphertext
+    /// exists, under `policy`.
+    ///
+    /// The receive path refuses a foreign namespace independently
+    /// ([`route_encrypted_namespace`]), so this covers only what this path
+    /// would itself emit.
+    pub fn refuses_send(self, policy: OmemoKexPolicy, post_quantum: bool) -> bool {
+        self.downgrade_verdict(policy, post_quantum).is_violation()
+    }
+}
+
 /// Static description of the legacy OMEMO algorithms, not session telemetry.
 ///
 /// This is the only data the module carries; there is no session state, no key
@@ -719,6 +834,129 @@ mod tests {
         let features = advertised_omemo_features();
         assert_eq!(features, vec![WIRE_NAMESPACE.to_string()]);
         assert!(!features.iter().any(|f| f == PQ_CAPABILITY_FEATURE));
+    }
+
+    #[test]
+    fn a_peer_advertising_the_legacy_namespace_is_recognised() {
+        let peer = PeerOmemoCapabilities::from_features([WIRE_NAMESPACE]);
+
+        assert!(peer.legacy_namespace);
+        assert!(!peer.claims_post_quantum);
+        assert!(!peer.is_empty());
+    }
+
+    #[test]
+    fn a_peer_claiming_post_quantum_is_recorded_without_becoming_a_capability() {
+        // Every diagnostic name the peer's specification lists, plus the
+        // namespace itself. Each is a claim and nothing more.
+        for feature in PEER_PQ_DIAGNOSTIC_FEATURES {
+            let peer = PeerOmemoCapabilities::from_features([feature]);
+
+            assert!(
+                peer.claims_post_quantum,
+                "feature {feature:?} must be read as a PQ claim"
+            );
+            assert!(
+                !peer.legacy_namespace,
+                "feature {feature:?} must not read as the legacy namespace"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_discovery_matching_is_exact_and_never_a_substring() {
+        // A near-miss must not become a claim in either direction, on the same
+        // terms the outbound advertisement uses.
+        for feature in [
+            "eu.siacs.conversations.axolotl ",
+            "x.eu.siacs.conversations.axolotl",
+            "EU.SIACS.CONVERSATIONS.AXOLOTL",
+            "eu.siacs.conversations.axolotl.bundles",
+            "urn:monocles:omemo-pq:1:bundles",
+            "urn:monocles:omemo-pq:2",
+            "urn:monocles:omemo-pq:1:pqxdh ",
+            "urn:xmpp:omemo:2",
+            "",
+        ] {
+            let peer = PeerOmemoCapabilities::from_features([feature]);
+
+            assert!(
+                peer.is_empty(),
+                "feature {feature:?} must not be read as an OMEMO claim"
+            );
+        }
+    }
+
+    #[test]
+    fn a_peer_advertising_nothing_omemo_is_empty() {
+        let peer = PeerOmemoCapabilities::from_features([
+            "http://jabber.org/protocol/disco#info",
+            "urn:xmpp:ping",
+            "urn:xmpp:omemo:2",
+        ]);
+
+        assert!(peer.is_empty());
+    }
+
+    #[test]
+    fn a_peer_claim_never_turns_a_classical_session_into_a_negotiated_one() {
+        // The downgrade rule G3 asks for, stated against the signal: a peer
+        // claiming post-quantum support does not make this path's classical
+        // session a fallback. Under `hybrid-required` it is still a violation,
+        // so a failed post-quantum expectation is never reported as success.
+        let claiming = PeerOmemoCapabilities::from_features([
+            WIRE_NAMESPACE,
+            PEER_PQ_NAMESPACE,
+            "urn:monocles:omemo-pq:1:pqxdh",
+        ]);
+        let classical = PeerOmemoCapabilities::from_features([WIRE_NAMESPACE]);
+
+        assert!(claiming.claims_post_quantum && claiming.legacy_namespace);
+        assert!(!classical.claims_post_quantum);
+
+        for peer in [claiming, classical] {
+            assert_eq!(
+                peer.downgrade_verdict(OmemoKexPolicy::HybridRequired, OFFERS_POST_QUANTUM),
+                OmemoKexVerdict::Downgraded,
+                "a classical session under hybrid-required must stay a violation"
+            );
+            assert!(peer.refuses_send(OmemoKexPolicy::HybridRequired, OFFERS_POST_QUANTUM));
+        }
+    }
+
+    #[test]
+    fn the_downgrade_verdict_matches_the_classifier_for_every_policy() {
+        // Reading a peer's signal must not change the classification the G4
+        // rule already produces: the two agree by construction.
+        let claiming = PeerOmemoCapabilities::from_features([PEER_PQ_NAMESPACE]);
+
+        for policy in [
+            OmemoKexPolicy::HybridFirst,
+            OmemoKexPolicy::HybridRequired,
+            OmemoKexPolicy::ClassicalOnly,
+        ] {
+            for post_quantum in [false, true] {
+                assert_eq!(
+                    claiming.downgrade_verdict(policy, post_quantum),
+                    classify_omemo_kex(policy, post_quantum),
+                    "policy {policy} post_quantum {post_quantum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_peer_claim_is_never_advertised_back_and_never_routed() {
+        // Reading a peer's claim must not make this daemon publish or accept
+        // one: the outbound advertisement and the router stay classical.
+        assert!(!advertises_namespace(PEER_PQ_NAMESPACE));
+        assert_eq!(
+            route_encrypted_namespace(PEER_PQ_NAMESPACE),
+            EncryptedRoute::Unsupported
+        );
+        for feature in PEER_PQ_DIAGNOSTIC_FEATURES {
+            assert!(!advertised_omemo_features().iter().any(|f| f == feature));
+        }
     }
 
     #[test]
