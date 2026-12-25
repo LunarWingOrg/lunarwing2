@@ -208,13 +208,29 @@ What each command does, and what a refusal means:
 Loaded-configuration evidence is a verified restart tied to an unchanged
 configuration generation: the daemon's argv must name this tenant's
 configuration path, the process must have started strictly after the
-configuration's last write, and the configuration must not change while it is
-read. Ordering uses subsecond boot-relative process start time against the
-nanosecond file mtime, not `/proc/stat`'s whole-second `btime` or one-second
-mtime comparisons. A path digest on its own can report bytes the process never
-read — a reader that parsed one version and closed it, followed by a same-second
-atomic replacement, returned the new digest in every trial — and a start within
-the clock/tick resolution is still inconclusive and yields no evidence at all.
+configuration's last inode change, and the configuration must not change while
+it is read. Ordering uses subsecond boot-relative process start time against the
+nanosecond inode **ctime**, not `/proc/stat`'s whole-second `btime` and not a
+host-writable mtime. A descriptor the daemon still holds is preferred and is
+selected by `stat -Lc '%d:%i'` **inode identity**, never by `readlink`'s path
+string. A path digest on its own can report bytes the process never read — a
+reader that parsed one version and closed it, followed by a same-second atomic
+replacement, returned the new digest in every trial — and a start within the
+clock/tick resolution is still inconclusive and yields no evidence at all.
+
+Neither evidence source is host-writable, which is what keeps the gate from
+certifying a configuration the daemon never loaded. `ctime` is kernel-maintained
+and cannot be backdated with `touch -d`; every content write, replacement,
+rename and chmod moves it forward, while reading the file through the path or
+through `/proc/<pid>/fd` does not, so a legitimate confirmation is unaffected.
+After an atomic replacement the daemon's surviving descriptor renders as
+`<path> (deleted)`, which a path-string match silently misses — identity still
+resolves for the unlinked inode. Both legs are required: an in-place overwrite
+keeps the inode and is caught only by the `ctime` ordering, while a backdated
+atomic replacement is caught by the ordering and by the inode mismatch.
+`ic/scripts/tests/test-darkirc-loaded-config.sh` drives all of these against
+real `/proc` entries and real processes; the backdated-replacement case fails
+against the pre-fix gate.
 
 Neither init system has been exercised on a real host, and no secret-leak scan
 has been run against this path, so it must not be relied on for a live
@@ -237,6 +253,7 @@ These later surfaces remain separately disabled and gated:
 | M2 | Medium | Fixed; verified 2026-08-03 | Import pins one validated descriptor, rejects unsafe ownership/links/modes, and resumes interrupted imports only with matching protected state and stopped writers. |
 | M3 | Medium | Fixed; locally verified 2026-08-05 | Legacy WeeChat cleanup and adapter restart now route through mt-admin with systemd-user/OpenRC parity before upgrade starts. |
 | M4 | Medium | Fixed; verified 2026-08-03 | Generator runtime and combined output are bounded; timeout or overflow kills and reaps the isolated process group. |
+| M5 | Medium | Fixed; locally verified 2026-12-25 | Security-hunter note 36931: the loaded-config gate could certify a digest of bytes the running daemon never loaded. The descriptor leg matched `readlink`'s path string, which misses after an atomic replacement (`<path> (deleted)`) and fell back to hashing the replacement's bytes; the ordering leg used a host-writable `mtime` that root can backdate. The gate now selects the descriptor by `stat -Lc '%d:%i'` inode identity and orders against the kernel-maintained `ctime`. Regression coverage drives backdated atomic replacement, backdated in-place overwrite, honest replacement and a decoy descriptor against real processes; the backdated replacement case fails against the pre-fix gate. |
 | L1 | Low | Fixed; locally verified 2026-08-05 | `doctor` uses capability-relative, no-follow transaction-directory inspection and fails closed on unsafe paths or I/O errors. |
 | L2 | Low | Fixed; locally verified 2026-08-05 | Active docs distinguish implemented Stage A source from pending live acceptance and later lifecycle stages. |
 

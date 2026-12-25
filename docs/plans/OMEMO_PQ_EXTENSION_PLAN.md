@@ -229,6 +229,27 @@ deferred maintainer decisions; G2 and G7 remain blocked on a compatible
 session stack and a real client exchange. No PQ wire code was written and the
 shipped path remains classical at every layer.
 
+**Status as of 2026-12-25, sixteenth #1240 pass:** this pass closed the
+fifteenth pass's review and made **no code change at all**. Two documentation
+defects were fixed: the crypto inventory's inbound discovery bullet had been
+inserted into the middle of the outbound discovery bullet, leaving the
+`OmemoManager::new` KEX-policy resolution sentence attached to
+[`PeerOmemoCapabilities`], which resolves no policy — that tail is back under
+the outbound bullet. And the plan now records, where a reader will meet it,
+that [`PeerOmemoCapabilities::from_features`] has **no production caller**: it
+is a library capability with no runtime path, its seven tests are its only
+callers, and wiring it to a live peer's `disco#info` is deferred to the G2/G6
+stack decision because the only thing a caller could do with the value today is
+log a claim this daemon cannot act on.
+
+**No gate moved, and none was expected to.** G4 remains the only discharged
+gate; G3 stays **partial**; G5 stays partial with crash recovery merged; G1 and
+G6 remain deferred maintainer decisions
+([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555));
+G2 and G7 remain blocked on a compatible session stack and a real client
+exchange. No PQ wire code was written, `OFFERS_POST_QUANTUM` is unchanged, and
+the shipped path remains classical at every layer.
+
 **Status as of 2026-12-25, fifteenth #1240 pass:** the *inbound* half of G3's
 discovery signal is now code. Every earlier pass recorded G3's discovery as
 something this daemon publishes; nothing in the tree read a **peer's** OMEMO
@@ -829,6 +850,17 @@ bundle with a hybrid identity (G2, G6). And reading a claim changes nothing
 about what this daemon publishes or accepts — [`advertises_namespace`] still
 excludes the PQ namespace at compile time and [`route_encrypted_namespace`]
 still refuses it, both asserted by tests.
+
+A third boundary is about where the reader sits, and it is stated here rather
+than left to be discovered: **nothing in production calls
+[`PeerOmemoCapabilities::from_features`].** It is a library capability with no
+runtime path — `lunarwing_disco_info` answers *our* `disco#info`, and the
+receive path routes by container namespace, so neither one reads a peer's
+feature set. Its seven tests are the only callers. Wiring it to a live peer's
+`disco#info` result is deliberately deferred to the G2/G6 stack decision,
+because the only thing a caller could do with the value today is log a claim
+this daemon cannot act on, and a logged claim reads like an authenticated one.
+This is why G3's row says the inbound half is *implemented*, not *in use*.
 
 [`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
