@@ -133,10 +133,11 @@ else
   fail "export ledger allowlist matches the Rust settled vocabulary"
   printf '        rust:  %s\n        shell: %s\n' "$rust_settled" "$shell_settled"
 fi
-# Stage B settled LocallyActivated, so it is no longer forbidden here. Every
-# other later-stage state — including RolledBack, which an implemented path
-# writes but which still carries an unfinished decision — must stay absent from
-# the allowlist. Scan the jq allowlist expression itself, as the parity check
+# Stage B settled LocallyActivated and Stage C settled PeerVerified, so neither
+# is forbidden here. Every other later-stage state — including RolledBack,
+# VerificationOverdue and VerificationFailed, which implemented paths write but
+# which still carry an unfinished decision — must stay absent from the
+# allowlist. Scan the jq allowlist expression itself, as the parity check
 # above does: the surrounding prose names forbidden states to explain why they
 # are refused, and documentation is not acceptance.
 export_allowlist="$(sed -n '/^darkirc_ledger_unresolved()/,/^}/p' "$EXPORT_SRC" \
@@ -146,7 +147,12 @@ if [[ -z "$export_allowlist" ]]; then
 else
   assert_not_contains \
     "export does not accept ledger states the Rust validator rejects" \
-    "$export_allowlist" 'PeerVerified|Revoked|Expired|Cancelled|VerificationOverdue|RolledBack'
+    "$export_allowlist" 'Revoked|Expired|Cancelled|VerificationOverdue|VerificationFailed|RolledBack'
+if [[ "$export_allowlist" == *PeerVerified* ]]; then
+  pass "export allowlist accepts the Stage C settled state PeerVerified"
+else
+  fail "export allowlist accepts the Stage C settled state PeerVerified"
+fi
 fi
 
 echo "=== unsafe archive rejection happens before mt-admin mutation ==="
@@ -756,9 +762,11 @@ fi
 # unfinished activation, verification, or rollback decision. Exercise the full
 # deferred set, and assert the rejection happens before any lifecycle mutation.
 # LocallyActivated left this list when Stage B landed: a health-confirmed
-# activation is settled. RolledBack stays, because a rolled-back activation is
-# an unfinished decision the operator must retry or cancel.
-for rejected_state in PeerVerified VerificationOverdue \
+# activation is settled. PeerVerified left it when Stage C landed: an attested
+# round trip is settled too. RolledBack, VerificationOverdue and
+# VerificationFailed stay, because each is an unfinished decision the operator
+# must retry, cancel or retire.
+for rejected_state in VerificationOverdue VerificationFailed \
                      RolledBack Expired Cancelled Revoked; do
   cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<LEDGER
 {
@@ -794,7 +802,8 @@ done
 # The converse of the loop above: every state the Rust vocabulary declares
 # settled must clear this preflight. A shell that refused a settled state would
 # wedge completed tenants while every deferred check above still passed.
-for settled_state in legacy-active legacy-noncompliant Installed LocallyActivated; do
+for settled_state in legacy-active legacy-noncompliant Installed LocallyActivated \
+                     PeerVerified; do
   cat >"$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json" <<LEDGER
 {
   "schema": "lunarwing.darkirc-ledger/v1",
