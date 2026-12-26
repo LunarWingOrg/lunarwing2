@@ -131,10 +131,13 @@ downgrade is still visible:
   diagnostics that cannot establish protection or authorize a downgrade. A
   classical session therefore stays `Downgraded` under `hybrid-required`
   whatever a peer advertised, and reading a claim never causes one to be
-  advertised back or routed. No key material, no session state. This reader has
-  no production caller yet: `from_features` is exercised only by the module's
-  own tests, and neither `lunarwing_disco_info` nor the receive path invokes
-  it. Wiring it to a live peer's features waits on the G2/G6 stack decision.
+  advertised back or routed. No key material, no session state. This reader is
+  compiled only under `cfg(test)`, so no production build can name it and no
+  production caller can exist: `PeerOmemoCapabilities`, its `impl` and the
+  peer-side post-quantum constants are each gated, and a test scans `ic/src` to
+  confirm no other module references them. Wiring it to a live peer's features
+  waits on the G2/G6 stack decision, and until then a caller would fail to
+  compile rather than failing a review.
 - **OMEMO session access is serialised per account within one process.**
   `OmemoStore::new` creates missing directories and resolves the configured
   root and its `v2` directory. The process-wide registry keys one
