@@ -5,6 +5,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(test)]
+use std::collections::BTreeMap;
+
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use libsignal_protocol::Serializable;
 use libsignal_protocol::crypto::DefaultCrypto;
@@ -28,6 +31,13 @@ const STORE_VERSION: u32 = 3;
 const ACTIVE_SIGNED_PRE_KEY_ID: u32 = 1;
 const TARGET_PRE_KEY_COUNT: u32 = 100;
 const MIN_PRE_KEY_COUNT: usize = 20;
+
+/// The largest device ID the legacy OMEMO wire format can carry.
+///
+/// Device IDs are 31-bit on the wire, which is why the generated ones are
+/// masked to that range. An explicit ID above it has never been publishable,
+/// so accepting one would write a store no peer can address.
+const MAX_DEVICE_ID: u32 = 0x7fff_ffff;
 
 /// Directory name prefix for an in-flight profile migration.
 ///
@@ -82,6 +92,10 @@ pub enum OmemoStoreError {
     InterruptedMigration(PathBuf),
     #[error("interrupted OMEMO profile migration journal could not be read")]
     JournalUnreadable,
+    #[error("an exported OMEMO store cannot be imported over an existing one at {0:?}")]
+    ImportDestinationExists(PathBuf),
+    #[error("OMEMO device ID {0} is outside the 31-bit range the wire format carries")]
+    InvalidDeviceId(u32),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -286,6 +300,10 @@ impl OmemoStore {
         &self,
         requested_device_id: u32,
     ) -> Result<OpenSignalState, OmemoStoreError> {
+        // Refused before anything is read or written: an out-of-range ID must
+        // not create a store, nor reach a recovery pass that could discard an
+        // interrupted migration's staging directory first.
+        validate_device_id(requested_device_id)?;
         let context =
             Context::new(DefaultCrypto).map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
         // Before any account state is read: a store interrupted mid-migration
@@ -849,6 +867,11 @@ impl OmemoStore {
         }
 
         let legacy: LegacyIdentityDisk = serde_json::from_slice(&fs::read(legacy_path)?)?;
+        // A zero ID means "generate one", so only a non-zero legacy ID is a
+        // value this store could adopt.
+        if legacy.device_id != 0 {
+            validate_device_id(legacy.device_id)?;
+        }
         let target_device_id = choose_device_id(requested_device_id, Some(legacy.device_id));
 
         let private_bytes = hex::decode(legacy.ik_priv)
@@ -1491,6 +1514,18 @@ fn address_path(base_dir: &Path, address: &Address, ext: &str) -> PathBuf {
         .join(format!("{}.{}", address.device_id(), ext))
 }
 
+/// Refuse a device ID the legacy wire format cannot carry.
+///
+/// Zero stays valid as "choose one for me"; only an ID above the 31-bit range
+/// is refused, because publishing one would leave the store addressable by no
+/// peer while looking configured.
+fn validate_device_id(device_id: u32) -> Result<(), OmemoStoreError> {
+    if device_id > MAX_DEVICE_ID {
+        return Err(OmemoStoreError::InvalidDeviceId(device_id));
+    }
+    Ok(())
+}
+
 pub fn registration_id_from_device_id(device_id: u32) -> u32 {
     let _ = device_id;
     // Legacy OMEMO bundles do not transport a Signal registration ID, so
@@ -1505,10 +1540,60 @@ fn identity_fingerprint(public_key: &[u8]) -> String {
     hex::encode(public_key.get(1..).unwrap_or(public_key))
 }
 
+/// One record of a `v2` tree, keyed by its path relative to that tree.
+///
+/// Export and import are test-only because LunarWing has no second stack to
+/// exchange them with: what they exercise is that a store's whole persisted
+/// state survives a round trip and reopens unchanged.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportedRecord {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+/// Every file under `dir`, keyed by its path relative to `dir`.
+#[cfg(test)]
+fn export_records(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut records = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return records;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = PathBuf::from(entry.file_name());
+        if path.is_dir() {
+            for (nested, bytes) in export_records(&path) {
+                records.insert(name.join(nested), bytes);
+            }
+        } else if let Ok(bytes) = fs::read(&path) {
+            records.insert(name, bytes);
+        }
+    }
+    records
+}
+
+/// Write an exported tree into a directory that does not exist yet.
+///
+/// Refusing an existing destination keeps an import from merging into, or
+/// silently overwriting, a store that is already there.
+#[cfg(test)]
+fn import_records(dir: &Path, records: &[ExportedRecord]) -> Result<(), OmemoStoreError> {
+    if dir.try_exists()? {
+        return Err(OmemoStoreError::ImportDestinationExists(dir.to_path_buf()));
+    }
+    for record in records {
+        let path = dir.join(&record.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, &record.bytes)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -2493,5 +2578,147 @@ mod tests {
         assert_eq!(reopened.fingerprint, fingerprint);
         assert_eq!(reopened.device_id, metadata.device_id);
         assert!(store_files(store.v2_dir()) == tagged);
+    }
+
+    /// G5 point 1: a migration must leave the legacy store intact, and that
+    /// includes an exported copy of it. A backup taken before an upgrade is
+    /// restored after one and serves the original identity and pins.
+    #[test]
+    fn an_exported_store_restored_after_an_upgrade_serves_the_original_state() {
+        let (dir, store, _) = migrated_store_fixture();
+        let original = store.initialize(0).unwrap();
+        let address = store.stage_peer_records();
+        let pin = store.trusted_identity_path_for_addr(&address);
+        let trusted = fs::read(&pin).unwrap();
+        let exported: Vec<ExportedRecord> = export_records(store.v2_dir())
+            .into_iter()
+            .map(|(path, bytes)| ExportedRecord { path, bytes })
+            .collect();
+
+        store.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
+        let upgraded = store.initialize(0).unwrap();
+        assert_eq!(upgraded.profile_tag_state, Some(ProfileTagState::Purged));
+        assert!(!store.session_path_for_addr(&address).exists());
+
+        let backup_dir = dir.path().join("backup");
+        import_records(&backup_dir, &exported).unwrap();
+        let restored = OmemoStore::new(&backup_dir).unwrap();
+        let metadata = restored.initialize(0).unwrap();
+
+        assert_eq!(metadata.fingerprint, original.fingerprint);
+        assert_eq!(metadata.device_id, original.device_id);
+        assert_eq!(metadata.profile_tag_state, Some(ProfileTagState::Current));
+        assert_eq!(
+            fs::read(restored.trusted_identity_path_for_addr(&address)).unwrap(),
+            trusted
+        );
+        assert!(restored.session_path_for_addr(&address).exists());
+    }
+
+    /// Import must never merge into or overwrite a store that is already
+    /// there: a backup restored over a live account would silently replace
+    /// the newer state the operator meant to keep.
+    #[test]
+    fn an_import_over_an_existing_store_is_refused_and_changes_nothing() {
+        let (_dir, store, _) = migrated_store_fixture();
+        let exported: Vec<ExportedRecord> = export_records(store.v2_dir())
+            .into_iter()
+            .map(|(path, bytes)| ExportedRecord { path, bytes })
+            .collect();
+        let before = store_files(store.v2_dir());
+
+        let refused = import_records(store.v2_dir(), &exported);
+
+        assert!(matches!(
+            refused,
+            Err(OmemoStoreError::ImportDestinationExists(_))
+        ));
+        assert!(store_files(store.v2_dir()) == before);
+    }
+
+    /// G5 point 4: the retired material must not come back with the upgrade.
+    /// A completed transition whose staging directory is still present is
+    /// cleaned up by the next open, and the reopened store serves neither the
+    /// retired sessions nor any prekey from the retired pool.
+    #[test]
+    fn a_completed_upgrade_never_serves_retired_key_material_after_a_reopen() {
+        let (_dir, store, _) = migrated_store_fixture();
+        let original = store.initialize(0).unwrap().fingerprint;
+        let address = store.stage_peer_records();
+        let retired_pool = store_files(&store.prekeys_dir());
+        let staging = completed_interrupted_migration_with_servable_replacement(&store);
+        assert!(
+            staging.join("prekeys").exists(),
+            "the fixture must have retired the pool"
+        );
+
+        let first = store.initialize(0).unwrap();
+        let second = store.initialize(0).unwrap();
+
+        assert!(!staging.exists(), "staging retained after both opens");
+        assert!(!store.session_path_for_addr(&address).exists());
+        assert_eq!(second.fingerprint, original);
+        assert_eq!(second.device_id, first.device_id);
+        assert_eq!(second.profile_tag_state, Some(ProfileTagState::Current));
+        for (path, bytes) in &retired_pool {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            if let Ok(served) = fs::read(store.prekeys_dir().join(name)) {
+                assert_ne!(
+                    &served, bytes,
+                    "a retired prekey came back from staging: {name:?}"
+                );
+            }
+        }
+    }
+
+    /// A device id above the 31-bit range the legacy wire format carries, or
+    /// a zero one, must be refused at the boundary rather than persisted: the
+    /// peer's revision 0.0.16 widened its own device ids, and LunarWing's
+    /// classical stack has no such widening to inherit.
+    #[test]
+    fn an_out_of_range_requested_device_id_is_refused_before_anything_is_written() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+
+        for requested in [0x8000_0000u32, u32::MAX] {
+            let refused = store.initialize(requested);
+            assert!(
+                matches!(refused, Err(OmemoStoreError::InvalidDeviceId(_))),
+                "device id {requested} was accepted"
+            );
+            assert!(!store.identity_path().exists());
+        }
+
+        let accepted = store.initialize(0x7fff_ffff).unwrap();
+        assert_eq!(accepted.device_id, 0x7fff_ffff);
+    }
+
+    /// The same boundary for the legacy identity a root-level
+    /// `identity_key.json` carries: an out-of-range id there is refused
+    /// rather than adopted.
+    #[test]
+    fn an_out_of_range_legacy_device_id_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let legacy = LegacyIdentityDisk {
+            device_id: 0x8000_0001,
+            ik_priv: hex::encode([7u8; 32]),
+            ik_pub: hex::encode([9u8; 32]),
+        };
+        fs::write(
+            dir.path().join("identity_key.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+
+        let refused = store.initialize(0);
+
+        assert!(matches!(
+            refused,
+            Err(OmemoStoreError::InvalidDeviceId(0x8000_0001))
+        ));
+        assert!(!store.identity_path().exists());
     }
 }
