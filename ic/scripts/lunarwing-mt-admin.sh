@@ -735,6 +735,17 @@ Commands:
                                    whose evidence is missing or overdue
   darkirc-contact validate-migration --in - [--unbound]
                                    Validate a manifest without tenant-state writes
+  darkirc-contact begin-verification|resume-verification <tenant> --contact <c>
+                                   Stage C peer verification (DISABLED: refuses
+                                   without --enable-stage-c, which is not
+                                   authorized for live operation)
+  darkirc-contact confirm-verification <tenant> --contact <c>
+        --round-trip verified|failed [--attestation-in -]
+                                   Commit the operator's measured verdict; a
+                                   verified verdict needs its evidence on stdin
+  darkirc-contact retire-verification <tenant> --contact <c>
+                                   Explicit retirement of a failed or overdue
+                                   verification intent
   darkirc-health <tenant> --strict [--json]
                                    Diagnostic daemon/adapter connectivity check
 
