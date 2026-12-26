@@ -28,9 +28,9 @@ impl Operator<'_> {
             .arg("scripts/darkirc-stage-c-operator.sh")
             .args([&self.tenant.name, &self.tenant.scope])
             .arg(operation);
-        // Only the measured exchange needs the test transport. Open, resume,
-        // recover, retire and migrate with the actual shipping executable.
-        if operation == "confirm-verification" {
+        // Use the same transport-capable helper to open and confirm. Resume,
+        // recovery, retirement and migration still use the shipped helper.
+        if matches!(operation, "begin-verification" | "confirm-verification") {
             cmd.env("TEST_HELPER", "isolated");
         }
         cmd
@@ -141,6 +141,41 @@ fn assert_no_payload(pair: &Pair) -> DriverResult<()> {
     for tenant in [&pair.a, &pair.b] {
         assert_absent(&tenant.dir, &["stage-c-request:", "stage-c-reply:"])?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn operator_shipped_helper_refuses_begin_without_reserving_the_tenant() -> DriverResult<()> {
+    let pair = activated_pair("op-shipped")?;
+    let op = Operator {
+        tenant: &pair.a,
+        init: "systemd",
+    };
+    let before = pair.a.ledger_bytes()?;
+    let rollback = pair.a.dir.join("key-exchange/rollback");
+    assert_eq!(json(&mut op.command("migration-ready"))?["status"], "ready");
+    refused(
+        op.verification("begin-verification")
+            .env("TEST_HELPER", "release"),
+        "live measurement is disabled",
+    )?;
+    // Check before recovery could remove an orphaned snapshot.
+    assert_eq!(pair.a.ledger_bytes()?, before);
+    assert!(fs::read_dir(rollback)?.next().is_none());
+    json(&mut op.command("recover"))?;
+    assert_eq!(pair.a.ledger_bytes()?, before);
+    assert_eq!(json(&mut op.command("migration-ready"))?["status"], "ready");
+    assert_eq!(
+        json(&mut op.command("export-migration"))?["status"],
+        "exported"
+    );
+
+    let other = install_unrelated_stage_a(&pair.a, "op-shipped")?;
+    for verb in ["activate", "confirm-activation"] {
+        success(op.command(verb).args(["--exchange-id", other.plan.a_offer]))?;
+    }
+    assert_eq!(pair.a.contact_state("carol")?, "LocallyActivated");
     Ok(())
 }
 

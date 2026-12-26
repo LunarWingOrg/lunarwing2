@@ -252,7 +252,9 @@ On `confirm-verification`, the helper measures decryption of the request at
 the peer and the reply locally. Both CLIs reject supplied verdicts
 and attestations. The [isolated harness](DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md)
 links a test transport into the same helper dispatch. The shipped executable
-has no live transport and refuses confirmation even with `--enable-stage-c`.
+has no live transport and refuses both begin and confirmation even with
+`--enable-stage-c`. It can still recover and resume an existing intent.
+The deadline is checked at submission; waiting alone cannot resolve an intent.
 Stage C never consults local health or loaded-configuration evidence and
 never restarts a service. Resume preserves the original intent and deadline.
 

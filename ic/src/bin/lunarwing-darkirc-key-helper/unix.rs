@@ -473,6 +473,7 @@ fn run(caller: Option<&dyn verification::EncryptedDm>) -> Result<()> {
         }
         "begin-verification" => {
             require_verification_enabled(&options)?;
+            require_verification_caller(caller)?;
             let scope = options
                 .scope_id
                 .as_deref()
@@ -499,6 +500,7 @@ fn run(caller: Option<&dyn verification::EncryptedDm>) -> Result<()> {
         }
         "confirm-verification" => {
             require_verification_enabled(&options)?;
+            let caller = require_verification_caller(caller)?;
             let scope = options
                 .scope_id
                 .as_deref()
@@ -507,10 +509,6 @@ fn run(caller: Option<&dyn verification::EncryptedDm>) -> Result<()> {
                 .contact
                 .as_deref()
                 .ok_or(KeyManagerError::InvalidContact)?;
-            let Some(caller) = caller else {
-                eprintln!("Stage C live measurement is disabled; no verdict submitted");
-                return Err(KeyManagerError::InvalidExchangeState);
-            };
             let (outcome, status) =
                 verification::measure_and_confirm(&paths, scope, contact, caller)?;
             print_json(&VerificationStatusOutput {
@@ -557,6 +555,18 @@ fn require_verification_enabled(options: &Options) -> Result<()> {
         return Ok(());
     }
     Err(KeyManagerError::InvalidExchangeState)
+}
+
+/// The deadline is evaluated on submission. Opening an intent without a
+/// caller would indefinitely block migration and other activation attempts.
+/// Resume, recovery and retirement of resolved failures need no transport.
+fn require_verification_caller(
+    caller: Option<&dyn verification::EncryptedDm>,
+) -> Result<&dyn verification::EncryptedDm> {
+    caller.ok_or_else(|| {
+        eprintln!("Stage C live measurement is disabled; begin and confirm require a transport");
+        KeyManagerError::InvalidExchangeState
+    })
 }
 
 /// The wire name of a resolved verification outcome.
@@ -2155,6 +2165,10 @@ mod tests {
             ..Options::default()
         };
         assert!(require_verification_enabled(&enabled).is_ok());
+        assert!(matches!(
+            require_verification_caller(None),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
     }
 
     /// The gate is per-invocation: no other option can open it.

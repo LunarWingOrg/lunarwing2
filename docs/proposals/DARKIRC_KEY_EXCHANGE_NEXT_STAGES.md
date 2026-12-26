@@ -349,14 +349,19 @@ is taken, so a disabled command cannot block a tenant's writer lock even briefly
 No exported variable, registry entry or tenant state opens it. This is a release
 gate, not a security boundary against a compromised operator.
 
-**Confirmation requires measured delivery.** Neither CLI accepts a supplied
-verdict or attestation. `confirm-verification` reads the recorded intent and
+**Begin and confirmation require a measurement caller.** The shipped helper
+has no transport and refuses both operations even with the gate open. It checks
+before writing a snapshot or reserving the tenant. Recovery and resume remain
+available. The deadline is evaluated on submission, so an unresolved intent
+would otherwise block activation and export indefinitely.
+
+Neither CLI accepts a supplied verdict or attestation.
+`confirm-verification` reads the recorded intent and
 uses a fresh probe bound to its transaction and challenge. The caller checks
 the peer's decrypted request and the locally decrypted reply, then rechecks the
 intent before submitting the result. A decryption failure submits `Failed`.
 Missing delivery evidence, interruption or an incorrect echo preserves the
-intent. Only the private test executable links an encrypted-DM transport;
-the shipped helper refuses confirmation pending live approval.
+intent. Only the private test executable links an encrypted-DM transport.
 
 `resume-verification` returns the recorded intent through
 `read_verification_intent`. The read is idempotent, takes the tenant lock and can
@@ -367,7 +372,7 @@ and proves the intent's own bounded snapshot before returning it.
 `ic/scripts/tests/test-darkirc-stage-c-gate.sh` checks dispatch and the
 argument contract with a stubbed helper. The isolated round-trip harness
 additionally runs the attested helper on both simulated init paths, including
-the shipped executable's refusal to confirm without a transport.
+the shipped executable's refusal to begin or confirm without a transport.
 
 Live Stage C still requires separate approval, a live transport, and validation
 of delivery and secret handling on systemd-user and OpenRC hosts.

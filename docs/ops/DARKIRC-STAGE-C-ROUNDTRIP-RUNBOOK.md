@@ -3,8 +3,8 @@
 **Status (2026-12-26):** Stage C is **disabled for live use**. The operator
 harness drives `mt-admin` through the attested helper with isolated peers.
 Only the test executable links the encrypted-DM transport. The shipped helper
-refuses confirmation even with the release gate open. Live enablement requires
-separate approval.
+refuses both begin and confirmation even with the release gate open. Live
+enablement requires separate approval.
 
 Companion documents:
 
@@ -100,10 +100,11 @@ init-specific call.
 - Cargo builds outside the namespace. The runner stages the operator scripts
   and both helper executables and bind-mounts the driver and any home-based
   runtime library directories before hiding `/home`.
-- The fixture installs two digest-pinned releases on a private tmpfs. It uses
-  the shipping helper for every step except isolated measurement. The test
-  helper uses the same CLI, release checks and key manager. The registry and
-  account mapping are disposable; no host service manager is invoked.
+- The fixture installs two digest-pinned releases on a private tmpfs. The test
+  helper opens and measures exchanges using the same CLI, release checks and
+  key manager as the shipped helper. The shipped helper handles resume,
+  recovery, retirement and migration. The registry and account mapping are
+  disposable; no host service manager is invoked.
 - As a control, the runner first mounts a synthetic home containing the
   `stage-c-success-a` tenant. It then binds a new, empty directory over `/home`
   and checks both the mount identity and the absence of that tenant before
@@ -137,6 +138,11 @@ operator cases check the following behavior against real tenant state:
   before the writer lock is taken, so a disabled command cannot block a tenant's
   writer lock even briefly. No exported variable opens the gate; the helper
   refuses again unless mt-admin asks for it by name.
+- **Begin requires a transport.** With the gate open, the shipped helper still
+  refuses before writing the ledger or a rollback snapshot. The harness checks
+  that export and another contact's activation remain available. An existing
+  intent can still be recovered and resumed. Its deadline is evaluated only
+  on submission; waiting or restarting cannot resolve it.
 - **Confirmation measures the exchange.** Both CLIs reject `--round-trip` and
   `--attestation-in`. The helper reads the original intent, sends its transaction
   ID, challenge and a fresh probe to the peer, checks the decrypted request,
@@ -241,7 +247,7 @@ verifies that the prior synthetic tenant is hidden before starting the driver.
 | Check at this revision | Result |
 | --- | --- |
 | direct key-manager driver | 9/9 |
-| isolated mt-admin cases | 7/7 |
+| isolated mt-admin cases | 8/8 |
 | key-manager tests | 147/147 |
 | helper tests | 34/34 |
 | Stage C gate harness | all passed |
