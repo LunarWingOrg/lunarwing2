@@ -229,6 +229,30 @@ deferred maintainer decisions; G2 and G7 remain blocked on a compatible
 session stack and a real client exchange. No PQ wire code was written and the
 shipped path remains classical at every layer.
 
+**Status as of 2026-12-26, seventeenth #1240 pass:** the inbound G3 reader now has
+the boundary work item #1240's wiring-readiness bullet asks for. The earlier
+passes recorded that [`PeerOmemoCapabilities::from_features`] has no production
+caller; a note saying so is not a boundary, because any `use` of the module
+would have compiled a production caller into the shipped binary. The reader, its
+`impl` and the peer-side post-quantum namespace constants are now compiled only
+under `cfg(test)`, so a production build cannot name them at all and wiring a
+peer's `disco#info` into a send or receive decision fails to compile rather than
+passing a review. Two negative controls keep that from eroding: this module's
+own definitions must each carry `#[cfg(test)]` on the line directly above them,
+and no other module under `ic/src` may reference the test-only names. The
+downgrade rule and its seven tests are unchanged — they now live in the test
+build only, which is where they were already exercised.
+
+**No gate moved, and none was expected to.** G4 remains the only discharged
+gate; G3 stays **partial**, now with an enforced boundary rather than a
+documented one; G5 stays partial with crash recovery merged; G1 and G6 remain
+deferred maintainer decisions
+([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555));
+G2 and G7 remain blocked on a compatible session stack and a real client
+exchange. No PQ wire code was written, `OFFERS_POST_QUANTUM` is unchanged, the
+production profile-transition list is still empty, and the shipped path remains
+classical at every layer.
+
 **Status as of 2026-12-25, sixteenth #1240 pass:** this pass closed the
 fifteenth pass's review and made **no code change at all**. Two documentation
 defects were fixed: the crypto inventory's inbound discovery bullet had been
@@ -395,7 +419,7 @@ Two possible peers have been identified:
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
-| G3 | Capability discovery with the downgrade rule written down | **Partial: routing, published discovery and inbound discovery all enforced, classical only** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code on both sides: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list, and [`PeerOmemoCapabilities`] reads a **peer's** advertised features and states the downgrade rule against them. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about, and because the features it reads are unauthenticated diagnostics that cannot authorize a downgrade. |
+| G3 | Capability discovery with the downgrade rule written down | **Partial: routing and published discovery enforced, classical only; the inbound reader is test-only and enforced as such** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code on both sides: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list, and [`PeerOmemoCapabilities`] reads a **peer's** advertised features and states the downgrade rule against them. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about, and because the features it reads are unauthenticated diagnostics that cannot authorize a downgrade. Since 2026-12-26 the inbound reader is compiled only under `cfg(test)`, so no production build can name it and no production caller can exist — the boundary is enforced by the compiler rather than recorded in prose. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
 | G5 | Migration behaviour for existing sessions and persisted state | **Design written; partial implementation** | [G5](#g5-migration-of-existing-sessions-and-persisted-state) covers the classical store's tag validation, test-only migration pair (§7.6) and per-account locking (§7.7). An upgrade path for sessions predating the extension still requires a compatible second stack. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
@@ -851,17 +875,51 @@ about what this daemon publishes or accepts — [`advertises_namespace`] still
 excludes the PQ namespace at compile time and [`route_encrypted_namespace`]
 still refuses it, both asserted by tests.
 
-A third boundary is about where the reader sits, and it is stated here rather
-than left to be discovered: **nothing in production calls
-[`PeerOmemoCapabilities::from_features`].** It is a library capability with no
-runtime path — `lunarwing_disco_info` answers *our* `disco#info`, and the
-receive path routes by container namespace, so neither one reads a peer's
-feature set. Its seven tests are the only callers. Wiring it to a live peer's
-`disco#info` result is deliberately deferred to the G2/G6 stack decision,
-because the only thing a caller could do with the value today is log a claim
-this daemon cannot act on, and a logged claim reads like an authenticated one.
-This is why G3's row says the inbound half is *implemented*, not *in use*.
+A third boundary is about where the reader sits, and since 2026-12-26 it is
+enforced rather than stated: **the reader is compiled only under `cfg(test)`,
+so nothing in production can call it.** Wiring it to a live peer's `disco#info`
+result is deliberately deferred to the G2/G6 stack decision, because the only
+thing a caller could do with the value today is log a claim this daemon cannot
+act on, and a logged claim reads like an authenticated one. This is why G3's
+row says the inbound half is *implemented*, not *in use*.
 
+The sixteenth pass recorded that deferral as prose — "`from_features` has no
+production caller" — which is true but is not a boundary: any `use` of this
+module would have compiled a production caller into the shipped binary, and
+only a reviewer would have caught it. Work item #1240's wiring-readiness bullet
+asks for a compile-time boundary and negative controls instead, so this pass
+makes the compiler enforce it:
+
+- [`PeerOmemoCapabilities`], its `impl` and the peer-side post-quantum
+  namespace constants ([`PEER_PQ_NAMESPACE`], [`PEER_PQ_DIAGNOSTIC_FEATURES`])
+  are each `#[cfg(test)]`. A production build cannot name any of them, so
+  wiring a peer's features into a send or receive decision fails to compile
+  rather than failing a review.
+- **Negative control, own definitions.** `the_peer_reader_is_compiled_only_under_cfg_test`
+  reads this module's source and requires each gated definition to carry
+  `#[cfg(test)]` in its own contiguous attribute block, so moving or
+  reformatting a definition cannot quietly ungate it. It scans only the
+  production region — everything before this module's own `#[cfg(test)] mod
+  tests` block — because the needles and prose that state the boundary live in
+  the test module and must not satisfy it. A third test,
+  `the_gate_check_fails_for_an_ungated_definition`, checks the checker itself
+  against an ungated definition and against a gate borrowed from an unrelated
+  item above, so the control cannot pass vacuously.
+- **Negative control, other modules.** `no_module_outside_this_one_names_the_peer_reader`
+  walks every `.rs` file under `ic/src` and fails if any line outside this
+  module names the reader or its peer-side constants. Comments and doc comments
+  are excluded, so the check is about what compiles rather than about the prose
+  that explains it. The scan asserts it read more than a hundred files, so a
+  path mistake cannot turn it into a vacuous pass.
+
+Nothing about the rule itself changed: the seven tests that state and check the
+downgrade rule still run, and they now run in the test build only — which is
+where they already ran, since nothing else called them. `OFFERS_POST_QUANTUM`
+is unchanged, the production profile-transition list is still empty, and no PQ
+wire code exists.
+
+[`PEER_PQ_NAMESPACE`]: ../../ic/src/channels/xmpp/omemo/pq.rs
+[`PEER_PQ_DIAGNOSTIC_FEATURES`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`route_encrypted_namespace`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`EncryptedRoute::Unsupported`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`PeerOmemoCapabilities`]: ../../ic/src/channels/xmpp/omemo/pq.rs

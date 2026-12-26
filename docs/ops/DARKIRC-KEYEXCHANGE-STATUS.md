@@ -5,7 +5,7 @@
 - **Stage A implementation baseline:** `cae4770` (`fix(darkirc): harden Stage A exchange recovery`).
 - **Acceptance-hardening baseline:** `fb548a6` (`fix(darkirc): harden Stage A acceptance gates`).
 - **Current integration branch:** `rarity/kimi-7-20260805-1803`.
-- **Last updated:** 2026-12-24.
+- **Last updated:** 2026-12-26.
 - **Historical live evidence:** OpenRC run on 2026-08-05, before immutable release v2.
 
 ## Current Decision
@@ -24,7 +24,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Stage B library and operator path implemented; C-D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence. Real-host parity and secret-leak scans remain open. |
+| Stages B-D and delivery | Stage B library and operator path implemented; Stage C library implemented with no operator path; D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration, and now peer verification with a bounded deadline, an overdue state and explicit retirement. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence. Stage C has no mt-admin verb yet. Real-host parity and secret-leak scans remain open for both. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. The vocabulary tests' coverage list is a compile-time contract too, so a new state cannot land classified but untested. |
 | Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests. BJR-1 through BJR-5 from the closed !3505 review are addressed in the operator path: the digest read is scoped to the recorded intent, helper refusals fail the command, the rollback is applied and verified in the running service, and ambiguous loaded-configuration evidence is inconclusive rather than a failed health check. From !3508, only a healthy confirmation requires the config digest, the loaded-config ordering uses subsecond boot-relative time, and a second activation intent is refused while one is in flight. `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation` are reachable through mt-admin. |
 | Cancelled-activation recovery window | Covered; reported wedge does not reproduce | An interrupted cancellation swept at or after offer expiry converges and settles for migration, on both exchange sides. Two committed tests drive it; see "Rolled-Back Activations". |
@@ -40,9 +40,9 @@ exactly four classes:
 
 | Class | States | Behaviour |
 |---|---|---|
-| Settled | `legacy-active`, `legacy-noncompliant`, `Installed`, `LocallyActivated` | Permits migration. `validate_ledger` accepts them and the export preflight carries the same list. |
-| Deferred | `RolledBack` | An implemented path writes it, but it carries an unfinished decision, so it never travels in a bundle. |
-| Unwritable | `PeerVerified`, `VerificationOverdue`, `Expired`, `Cancelled`, `Revoked` | These contact states make a ledger unreadable. `Expired` and `Cancelled` are valid only in exchange history. |
+| Settled | `legacy-active`, `legacy-noncompliant`, `Installed`, `LocallyActivated`, `PeerVerified` | Permits migration. `validate_ledger` accepts them and the export preflight carries the same list. |
+| Deferred | `RolledBack`, `VerificationOverdue`, `VerificationFailed` | An implemented path writes them, but each carries an unfinished decision, so none travels in a bundle. |
+| Unwritable | `Expired`, `Cancelled`, `Revoked` | These contact states make a ledger unreadable. `Expired` and `Cancelled` are valid only in exchange history. |
 | In flight | `Prepared`, `PeerReceived`, `Confirmed` | Describe an exchange still in flight and never reach a ledger contact at all. |
 
 The settled half is owned by one production constant
@@ -236,9 +236,38 @@ Neither init system has been exercised on a real host, and no secret-leak scan
 has been run against this path, so it must not be relied on for a live
 activation yet.
 
+**Stage C peer verification is implemented in source but has no operator
+path.** `begin_verification`, `confirm_verification` and `retire_verification`
+drive the transitions in the key manager; nothing exposes them through mt-admin
+yet, so no live round trip can be driven today. Only this stage may advance
+`LocallyActivated` to `PeerVerified`, and only from a round-trip verdict the
+caller measured — never from local health.
+
+The bidirectional encrypted-DM round trip stays with the caller. The library owns
+the binding: the challenge is derived from this tenant's own transcript, the full
+peer fingerprint, the local contact ID and the locally authorized generation, so
+an attestation captured for another exchange, another peer, or an earlier
+generation cannot satisfy it. A verified verdict therefore requires an attestation
+that answers that challenge field by field and in both directions, inside the
+recorded window; anything else is `InvalidRoundTrip` and commits nothing.
+
+A failed round trip resolves to `VerificationFailed` and a late verdict resolves
+to `VerificationOverdue`. Both keep the bounded snapshot and keep the contact
+unsettled for every migration caller. `retire_verification` is the only exit from
+either state and is deliberately an explicit operator decision: nothing in this
+stage ever restores a key a failed or overdue verification could not attest. It
+removes this contact alone against the configuration as it stands, so a contact
+installed during the verification window survives it.
+
+Only a digest of the attestation reaches the journal; no round-trip payload,
+plaintext or key material is written anywhere, and the attestation type refuses
+unknown fields so a payload cannot be smuggled into that digest. The transitions,
+the deadline, the binding and the crash boundaries are covered by committed
+tests, but no live round trip has been driven on a real host on either init
+system and no secret-leak scan has been run against this path.
+
 These later surfaces remain separately disabled and gated:
 
-- Stage C peer verification.
 - Stage D rotation, revocation, and same-host pairing.
 - QR, web, and trusted-channel delivery.
 
@@ -324,7 +353,7 @@ used.
 2. Run the same committed harness against two disposable tenants under a real systemd user manager. Retain secret-free process coverage and post-cursor journal evidence.
 3. Run final release CI, including the full shell harness, Rust checks, Python tests, and ShellCheck, on the commit containing any live-evidence documentation updates.
 4. Confirm both live runs exercised the attested helper and measured daemon from one immutable release, denied peer access, and found no private canary in argv, environment, output, artifacts, or init logs.
-5. Check off goal item 7 only after gates 1-4 pass. Keep Stages B-D and delivery disabled and separately gated.
+5. Check off goal item 7 only after gates 1-4 pass. Keep Stage D and delivery disabled and separately gated; Stage C's operator path and real-host validation remain open.
 
 ## Relevant Files
 

@@ -1,9 +1,9 @@
 # DarkIRC Key Exchange Next Stages
 
-**Status (2026-12-24):** Phase 0/1, Stage A and the Stage B library are
-implemented, and the Stage B operator path is now wired through mt-admin and the
-attested helper. Stage A live-host acceptance remains pending, and Stage B has
-not been validated on a real host. Later stages remain disabled.
+**Status (2026-12-26):** Phase 0/1, Stage A, the Stage B library and operator
+path, and the Stage C library are implemented. Stage A live-host acceptance
+remains pending, Stage B has not been validated on a real host, and Stage C has
+no operator path yet. Stage D and the delivery surfaces remain disabled.
 
 This document is the sequencing boundary for
 [`DARKIRC_SECURE_KEY_EXCHANGE.md`](DARKIRC_SECURE_KEY_EXCHANGE.md). A later stage
@@ -251,18 +251,77 @@ timeout, interruption and expiry behaviour and crash recovery across a restart.
 Stage B may advance `Installed` to `LocallyActivated`. It must not infer peer
 installation or encrypted-message success from local health.
 
-## Stage C: Peer Verification And Rollback — Disabled
+## Stage C: Peer Verification And Rollback — Implemented In Source
 
-Define and review before implementation:
+Stage B leaves a `LocallyActivated` contact whose own daemon and adapter passed
+the strict health gate. That proves nothing about the peer: the peer may never
+have installed matching keys, or may hold a different key entirely. Only this
+stage may advance `LocallyActivated` to `PeerVerified`, and it does so from a
+round-trip verdict the caller measured, never from local health.
 
-- Explicit bidirectional encrypted-DM round-trip attestation bound to the same
-  transcript and full peer fingerprint.
-- Verification deadline, overdue state, operator recovery choices, and rollback
-  snapshot retention/cleanup.
-- Crash recovery for confirmation, keep, and rollback decisions.
-- Compromised-key policy that can never restore a suspected key.
+The bidirectional encrypted-DM round trip stays entirely with the caller. This
+module owns tenant state and must not open an adapter connection or restart a
+service — the same split that makes Stage B testable without a live daemon. What
+the library owns is the binding.
 
-Only this stage may advance `LocallyActivated` to `PeerVerified`.
+```text
+LocallyActivated ──begin_verification──▶ verification intent (snapshot held)
+    ├──confirm_verification(Verified)──▶ PeerVerified        (snapshot retired)
+    ├──confirm_verification(Failed)────▶ VerificationFailed  (snapshot held)
+    └──past the deadline───────────────▶ VerificationOverdue (snapshot held)
+                                                └──retire_verification──▶ Cancelled
+```
+
+`begin_verification` records a durable intent under the normal transaction
+journal and holds one bounded rollback snapshot per contact, exactly as Stage
+B's activation window does. Only one intent may be in flight per tenant, so the
+intent-scoped reads stay unambiguous.
+
+**The challenge binds the exchange, the peer and the generation.** It is derived
+from this tenant's own transcript, the full peer fingerprint, the local contact
+ID and the locally authorized generation. Stage A retired the secret-bearing
+pending record at a healthy activation, so the transcript a verification must be
+bound to lives only in the ledger's replay history; an absent, malformed or
+disagreeing record is refused rather than attested against. An attestation
+captured for another exchange, another peer, or an earlier generation therefore
+cannot satisfy this one.
+
+`confirm_verification` accepts a `Verified` verdict only with an attestation that
+answers that challenge field by field and in both directions — the locally sent
+message decrypted at the peer, and the peer's reply decrypted locally — inside
+the recorded window. Anything else is `InvalidRoundTrip` and commits nothing:
+the intent stays recoverable.
+
+**A late verdict never promotes.** Past the recorded deadline the intent resolves
+to `VerificationOverdue`. A failed round trip resolves to `VerificationFailed`.
+Both keep the bounded snapshot, so the operator's retirement still has something
+to verify against, and both keep the contact unsettled for every migration
+caller.
+
+`retire_verification` is the only exit from those two states, and it is
+deliberately an explicit operator decision: nothing in this stage ever restores a
+key a failed or overdue verification could not attest. It removes this contact
+alone against the configuration as it stands, so a contact installed during the
+verification window survives it, and it marks both offer IDs `Cancelled` in one
+ledger update so the retired exchange can never be replayed into a fresh contact.
+
+`finalize_verification_cleanup` retires a snapshot a committed decision no longer
+references, so a crash between the commit and the cleanup converges instead of
+leaving the contact unsettled forever.
+
+Only a digest of the attestation reaches the journal. No round-trip payload,
+plaintext or key material is written anywhere, and the attestation type refuses
+unknown fields so a payload cannot be smuggled into that digest.
+
+`PeerVerified` is settled and may travel in a bundle. `VerificationOverdue` and
+`VerificationFailed` are writable but deferred: they carry an unfinished decision
+the operator must retire. The export preflight and the Rust validator carry the
+same settled vocabulary, checked from both layers in both directions.
+
+Remaining before Stage C acceptance: **real-host validation**. The transitions,
+the deadline, the binding and the crash boundaries are covered by committed
+tests, but no live round trip has been driven on a real host on either init
+system, and no secret-leak scan has been run against this path.
 
 ## Stage D: Rotation, Revocation, And Same-Host Pairing — Disabled
 

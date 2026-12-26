@@ -263,6 +263,10 @@ pub const PQ_CAPABILITY_FEATURE: &str = "urn:lunarwing:omemo-pq:1";
 /// against. This path never routes or advertises it: [`route_encrypted_namespace`]
 /// refuses it and [`advertises_namespace`] excludes it at compile time. See
 /// [`PeerOmemoCapabilities`] for why a peer's claim about it is still read.
+///
+/// Test-only, like the reader that uses it: a production build has no name for
+/// a peer's post-quantum namespace, so nothing that ships can reference one.
+#[cfg(test)]
 pub const PEER_PQ_NAMESPACE: &str = "urn:monocles:omemo-pq:1";
 
 /// The `disco#info` features a peer's post-quantum OMEMO profile may publish.
@@ -272,6 +276,9 @@ pub const PEER_PQ_NAMESPACE: &str = "urn:monocles:omemo-pq:1";
 /// own words: presence or absence can neither establish protection nor
 /// authorize a downgrade. They are recognised so a reader can name what a peer
 /// claimed, never so a send can act on the claim.
+///
+/// Test-only for the same reason as [`PEER_PQ_NAMESPACE`].
+#[cfg(test)]
 pub const PEER_PQ_DIAGNOSTIC_FEATURES: [&str; 5] = [
     PEER_PQ_NAMESPACE,
     "urn:monocles:omemo-pq:1:pqxdh",
@@ -304,6 +311,22 @@ pub const PEER_PQ_DIAGNOSTIC_FEATURES: [&str; 5] = [
 /// *fallback*. Under `hybrid-required` it stays [`OmemoKexVerdict::Downgraded`]
 /// whatever the peer advertised, so a failed post-quantum expectation can never
 /// be reported as a successful negotiation.
+///
+/// ## Why this type is test-only
+///
+/// G3's wiring is deliberately deferred to the G2/G6 stack decision, and a
+/// comment saying so is not a boundary: any `use` of this module would have
+/// compiled a production caller into the shipped binary. Work item #1240's
+/// wiring-readiness bullet asks for a compile-time boundary instead, so the
+/// whole type and everything it needs are compiled only under `cfg(test)`.
+/// A production build cannot name `PeerOmemoCapabilities` at all, so wiring a
+/// peer's `disco#info` into a send or receive decision fails to compile rather
+/// than failing a review.
+///
+/// The type is compiled into test builds, which is where the G3 downgrade rule
+/// is stated and checked, and where the negative control in this module's tests
+/// reads the source to confirm no production caller has appeared.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PeerOmemoCapabilities {
     /// Whether the peer advertises the namespace this path speaks.
@@ -313,6 +336,7 @@ pub struct PeerOmemoCapabilities {
     pub claims_post_quantum: bool,
 }
 
+#[cfg(test)]
 impl PeerOmemoCapabilities {
     /// Read a peer's advertised features for OMEMO support.
     ///
@@ -953,6 +977,215 @@ mod tests {
         for feature in PEER_PQ_DIAGNOSTIC_FEATURES {
             assert!(!advertised_omemo_features().iter().any(|f| f == feature));
         }
+    }
+
+    /// Definitions that must stay behind `cfg(test)`, each written as the
+    /// prefix its own definition line starts with.
+    const TEST_ONLY_DEFINITIONS: [&str; 4] = [
+        "pub struct PeerOmemoCapabilities",
+        "impl PeerOmemoCapabilities",
+        "pub const PEER_PQ_NAMESPACE",
+        "pub const PEER_PQ_DIAGNOSTIC_FEATURES",
+    ];
+
+    /// The attribute that must appear in each gated definition's own
+    /// attribute block.
+    const TEST_ONLY_ATTRIBUTE: &str = "#[cfg(test)]";
+
+    /// The line that opens this module's `#[cfg(test)] mod tests` block.
+    const TESTS_MODULE_LINE: &str = "mod tests {";
+
+    /// Names no other module may reference, because none of them exist in a
+    /// production build.
+    const TEST_ONLY_NAMES: [&str; 3] = [
+        "PeerOmemoCapabilities",
+        "PEER_PQ_NAMESPACE",
+        "PEER_PQ_DIAGNOSTIC_FEATURES",
+    ];
+
+    /// Whether a line is code the boundary has to hold for.
+    ///
+    /// Comments and doc comments are excluded, so the checks below are about
+    /// what compiles rather than about the prose that explains the boundary.
+    fn is_scannable_code_line(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        !trimmed.is_empty() && !trimmed.starts_with("//")
+    }
+
+    /// The lines of this module's own source, in file order.
+    fn this_module_source() -> Vec<String> {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/channels/xmpp/omemo/pq.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        source.lines().map(str::to_string).collect()
+    }
+
+    /// The lines of this module that a production build compiles: everything
+    /// before its own `#[cfg(test)] mod tests` block.
+    ///
+    /// Scanning only this region is what keeps the check from matching the
+    /// needles and prose that state the boundary, which live in the test module
+    /// below and are not production code.
+    fn production_source() -> Vec<String> {
+        let lines = this_module_source();
+        let tests_start = lines
+            .iter()
+            .position(|line| line.trim() == TESTS_MODULE_LINE)
+            .unwrap_or_else(|| panic!("this module must still declare {TESTS_MODULE_LINE}"));
+        lines.into_iter().take(tests_start).collect()
+    }
+
+    /// The definitions this module gates, and the lines they are defined on.
+    ///
+    /// Panics when a definition is missing, so the boundary cannot pass
+    /// vacuously by a definition being renamed or moved out of the region.
+    fn gated_definition_lines(lines: &[String]) -> Vec<(String, usize)> {
+        TEST_ONLY_DEFINITIONS
+            .iter()
+            .map(|definition| {
+                let index = lines
+                    .iter()
+                    .position(|line| line.trim_start().starts_with(definition))
+                    .unwrap_or_else(|| {
+                        panic!("{definition} must be defined in this module's production region")
+                    });
+                ((*definition).to_string(), index)
+            })
+            .collect()
+    }
+
+    /// Whether the contiguous attribute block directly above `index` contains
+    /// `TEST_ONLY_ATTRIBUTE`.
+    ///
+    /// Attributes may sit in any order among themselves — `#[cfg(test)]` and
+    /// `#[derive(..)]` above a struct are both attributes of that struct — so
+    /// the check walks the whole block rather than only the line above. It
+    /// stops at the first line that is not an attribute, which keeps an
+    /// attribute belonging to an unrelated item from satisfying it.
+    fn has_test_only_attribute(lines: &[String], index: usize) -> bool {
+        let mut cursor = index;
+        while cursor > 0 {
+            cursor -= 1;
+            let above = lines[cursor].trim();
+            if above == TEST_ONLY_ATTRIBUTE {
+                return true;
+            }
+            if !above.starts_with("#[") || !above.ends_with(']') {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Every `.rs` file under `root`, recursively.
+    fn rust_sources_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut sources = Vec::new();
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return sources;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources.extend(rust_sources_under(&path));
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                sources.push(path);
+            }
+        }
+        sources
+    }
+
+    /// Every line outside this module that names a test-only item, with its
+    /// location, together with how many files were read.
+    fn outside_references() -> (Vec<String>, usize) {
+        let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let this_module = source_root.join("channels/xmpp/omemo/pq.rs");
+
+        let mut offenders = Vec::new();
+        let mut scanned = 0usize;
+        for path in rust_sources_under(&source_root) {
+            if path == this_module {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            scanned += 1;
+            for (number, line) in source.lines().enumerate() {
+                if !is_scannable_code_line(line) {
+                    continue;
+                }
+                if TEST_ONLY_NAMES.iter().any(|name| line.contains(name)) {
+                    offenders.push(format!(
+                        "{}:{}: {}",
+                        path.display(),
+                        number + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        (offenders, scanned)
+    }
+
+    #[test]
+    fn the_peer_reader_is_compiled_only_under_cfg_test() {
+        // The boundary G3's wiring readiness asks for: a production build must
+        // not be able to name the reader at all, so wiring a peer's
+        // `disco#info` into a send or receive decision fails to compile
+        // instead of passing a review.
+        let lines = production_source();
+        let definitions = gated_definition_lines(&lines);
+
+        for (definition, index) in definitions {
+            assert!(
+                has_test_only_attribute(&lines, index),
+                "{definition} must carry {TEST_ONLY_ATTRIBUTE} in its own attribute block"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gate_check_fails_for_an_ungated_definition() {
+        // A control that cannot fail is not a control. This checks the checker
+        // against a definition whose gate is missing, and against one whose
+        // gate belongs to an unrelated item above it, so the boundary test
+        // above cannot pass vacuously.
+        let ungated = vec![
+            "pub struct Unrelated;".to_string(),
+            "pub struct PeerOmemoCapabilities {".to_string(),
+        ];
+        assert!(!has_test_only_attribute(&ungated, 1));
+
+        let borrowed_attribute = vec![
+            "#[cfg(test)]".to_string(),
+            "pub struct Unrelated;".to_string(),
+            "pub struct PeerOmemoCapabilities {".to_string(),
+        ];
+        assert!(!has_test_only_attribute(&borrowed_attribute, 2));
+
+        let gated = vec![
+            "#[cfg(test)]".to_string(),
+            "#[derive(Debug)]".to_string(),
+            "pub struct PeerOmemoCapabilities {".to_string(),
+        ];
+        assert!(has_test_only_attribute(&gated, 2));
+    }
+
+    #[test]
+    fn no_module_outside_this_one_names_the_peer_reader() {
+        // The negative control. `grep` proves this holds today; this test
+        // keeps it true, so a production caller cannot reappear silently.
+        let (offenders, scanned) = outside_references();
+
+        assert!(
+            scanned > 100,
+            "the scan must cover the source tree, not a handful of files"
+        );
+        assert!(
+            offenders.is_empty(),
+            "no module may name the test-only peer reader: {offenders:?}"
+        );
     }
 
     #[test]
