@@ -27,12 +27,13 @@ use lunarwing::darkirc_key_manager::{
     DEFAULT_OFFER_TTL_SECONDS, ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError,
     MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation,
     PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution, TenantPaths,
-    activation_config_digest, active_config_digest, adopt_contacts, begin_activation,
-    cancel_exchange, complete_exchange, confirm_activation_verified, doctor_contacts,
-    export_migration, import_migration, inspect_contacts, inspect_exchanges, migration_ready,
-    prepare_exchange_with_generator, read_ledger, recover, resolve_rolled_back_activation,
-    respond_exchange_with_generator, stage_migration, update_baseline, validate_migration,
-    validate_migration_unbound,
+    VerificationIntent, VerificationOutcome, activation_config_digest, active_config_digest,
+    adopt_contacts, begin_activation, begin_verification, cancel_exchange, complete_exchange,
+    confirm_activation_verified, doctor_contacts, export_migration, import_migration,
+    inspect_contacts, inspect_exchanges, migration_ready, prepare_exchange_with_generator,
+    read_ledger, read_verification_intent, recover, resolve_rolled_back_activation,
+    respond_exchange_with_generator, retire_verification, stage_migration, update_baseline,
+    validate_migration, validate_migration_unbound,
 };
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -42,6 +43,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
+
+#[path = "verification.rs"]
+pub(crate) mod verification;
 
 const RELEASE_DAEMON_NAME: &str = "darkirc";
 const RELEASE_HELPER_NAME: &str = "lunarwing-darkirc-key-helper";
@@ -75,6 +79,57 @@ struct Options {
     health: Option<String>,
     resolution: Option<String>,
     expect_config_digest: Option<String>,
+    enable_verification: bool,
+}
+
+/// Public result only. Neither direction's message belongs in the output.
+#[derive(Debug, Serialize)]
+struct VerificationStatusOutput {
+    outcome: &'static str,
+    state: String,
+    contact_name: String,
+    contact_id: String,
+    offer_id: String,
+    peer_fingerprint: String,
+}
+
+/// What a recorded verification intent committed, for the caller's round trip.
+///
+/// Every field is public metadata already recorded for the exchange; no key
+/// material and no round-trip payload belongs here.
+#[derive(Debug, Serialize)]
+struct VerificationIntentOutput {
+    contact_name: String,
+    contact_id: String,
+    offer_id: String,
+    transaction_id: String,
+    peer_fingerprint: String,
+    challenge: String,
+    transcript: String,
+    generation: u64,
+    opened_at: i64,
+    verification_deadline: i64,
+    created_at: i64,
+    expires_at: i64,
+}
+
+impl From<&VerificationIntent> for VerificationIntentOutput {
+    fn from(intent: &VerificationIntent) -> Self {
+        Self {
+            contact_name: intent.contact_name.clone(),
+            contact_id: intent.contact_id.clone(),
+            offer_id: intent.offer_id.clone(),
+            transaction_id: intent.transaction_id.clone(),
+            peer_fingerprint: intent.peer_fingerprint.clone(),
+            challenge: intent.challenge.clone(),
+            transcript: intent.transcript.clone(),
+            generation: intent.generation,
+            opened_at: intent.opened_at,
+            verification_deadline: intent.verification_deadline,
+            created_at: intent.created_at,
+            expires_at: intent.expires_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -89,8 +144,8 @@ struct MigrationStatus<'a> {
     scope_id: Option<&'a str>,
 }
 
-pub(crate) fn main() -> ExitCode {
-    match run() {
+pub(crate) fn main(caller: Option<&dyn verification::EncryptedDm>) -> ExitCode {
+    match run(caller) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -99,7 +154,7 @@ pub(crate) fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+fn run(caller: Option<&dyn verification::EncryptedDm>) -> Result<()> {
     let (command, mut options) = parse_cli(std::env::args().skip(1))?;
     let validated = if command == "validate-migration" && options.unbound_validation {
         None
@@ -416,7 +471,111 @@ fn run() -> Result<()> {
             )?;
             print_json(&status)
         }
+        "begin-verification" => {
+            require_verification_enabled(&options)?;
+            require_verification_caller(caller)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let intent = begin_verification(&paths, scope, contact, unix_now()?)?;
+            print_json(&VerificationIntentOutput::from(&intent))
+        }
+        "resume-verification" => {
+            require_verification_enabled(&options)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let intent = read_verification_intent(&paths, scope, contact)?;
+            print_json(&VerificationIntentOutput::from(&intent))
+        }
+        "confirm-verification" => {
+            require_verification_enabled(&options)?;
+            let caller = require_verification_caller(caller)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let (outcome, status) =
+                verification::measure_and_confirm(&paths, scope, contact, caller)?;
+            print_json(&VerificationStatusOutput {
+                outcome: verification_outcome_name(outcome),
+                state: status.state,
+                contact_name: status.contact_name,
+                contact_id: status.contact_id,
+                offer_id: status.offer_id,
+                peer_fingerprint: status.peer_fingerprint,
+            })
+        }
+        "retire-verification" => {
+            require_verification_enabled(&options)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let (outcome, status) = retire_verification(&paths, scope, contact, unix_now()?)?;
+            print_json(&VerificationStatusOutput {
+                outcome: verification_outcome_name(outcome),
+                state: status.state,
+                contact_name: status.contact_name,
+                contact_id: status.contact_id,
+                offer_id: status.offer_id,
+                peer_fingerprint: status.peer_fingerprint,
+            })
+        }
         _ => Err(KeyManagerError::InvalidTenant),
+    }
+}
+
+/// Refuse every Stage C verb unless this invocation explicitly enabled it.
+///
+/// Stage C peer verification is not enabled for live operation. The gate is
+/// per-invocation and opt-in, so the shipped helper refuses by default and no
+/// environment, config or tenant state can turn it on: mt-admin must ask for it
+/// by name. Refusal happens before any tenant state is opened.
+fn require_verification_enabled(options: &Options) -> Result<()> {
+    if options.enable_verification {
+        return Ok(());
+    }
+    Err(KeyManagerError::InvalidExchangeState)
+}
+
+/// The deadline is evaluated on submission. Opening an intent without a
+/// caller would indefinitely block migration and other activation attempts.
+/// Resume, recovery and retirement of resolved failures need no transport.
+fn require_verification_caller(
+    caller: Option<&dyn verification::EncryptedDm>,
+) -> Result<&dyn verification::EncryptedDm> {
+    caller.ok_or_else(|| {
+        eprintln!("Stage C live measurement is disabled; begin and confirm require a transport");
+        KeyManagerError::InvalidExchangeState
+    })
+}
+
+/// The wire name of a resolved verification outcome.
+fn verification_outcome_name(outcome: VerificationOutcome) -> &'static str {
+    match outcome {
+        VerificationOutcome::PeerVerified => "peer-verified",
+        VerificationOutcome::Failed => "failed",
+        VerificationOutcome::Overdue => "overdue",
+        VerificationOutcome::Retired => "retired",
     }
 }
 
@@ -452,6 +611,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<(String, Options)
             "--health" => options.health = Some(next_value(&mut args)?),
             "--resolution" => options.resolution = Some(next_value(&mut args)?),
             "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
+            "--enable-verification" => options.enable_verification = true,
             _ => return Err(KeyManagerError::InvalidTenant),
         }
     }
@@ -1976,5 +2136,134 @@ mod tests {
 
         assert!(!output.contains("my_dm_chacha_secret"));
         assert!(!output.contains("local_private"));
+    }
+
+    /// Stage C stays disabled unless the invocation asks for it by name.
+    #[test]
+    fn stage_c_verbs_refuse_unless_the_invocation_enables_them() {
+        let args = [
+            "begin-verification",
+            "--tenant",
+            "alice",
+            "--scope-id",
+            "00112233445566778899aabbccddeeff",
+            "--contact",
+            "bob",
+            "--json",
+        ]
+        .map(str::to_owned);
+        let (command, options) = parse_cli(args).expect("real helper Stage C arguments");
+        assert_eq!(command, "begin-verification");
+        assert!(!options.enable_verification, "the flag is opt-in");
+        assert!(matches!(
+            require_verification_enabled(&options),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        let enabled = Options {
+            enable_verification: true,
+            ..Options::default()
+        };
+        assert!(require_verification_enabled(&enabled).is_ok());
+        assert!(matches!(
+            require_verification_caller(None),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+    }
+
+    /// The gate is per-invocation: no other option can open it.
+    #[test]
+    fn stage_c_gate_is_not_opened_by_any_other_option() {
+        let args = [
+            "confirm-verification",
+            "--tenant",
+            "alice",
+            "--scope-id",
+            "00112233445566778899aabbccddeeff",
+            "--contact",
+            "bob",
+            "--json",
+        ]
+        .map(str::to_owned);
+        let (_, options) = parse_cli(args).expect("real helper Stage C arguments");
+        assert!(matches!(
+            require_verification_enabled(&options),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+    }
+
+    #[test]
+    fn confirm_verification_never_takes_a_supplied_verdict() {
+        for verdict in ["verified", "failed", "success", "healthy", ""] {
+            let args = [
+                "confirm-verification",
+                "--enable-verification",
+                "--round-trip",
+                verdict,
+            ];
+            assert!(parse_cli(args.map(str::to_owned)).is_err());
+        }
+    }
+
+    #[test]
+    fn confirm_verification_never_takes_supplied_evidence() {
+        for source in ["-", "attestation.json"] {
+            let args = [
+                "confirm-verification",
+                "--enable-verification",
+                "--attestation-in",
+                source,
+            ];
+            assert!(parse_cli(args.map(str::to_owned)).is_err());
+        }
+    }
+
+    /// A resumed intent is printed as public metadata only.
+    #[test]
+    fn verification_intent_output_carries_no_secret_material() {
+        let intent = VerificationIntent {
+            contact_name: "bob".to_owned(),
+            contact_id: "contact".to_owned(),
+            offer_id: "offer".to_owned(),
+            transaction_id: "transaction".to_owned(),
+            peer_fingerprint: "sha256:fingerprint".to_owned(),
+            verification_deadline: 42,
+            challenge: "sha256:challenge".to_owned(),
+            transcript: "sha256:transcript".to_owned(),
+            generation: 1,
+            opened_at: 12,
+            created_at: 10,
+            expires_at: 20,
+        };
+        let output = serde_json::to_string(&VerificationIntentOutput::from(&intent))
+            .expect("serialize verification intent");
+
+        assert!(output.contains("sha256:challenge"));
+        assert!(output.contains("\"opened_at\":12"));
+        assert!(output.contains("\"verification_deadline\":42"));
+        assert!(!output.contains("my_dm_chacha_secret"));
+        assert!(!output.contains("local_private"));
+        assert!(!output.contains("decrypted"));
+    }
+
+    /// Every outcome has one stable wire name.
+    #[test]
+    fn verification_outcome_names_are_stable() {
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::PeerVerified),
+            "peer-verified"
+        );
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::Failed),
+            "failed"
+        );
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::Overdue),
+            "overdue"
+        );
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::Retired),
+            "retired"
+        );
     }
 }

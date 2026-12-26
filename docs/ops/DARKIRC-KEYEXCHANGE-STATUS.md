@@ -24,7 +24,7 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Stage B library and operator path implemented; Stage C library implemented with no operator path; D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration, and now peer verification with a bounded deadline, an overdue state and explicit retirement. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence. Stage C has no mt-admin verb yet. Real-host parity and secret-leak scans remain open for both. |
+| Stages B-D and delivery | Stage B library and operator path implemented; Stage C library and gated operator path implemented, disabled by default; D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration, and now peer verification with a bounded deadline, an overdue state and explicit retirement. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence, plus four Stage C verbs that refuse without `--enable-stage-c`. Real-host parity and secret-leak scans remain open for both. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. The vocabulary tests' coverage list is a compile-time contract too, so a new state cannot land classified but untested. |
 | Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests. BJR-1 through BJR-5 from the closed !3505 review are addressed in the operator path: the digest read is scoped to the recorded intent, helper refusals fail the command, the rollback is applied and verified in the running service, and ambiguous loaded-configuration evidence is inconclusive rather than a failed health check. From !3508, only a healthy confirmation requires the config digest, the loaded-config ordering uses subsecond boot-relative time, and a second activation intent is refused while one is in flight. `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation` are reachable through mt-admin. |
 | Cancelled-activation recovery window | Covered; reported wedge does not reproduce | An interrupted cancellation swept at or after offer expiry converges and settles for migration, on both exchange sides. Two committed tests drive it; see "Rolled-Back Activations". |
@@ -236,12 +236,27 @@ Neither init system has been exercised on a real host, and no secret-leak scan
 has been run against this path, so it must not be relied on for a live
 activation yet.
 
-**Stage C peer verification is implemented in source but has no operator
-path.** `begin_verification`, `confirm_verification` and `retire_verification`
-drive the transitions in the key manager; nothing exposes them through mt-admin
-yet, so no live round trip can be driven today. Only this stage may advance
-`LocallyActivated` to `PeerVerified`, and only from a round-trip verdict the
-caller measured — never from local health.
+**Stage C peer verification is implemented and its operator path exists behind a
+release gate that is closed by default.** `begin_verification`,
+`read_verification_intent`, `confirm_verification` and `retire_verification`
+drive the transitions in the key manager, and mt-admin now exposes
+`begin-verification`, `resume-verification`, `confirm-verification` and
+`retire-verification` through the attested helper. Every one of them refuses
+unless the invocation passes `--enable-stage-c`, and the helper refuses again
+unless mt-admin asks for it by name; no exported variable opens the gate. No live
+round trip can be driven today. Only this stage may advance `LocallyActivated` to
+`PeerVerified`, and only from a round-trip verdict the caller measured — never
+from local health.
+
+On `confirm-verification`, the helper measures decryption of the request at
+the peer and the reply locally. Both CLIs reject supplied verdicts
+and attestations. The [isolated harness](DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md)
+links a test transport into the same helper dispatch. The shipped executable
+has no live transport and refuses both begin and confirmation even with
+`--enable-stage-c`. It can still recover and resume an existing intent.
+The deadline is checked at submission; waiting alone cannot resolve an intent.
+Stage C never consults local health or loaded-configuration evidence and
+never restarts a service. Resume preserves the original intent and deadline.
 
 The bidirectional encrypted-DM round trip stays with the caller. The library owns
 the binding: the challenge is derived from this tenant's own transcript, the full
@@ -273,15 +288,16 @@ recorded `rollback_contact_toml_hash` before any reader trusts it. It is never
 exported: pending records and rollback snapshots are excluded from migration
 bundles, and a contact holding one does not travel at all.
 
-Retention is bounded by the decision, not by a timer. A verified verdict clears
-the contact's stage columns and retires the snapshot in the same commit;
-`retire_verification` removes it once the operator resolves a failed or overdue
-intent; `finalize_verification_cleanup` removes a snapshot a committed decision
-no longer references, so a crash between the commit and the cleanup converges;
-and `recover` removes a snapshot no ledger contact still names. The transitions,
-the deadline, the binding and the crash boundaries are covered by committed
-tests, but no live round trip has been driven on a real host on either init
-system and no secret-leak scan has been run against this path.
+On success, the ledger commits `PeerVerified` and clears the contact's stage
+columns first. The key manager then deletes the unreferenced snapshot. Failed
+and overdue decisions retain it until `retire_verification` commits the
+contact's removal. If cleanup is interrupted, `recover` finishes journal
+cleanup and removes orphan snapshots. A snapshot still referenced by the
+ledger survives recovery.
+
+The isolated harness covers the transitions, deadline, binding, recovery
+and migration of a verified contact. Live delivery and host-level leak checks
+remain pending on both init systems.
 
 These later surfaces remain separately disabled and gated:
 
@@ -370,7 +386,7 @@ used.
 2. Run the same committed harness against two disposable tenants under a real systemd user manager. Retain secret-free process coverage and post-cursor journal evidence.
 3. Run final release CI, including the full shell harness, Rust checks, Python tests, and ShellCheck, on the commit containing any live-evidence documentation updates.
 4. Confirm both live runs exercised the attested helper and measured daemon from one immutable release, denied peer access, and found no private canary in argv, environment, output, artifacts, or init logs.
-5. Check off goal item 7 only after gates 1-4 pass. Keep Stage D and delivery disabled and separately gated; Stage C's operator path and real-host validation remain open.
+5. Check off goal item 7 only after gates 1-4 pass. Keep Stage D and delivery disabled and separately gated; Stage C's operator path exists but stays disabled by default, and real-host validation remains open.
 
 ## Relevant Files
 

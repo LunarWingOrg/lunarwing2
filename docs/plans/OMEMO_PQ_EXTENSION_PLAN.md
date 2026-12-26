@@ -280,6 +280,59 @@ asks for on the two items that do not need a second stack. **No gate moved.**
   identified; the gates stay blocked because LunarWing's session library cannot
   produce or consume the peer's bundle, and because no exchange has been run.
 
+**Status as of 2026-12-26, nineteenth #1240 pass:** this pass did the three G5
+items the work item's next batch asks for, in the order it lists them, and gave
+G2/G7 a runnable preflight. **No gate moved.**
+
+- **Per-conversation selection is persisted, never inferred (G5 item 1).**
+  `pq::ConversationStack` names the two stacks a selection record may hold, and
+  the test-only `stack_selection` module in `store.rs` persists the choice per
+  conversation in `legacy/conversation-stacks.json` under the test account —
+  deliberately outside `v2`, so a profile migration cannot retire, move or
+  rewrite it. Two conversations on one account are used: one stays classical,
+  the other is explicitly switched to the test profile, and two reopens serve
+  each conversation from the same store. A conversation with no record and one
+  with an explicit legacy record are both served by the legacy path. Selection
+  is read from the record alone — sessions staged in either store never decide
+  it. An invalid choice is refused without creating a record, and an
+  unavailable selected store is refused with no silent fallback.
+- **Isolation is proven in both directions (G5 item 2).** Distinct roots,
+  identities, device IDs, device lists, bundle caches, prekey pools and PEP
+  node names: the legacy `eu.siacs.conversations.axolotl.devicelist` / `.bundles`
+  and the peer's §4.2 `urn:monocles:omemo-pq:1:devices` / `:bundles`. One peer
+  address is reused across both stores, so any cross-store lookup would surface
+  as the wrong record: each store serves only its own session and pin, and a
+  peer present only in the second store is invisible to the legacy stack.
+  Switching a conversation away leaves the legacy session and pins
+  byte-identical, and switching back cannot consume a second-store record. The
+  second stack is a clearly labelled test double (`SecondStackTestDouble`) that
+  reuses the classical record format at its own root; it is **not** a
+  post-quantum stack and cannot discharge G2 or G7.
+- **Recovery and backup (G5 item 3).** An absent selection file defaults to
+  legacy. A present file must contain the named `selections` map. Malformed
+  records block reads and updates without changing either store. Interrupting
+  a write at any of three points leaves the committed record and permits a
+  retry after cleanup. The backup test restores both roots and the selection
+  into a fresh account, resolves both conversations twice and compares the
+  original and restored records. Import over a live account is refused.
+- **G2/G7 gained an offline preflight and a runbook.**
+  `ic/scripts/omemo-pq-interop-preflight.py` reports fixture results, local
+  file and tool presence, and text matches in the vendored Rust sources.
+  The [runbook](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md) separates these checks
+  from operator verification of the device, server and session implementation.
+  The three fixtures reproduce. The exchange remains blocked (exit `2`).
+
+**No gate moved, and none was expected to.** G5 stays **partial**: what it
+gained is a checked per-conversation selection, an isolation proof and a
+recovery matrix, all against a test double, while the gate's own artefact — an
+upgrade path for sessions established before *the extension* — still needs a
+compatible second stack. G4 remains the only discharged gate; G3 stays partial;
+G1 and G6 remain deferred maintainer decisions
+([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555));
+G2 and G7 remain blocked on a compatible session stack and a real client
+exchange. No PQ wire code was written, `OFFERS_POST_QUANTUM` is unchanged, and
+the shipped path remains classical at every layer.
+
 **Status as of 2026-12-25, sixteenth #1240 pass:** this pass closed the
 fifteenth pass's review and made **no code change at all**. Two documentation
 defects were fixed: the crypto inventory's inbound discovery bullet had been
@@ -448,7 +501,7 @@ Two possible peers have been identified:
 | G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle, and the peer that parses it is now pinned to a named build — see [Independent-client harness](#independent-client-harness-g2g7). The shipped OMEMO stack still cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
 | G3 | Capability discovery with the downgrade rule written down | **Partial: routing and published discovery enforced, classical only; the inbound reader is test-only and enforced as such** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code on both sides: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list, and [`PeerOmemoCapabilities`] reads a **peer's** advertised features and states the downgrade rule against them. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about, and because the features it reads are unauthenticated diagnostics that cannot authorize a downgrade. Since 2026-12-26 the inbound reader is compiled only under `cfg(test)`, so no production build can name it and no production caller can exist — the boundary is enforced by the compiler rather than recorded in prose. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
-| G5 | Migration behaviour for existing sessions and persisted state | **Design written; partial implementation** | [G5](#g5-migration-of-existing-sessions-and-persisted-state) covers the classical store's tag validation, test-only migration pair (§7.6), per-account locking (§7.7), crash recovery, and — since 2026-12-26 — a backup-restore, retained-material and device-ID boundary. An upgrade path for sessions predating the extension still requires a compatible second stack. |
+| G5 | Migration behaviour for existing sessions and persisted state | **Design written; partial implementation** | [G5](#g5-migration-of-existing-sessions-and-persisted-state) covers the classical store's tag validation, test-only migration pair (§7.6), per-account locking (§7.7), crash recovery, and — since 2026-12-26 — a backup-restore, retained-material and device-ID boundary. Since the nineteenth pass it also covers a persisted per-conversation stack selection, an isolation proof across two stores with a labelled test double, and a recovery matrix for the new record — all test-only. An upgrade path for sessions predating the extension still requires a compatible second stack. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
 | G7 | Test plan with a real second implementation | **Open, blocked** | [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) records the monocles chat examples, and the named build both sides must agree with is pinned in [Independent-client harness](#independent-client-harness-g2g7). A live exchange between LunarWing and that client is still required. |
 
@@ -574,6 +627,16 @@ section records was re-read against that revision and is unchanged:
 `monocles:omemo2:pq-bundle:v4`, `monocles:omemo2:kem-binding:v2` and
 `monocles:omemo2:kex-auth:v1`, with the FIPS 204 signing context
 `monocles:omemo2:pqid:v1`.
+
+**The preflight and runbook (2026-12-26, nineteenth pass).**
+`ic/scripts/omemo-pq-interop-preflight.py` runs the fixtures, checks for a
+nonempty regular client file, lists server tools on `PATH` and reports text
+matches in the vendored session sources. No device or server is contacted.
+Even if all inputs are present, the build identity, device authorization,
+server availability and session compatibility remain unverified. The script
+exits `2` after an evaluated inventory (exchange blocked) and `1` on a local
+check failure. The [runbook](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md) describes
+how to verify prerequisites independently and report the exchange separately.
 
 **What ran.** `ic/scripts/verify-omemo-pq-transcripts.py` recomputes the three
 known-answer vectors and reports all three matching. That exercises no LunarWing
@@ -1098,6 +1161,49 @@ implemented rather than re-derived:
    describes the legacy store's own initialisation, not a PQ migration. It must
    not be reused to mean the latter.
 
+**Points 1–3 as a checked harness (2026-12-26, nineteenth pass).**
+
+Points 1, 2 and 3 above were written design until this pass; they are now
+exercised by a test-only harness, `stack_selection`, at the end of `store.rs`.
+It is deliberately **not** a second stack: the second one is
+`SecondStackTestDouble`, which reuses the classical record format at its own
+root and is labelled as a double in its own documentation. It cannot discharge
+G2 or G7. The source scan permits references outside `pq.rs` only inside the
+`#[cfg(test)]` harness. Two `line!()` markers inside that module delimit its
+body, so a function after the closing brace cannot inherit the module's gate.
+
+- **The selection is a stored property of the conversation** (point 3).
+  `pq::ConversationStack` names the two values a record may hold; the choice is
+  persisted per conversation in `legacy/conversation-stacks.json`, outside
+  both `v2` trees, so a profile migration cannot retire or rewrite it.
+  `selected_stack` reads the record and nothing else — a session staged in
+  either store never decides which stack serves a conversation. A missing
+  file or an unlisted conversation in a valid map selects legacy. A present
+  file must be an object with `version` and `selections`. Missing, misspelled
+  or extra fields, an unsupported version or an unknown label invalidate the
+  entire record for reads and updates. Reopening an account never provisions a
+  store. A missing selected root or identity returns `StoreUnavailable`.
+- **Everything is separate** (points 1 and 2). The two stores have distinct
+  roots, identities, device IDs, device lists, bundle caches, prekey pools and
+  PEP node names — the legacy `eu.siacs.conversations.axolotl.devicelist` /
+  `.bundles` against the peer's §4.2 `urn:monocles:omemo-pq:1:devices` /
+  `:bundles`. One peer address is reused across both stores so a cross-store
+  lookup would surface: each store serves only its own session record and pin,
+  and a peer that exists only in the second store is invisible to the legacy
+  stack. Switching a conversation away leaves the legacy session and pins
+  byte-identical, and switching back cannot consume a second-store record.
+- **The new persistence step is restart-safe.** The record is published by an
+  `fsync`ed sibling rename, so an interruption at any of three windows leaves
+  the previous committed record, is never served as a selection, and permits a
+  retry once the uncommitted sibling is discarded. The test exports the
+  `legacy` and `second` roots together, verifies refusal to overwrite a live
+  account, then removes the source account before restoring to a fresh path.
+  On each of two reopens it resolves both conversations and compares identities,
+  sessions, pins, caches and prekeys byte for byte before and after building
+  bundles. The selection file must also match the original.
+  The existing invalid-device-ID and interrupted-migration regressions still
+  hold beside a persisted selection.
+
 **Point 4 on the classical store (2026-12-23, twelfth pass).**
 
 - `IdentityDisk.profile_tag` records [`pq::PROFILE_TAG`] (`legacy-omemo-0.3.0`).
@@ -1556,7 +1662,7 @@ completed gate, G3 stays partial, and G1/G6 remain deferred.
 
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
-[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L522
+[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L594
 [`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
@@ -1590,7 +1696,7 @@ completed gate, G3 stays partial, and G1/G6 remain deferred.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L579)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L651)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.
