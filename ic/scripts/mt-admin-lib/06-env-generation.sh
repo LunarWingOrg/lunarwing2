@@ -2670,7 +2670,8 @@ darkirc_verification_resume_locked() {  # <tenant> <scope> <contact>
     }
 }
 
-darkirc_verification_confirm_locked() {  # <tenant> <scope> <contact> <verdict> [stdin-file]
+# <tenant> <scope> <contact> <verdict> [stdin-marker]
+darkirc_verification_confirm_locked() {  # <tenant> <scope> <contact> <verdict> [-]
   local name="$1" scope_id="$2" contact="$3" verdict="$4" attestation="${5:-}"
   darkirc_verification_require_enabled confirm-verification || return 1
   local -a confirm_args=(
@@ -2680,13 +2681,17 @@ darkirc_verification_confirm_locked() {  # <tenant> <scope> <contact> <verdict> 
   if [[ "$verdict" == verified ]]; then
     # The measured evidence travels on stdin only. A path is refused so a caller
     # can never make the helper read a file the tenant could have written.
-    [[ -n "$attestation" && "$attestation" != "-" ]] \
+    [[ "$attestation" == "-" ]] \
       || {
         darkirc_verification_fail "a verified verdict requires --attestation-in -"
         return 1
       }
     confirm_args+=(--attestation-in -)
-    run_darkirc_key_helper "$name" "${confirm_args[@]}" <"$attestation" \
+    # The evidence is piped, never opened as a path: `run_darkirc_key_helper`
+    # changes directory into the tenant's home, so a relative redirect here
+    # would resolve against the tenant's own tree. Only the caller's own
+    # standard input can carry it.
+    run_darkirc_key_helper "$name" "${confirm_args[@]}" \
       || {
         darkirc_verification_fail "verification confirmation refused for '$name'"
         return 1
