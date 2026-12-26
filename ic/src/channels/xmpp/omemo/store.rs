@@ -3577,6 +3577,10 @@ mod stack_selection {
 
         let mut next = SelectionDisk::empty();
         next.selections.insert(
+            CONVERSATION_A.to_string(),
+            ConversationStack::Legacy.as_str().to_string(),
+        );
+        next.selections.insert(
             CONVERSATION_B.to_string(),
             ConversationStack::SecondTest.as_str().to_string(),
         );
@@ -3642,6 +3646,14 @@ mod stack_selection {
             legacy.selected_stack(CONVERSATION_A),
             Err(StackSelectionError::UnsupportedVersion)
         ));
+        assert!(
+            matches!(
+                legacy.selected_stack(CONVERSATION_B),
+                Err(StackSelectionError::UnsupportedVersion)
+            ),
+            "a record this build cannot read is refused for every conversation, \
+             not just the one being asked about"
+        );
 
         // An unknown label.
         legacy
