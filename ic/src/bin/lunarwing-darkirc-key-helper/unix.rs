@@ -2176,4 +2176,174 @@ mod tests {
         assert!(!output.contains("my_dm_chacha_secret"));
         assert!(!output.contains("local_private"));
     }
+
+    /// Stage C stays disabled unless the invocation asks for it by name.
+    #[test]
+    fn stage_c_verbs_refuse_unless_the_invocation_enables_them() {
+        let args = [
+            "begin-verification",
+            "--tenant",
+            "alice",
+            "--scope-id",
+            "00112233445566778899aabbccddeeff",
+            "--contact",
+            "bob",
+            "--json",
+        ]
+        .map(str::to_owned);
+        let (command, options) = parse_cli(args).expect("real helper Stage C arguments");
+        assert_eq!(command, "begin-verification");
+        assert!(!options.enable_verification, "the flag is opt-in");
+        assert!(matches!(
+            require_verification_enabled(&options),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        let enabled = Options {
+            enable_verification: true,
+            ..Options::default()
+        };
+        assert!(require_verification_enabled(&enabled).is_ok());
+    }
+
+    /// The gate is per-invocation: no other option can open it.
+    #[test]
+    fn stage_c_gate_is_not_opened_by_any_other_option() {
+        let args = [
+            "confirm-verification",
+            "--tenant",
+            "alice",
+            "--scope-id",
+            "00112233445566778899aabbccddeeff",
+            "--contact",
+            "bob",
+            "--round-trip",
+            "verified",
+            "--attestation-in",
+            "-",
+            "--json",
+        ]
+        .map(str::to_owned);
+        let (_, options) = parse_cli(args).expect("real helper Stage C arguments");
+        assert!(matches!(
+            require_verification_enabled(&options),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+    }
+
+    /// Only the two verdicts the key manager defines are accepted.
+    #[test]
+    fn round_trip_verdict_accepts_only_the_two_measured_verdicts() {
+        for (name, expected) in [
+            ("verified", RoundTripOutcome::Verified),
+            ("failed", RoundTripOutcome::Failed),
+        ] {
+            let options = Options {
+                round_trip: Some(name.to_owned()),
+                ..Options::default()
+            };
+            assert!(round_trip_verdict(&options).expect("documented verdict") == expected);
+        }
+        // No success flag, no optimistic default and no case folding.
+        for rejected in [
+            None,
+            Some("success"),
+            Some("Verified"),
+            Some("ok"),
+            Some(""),
+        ] {
+            let options = Options {
+                round_trip: rejected.map(str::to_owned),
+                ..Options::default()
+            };
+            assert!(matches!(
+                round_trip_verdict(&options),
+                Err(KeyManagerError::InvalidExchangeState)
+            ));
+        }
+    }
+
+    /// A verified verdict must carry evidence; a measured failure carries none.
+    #[test]
+    fn verified_verdict_requires_evidence_and_failed_verdict_carries_none() {
+        let failed = Options {
+            round_trip: Some("failed".to_owned()),
+            ..Options::default()
+        };
+        assert!(
+            read_round_trip_attestation(&failed, RoundTripOutcome::Failed)
+                .expect("a measured failure needs no attestation")
+                .is_none()
+        );
+
+        let missing = Options {
+            round_trip: Some("verified".to_owned()),
+            ..Options::default()
+        };
+        assert!(matches!(
+            read_round_trip_attestation(&missing, RoundTripOutcome::Verified),
+            Err(KeyManagerError::InvalidRoundTrip)
+        ));
+
+        // Only stdin is accepted, so the evidence can never be a path the
+        // caller chose inside the tenant's own state.
+        let path = Options {
+            round_trip: Some("verified".to_owned()),
+            attestation_in: Some("attestation.json".to_owned()),
+            ..Options::default()
+        };
+        assert!(matches!(
+            read_round_trip_attestation(&path, RoundTripOutcome::Verified),
+            Err(KeyManagerError::UnsafePath)
+        ));
+    }
+
+    /// A resumed intent is printed as public metadata only.
+    #[test]
+    fn verification_intent_output_carries_no_secret_material() {
+        let intent = VerificationIntent {
+            contact_name: "bob".to_owned(),
+            contact_id: "contact".to_owned(),
+            offer_id: "offer".to_owned(),
+            transaction_id: "transaction".to_owned(),
+            peer_fingerprint: "sha256:fingerprint".to_owned(),
+            verification_deadline: 42,
+            challenge: "sha256:challenge".to_owned(),
+            transcript: "sha256:transcript".to_owned(),
+            generation: 1,
+            opened_at: 12,
+            created_at: 10,
+            expires_at: 20,
+        };
+        let output = serde_json::to_string(&VerificationIntentOutput::from(&intent))
+            .expect("serialize verification intent");
+
+        assert!(output.contains("sha256:challenge"));
+        assert!(output.contains("\"opened_at\":12"));
+        assert!(output.contains("\"verification_deadline\":42"));
+        assert!(!output.contains("my_dm_chacha_secret"));
+        assert!(!output.contains("local_private"));
+        assert!(!output.contains("decrypted"));
+    }
+
+    /// Every outcome has one stable wire name.
+    #[test]
+    fn verification_outcome_names_are_stable() {
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::PeerVerified),
+            "peer-verified"
+        );
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::Failed),
+            "failed"
+        );
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::Overdue),
+            "overdue"
+        );
+        assert_eq!(
+            verification_outcome_name(VerificationOutcome::Retired),
+            "retired"
+        );
+    }
 }
