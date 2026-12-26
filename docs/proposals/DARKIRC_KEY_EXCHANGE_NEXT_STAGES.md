@@ -1,9 +1,11 @@
 # DarkIRC Key Exchange Next Stages
 
 **Status (2026-12-26):** Phase 0/1, Stage A, the Stage B library and operator
-path, and the Stage C library are implemented. Stage A live-host acceptance
-remains pending, Stage B has not been validated on a real host, and Stage C has
-no operator path yet. Stage D and the delivery surfaces remain disabled.
+path, and the Stage C library and operator path are implemented. Stage A
+live-host acceptance remains pending, Stage B has not been validated on a real
+host, and Stage C's operator path is closed by default: every Stage C command
+refuses without `--enable-stage-c`, which is not authorized for live operation.
+Stage D and the delivery surfaces remain disabled.
 
 This document is the sequencing boundary for
 [`DARKIRC_SECURE_KEY_EXCHANGE.md`](DARKIRC_SECURE_KEY_EXCHANGE.md). A later stage
@@ -251,7 +253,7 @@ timeout, interruption and expiry behaviour and crash recovery across a restart.
 Stage B may advance `Installed` to `LocallyActivated`. It must not infer peer
 installation or encrypted-message success from local health.
 
-## Stage C: Peer Verification And Rollback — Implemented In Source
+## Stage C: Peer Verification And Rollback — Implemented, Gated Off
 
 Stage B leaves a `LocallyActivated` contact whose own daemon and adapter passed
 the strict health gate. That proves nothing about the peer: the peer may never
@@ -305,10 +307,6 @@ alone against the configuration as it stands, so a contact installed during the
 verification window survives it, and it marks both offer IDs `Cancelled` in one
 ledger update so the retired exchange can never be replayed into a fresh contact.
 
-`finalize_verification_cleanup` retires a snapshot a committed decision no longer
-references, so a crash between the commit and the cleanup converges instead of
-leaving the contact unsettled forever.
-
 Only a digest of the attestation reaches the journal, and the attestation type
 refuses unknown fields so a round-trip payload or plaintext cannot be smuggled
 into that digest. Nothing else about the attestation is recorded.
@@ -323,22 +321,66 @@ mode, referenced by the contact's `rollback_tx_id`, and checked against the
 recorded `rollback_contact_toml_hash` before any reader trusts it. It never
 travels in a migration bundle, and a contact holding one does not travel either.
 
-Its retention is bounded by the decision rather than by a timer: a verified
-verdict clears the stage columns and retires the snapshot in the same commit,
-`retire_verification` removes it once the operator resolves a failed or overdue
-intent, `finalize_verification_cleanup` removes a snapshot a committed decision
-no longer references, and `recover` removes a snapshot no ledger contact still
-names.
+For a verified verdict the ledger commits `PeerVerified` and clears the stage
+columns first. Snapshot deletion follows that commit. Failed and overdue
+decisions keep their snapshot until explicit retirement commits the contact's
+removal. If the process stops between commit and deletion, recovery finishes
+the cleanup: `finalize_verification_cleanup` checks the ledger reference on
+journal replay, and `recover` also removes orphan snapshots.
 
 `PeerVerified` is settled and may travel in a bundle. `VerificationOverdue` and
 `VerificationFailed` are writable but deferred: they carry an unfinished decision
 the operator must retire. The export preflight and the Rust validator carry the
 same settled vocabulary, checked from both layers in both directions.
 
-Remaining before Stage C acceptance: **real-host validation**. The transitions,
-the deadline, the binding and the crash boundaries are covered by committed
-tests, but no live round trip has been driven on a real host on either init
-system, and no secret-leak scan has been run against this path.
+### Operator path
+
+mt-admin exposes `begin-verification`, `resume-verification`,
+`confirm-verification` and `retire-verification` through the attested helper, in
+the same shape as the Stage B operations: tenant and scope checks, the lifecycle
+lock, the DarkIRC writer lock, and the helper's own attestation of the pinned
+release. None of these commands restarts a service. Retirement removes the
+contact from the configuration; the next operator restart applies the change.
+
+**The gate is closed by default.** Every operation refuses unless the operator
+passes `--enable-stage-c` on that invocation, and the helper refuses again unless
+mt-admin asks for it by name. The dispatch checks the gate before the writer lock
+is taken, so a disabled command cannot block a tenant's writer lock even briefly.
+No exported variable, registry entry or tenant state opens it. This is a release
+gate, not a security boundary against a compromised operator.
+
+**Begin and confirmation require a measurement caller.** The shipped helper
+has no transport and refuses both operations even with the gate open. It checks
+before writing a snapshot or reserving the tenant. Recovery and resume remain
+available. The deadline is evaluated on submission, so an unresolved intent
+would otherwise block activation and export indefinitely.
+
+Neither CLI accepts a supplied verdict or attestation.
+`confirm-verification` reads the recorded intent and
+uses a fresh probe bound to its transaction and challenge. The caller checks
+the peer's decrypted request and the locally decrypted reply, then rechecks the
+intent before submitting the result. A decryption failure submits `Failed`.
+Missing delivery evidence, interruption or an incorrect echo preserves the
+intent. Only the private test executable links an encrypted-DM transport.
+
+`resume-verification` returns the recorded intent through
+`read_verification_intent`. The read is idempotent, takes the tenant lock and can
+finish recovery, and never reopens, extends or shortens a window, so retrying a
+resume cannot buy a caller more time. It is scoped to one contact under one scope
+and proves the intent's own bounded snapshot before returning it.
+
+The helper may lose its reply after a successful read or commit. On helper
+failure mt-admin reports an unknown outcome on stderr and directs the operator
+to recover and inspect the contact before retrying. If retirement committed,
+the operator must still restart the tenant's DarkIRC services.
+
+`ic/scripts/tests/test-darkirc-stage-c-gate.sh` checks dispatch and the
+argument contract with a stubbed helper. The isolated round-trip harness
+additionally runs the attested helper on both simulated init paths, including
+the shipped executable's refusal to begin or confirm without a transport.
+
+Live Stage C still requires separate approval, a live transport, and validation
+of delivery and secret handling on systemd-user and OpenRC hosts.
 
 ## Stage D: Rotation, Revocation, And Same-Host Pairing — Disabled
 

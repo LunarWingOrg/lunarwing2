@@ -324,6 +324,14 @@ import = ["dep:json5", "libsql"]
 name = "pg_tls_probe"
 required-features = ["postgres"]
 
+# Private-mount Stage C harness only. This executable links the real helper
+# dispatch with isolated peers instead of installing a transport in a release.
+[[test]]
+name = "darkirc_stage_c_helper"
+path = "tests/darkirc_stage_c/helper.rs"
+test = false
+harness = false
+
 [[test]]
 name = "e2e_thread_scheduling"
 required-features = ["libsql", "integration"]

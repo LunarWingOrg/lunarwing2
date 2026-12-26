@@ -2613,6 +2613,120 @@ darkirc_activation_resolve_locked() {
   fi
 }
 
+# Stage C operator peer verification, in three explicit steps plus retirement.
+#
+# Stage C is NOT enabled for live operation. Every operation below refuses
+# unless the operator passes `--enable-stage-c` on that invocation, and the
+# attested helper refuses again unless mt-admin asks for it by name. Nothing in
+# the environment, the tenant registry or the tenant's own state can open it,
+# so the default answer to every Stage C command is a refusal with no tenant
+# state written and no service touched.
+#
+# Confirmation runs the measured exchange inside the attested helper. Neither
+# mt-admin nor the helper accepts a verdict or evidence on the command line or
+# stdin. Only the isolated test executable has an encrypted-DM transport.
+#
+# Nothing here restarts a service. Verification changes no configuration, so
+# there is nothing for the daemon to reload; the key manager's own retirement
+# removes the contact and the operator's next restart picks that up.
+darkirc_verification_fail() {  # <message>
+  say "error: $1" >&2
+  return 1
+}
+
+darkirc_verification_require_enabled() {  # <operation>
+  [[ "${DARKIRC_VERIFICATION_ENABLED:-false}" == true ]] && return 0
+  darkirc_verification_fail \
+    "Stage C peer verification is disabled; '$1' requires --enable-stage-c and separate approval"
+}
+
+# The helper may fail writing or flushing JSON after reading an intent or
+# committing a decision. Its exit status alone cannot establish the outcome.
+darkirc_verification_unknown() {  # <operation> <tenant>
+  local operation="$1" name="$2" advice
+  if [[ "$operation" == retire-verification ]]; then
+    advice="If retirement committed, restart the tenant's DarkIRC services to drop the contact."
+  else
+    advice="Use resume-verification to check for an open intent. If both checks fail, stop."
+  fi
+  darkirc_verification_fail \
+    "$operation outcome unknown for '$name'; run 'darkirc-contact recover $name', then inspect status with 'darkirc-contact status $name <contact>' before retrying. $advice"
+}
+
+darkirc_verification_begin_locked() {  # <tenant> <scope> <contact>
+  local name="$1" scope_id="$2" contact="$3"
+  darkirc_verification_require_enabled begin-verification || return 1
+  run_darkirc_key_helper "$name" begin-verification \
+    --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
+    --enable-verification --json \
+    || {
+      darkirc_verification_unknown begin-verification "$name"
+      return 1
+    }
+  say "verification intent recorded for $name; confirm-verification measures the exchange in isolation" >&2
+}
+
+darkirc_verification_resume_locked() {  # <tenant> <scope> <contact>
+  local name="$1" scope_id="$2" contact="$3"
+  darkirc_verification_require_enabled resume-verification || return 1
+  run_darkirc_key_helper "$name" resume-verification \
+    --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
+    --enable-verification --json \
+    || {
+      darkirc_verification_unknown resume-verification "$name"
+      return 1
+    }
+}
+
+darkirc_verification_confirm_locked() {  # <tenant> <scope> <contact>
+  local name="$1" scope_id="$2" contact="$3"
+  darkirc_verification_require_enabled confirm-verification || return 1
+  run_darkirc_key_helper "$name" confirm-verification \
+    --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
+    --enable-verification --json </dev/null \
+    || {
+      darkirc_verification_unknown confirm-verification "$name"
+      return 1
+    }
+}
+
+darkirc_verification_retire_locked() {  # <tenant> <scope> <contact>
+  local name="$1" scope_id="$2" contact="$3"
+  darkirc_verification_require_enabled retire-verification || return 1
+  run_darkirc_key_helper "$name" retire-verification \
+    --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
+    --enable-verification --json \
+    || {
+      darkirc_verification_unknown retire-verification "$name"
+      return 1
+    }
+  say "verification retired for $name; restart the tenant's DarkIRC services to drop the contact" >&2
+}
+
+# Stage C verification arguments.
+#
+# As with Stage B, every operation must be reachable through BOTH dispatch
+# steps: this argument handler and the writer dispatch below. Adding an
+# operation here alone would return success with one lifecycle lock, zero
+# writer locks and zero helper calls.
+darkirc_verification_args() {  # <operation> [args...]
+  local operation="$1" contact="" enable=false json=false
+  shift
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --contact) [[ $# -ge 2 && -z "$contact" ]] || die "$operation requires one --contact value"; contact="$2"; shift 2 ;;
+      --enable-stage-c) [[ "$enable" == false ]] || die "duplicate --enable-stage-c"; enable=true; shift ;;
+      --json) [[ "$json" == false ]] || die "duplicate --json"; json=true; shift ;;
+      *) die "unknown $operation argument: $1" ;;
+    esac
+  done
+  [[ -n "$contact" ]] || die "$operation requires --contact"
+  # These operations build their own helper arguments after the gate, so only
+  # the parsed values are handed forward.
+  DARKIRC_VERIFICATION_CONTACT="$contact"
+  DARKIRC_VERIFICATION_ENABLED="$enable"
+}
+
 _darkirc_contact_command_locked() {
   local operation="$1" name="$2" contact=""
   shift 2
@@ -2672,12 +2786,23 @@ _darkirc_contact_command_locked() {
     activate|confirm-activation|resolve-activation|rollback-activation)
       darkirc_activation_args "$operation" "$@"
       ;;
+    begin-verification|resume-verification|confirm-verification|retire-verification)
+      darkirc_verification_args "$operation" "$@"
+      ;;
     *) die "unsupported DarkIRC contact operation '$operation'" ;;
   esac
 
   if [[ "$operation" == restore-migration ]]; then
     with_darkirc_writer_lock "$name" restore_darkirc_migration_locked "$name" "$scope_id"
     return 0
+  fi
+
+  # The lifecycle lock is held. Check the gate before the writer lock: a disabled Stage C
+  # command must not be able to block a tenant's writer lock even briefly. The
+  # gate is rechecked inside each callback, where it guards the helper call.
+  if [[ "$operation" == begin-verification || "$operation" == resume-verification \
+    || "$operation" == confirm-verification || "$operation" == retire-verification ]]; then
+    darkirc_verification_require_enabled "$operation" || return 1
   fi
 
   case "$operation" in
@@ -2696,6 +2821,22 @@ _darkirc_contact_command_locked() {
     rollback-activation)
       with_darkirc_writer_lock "$name" darkirc_activation_rollback_locked \
         "$name" "$scope_id" "$DARKIRC_ACTIVATION_EXCHANGE_ID"
+      ;;
+    begin-verification)
+      with_darkirc_writer_lock "$name" darkirc_verification_begin_locked \
+        "$name" "$scope_id" "$DARKIRC_VERIFICATION_CONTACT"
+      ;;
+    resume-verification)
+      with_darkirc_writer_lock "$name" darkirc_verification_resume_locked \
+        "$name" "$scope_id" "$DARKIRC_VERIFICATION_CONTACT"
+      ;;
+    confirm-verification)
+      with_darkirc_writer_lock "$name" darkirc_verification_confirm_locked \
+        "$name" "$scope_id" "$DARKIRC_VERIFICATION_CONTACT"
+      ;;
+    retire-verification)
+      with_darkirc_writer_lock "$name" darkirc_verification_retire_locked \
+        "$name" "$scope_id" "$DARKIRC_VERIFICATION_CONTACT"
       ;;
     adopt|prepare|respond|complete|cancel|recover|migration-ready|export-migration|stage-migration|import-migration)
       with_darkirc_writer_lock "$name" run_darkirc_key_helper "$name" "${helper_args[@]}"
