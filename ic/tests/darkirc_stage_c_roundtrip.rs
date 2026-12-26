@@ -545,3 +545,580 @@ fn attested_round_trip_promotes_and_settles_the_contact() -> DriverResult<()> {
     )?;
     Ok(())
 }
+
+/// Install a second, unrelated contact on one tenant through a full Stage A
+/// exchange with a third synthetic tenant, so it has real ledger state.
+fn install_unrelated_contact(tenant: &Tenant, slug: &str) -> DriverResult<Unrelated> {
+    let peer = Tenant::create(&format!("stage-c-{slug}-unrelated"))?;
+    let plan = ExchangePlan {
+        a_contact: "carol",
+        b_contact: "dave",
+        a_offer: "11111111111111111111111111111111",
+        b_offer: "22222222222222222222222222222222",
+        a_contact_id: "33333333333333333333333333333333",
+        b_contact_id: "44444444444444444444444444444444",
+        a_keys: keypair(31),
+        b_keys: keypair(33),
+    };
+    let attestation = attestation()?;
+    run_stage_a(tenant, &peer, &plan, &attestation)?;
+    run_stage_b(tenant, plan.a_offer, NOW + 12)?;
+    Ok(Unrelated {
+        tenant: peer,
+        plan,
+        attestation,
+    })
+}
+
+struct Unrelated {
+    tenant: Tenant,
+    plan: ExchangePlan,
+    attestation: CompatibilityAttestation,
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn failed_decryption_in_either_direction_never_promotes() -> DriverResult<()> {
+    for (slug, tamper) in [
+        ("outbound", Tamper::Outbound),
+        ("inbound", Tamper::Inbound),
+        ("both", Tamper::Both),
+    ] {
+        let pair = activated_pair(slug)?;
+        let intent = begin_verification(
+            &pair.a.paths,
+            &pair.a.scope,
+            pair.plan.a_contact,
+            NOW + 20,
+        )?;
+        let trip = measure_round_trip(
+            &pair.a,
+            &pair.b,
+            pair.plan.a_contact,
+            pair.plan.b_contact,
+            &intent,
+            tamper,
+        )?;
+        assert!(
+            !trip.succeeded(),
+            "{tamper:?} tampering must break the round trip"
+        );
+
+        // The caller measured a failure, so it reports a failed verdict. The
+        // contact must not be promoted and must keep its bounded snapshot.
+        let (outcome, status) = confirm_verification(
+            &pair.a.paths,
+            &pair.a.scope,
+            pair.plan.a_contact,
+            RoundTripOutcome::Failed,
+            None,
+            NOW + 30,
+        )?;
+        assert_eq!(outcome, VerificationOutcome::Failed, "{tamper:?}");
+        assert_eq!(status.state, ExchangeState::VerificationFailed.as_str());
+
+        let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+        let contact = &ledger.contacts[pair.plan.a_contact];
+        assert_eq!(contact.state, ExchangeState::VerificationFailed.as_str());
+        assert!(
+            !contact.rollback_tx_id.is_empty(),
+            "{tamper:?}: the snapshot is kept so retirement stays verifiable"
+        );
+        assert!(
+            migration_ready(&pair.a.paths, &pair.a.scope).is_err(),
+            "{tamper:?}: an unfinished decision must block migration"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn missing_evidence_refuses_without_committing() -> DriverResult<()> {
+    let pair = activated_pair("missing-evidence")?;
+    let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
+    let trip = measure_round_trip(
+        &pair.a,
+        &pair.b,
+        pair.plan.a_contact,
+        pair.plan.b_contact,
+        &intent,
+        Tamper::None,
+    )?;
+    let attestation = attestation_for(&intent, trip, NOW + 30);
+
+    let before = pair.a.ledger_bytes()?;
+    let error = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Verified,
+        None,
+        NOW + 30,
+    )
+    .err()
+    .ok_or("a verified verdict with no attestation must be refused")?;
+    assert!(matches!(error, KeyManagerError::InvalidRoundTrip));
+    assert_eq!(before, pair.a.ledger_bytes()?, "nothing may commit");
+
+    // The intent stays recoverable: the same caller may retry with evidence.
+    let (outcome, _) = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Verified,
+        Some(&attestation),
+        NOW + 31,
+    )?;
+    assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    Ok(())
+}
+
+/// Mismatched bindings, one per field the challenge is derived from.
+fn mismatched_attestations(intent: &VerificationIntent, now: i64) -> Vec<RoundTripAttestation> {
+    let good = RoundTripAttestation {
+        schema: ROUNDTRIP_SCHEMA.to_owned(),
+        challenge: intent.challenge.clone(),
+        transcript: intent.transcript.clone(),
+        peer_fingerprint: intent.peer_fingerprint.clone(),
+        contact_id: intent.contact_id.clone(),
+        generation: intent.generation,
+        outbound_decrypted: true,
+        inbound_decrypted: true,
+        observed_at: now,
+    };
+    vec![
+        RoundTripAttestation {
+            schema: "lunarwing.darkirc.roundtrip.v0".to_owned(),
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            challenge: format!("sha256:{}", "b".repeat(64)),
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            transcript: format!("sha256:{}", "c".repeat(64)),
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            peer_fingerprint: format!("sha256:{}", "d".repeat(64)),
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            contact_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            generation: intent.generation.saturating_add(1),
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            outbound_decrypted: false,
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            inbound_decrypted: false,
+            ..good.clone()
+        },
+        RoundTripAttestation {
+            observed_at: intent.opened_at.saturating_sub(1),
+            ..good.clone()
+        },
+    ]
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn mismatched_evidence_is_refused_field_by_field() -> DriverResult<()> {
+    let pair = activated_pair("mismatched-evidence")?;
+    let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
+    let before = pair.a.ledger_bytes()?;
+
+    for (index, attestation) in mismatched_attestations(&intent, NOW + 30)
+        .into_iter()
+        .enumerate()
+    {
+        let error = confirm_verification(
+            &pair.a.paths,
+            &pair.a.scope,
+            pair.plan.a_contact,
+            RoundTripOutcome::Verified,
+            Some(&attestation),
+            NOW + 30,
+        )
+        .err()
+        .ok_or_else(|| format!("mismatch {index} must be refused"))?;
+        assert!(matches!(error, KeyManagerError::InvalidRoundTrip), "case {index}");
+        assert_eq!(
+            before,
+            pair.a.ledger_bytes()?,
+            "case {index}: a refused attestation must commit nothing"
+        );
+    }
+
+    // The correct binding still promotes afterwards.
+    let trip = measure_round_trip(
+        &pair.a,
+        &pair.b,
+        pair.plan.a_contact,
+        pair.plan.b_contact,
+        &intent,
+        Tamper::None,
+    )?;
+    let (outcome, _) = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Verified,
+        Some(&attestation_for(&intent, trip, NOW + 31)),
+        NOW + 31,
+    )?;
+    assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn a_late_observation_resolves_overdue_and_never_promotes() -> DriverResult<()> {
+    let pair = activated_pair("timeout")?;
+    let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
+    let trip = measure_round_trip(
+        &pair.a,
+        &pair.b,
+        pair.plan.a_contact,
+        pair.plan.b_contact,
+        &intent,
+        Tamper::None,
+    )?;
+
+    // One second past the recorded deadline, with otherwise perfect evidence.
+    let late = intent.verification_deadline.saturating_add(1);
+    let (outcome, status) = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Verified,
+        Some(&attestation_for(&intent, trip, late)),
+        late,
+    )?;
+    assert_eq!(outcome, VerificationOutcome::Overdue);
+    assert_eq!(status.state, ExchangeState::VerificationOverdue.as_str());
+
+    let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+    let contact = &ledger.contacts[pair.plan.a_contact];
+    assert_eq!(contact.state, ExchangeState::VerificationOverdue.as_str());
+    assert!(!contact.rollback_tx_id.is_empty(), "the snapshot is kept");
+    assert!(migration_ready(&pair.a.paths, &pair.a.scope).is_err());
+
+    // An overdue intent may only be retired, never re-confirmed.
+    assert!(
+        confirm_verification(
+            &pair.a.paths,
+            &pair.a.scope,
+            pair.plan.a_contact,
+            RoundTripOutcome::Verified,
+            Some(&attestation_for(&intent, trip, late + 1)),
+            late + 1,
+        )
+        .is_err(),
+        "an overdue contact must not accept a later verdict"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverResult<()> {
+    let pair = activated_pair("resume")?;
+    let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
+
+    // The caller dies before measuring anything. Recovery must converge on the
+    // recorded intent and must not disturb it.
+    recover(&pair.a.paths, &pair.a.scope)?;
+    let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+    let contact = &ledger.contacts[pair.plan.a_contact];
+    assert_eq!(contact.state, ExchangeState::LocallyActivated.as_str());
+    assert_eq!(
+        contact.activation_deadline,
+        intent.verification_deadline,
+        "recovery preserves the original deadline"
+    );
+
+    // A second intent is refused while the first is open.
+    assert!(matches!(
+        begin_verification(
+            &pair.a.paths,
+            &pair.a.scope,
+            pair.plan.a_contact,
+            NOW + 25
+        ),
+        Err(KeyManagerError::InvalidExchangeState)
+    ));
+
+    // The restarted caller re-reads the intent from the ledger and finishes it.
+    let reopened = intent_from_ledger(&pair.a, pair.plan.a_contact)?;
+    assert_eq!(reopened.verification_deadline, intent.verification_deadline);
+    assert_eq!(reopened.challenge, intent.challenge);
+    assert_eq!(reopened.opened_at, intent.opened_at);
+
+    let trip = measure_round_trip(
+        &pair.a,
+        &pair.b,
+        pair.plan.a_contact,
+        pair.plan.b_contact,
+        &reopened,
+        Tamper::None,
+    )?;
+    let (outcome, _) = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Verified,
+        Some(&attestation_for(&reopened, trip, NOW + 26)),
+        NOW + 26,
+    )?;
+    assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    Ok(())
+}
+
+/// Rebuild a recorded intent from the ledger alone, the way a restarted caller
+/// has to. Only the deadline is durable; the window is fixed and public.
+fn intent_from_ledger(tenant: &Tenant, contact_name: &str) -> DriverResult<VerificationIntent> {
+    let ledger = read_ledger(&tenant.paths, &tenant.scope)?;
+    let contact = ledger
+        .contacts
+        .get(contact_name)
+        .ok_or("contact is absent from the ledger")?;
+    if contact.rollback_tx_id.is_empty() || contact.activation_deadline == 0 {
+        return Err("contact holds no verification intent".into());
+    }
+    let reservation = ledger
+        .consumed_exchange_ids
+        .values()
+        .find(|tombstone| {
+            tombstone.contact_name == contact_name
+                && tombstone.contact_id == contact.contact_id
+                && tombstone.state == ExchangeState::Installed.as_str()
+        })
+        .ok_or("no installed reservation binds this contact")?;
+    let opened_at = contact
+        .activation_deadline
+        .saturating_sub(VERIFICATION_WINDOW_SECONDS)
+        .max(0);
+    Ok(VerificationIntent {
+        contact_name: contact_name.to_owned(),
+        contact_id: contact.contact_id.clone(),
+        offer_id: reservation.local_offer_id.clone(),
+        transaction_id: contact.rollback_tx_id.clone(),
+        peer_fingerprint: contact.peer_fingerprint.clone(),
+        verification_deadline: contact.activation_deadline,
+        challenge: verification_challenge(
+            &tenant.scope,
+            &contact.contact_id,
+            &contact.peer_fingerprint,
+            &reservation.transcript,
+            contact.generation,
+        ),
+        transcript: reservation.transcript.clone(),
+        generation: contact.generation,
+        opened_at,
+        created_at: reservation.created_at,
+        expires_at: reservation.expires_at,
+    })
+}
+
+/// The domain-separated challenge one intent expects, recomputed independently
+/// by this driver from public metadata only.
+///
+/// The library keeps its own derivation private, so the driver reimplements the
+/// published binding. A divergence is caught by the round-trip tests: a
+/// recomputed challenge that disagrees with the recorded one cannot promote.
+fn verification_challenge(
+    scope_id: &str,
+    contact_id: &str,
+    peer_fingerprint: &str,
+    transcript: &str,
+    generation: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lunarwing.darkirc.roundtrip.v1");
+    for field in [scope_id, contact_id, peer_fingerprint, transcript] {
+        hasher.update(b"\x00");
+        hasher.update(field.as_bytes());
+    }
+    hasher.update(b"\x00");
+    hasher.update(generation.to_be_bytes());
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn explicit_retirement_removes_only_the_verified_contact() -> DriverResult<()> {
+    let pair = activated_pair("retire")?;
+    let unrelated = install_unrelated_contact(&pair.a, "retire")?;
+    let carol_before = installed_field(&pair.a, unrelated.plan.a_contact, "dm_chacha_public")?;
+
+    let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
+    let (outcome, _) = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Failed,
+        None,
+        NOW + 30,
+    )?;
+    assert_eq!(outcome, VerificationOutcome::Failed);
+
+    let (outcome, status) = retire_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        NOW + 40,
+    )?;
+    assert_eq!(outcome, VerificationOutcome::Retired);
+    assert_eq!(status.state, ExchangeState::Cancelled.as_str());
+
+    let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+    assert!(
+        !ledger.contacts.contains_key(pair.plan.a_contact),
+        "the retired contact leaves the ledger"
+    );
+    for offer in [pair.plan.a_offer, pair.plan.b_offer] {
+        assert_eq!(
+            ledger.consumed_exchange_ids[offer].state,
+            ExchangeState::Cancelled.as_str(),
+            "both offer IDs are cancelled so the exchange cannot be replayed"
+        );
+    }
+
+    // The unrelated contact and its keys survive untouched.
+    assert_eq!(
+        installed_field(&pair.a, unrelated.plan.a_contact, "dm_chacha_public")?,
+        carol_before
+    );
+    assert_eq!(
+        pair.a.contact_state(unrelated.plan.a_contact)?,
+        ExchangeState::LocallyActivated.as_str()
+    );
+    // Retirement settles the tenant again.
+    migration_ready(&pair.a.paths, &pair.a.scope)?;
+
+    // A retired contact cannot be verified or retired twice.
+    assert!(
+        begin_verification(
+            &pair.a.paths,
+            &pair.a.scope,
+            pair.plan.a_contact,
+            NOW + 41
+        )
+        .is_err()
+    );
+    assert!(
+        retire_verification(
+            &pair.a.paths,
+            &pair.a.scope,
+            pair.plan.a_contact,
+            NOW + 42
+        )
+        .is_err()
+    );
+    let _ = intent;
+    let _ = unrelated.tenant;
+    let _ = unrelated.attestation;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn a_verification_window_preserves_an_unrelated_contact() -> DriverResult<()> {
+    let pair = activated_pair("isolation")?;
+    let unrelated = install_unrelated_contact(&pair.a, "isolation")?;
+    let carol_public =
+        installed_field(&pair.a, unrelated.plan.a_contact, "dm_chacha_public")?;
+    let carol_private =
+        installed_field(&pair.a, unrelated.plan.a_contact, "my_dm_chacha_secret")?;
+
+    let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
+    let trip = measure_round_trip(
+        &pair.a,
+        &pair.b,
+        pair.plan.a_contact,
+        pair.plan.b_contact,
+        &intent,
+        Tamper::None,
+    )?;
+    let (outcome, _) = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Verified,
+        Some(&attestation_for(&intent, trip, NOW + 30)),
+        NOW + 30,
+    )?;
+    assert_eq!(outcome, VerificationOutcome::PeerVerified);
+
+    assert_eq!(
+        installed_field(&pair.a, unrelated.plan.a_contact, "dm_chacha_public")?,
+        carol_public
+    );
+    assert_eq!(
+        installed_field(&pair.a, unrelated.plan.a_contact, "my_dm_chacha_secret")?,
+        carol_private
+    );
+    assert_eq!(
+        pair.a.contact_state(unrelated.plan.a_contact)?,
+        ExchangeState::LocallyActivated.as_str()
+    );
+
+    // The bounded snapshot a failed decision would revert to is gone here, and
+    // no round-trip payload or key material reached tenant state.
+    assert_absent(
+        &pair.a.dir,
+        &[
+            &pair.plan.a_keys.private,
+            &pair.plan.b_keys.private,
+            &unrelated.plan.a_keys.private,
+            DRIVER_KDF_DOMAIN,
+        ],
+    )?;
+    let _ = unrelated.tenant;
+    let _ = unrelated.attestation;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn clock_skew_is_bounded_and_the_window_is_fixed() -> DriverResult<()> {
+    let pair = activated_pair("window")?;
+    let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
+
+    assert_eq!(
+        intent.verification_deadline,
+        intent.opened_at + VERIFICATION_WINDOW_SECONDS,
+        "the deadline is the fixed public window from the opening time"
+    );
+    assert!(intent.opened_at <= NOW + 20, "an intent never opens in the future");
+
+    // An observation a second past the accepted skew is not evidence.
+    let trip = measure_round_trip(
+        &pair.a,
+        &pair.b,
+        pair.plan.a_contact,
+        pair.plan.b_contact,
+        &intent,
+        Tamper::None,
+    )?;
+    let skewed = NOW + 30 + MAX_CLOCK_SKEW_SECONDS + 1;
+    let error = confirm_verification(
+        &pair.a.paths,
+        &pair.a.scope,
+        pair.plan.a_contact,
+        RoundTripOutcome::Verified,
+        Some(&attestation_for(&intent, trip, skewed)),
+        NOW + 30,
+    )
+    .err()
+    .ok_or("an observation past the accepted skew must be refused")?;
+    assert!(matches!(error, KeyManagerError::InvalidRoundTrip));
+    Ok(())
+}
