@@ -13401,4 +13401,496 @@ my_dm_chacha_secret = "{bob_private}"
             );
         }
     }
+
+    // ── BJY-1: one outstanding operation per tenant ────────────────────────
+    //
+    // A tenant holds at most one Stage B or Stage C intent, in either order.
+    // Both entry points apply the same stage-agnostic check before they write a
+    // snapshot, so a refused second operation leaves the first intent's
+    // transaction, snapshot and digest exactly as they were.
+
+    /// Stage A contact `carol` beside the activated `bob`, both `Installed`-
+    /// or-beyond with no intent open, so a test can open one operation and
+    /// then try the other stage on the other contact.
+    fn two_contact_pair() -> (PairFixture, String) {
+        let (pair, _) = activated_pair();
+        install_second_contact(&pair);
+        (pair, CAROL_EXCHANGE_ID.to_owned())
+    }
+
+    /// Stage A's terminal exchange ID for the second contact.
+    const CAROL_EXCHANGE_ID: &str = "11111111111111111111111111111111";
+
+    /// How many rollback snapshots the tenant currently holds.
+    fn rollback_snapshot_count(paths: &TenantPaths) -> usize {
+        let workspace = Workspace::open_read_only(paths.clone()).expect("workspace");
+        secure_directory_files(&workspace, ROLLBACK_DIR)
+            .expect("rollback directory")
+            .len()
+    }
+
+    // Carol's activation is open and her digest is readable; Bob's
+    // verification must be refused without disturbing her intent, and her
+    // healthy confirmation must still succeed.
+    #[test]
+    fn bjy1_verification_is_refused_while_another_contacts_activation_is_open() {
+        let (pair, _) = two_contact_pair();
+        let carol_intent =
+            begin_activation(&pair.initiator, SCOPE, CAROL_EXCHANGE_ID, EXCHANGE_NOW + 30)
+                .expect("record carol activation intent");
+        let carol_digest = activation_config_digest(&pair.initiator, SCOPE, CAROL_EXCHANGE_ID)
+            .expect("the open intent's digest is readable");
+
+        assert!(matches!(
+            begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 31),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        assert_eq!(
+            rollback_snapshot_count(&pair.initiator),
+            1,
+            "the refused operation must not commit a second snapshot"
+        );
+
+        // Carol's intent, snapshot and digest are untouched by the refusal.
+        let ledger = ledger_of(&pair.initiator);
+        assert_eq!(
+            ledger.contacts["carol"].rollback_tx_id,
+            carol_intent.transaction_id
+        );
+        assert!(
+            !carol_intent.transaction_id.is_empty(),
+            "the first intent must record its own transaction"
+        );
+        assert_eq!(
+            ledger.contacts["carol"].activation_deadline,
+            EXCHANGE_NOW + 30 + ACTIVATION_WINDOW_SECONDS
+        );
+        assert_eq!(ledger.contacts[VERIFY_CONTACT].activation_deadline, 0);
+        assert!(ledger.contacts[VERIFY_CONTACT].rollback_tx_id.is_empty());
+        assert_eq!(
+            activation_config_digest(&pair.initiator, SCOPE, CAROL_EXCHANGE_ID)
+                .expect("carol digest is still readable"),
+            carol_digest
+        );
+
+        let (outcome, _) = confirm_activation_verified(
+            &pair.initiator,
+            SCOPE,
+            CAROL_EXCHANGE_ID,
+            ActivationHealth::Healthy,
+            &carol_digest,
+            EXCHANGE_NOW + 40,
+        )
+        .expect("the open activation still confirms normally");
+        assert_eq!(outcome, ActivationOutcome::Activated);
+    }
+
+    // The reverse order: Bob's verification is open, so Carol's activation is
+    // refused and Bob can still finish.
+    #[test]
+    fn bjy1_activation_is_refused_while_another_contacts_verification_is_open() {
+        let (pair, _) = two_contact_pair();
+        let bob_intent =
+            begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+                .expect("record bob verification intent");
+
+        assert!(matches!(
+            begin_activation(&pair.initiator, SCOPE, CAROL_EXCHANGE_ID, EXCHANGE_NOW + 31),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        assert_eq!(
+            rollback_snapshot_count(&pair.initiator),
+            1,
+            "the refused operation must not commit a second snapshot"
+        );
+        let ledger = ledger_of(&pair.initiator);
+        assert_eq!(ledger.contacts["carol"].activation_deadline, 0);
+        assert!(ledger.contacts["carol"].rollback_tx_id.is_empty());
+        assert_eq!(
+            ledger.contacts[VERIFY_CONTACT].rollback_tx_id,
+            bob_intent.transaction_id
+        );
+
+        let attestation = bound_attestation(&bob_intent, EXCHANGE_NOW + 40);
+        let (outcome, _) = confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&attestation),
+            EXCHANGE_NOW + 40,
+        )
+        .expect("the open verification still confirms normally");
+        assert_eq!(outcome, VerificationOutcome::PeerVerified);
+
+        // With the first operation resolved, the other stage may start.
+        begin_activation(&pair.initiator, SCOPE, CAROL_EXCHANGE_ID, EXCHANGE_NOW + 50)
+            .expect("activation starts once the verification resolved");
+    }
+
+    // An outstanding intent under a settled name is exactly the shape a live
+    // Stage C intent produces. Migration must refuse it on the state name and
+    // on the intent columns, in both Stage B and Stage C shapes.
+    #[test]
+    fn bjy1_outstanding_intent_under_a_settled_name_is_refused_for_migration() {
+        let peer_fingerprint = public_fingerprint(&valid_public(80)).expect("peer fingerprint");
+        let local_fingerprint = public_fingerprint(&valid_public(81)).expect("local fingerprint");
+        for state in [
+            ExchangeState::Installed,
+            ExchangeState::LocallyActivated,
+            ExchangeState::PeerVerified,
+        ] {
+            let mut ledger = empty_ledger(SCOPE);
+            let mut contact = build_install_ledger_contact(
+                &peer_fingerprint,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                1,
+                &local_fingerprint,
+            );
+            contact.state = state.as_str().to_owned();
+            contact.activation_deadline = 1;
+            contact.rollback_tx_id = "b".repeat(32);
+            contact.rollback_contact_toml_hash = format!("sha256:{}", "c".repeat(64));
+            ledger.contacts.insert("alice".to_owned(), contact);
+            validate_ledger(&ledger).expect("an in-flight intent is structurally readable");
+            assert!(
+                !ledger_contacts_permit_migration(&ledger),
+                "a {} contact holding an intent must not migrate",
+                state.as_str()
+            );
+        }
+    }
+
+    // ── BJY-2: resume a committed intent through the public surface ────────
+
+    // A crash after the ledger commit, with the return value discarded, leaves
+    // a durable intent the caller never saw. Recovery plus the public read must
+    // rebuild it exactly, and a healthy confirmation must complete from it.
+    #[test]
+    fn bjy2_committed_intent_resumes_through_the_public_read() {
+        let (pair, _) = activated_pair();
+        let injected = begin_verification_with_crash(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            EXCHANGE_NOW + 30,
+            Some(CrashPoint::AfterLedgerCommit),
+        );
+        assert!(matches!(injected, Err(KeyManagerError::CrashInjected)));
+        recover(&pair.initiator, SCOPE).expect("recover the committed intent");
+
+        let resumed = read_verification_intent(&pair.initiator, SCOPE, VERIFY_CONTACT)
+            .expect("the committed intent is readable");
+        assert_eq!(resumed.contact_name, VERIFY_CONTACT);
+        assert_eq!(
+            resumed.verification_deadline,
+            EXCHANGE_NOW + 30 + VERIFICATION_WINDOW_SECONDS
+        );
+        assert_eq!(resumed.opened_at, EXCHANGE_NOW + 30);
+        assert!(valid_hash(&resumed.challenge));
+        assert!(valid_hash(&resumed.transcript));
+
+        // The read is idempotent and extends nothing: a retry returns the same
+        // window and the tenant still holds exactly one snapshot.
+        let retried = read_verification_intent(&pair.initiator, SCOPE, VERIFY_CONTACT)
+            .expect("the read is idempotent");
+        assert_eq!(retried.challenge, resumed.challenge);
+        assert_eq!(retried.verification_deadline, resumed.verification_deadline);
+        assert_eq!(retried.transaction_id, resumed.transaction_id);
+        assert_eq!(rollback_snapshot_count(&pair.initiator), 1);
+
+        // The intent belongs to this contact alone, under this scope alone.
+        assert!(matches!(
+            read_verification_intent(&pair.initiator, SCOPE, "carol"),
+            Err(KeyManagerError::ContactNotFound)
+        ));
+        assert!(matches!(
+            read_verification_intent(&pair.initiator, SCOPE, "nobody"),
+            Err(KeyManagerError::ContactNotFound)
+        ));
+        assert!(matches!(
+            read_verification_intent(
+                &pair.initiator,
+                "ffeeddccbbaa99887766554433221100",
+                VERIFY_CONTACT
+            ),
+            Err(KeyManagerError::ScopeConflict)
+        ));
+        // The tenant-wide guard runs before the contact lookup, so an open
+        // intent cannot be used to probe which contact names exist.
+        assert!(matches!(
+            begin_verification(&pair.initiator, SCOPE, "nobody", EXCHANGE_NOW + 31),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        // Retrying the open itself cannot extend the window either.
+        assert!(matches!(
+            begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 31),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        let attestation = bound_attestation(&resumed, EXCHANGE_NOW + 40);
+        let (outcome, status) = confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&attestation),
+            EXCHANGE_NOW + 40,
+        )
+        .expect("the resumed intent confirms normally");
+        assert_eq!(outcome, VerificationOutcome::PeerVerified);
+        assert_eq!(status.state, ExchangeState::PeerVerified.as_str());
+        migration_ready(&pair.initiator, SCOPE).expect("the resumed contact is settled");
+    }
+
+    // A read must return exactly what the open returned, so resuming and
+    // confirming is indistinguishable from never losing the handle.
+    #[test]
+    fn bjy2_public_read_matches_the_committed_intent() {
+        let (pair, _) = activated_pair();
+        let opened = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+            .expect("record verification intent");
+        let resumed = read_verification_intent(&pair.initiator, SCOPE, VERIFY_CONTACT)
+            .expect("read the recorded intent");
+        assert_eq!(resumed.contact_name, opened.contact_name);
+        assert_eq!(resumed.contact_id, opened.contact_id);
+        assert_eq!(resumed.offer_id, opened.offer_id);
+        assert_eq!(resumed.transaction_id, opened.transaction_id);
+        assert_eq!(resumed.peer_fingerprint, opened.peer_fingerprint);
+        assert_eq!(resumed.verification_deadline, opened.verification_deadline);
+        assert_eq!(resumed.challenge, opened.challenge);
+        assert_eq!(resumed.transcript, opened.transcript);
+        assert_eq!(resumed.generation, opened.generation);
+        assert_eq!(resumed.opened_at, opened.opened_at);
+        assert_eq!(resumed.created_at, opened.created_at);
+        assert_eq!(resumed.expires_at, opened.expires_at);
+    }
+
+    // A tenant with no intent open has nothing to resume, and a resolved
+    // contact has no intent to read.
+    #[test]
+    fn bjy2_public_read_refuses_when_no_intent_is_open() {
+        let (pair, _) = activated_pair();
+        assert!(matches!(
+            read_verification_intent(&pair.initiator, SCOPE, VERIFY_CONTACT),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+        let intent = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+            .expect("record verification intent");
+        let attestation = bound_attestation(&intent, EXCHANGE_NOW + 40);
+        confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&attestation),
+            EXCHANGE_NOW + 40,
+        )
+        .expect("verified confirmation");
+        assert!(matches!(
+            read_verification_intent(&pair.initiator, SCOPE, VERIFY_CONTACT),
+            Err(KeyManagerError::InvalidExchangeState)
+        ));
+    }
+
+    // ── BJY-3: both timestamps are bounded ────────────────────────────────
+
+    // The observation window is bounded at both ends, and the clock-skew
+    // allowance may narrow it but never widen it past the recorded deadline.
+    #[test]
+    fn bjy3_observation_is_bounded_by_both_timestamps() {
+        let (pair, _) = activated_pair();
+        let intent = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+            .expect("record verification intent");
+        let deadline = intent.verification_deadline;
+
+        // The lower bound is the opening time; the adjacent second is refused.
+        let mut before_open = bound_attestation(&intent, intent.opened_at - 1);
+        assert!(matches!(
+            confirm_verification(
+                &pair.initiator,
+                SCOPE,
+                VERIFY_CONTACT,
+                RoundTripOutcome::Verified,
+                Some(&before_open),
+                EXCHANGE_NOW + 40,
+            ),
+            Err(KeyManagerError::InvalidRoundTrip)
+        ));
+        before_open.observed_at = intent.opened_at;
+        confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&before_open),
+            EXCHANGE_NOW + 40,
+        )
+        .expect("an observation at the opening time verifies");
+
+        // A fresh intent for the upper bound: the decision sits at the deadline,
+        // so the skew allowance must not widen the window past it.
+        let (pair, _) = activated_pair();
+        let intent = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+            .expect("record verification intent");
+        assert_eq!(intent.verification_deadline, deadline);
+        let at_deadline = bound_attestation(&intent, deadline);
+        let past_deadline = bound_attestation(&intent, deadline + 1);
+
+        assert!(matches!(
+            confirm_verification(
+                &pair.initiator,
+                SCOPE,
+                VERIFY_CONTACT,
+                RoundTripOutcome::Verified,
+                Some(&past_deadline),
+                deadline,
+            ),
+            Err(KeyManagerError::InvalidRoundTrip)
+        ));
+        // The refusal consumed nothing: the intent is still open, still holds
+        // its own snapshot, and still has no decision recorded.
+        let ledger = ledger_of(&pair.initiator);
+        let contact = &ledger.contacts[VERIFY_CONTACT];
+        assert_eq!(contact.state, ExchangeState::LocallyActivated.as_str());
+        assert_eq!(contact.rollback_tx_id, intent.transaction_id);
+        assert_eq!(contact.activation_deadline, deadline);
+        assert_eq!(rollback_snapshot_count(&pair.initiator), 1);
+
+        let (outcome, _) = confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&at_deadline),
+            deadline,
+        )
+        .expect("an observation exactly at the deadline verifies");
+        assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    }
+
+    // The skew allowance still covers a peer clock running ahead of this one,
+    // as long as the observation stays inside the recorded window.
+    #[test]
+    fn bjy3_skew_allowance_still_covers_a_clock_running_ahead() {
+        let (pair, _) = activated_pair();
+        let intent = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+            .expect("record verification intent");
+        let decision_at = EXCHANGE_NOW + 40;
+        let ahead = bound_attestation(&intent, decision_at + MAX_CLOCK_SKEW_SECONDS);
+        let too_far = bound_attestation(&intent, decision_at + MAX_CLOCK_SKEW_SECONDS + 1);
+
+        assert!(matches!(
+            confirm_verification(
+                &pair.initiator,
+                SCOPE,
+                VERIFY_CONTACT,
+                RoundTripOutcome::Verified,
+                Some(&too_far),
+                decision_at,
+            ),
+            Err(KeyManagerError::InvalidRoundTrip)
+        ));
+        let (outcome, _) = confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&ahead),
+            decision_at,
+        )
+        .expect("an observation inside the skew band verifies");
+        assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    }
+
+    // A decision after the deadline is overdue whatever the attestation claims
+    // to have observed, and the snapshot survives for the retirement.
+    #[test]
+    fn bjy3_decision_after_the_deadline_is_overdue_even_on_time() {
+        let (pair, _) = activated_pair();
+        let intent = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+            .expect("record verification intent");
+        let on_time = bound_attestation(&intent, intent.opened_at + 1);
+        let (outcome, status) = confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&on_time),
+            intent.verification_deadline + 1,
+        )
+        .expect("late decision");
+        assert_eq!(outcome, VerificationOutcome::Overdue);
+        assert_eq!(status.state, ExchangeState::VerificationOverdue.as_str());
+        assert_eq!(
+            ledger_of(&pair.initiator).contacts[VERIFY_CONTACT].rollback_tx_id,
+            intent.transaction_id
+        );
+        assert!(migration_ready(&pair.initiator, SCOPE).is_err());
+    }
+
+    // ── BJY-4: what the protected snapshot holds, in flight and after ──────
+
+    // The retained snapshot is the rest of the configuration, so it can carry
+    // another contact's private configuration. It never carries this contact's
+    // own key material, and a verified decision retires it.
+    #[test]
+    fn bjy4_in_flight_snapshot_holds_other_contacts_and_is_retired() {
+        let (pair, _) = two_contact_pair();
+        let intent = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
+            .expect("record verification intent");
+        let workspace = Workspace::open_read_only(pair.initiator.clone()).expect("workspace");
+        let snapshot = format!("{ROLLBACK_DIR}/{}.toml", intent.transaction_id);
+        let in_flight = workspace
+            .read_required(&snapshot)
+            .expect("the in-flight snapshot is readable");
+        let text = String::from_utf8_lossy(&in_flight);
+        assert!(
+            !text.contains("bob"),
+            "the snapshot must not carry the verified contact"
+        );
+        assert!(
+            text.contains("carol"),
+            "the snapshot retains other contacts' configuration"
+        );
+        // The snapshot is the configuration minus this contact, so it still
+        // carries every other contact's private configuration. Only this
+        // contact's own key material is excluded.
+        assert!(
+            !text.contains(&pair.initiator_private),
+            "the snapshot must not carry the verified contact's private key"
+        );
+        assert!(
+            !text.contains(&pair.initiator_public),
+            "the snapshot must not carry the verified contact's public key"
+        );
+        assert_eq!(
+            rollback_snapshot_count(&pair.initiator),
+            1,
+            "exactly one bounded snapshot exists while the intent is open"
+        );
+
+        let attestation = bound_attestation(&intent, EXCHANGE_NOW + 40);
+        confirm_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            RoundTripOutcome::Verified,
+            Some(&attestation),
+            EXCHANGE_NOW + 40,
+        )
+        .expect("verified confirmation");
+        assert_eq!(
+            rollback_snapshot_count(&pair.initiator),
+            0,
+            "a verified decision retires the snapshot"
+        );
+        // The other contact survived the decision untouched.
+        let ledger = ledger_of(&pair.initiator);
+        assert_eq!(
+            ledger.contacts["carol"].state,
+            ExchangeState::Installed.as_str()
+        );
+        migration_ready(&pair.initiator, SCOPE).expect("the tenant is settled again");
+    }
 }
