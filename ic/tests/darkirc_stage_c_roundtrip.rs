@@ -34,12 +34,11 @@ use lunarwing::darkirc_key_manager::{
     ActivationHealth, ActivationOutcome, CompatibilityAttestation, CompleteExchange,
     DEFAULT_OFFER_TTL_SECONDS, ExchangeState, KeyManagerError, Ledger, MAX_CLOCK_SKEW_SECONDS,
     MIGRATION_GENERATOR_PROFILE, MIGRATION_KEY_FORMAT, MIGRATION_SOURCE_REVISION, PrepareExchange,
-    PublicFingerprint, ROUNDTRIP_DOMAIN_SEPARATOR, ROUNDTRIP_SCHEMA, RespondExchange,
-    RoundTripAttestation, RoundTripOutcome, TenantPaths, VERIFICATION_WINDOW_SECONDS,
-    VerificationIntent, VerificationOutcome, activation_config_digest, begin_activation,
-    begin_verification, complete_exchange, confirm_activation_verified, confirm_verification,
-    migration_ready, prepare_exchange, recover, respond_exchange, retire_verification,
-    update_baseline,
+    PublicFingerprint, ROUNDTRIP_SCHEMA, RespondExchange, RoundTripAttestation, RoundTripOutcome,
+    TenantPaths, VERIFICATION_WINDOW_SECONDS, VerificationIntent, VerificationOutcome,
+    activation_config_digest, begin_activation, begin_verification, complete_exchange,
+    confirm_activation_verified, confirm_verification, migration_ready, prepare_exchange,
+    read_verification_intent, recover, respond_exchange, retire_verification, update_baseline,
 };
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -108,8 +107,10 @@ impl Tenant {
     ///
     /// `read_ledger` and `inspect_contacts` deliberately refuse while an intent
     /// holds its bounded rollback snapshot, because they only ever present a
-    /// settled state directory. Only this test reconstructs the intent from
-    /// disk until #1278 (BJY-2) provides `read_verification_intent`.
+    /// settled state directory. This read exists so the driver can assert the
+    /// ledger state a decision actually recorded, including the stage columns an
+    /// open intent holds. Resuming an intent goes through the public
+    /// `read_verification_intent`, never through this.
     fn ledger(&self) -> DriverResult<Ledger> {
         let bytes = self.ledger_bytes()?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -861,9 +862,21 @@ fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverRe
     ));
     pair.a.assert_migration_blocked();
 
-    // The restarted caller re-reads the intent from the ledger and finishes it.
-    let reopened = intent_from_ledger(&pair.a, pair.plan.a_contact)?;
-    assert_eq!(reopened, intent, "resume must preserve the complete intent");
+    // The restarted caller re-reads the intent through the public API and
+    // finishes it. The read takes the tenant lock, so it can finish recovery
+    // itself; calling it after an explicit recovery is still the realistic order
+    // and must not disturb the recorded intent.
+    let reopened = read_verification_intent(&pair.a.paths, &pair.a.scope, pair.plan.a_contact)?;
+    assert_intent_preserved(&reopened, &intent);
+
+    // The read never reopens the window: a second read returns the same
+    // deadline, so retrying a resume cannot buy the caller more time.
+    let again = read_verification_intent(&pair.a.paths, &pair.a.scope, pair.plan.a_contact)?;
+    assert_eq!(again, reopened, "the resume read must be idempotent");
+    assert_eq!(
+        again.verification_deadline, intent.verification_deadline,
+        "reading an intent must never extend its deadline"
+    );
 
     let trip = measure_round_trip(
         &pair.a,
@@ -886,74 +899,61 @@ fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverRe
     Ok(())
 }
 
-/// Temporary test stub until the #1278 rebase. Only the deadline is durable;
-/// the window is fixed and public.
-fn intent_from_ledger(tenant: &Tenant, contact_name: &str) -> DriverResult<VerificationIntent> {
-    let ledger = tenant.ledger()?;
-    let contact = ledger
-        .contacts
-        .get(contact_name)
-        .ok_or("contact is absent from the ledger")?;
-    if contact.rollback_tx_id.is_empty() || contact.activation_deadline == 0 {
-        return Err("contact holds no verification intent".into());
-    }
-    let reservation = ledger
-        .consumed_exchange_ids
-        .values()
-        .find(|tombstone| {
-            tombstone.contact_name == contact_name
-                && tombstone.contact_id == contact.contact_id
-                && tombstone.state == ExchangeState::Installed.as_str()
-        })
-        .ok_or("no installed reservation binds this contact")?;
-    let opened_at = contact
-        .activation_deadline
-        .saturating_sub(VERIFICATION_WINDOW_SECONDS)
-        .max(0);
-    Ok(VerificationIntent {
-        contact_name: contact_name.to_owned(),
-        contact_id: contact.contact_id.clone(),
-        offer_id: reservation.local_offer_id.clone(),
-        transaction_id: contact.rollback_tx_id.clone(),
-        peer_fingerprint: contact.peer_fingerprint.clone(),
-        verification_deadline: contact.activation_deadline,
-        challenge: verification_challenge(
-            &tenant.scope,
-            &contact.contact_id,
-            &contact.peer_fingerprint,
-            &reservation.transcript,
-            contact.generation,
-        ),
-        transcript: reservation.transcript.clone(),
-        generation: contact.generation,
-        opened_at,
-        created_at: reservation.created_at,
-        expires_at: reservation.expires_at,
-    })
-}
-
-/// The domain-separated challenge one intent expects, recomputed independently
-/// by this driver from public metadata only.
+/// Assert that a resumed intent is the recorded intent, field by field.
 ///
-/// The library keeps its own derivation private, so the driver reimplements the
-/// published binding. A divergence is caught by the round-trip tests: a
-/// recomputed challenge that disagrees with the recorded one cannot promote.
-fn verification_challenge(
-    scope_id: &str,
-    contact_id: &str,
-    peer_fingerprint: &str,
-    transcript: &str,
-    generation: u64,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(ROUNDTRIP_DOMAIN_SEPARATOR.as_bytes());
-    for field in [scope_id, contact_id, peer_fingerprint, transcript] {
-        hasher.update(b"\x00");
-        hasher.update(field.as_bytes());
-    }
-    hasher.update(b"\x00");
-    hasher.update(generation.to_be_bytes());
-    format!("sha256:{:x}", hasher.finalize())
+/// `VerificationIntent` is `PartialEq`, so a whole-struct comparison would also
+/// pass; comparing each field by name means a regression reports which binding
+/// recovery lost — the transaction, the challenge, the opening time or the
+/// deadline — instead of only that something differs.
+fn assert_intent_preserved(resumed: &VerificationIntent, recorded: &VerificationIntent) {
+    assert_eq!(
+        resumed.contact_name, recorded.contact_name,
+        "resume must preserve the contact"
+    );
+    assert_eq!(
+        resumed.contact_id, recorded.contact_id,
+        "resume must preserve the contact ID"
+    );
+    assert_eq!(
+        resumed.offer_id, recorded.offer_id,
+        "resume must preserve the offer ID"
+    );
+    assert_eq!(
+        resumed.transaction_id, recorded.transaction_id,
+        "resume must preserve the snapshot transaction"
+    );
+    assert_eq!(
+        resumed.peer_fingerprint, recorded.peer_fingerprint,
+        "resume must preserve the full peer fingerprint"
+    );
+    assert_eq!(
+        resumed.challenge, recorded.challenge,
+        "resume must preserve the challenge"
+    );
+    assert_eq!(
+        resumed.transcript, recorded.transcript,
+        "resume must preserve the transcript"
+    );
+    assert_eq!(
+        resumed.generation, recorded.generation,
+        "resume must preserve the generation"
+    );
+    assert_eq!(
+        resumed.opened_at, recorded.opened_at,
+        "resume must preserve the opening time"
+    );
+    assert_eq!(
+        resumed.verification_deadline, recorded.verification_deadline,
+        "resume must preserve the deadline"
+    );
+    assert_eq!(
+        resumed.created_at, recorded.created_at,
+        "resume must preserve the exchange creation time"
+    );
+    assert_eq!(
+        resumed.expires_at, recorded.expires_at,
+        "resume must preserve the exchange expiry"
+    );
 }
 
 #[test]
