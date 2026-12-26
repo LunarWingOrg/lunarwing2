@@ -480,11 +480,17 @@ darkirc_ledger_unresolved() {
   # strict health gate carries no unfinished Stage B decision. RolledBack is
   # writable but stays refused here, because a rolled-back activation is an
   # unfinished decision the operator must retry or cancel.
+  #
+  # Stage C added PeerVerified: an attested bidirectional round trip bound to
+  # this tenant's own transcript and full peer fingerprint leaves no unfinished
+  # Stage C decision. VerificationOverdue and VerificationFailed are writable but
+  # stay refused here for the same reason RolledBack does — the operator must
+  # retire them first.
   jq -e '
     [.contacts[]?.state]
     | any(.[];
         . as $state
-        | ["legacy-active", "legacy-noncompliant", "Installed", "LocallyActivated"]
+        | ["legacy-active", "legacy-noncompliant", "Installed", "LocallyActivated", "PeerVerified"]
         | index($state) | not)
   ' "$ledger" >/dev/null 2>&1
 }
