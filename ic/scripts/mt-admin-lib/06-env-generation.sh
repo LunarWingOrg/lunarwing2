@@ -2640,6 +2640,19 @@ darkirc_verification_require_enabled() {  # <operation>
     "Stage C peer verification is disabled; '$1' requires --enable-stage-c and separate approval"
 }
 
+# The helper may fail writing or flushing JSON after reading an intent or
+# committing a decision. Its exit status alone cannot establish the outcome.
+darkirc_verification_unknown() {  # <operation> <tenant>
+  local operation="$1" name="$2" advice
+  if [[ "$operation" == retire-verification ]]; then
+    advice="If retirement committed, restart the tenant's DarkIRC services to drop the contact."
+  else
+    advice="Use resume-verification to check for an open intent. If both checks fail, stop."
+  fi
+  darkirc_verification_fail \
+    "$operation outcome unknown for '$name'; run 'darkirc-contact recover $name', then inspect with 'darkirc-contact status $name <contact>' before retrying. $advice"
+}
+
 darkirc_verification_begin_locked() {  # <tenant> <scope> <contact>
   local name="$1" scope_id="$2" contact="$3"
   darkirc_verification_require_enabled begin-verification || return 1
@@ -2647,8 +2660,7 @@ darkirc_verification_begin_locked() {  # <tenant> <scope> <contact>
     --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
     --enable-verification --json \
     || {
-      # The ledger can commit before the helper writes or flushes its response.
-      darkirc_verification_fail "verification outcome unknown for '$name'; run resume-verification for this contact before trying begin-verification again"
+      darkirc_verification_unknown begin-verification "$name"
       return 1
     }
   say "verification intent recorded for $name; confirm-verification measures the exchange in isolation" >&2
@@ -2661,7 +2673,7 @@ darkirc_verification_resume_locked() {  # <tenant> <scope> <contact>
     --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
     --enable-verification --json \
     || {
-      darkirc_verification_fail "no resumable verification intent for '$name'"
+      darkirc_verification_unknown resume-verification "$name"
       return 1
     }
 }
@@ -2673,7 +2685,7 @@ darkirc_verification_confirm_locked() {  # <tenant> <scope> <contact>
     --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
     --enable-verification --json </dev/null \
     || {
-      darkirc_verification_fail "verification confirmation refused for '$name'"
+      darkirc_verification_unknown confirm-verification "$name"
       return 1
     }
 }
@@ -2685,7 +2697,7 @@ darkirc_verification_retire_locked() {  # <tenant> <scope> <contact>
     --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
     --enable-verification --json \
     || {
-      darkirc_verification_fail "verification retirement refused for '$name'"
+      darkirc_verification_unknown retire-verification "$name"
       return 1
     }
   say "verification retired for $name; restart the tenant's DarkIRC services to drop the contact" >&2

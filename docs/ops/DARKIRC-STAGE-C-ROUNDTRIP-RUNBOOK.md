@@ -127,9 +127,9 @@ private namespace. Do not run them against live tenants.
 | resume | `recover`, then `read_verification_intent(paths, scope, contact)` | `darkirc-contact resume-verification <tenant> --contact <c> --enable-stage-c` |
 
 With `--json`, each successful command emits one JSON object on stdout.
-Guidance goes to stderr. A failed `begin-verification` can mean the helper
-committed the intent and lost its response. Run `resume-verification` for the
-same tenant and contact before attempting another begin.
+Guidance goes to stderr. The helper can finish the operation and then lose
+its response. After a helper error mt-admin returns nonzero and reports an
+unknown outcome. Discard any partial JSON and follow the recovery steps below.
 
 The shell gate fixture checks argument handling and locks. The isolated
 operator cases check the following behavior against real tenant state:
@@ -180,6 +180,21 @@ and leaves the intent recoverable.
 
 ## Recovery steps
 
+**Lost helper response.** Run `darkirc-contact recover <tenant>`, then inspect
+`darkirc-contact status <tenant> <contact>` before retrying. Stop if recovery
+fails. Use the same tenant and contact throughout.
+
+- **Begin or resume:** Check `resume-verification` for the original intent
+  before attempting another begin. A failed read can mean a lost reply.
+- **Confirm:** `PeerVerified` means confirmation committed. If `status` reports
+  an unfinished transaction, try `resume-verification` to check for an open
+  intent. Failed and overdue decisions retain a snapshot that blocks `status`
+  and cannot be resumed. If neither check establishes the outcome, stop and
+  investigate before retrying or authorizing retirement.
+- **Retire:** If `status` reports `contact not found` for the previously
+  installed contact after successful recovery, restart the tenant's DarkIRC
+  services to apply the removal. No command here restarts them automatically.
+
 1. **Interrupted before or during the round trip.** Run `recover` and resume the original
    intent through `read_verification_intent`, which is the public read from
    [#1278](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1278)
@@ -212,6 +227,10 @@ and leaves the intent recoverable.
 
 ## Recovery and migration checks
 
+- The driver directs each verb's stdout to `/dev/full` to lose the response.
+  Fresh processes recover the original intent, the verified, failed or overdue
+  decision, or the committed retirement. The test checks the recovery guidance
+  on stderr, including the conditional restart after retirement.
 - The overlap cases start Stage B activation and Stage C verification in both
   orders for different contacts on one tenant. Recovery preserves the first
   ledger and its single snapshot after the second command is refused. The
@@ -247,7 +266,7 @@ verifies that the prior synthetic tenant is hidden before starting the driver.
 | Check at this revision | Result |
 | --- | --- |
 | direct key-manager driver | 9/9 |
-| isolated mt-admin cases | 8/8 |
+| isolated mt-admin cases | 9/9 |
 | key-manager tests | 147/147 |
 | helper tests | 34/34 |
 | Stage C gate harness | all passed |

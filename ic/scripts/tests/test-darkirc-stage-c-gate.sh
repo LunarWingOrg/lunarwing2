@@ -85,14 +85,9 @@ darkirc_loaded_config_digest() {
 }
 
 HELPER_STDOUT='{}'
-# Per-operation exit status. 42 is the refusal probe: a helper refusal must fail
-# the command instead of being replaced by the next status.
-HELPER_STATUS_BEGIN=0
-HELPER_STATUS_RESUME=0
-HELPER_STATUS_CONFIRM=0
-HELPER_STATUS_RETIRE=0
+HELPER_STATUS=0
 run_darkirc_key_helper() {
-  local name="$1" operation="$2" argument status=0
+  local name="$1" operation="$2" argument
   shift 2
   for argument in "$name" "$operation" "$@"; do
     printf '%s\n' "$argument" >>"$calls"
@@ -103,13 +98,7 @@ run_darkirc_key_helper() {
   if [[ "$operation" == confirm-verification && ! -t 0 ]]; then
     cat >"$stdin_capture" 2>/dev/null || true
   fi
-  case "$operation" in
-    begin-verification) status="$HELPER_STATUS_BEGIN" ;;
-    resume-verification) status="$HELPER_STATUS_RESUME" ;;
-    confirm-verification) status="$HELPER_STATUS_CONFIRM" ;;
-    retire-verification) status="$HELPER_STATUS_RETIRE" ;;
-  esac
-  [[ "$status" == 0 ]] || return "$status"
+  [[ "$HELPER_STATUS" == 0 ]] || return "$HELPER_STATUS"
   printf '%s\n' "$HELPER_STDOUT"
 }
 
@@ -120,10 +109,7 @@ reset_records() {
   : >"$restarts"
   : >"$order"
   : >"$stdin_capture"
-  HELPER_STATUS_BEGIN=0
-  HELPER_STATUS_RESUME=0
-  HELPER_STATUS_CONFIRM=0
-  HELPER_STATUS_RETIRE=0
+  HELPER_STATUS=0
 }
 
 assert_call_contains() {
@@ -302,50 +288,33 @@ if ( darkirc_contact_command begin-verification "$TENANT" --contact "$CONTACT" \
 fi
 assert_call_count 0
 
-# ── A refused helper fails the command ──────────────────────────────────────
-# Through the real lock wrappers, which disable errexit around their callbacks.
-# A refusal must return non-zero, restart nothing and print no success message.
-
-reset_records
-HELPER_STATUS_BEGIN=42
-if ( darkirc_contact_command begin-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json ) >"$fixture/stdout" 2>"$fixture/stderr"; then
-  fail "a refused begin-verification returned success"
-fi
-assert_call_count 1
-assert_lock_count "$restarts" 0
-[[ ! -s "$fixture/stdout" ]] || fail "a refused begin-verification wrote to stdout"
-grep -Fq 'resume-verification' "$fixture/stderr" || fail "missing recovery advice after begin failure"
-if grep -Eq 'no state was changed|verification intent recorded' "$fixture/stderr"; then
-  fail "a failed begin-verification claimed a definite outcome"
-fi
-
-reset_records
-HELPER_STATUS_RESUME=42
-if ( darkirc_contact_command resume-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json ) >/dev/null 2>&1; then
-  fail "a refused resume-verification returned success"
-fi
-assert_call_count 1
-assert_lock_count "$restarts" 0
-
-reset_records
-HELPER_STATUS_CONFIRM=42
-if ( darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json ) >/dev/null 2>&1; then
-  fail "a refused confirm-verification returned success"
-fi
-assert_call_count 1
-assert_lock_count "$restarts" 0
-
-reset_records
-HELPER_STATUS_RETIRE=42
-if ( darkirc_contact_command retire-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json ) >/dev/null 2>&1; then
-  fail "a refused retire-verification returned success"
-fi
-assert_call_count 1
-assert_lock_count "$restarts" 0
+# A helper failure may be a lost reply after commit. The real lock wrappers
+# disable errexit around their callbacks; still propagate failure on every verb.
+for verb in "${VERBS[@]}"; do
+  reset_records
+  HELPER_STATUS=42
+  if ( darkirc_contact_command "$verb" "$TENANT" --contact "$CONTACT" \
+    --enable-stage-c --json ) >"$fixture/stdout" 2>"$fixture/stderr"; then
+    fail "$verb returned success after helper failure"
+  fi
+  assert_call_count 1
+  assert_call_contains "$verb"
+  assert_lock_count "$locks" 1
+  assert_lock_count "$restarts" 0
+  [[ ! -s "$fixture/stdout" ]] || fail "$verb wrote guidance to stdout"
+  for advice in 'outcome unknown' "darkirc-contact recover $TENANT" 'inspect' \
+    "darkirc-contact status $TENANT" 'before retrying'; do
+    grep -Fq "$advice" "$fixture/stderr" || fail "$verb missing advice: $advice"
+  done
+  if grep -Eq 'refused|no resumable|no state was changed|verification intent recorded|verification retired' "$fixture/stderr"; then
+    fail "$verb claimed a definite outcome"
+  fi
+  if [[ "$verb" == retire-verification ]]; then
+    grep -Fq 'If retirement committed, restart' "$fixture/stderr" || fail "missing conditional restart advice"
+  else
+    grep -Fq 'Use resume-verification' "$fixture/stderr" || fail "$verb missing resume advice"
+  fi
+done
 
 # ── Local health is never Stage C evidence ──────────────────────────────────
 # No Stage C operation may consult strict health or loaded-configuration

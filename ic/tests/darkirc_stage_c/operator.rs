@@ -72,6 +72,10 @@ impl Operator<'_> {
     fn retire_and_recover(&self, pair: &Pair) -> DriverResult<()> {
         let retired = json(&mut self.verification("retire-verification"))?;
         assert_eq!(retired["outcome"], "retired");
+        self.recover_retired(pair)
+    }
+
+    fn recover_retired(&self, pair: &Pair) -> DriverResult<()> {
         json(&mut self.command("recover"))?;
         let ledger = self.tenant.ledger()?;
         assert!(!ledger.contacts.contains_key("bob"));
@@ -134,6 +138,20 @@ fn refused(command: &mut Command, expected: &str) -> DriverResult<()> {
         String::from_utf8_lossy(&output.stderr).contains(expected),
         "unexpected refusal"
     );
+    Ok(())
+}
+
+// The helper writes its JSON after the operation. Fail that write while
+// keeping stderr available to the operator.
+fn lose_response(command: &mut Command, guidance: &str) -> DriverResult<()> {
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let output = checked(command.stdout(full))?;
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("filesystem operation failed"));
+    assert!(message.contains("outcome unknown"));
+    assert!(message.contains("recover") && message.contains("inspect"));
+    assert!(message.contains(guidance));
     Ok(())
 }
 
@@ -249,17 +267,17 @@ fn operator_records_real_decryption_failure_in_either_direction() -> DriverResul
 
 #[test]
 #[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
-fn operator_can_resume_after_begin_commits_but_output_fails() -> DriverResult<()> {
+fn operator_recovers_lost_begin_resume_and_verified_responses() -> DriverResult<()> {
     let pair = activated_pair("op-output")?;
     let op = Operator {
         tenant: &pair.a,
         init: "systemd",
     };
-    let full = OpenOptions::new().write(true).open("/dev/full")?;
-    refused(
-        op.verification("begin-verification").stdout(full),
+    lose_response(
+        &mut op.verification("begin-verification"),
         "resume-verification",
     )?;
+    json(&mut op.command("recover"))?;
     let ledger = pair.a.ledger()?;
     let contact = &ledger.contacts["bob"];
     assert!(!contact.rollback_tx_id.is_empty());
@@ -269,6 +287,60 @@ fn operator_can_resume_after_begin_commits_but_output_fails() -> DriverResult<()
         resumed["verification_deadline"],
         contact.activation_deadline
     );
+    lose_response(
+        &mut op.verification("resume-verification"),
+        "resume-verification",
+    )?;
+    json(&mut op.command("recover"))?;
+    refused(op.command("status").arg("bob"), "unfinished transaction")?;
+    assert_eq!(json(&mut op.verification("resume-verification"))?, resumed);
+
+    lose_response(&mut op.verification("confirm-verification"), "status")?;
+    json(&mut op.command("recover"))?;
+    let status = json(op.command("status").arg("bob"))?;
+    assert_eq!(status["contacts"][0]["state"], "PeerVerified");
+    assert_eq!(
+        status["contacts"][0]["peer_fingerprint"],
+        resumed["peer_fingerprint"]
+    );
+    assert_no_payload(&pair)
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn operator_recovers_lost_failure_and_retirement_responses() -> DriverResult<()> {
+    for (slug, state) in [
+        ("op-lost-fail", ExchangeState::VerificationFailed),
+        ("op-lost-late", ExchangeState::VerificationOverdue),
+    ] {
+        let pair = activated_pair(slug)?;
+        let op = Operator {
+            tenant: &pair.a,
+            init: "openrc",
+        };
+        let intent = json(&mut op.verification("begin-verification"))?;
+        let mut confirm = if state == ExchangeState::VerificationFailed {
+            let mut cmd = op.verification("confirm-verification");
+            cmd.env("TEST_DM_FAULT", "outbound");
+            cmd
+        } else {
+            let deadline = intent["verification_deadline"]
+                .as_i64()
+                .ok_or("missing deadline")?;
+            op.confirm_at(deadline, deadline + 1)
+        };
+        lose_response(&mut confirm, "status")?;
+        op.recover_blocked(state, &intent)?;
+        refused(op.command("status").arg("bob"), "unfinished transaction")?;
+        refused(
+            &mut op.verification("resume-verification"),
+            "exchange state transition not allowed",
+        )?;
+
+        lose_response(&mut op.verification("retire-verification"), "restart")?;
+        op.recover_retired(&pair)?;
+        assert_no_payload(&pair)?;
+    }
     Ok(())
 }
 

@@ -369,6 +369,11 @@ finish recovery, and never reopens, extends or shortens a window, so retrying a
 resume cannot buy a caller more time. It is scoped to one contact under one scope
 and proves the intent's own bounded snapshot before returning it.
 
+The helper may lose its reply after a successful read or commit. On helper
+failure mt-admin reports an unknown outcome on stderr and directs the operator
+to recover and inspect the contact before retrying. If retirement committed,
+the operator must still restart the tenant's DarkIRC services.
+
 `ic/scripts/tests/test-darkirc-stage-c-gate.sh` checks dispatch and the
 argument contract with a stubbed helper. The isolated round-trip harness
 additionally runs the attested helper on both simulated init paths, including
