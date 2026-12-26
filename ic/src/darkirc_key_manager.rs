@@ -1,5 +1,6 @@
 //! Tenant-scoped DarkIRC configuration ownership, legacy-contact adoption,
-//! Stage A public key exchange, and Stage B local activation.
+//! Stage A public key exchange, Stage B local activation, and Stage C peer
+//! verification.
 //!
 //! Public artifacts contain only attested public keys and exchange bindings.
 //! Local private keys remain in mode-0600 pending records until activation,
@@ -59,6 +60,17 @@ pub const ACTIVATION_WINDOW_SECONDS: i64 = 24 * 60 * 60;
 pub const EXTENSION_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
 pub const DEFAULT_OFFER_TTL_SECONDS: i64 = 30 * 60;
 pub const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
+/// How long a recorded Stage C verification intent waits for the caller's
+/// round-trip attestation. Past it the intent may only be retired, never
+/// promoted, so an unanswered round trip can never become a late `PeerVerified`.
+pub const VERIFICATION_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// Upper bound on one round-trip attestation, so an oversized transcript cannot
+/// be carried into the journal.
+const MAX_ROUNDTRIP_ATTESTATION_BYTES: usize = 8 * 1024;
+/// Domain separator binding a round-trip attestation to this exchange's own
+/// transcript and peer fingerprint. An attestation produced for another
+/// exchange, another peer, or an earlier generation cannot satisfy this one.
+pub const ROUNDTRIP_DOMAIN_SEPARATOR: &str = "lunarwing.darkirc.roundtrip.v1";
 const INITIAL_EXCHANGE_GENERATION: u64 = 1;
 
 /// Ledger contact states that permit migration (export, upgrade, baseline
@@ -73,11 +85,17 @@ const INITIAL_EXCHANGE_GENERATION: u64 = 1;
 /// Stage B added `LocallyActivated`: a contact whose local activation passed
 /// the strict health gate carries no unfinished Stage B decision. It does not
 /// prove the peer installed matching keys — that stays Stage C's `PeerVerified`.
-const SETTLED_LEDGER_CONTACT_STATES: [&str; 4] = [
+///
+/// Stage C added `PeerVerified`: a contact whose bidirectional encrypted-DM
+/// round trip was attested against this tenant's own transcript and full peer
+/// fingerprint carries no unfinished Stage C decision either. It says nothing
+/// about rotation or revocation, which stay Stage D.
+const SETTLED_LEDGER_CONTACT_STATES: [&str; 5] = [
     "legacy-active",
     "legacy-noncompliant",
     "Installed",
     "LocallyActivated",
+    "PeerVerified",
 ];
 
 /// How a ledger contact state relates to migration.
@@ -106,15 +124,23 @@ const fn classify_ledger_state(state: ExchangeState) -> LedgerStateClass {
         ExchangeState::Installed => LedgerStateClass::Settled,
         // Local activation passed this tenant's own strict health gate, so the
         // contact carries no unfinished Stage B decision. It proves nothing
-        // about the peer — that stays Stage C's `PeerVerified`.
+        // about the peer — that is Stage C's `PeerVerified`.
         ExchangeState::LocallyActivated => LedgerStateClass::Settled,
+        // Stage C: the bidirectional round trip was attested against this
+        // tenant's own transcript and full peer fingerprint, so the contact
+        // carries no unfinished verification decision. It proves nothing about
+        // rotation or revocation, which stay Stage D.
+        ExchangeState::PeerVerified => LedgerStateClass::Settled,
         // A rollback blocks migration until retry, cancellation or expiry.
         ExchangeState::RolledBack => LedgerStateClass::Deferred,
-        ExchangeState::PeerVerified
-        | ExchangeState::VerificationOverdue
-        | ExchangeState::Expired
-        | ExchangeState::Cancelled
-        | ExchangeState::Revoked => LedgerStateClass::Unwritable,
+        // An overdue or refused verification is an unfinished Stage C decision
+        // the operator must retire, so it never travels in a bundle.
+        ExchangeState::VerificationOverdue | ExchangeState::VerificationFailed => {
+            LedgerStateClass::Deferred
+        }
+        ExchangeState::Expired | ExchangeState::Cancelled | ExchangeState::Revoked => {
+            LedgerStateClass::Unwritable
+        }
     }
 }
 
@@ -128,7 +154,7 @@ const fn classify_ledger_state(state: ExchangeState) -> LedgerStateClass {
 /// it: it matches the enum with no wildcard arm, so a new variant stops
 /// compiling here until this list grows to cover it.
 #[cfg(test)]
-const ALL_EXCHANGE_STATES: [ExchangeState; 11] = [
+const ALL_EXCHANGE_STATES: [ExchangeState; 12] = [
     ExchangeState::Prepared,
     ExchangeState::PeerReceived,
     ExchangeState::Confirmed,
@@ -136,6 +162,7 @@ const ALL_EXCHANGE_STATES: [ExchangeState; 11] = [
     ExchangeState::LocallyActivated,
     ExchangeState::PeerVerified,
     ExchangeState::VerificationOverdue,
+    ExchangeState::VerificationFailed,
     ExchangeState::RolledBack,
     ExchangeState::Expired,
     ExchangeState::Cancelled,
@@ -161,10 +188,11 @@ const fn exchange_state_slot(state: ExchangeState) -> usize {
         ExchangeState::LocallyActivated => 4,
         ExchangeState::PeerVerified => 5,
         ExchangeState::VerificationOverdue => 6,
-        ExchangeState::RolledBack => 7,
-        ExchangeState::Expired => 8,
-        ExchangeState::Cancelled => 9,
-        ExchangeState::Revoked => 10,
+        ExchangeState::VerificationFailed => 7,
+        ExchangeState::RolledBack => 8,
+        ExchangeState::Expired => 9,
+        ExchangeState::Cancelled => 10,
+        ExchangeState::Revoked => 11,
     }
 }
 
@@ -181,6 +209,7 @@ fn parse_exchange_state(value: &str) -> Option<ExchangeState> {
         "LocallyActivated" => Some(ExchangeState::LocallyActivated),
         "PeerVerified" => Some(ExchangeState::PeerVerified),
         "VerificationOverdue" => Some(ExchangeState::VerificationOverdue),
+        "VerificationFailed" => Some(ExchangeState::VerificationFailed),
         "RolledBack" => Some(ExchangeState::RolledBack),
         "Expired" => Some(ExchangeState::Expired),
         "Cancelled" => Some(ExchangeState::Cancelled),
@@ -220,11 +249,25 @@ fn contact_has_activation_intent(contact: &LedgerContact) -> bool {
         || !contact.rollback_contact_toml_hash.is_empty()
 }
 
+/// Whether this contact owns a recorded Stage C verification intent.
+///
+/// Stage C deliberately reuses the same three columns Stage B uses, for the
+/// same reason: one in-flight decision per tenant, and the verification cannot
+/// overlap an activation. The state name distinguishes which stage owns them —
+/// `Installed` for an activation intent, `LocallyActivated` for a verification
+/// intent — so a settled name never has to carry an unfinished decision.
+fn contact_has_verification_intent(contact: &LedgerContact) -> bool {
+    contact.state == ExchangeState::LocallyActivated.as_str()
+        && contact_has_activation_intent(contact)
+}
+
 /// Whether this contact carries no unfinished Stage B–D decision.
 ///
 /// `validate_ledger` checks the state name and the shape of these columns;
 /// migration checks them again here, because an in-flight Stage B activation
-/// keeps a settled state name while recording its bounded rollback snapshot.
+/// keeps a settled state name while recording its bounded rollback snapshot,
+/// and a Stage C verification intent keeps the settled `LocallyActivated` name
+/// while holding its own.
 fn ledger_contact_permits_migration(contact: &LedgerContact) -> bool {
     ledger_contact_state_permits_migration(&contact.state)
         && !contact_has_activation_intent(contact)
@@ -282,6 +325,10 @@ pub enum ExchangeState {
     LocallyActivated,
     PeerVerified,
     VerificationOverdue,
+    /// Stage C: the caller's round-trip attestation was refused outright — it
+    /// named another transcript, another peer, or an earlier generation — so the
+    /// contact carries an unfinished decision the operator must retire.
+    VerificationFailed,
     RolledBack,
     Expired,
     Cancelled,
@@ -298,6 +345,7 @@ impl ExchangeState {
             Self::LocallyActivated => "LocallyActivated",
             Self::PeerVerified => "PeerVerified",
             Self::VerificationOverdue => "VerificationOverdue",
+            Self::VerificationFailed => "VerificationFailed",
             Self::RolledBack => "RolledBack",
             Self::Expired => "Expired",
             Self::Cancelled => "Cancelled",
