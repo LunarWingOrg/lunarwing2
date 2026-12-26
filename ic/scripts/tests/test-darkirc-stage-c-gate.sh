@@ -152,6 +152,13 @@ assert_call_count() {
   [[ "$actual" == "$expected" ]] || fail "expected $expected helper calls, got $actual"
 }
 
+assert_json_response() {
+  local verb="$1"
+  # Slurp the complete stream so a second value or trailing guidance fails.
+  jq -es --argjson expected "$HELPER_STDOUT" '. == [$expected]' "$fixture/stdout" >/dev/null \
+    || fail "$verb did not emit exactly the helper's JSON value"
+}
+
 # ── Default refusal ─────────────────────────────────────────────────────────
 # Without --enable-stage-c every Stage C command must refuse: no helper call, no
 # writer lock and no restart. The gate is checked before the writer lock is
@@ -196,7 +203,9 @@ assert_call_count 0
 
 reset_records
 darkirc_contact_command begin-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json
+  --enable-stage-c --json >"$fixture/stdout" 2>"$fixture/stderr"
+assert_json_response begin-verification
+grep -Fq 'verification intent recorded' "$fixture/stderr" || fail "missing begin guidance"
 assert_call_contains begin-verification
 assert_call_contains --contact
 assert_call_contains "$CONTACT"
@@ -208,7 +217,8 @@ assert_lock_count "$restarts" 0
 
 reset_records
 darkirc_contact_command resume-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json
+  --enable-stage-c --json >"$fixture/stdout"
+assert_json_response resume-verification
 assert_call_contains resume-verification
 assert_call_contains --enable-verification
 assert_call_count 1
@@ -219,7 +229,8 @@ assert_lock_count "$restarts" 0
 # a result, and no verdict can travel in argv.
 reset_records
 darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json <<<'{"outbound_decrypted":true,"inbound_decrypted":true}'
+  --enable-stage-c --json >"$fixture/stdout" <<<'{"outbound_decrypted":true,"inbound_decrypted":true}'
+assert_json_response confirm-verification
 assert_call_contains confirm-verification
 assert_call_contains --enable-verification
 assert_call_lacks --round-trip
@@ -231,7 +242,9 @@ assert_lock_count "$restarts" 0
 
 reset_records
 darkirc_contact_command retire-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json
+  --enable-stage-c --json >"$fixture/stdout" 2>"$fixture/stderr"
+assert_json_response retire-verification
+grep -Fq 'restart' "$fixture/stderr" || fail "missing retirement guidance"
 assert_call_contains retire-verification
 assert_call_contains --enable-verification
 assert_call_count 1
@@ -296,18 +309,16 @@ assert_call_count 0
 reset_records
 HELPER_STATUS_BEGIN=42
 if ( darkirc_contact_command begin-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json ) >/dev/null 2>&1; then
+  --enable-stage-c --json ) >"$fixture/stdout" 2>"$fixture/stderr"; then
   fail "a refused begin-verification returned success"
 fi
 assert_call_count 1
 assert_lock_count "$restarts" 0
-
-reset_records
-HELPER_STATUS_BEGIN=42
-output="$(darkirc_contact_command begin-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json 2>/dev/null || true)"
-[[ "$output" != *"verification intent recorded"* ]] \
-  || fail "a refused begin-verification printed a success message"
+[[ ! -s "$fixture/stdout" ]] || fail "a refused begin-verification wrote to stdout"
+grep -Fq 'resume-verification' "$fixture/stderr" || fail "missing recovery advice after begin failure"
+if grep -Eq 'no state was changed|verification intent recorded' "$fixture/stderr"; then
+  fail "a failed begin-verification claimed a definite outcome"
+fi
 
 reset_records
 HELPER_STATUS_RESUME=42
@@ -343,7 +354,8 @@ assert_lock_count "$restarts" 0
 
 reset_records
 darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --enable-stage-c --json
+  --enable-stage-c --json >"$fixture/stdout"
+assert_json_response confirm-verification
 [[ "$(grep -c '^health$' "$order" || true)" == 0 ]] \
   || fail "a Stage C confirmation consulted local health"
 [[ "$(grep -c '^loaded-config$' "$order" || true)" == 0 ]] \

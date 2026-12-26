@@ -2647,10 +2647,11 @@ darkirc_verification_begin_locked() {  # <tenant> <scope> <contact>
     --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
     --enable-verification --json \
     || {
-      darkirc_verification_fail "verification intent refused for '$name'; no state was changed"
+      # The ledger can commit before the helper writes or flushes its response.
+      darkirc_verification_fail "verification outcome unknown for '$name'; run resume-verification for this contact before trying begin-verification again"
       return 1
     }
-  say "verification intent recorded for $name; confirm-verification measures the exchange in isolation"
+  say "verification intent recorded for $name; confirm-verification measures the exchange in isolation" >&2
 }
 
 darkirc_verification_resume_locked() {  # <tenant> <scope> <contact>
@@ -2687,7 +2688,7 @@ darkirc_verification_retire_locked() {  # <tenant> <scope> <contact>
       darkirc_verification_fail "verification retirement refused for '$name'"
       return 1
     }
-  say "verification retired for $name; restart the tenant's DarkIRC services to drop the contact"
+  say "verification retired for $name; restart the tenant's DarkIRC services to drop the contact" >&2
 }
 
 # Stage C verification arguments.

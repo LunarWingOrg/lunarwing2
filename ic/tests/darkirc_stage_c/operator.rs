@@ -1,6 +1,7 @@
 //! Exercise the CLI, both lock wrappers, release attestation and a fresh helper
 //! process on each invocation. The private runner provides the accounts.
 
+use std::fs::OpenOptions;
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -97,8 +98,8 @@ fn operator_resumes_the_original_intent_and_measures_both_deliveries() -> Driver
             tenant: &pair.a,
             init,
         };
-        success(&mut op.verification("begin-verification"))?;
-        let intent = json(&mut op.verification("resume-verification"))?;
+        let intent = json(&mut op.verification("begin-verification"))?;
+        assert_eq!(json(&mut op.verification("resume-verification"))?, intent);
         let before = pair.a.ledger_bytes()?;
         refused(
             op.verification("confirm-verification")
@@ -135,7 +136,7 @@ fn operator_records_real_decryption_failure_in_either_direction() -> DriverResul
             tenant: &pair.a,
             init: "systemd",
         };
-        success(&mut op.verification("begin-verification"))?;
+        json(&mut op.verification("begin-verification"))?;
         let result = json(
             op.verification("confirm-verification")
                 .env("TEST_DM_FAULT", fault),
@@ -147,7 +148,34 @@ fn operator_records_real_decryption_failure_in_either_direction() -> DriverResul
             ExchangeState::VerificationFailed.as_str()
         );
         pair.a.assert_migration_blocked();
+        let retired = json(&mut op.verification("retire-verification"))?;
+        assert_eq!(retired["outcome"], "retired");
         assert_no_payload(&pair)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn operator_can_resume_after_begin_commits_but_output_fails() -> DriverResult<()> {
+    let pair = activated_pair("op-output")?;
+    let op = Operator {
+        tenant: &pair.a,
+        init: "systemd",
+    };
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    refused(
+        op.verification("begin-verification").stdout(full),
+        "resume-verification",
+    )?;
+    let ledger = pair.a.ledger()?;
+    let contact = &ledger.contacts["bob"];
+    assert!(!contact.rollback_tx_id.is_empty());
+    let resumed = json(&mut op.verification("resume-verification"))?;
+    assert_eq!(resumed["transaction_id"], contact.rollback_tx_id);
+    assert_eq!(
+        resumed["verification_deadline"],
+        contact.activation_deadline
+    );
     Ok(())
 }

@@ -123,6 +123,11 @@ private namespace. Do not run them against live tenants.
 | retire | `retire_verification(paths, scope, contact, now)` | `darkirc-contact retire-verification <tenant> --contact <c> --enable-stage-c` |
 | resume | `recover`, then `read_verification_intent(paths, scope, contact)` | `darkirc-contact resume-verification <tenant> --contact <c> --enable-stage-c` |
 
+With `--json`, each successful command emits one JSON object on stdout.
+Guidance goes to stderr. A failed `begin-verification` can mean the helper
+committed the intent and lost its response. Run `resume-verification` for the
+same tenant and contact before attempting another begin.
+
 The shell gate fixture checks argument handling and locks. The isolated
 operator cases check the following behavior against real tenant state:
 
