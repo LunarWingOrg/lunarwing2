@@ -2601,7 +2601,10 @@ mod tests {
         assert!(!store.session_path_for_addr(&address).exists());
 
         let backup_dir = dir.path().join("backup");
-        import_records(&backup_dir, &exported).unwrap();
+        // The export is keyed relative to the `v2` tree, and `OmemoStore::new`
+        // creates its own `v2` under the root it is given, so the import lands
+        // one level above the root.
+        import_records(&backup_dir.join("v2"), &exported).unwrap();
         let restored = OmemoStore::new(&backup_dir).unwrap();
         let metadata = restored.initialize(0).unwrap();
 
