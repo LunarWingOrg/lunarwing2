@@ -1,9 +1,11 @@
 # DarkIRC Key Exchange Next Stages
 
 **Status (2026-12-26):** Phase 0/1, Stage A, the Stage B library and operator
-path, and the Stage C library are implemented. Stage A live-host acceptance
-remains pending, Stage B has not been validated on a real host, and Stage C has
-no operator path yet. Stage D and the delivery surfaces remain disabled.
+path, and the Stage C library and operator path are implemented. Stage A
+live-host acceptance remains pending, Stage B has not been validated on a real
+host, and Stage C's operator path is closed by default: every Stage C command
+refuses without `--enable-stage-c`, which is not authorized for live operation.
+Stage D and the delivery surfaces remain disabled.
 
 This document is the sequencing boundary for
 [`DARKIRC_SECURE_KEY_EXCHANGE.md`](DARKIRC_SECURE_KEY_EXCHANGE.md). A later stage
@@ -251,7 +253,7 @@ timeout, interruption and expiry behaviour and crash recovery across a restart.
 Stage B may advance `Installed` to `LocallyActivated`. It must not infer peer
 installation or encrypted-message success from local health.
 
-## Stage C: Peer Verification And Rollback — Implemented In Source
+## Stage C: Peer Verification And Rollback — Implemented, Gated Off
 
 Stage B leaves a `LocallyActivated` contact whose own daemon and adapter passed
 the strict health gate. That proves nothing about the peer: the peer may never
@@ -335,10 +337,47 @@ names.
 the operator must retire. The export preflight and the Rust validator carry the
 same settled vocabulary, checked from both layers in both directions.
 
+### Operator path
+
+mt-admin exposes `begin-verification`, `resume-verification`,
+`confirm-verification` and `retire-verification` through the attested helper, in
+the same shape as the Stage B operations: tenant and scope checks, the lifecycle
+lock, the DarkIRC writer lock, and the helper's own attestation of the pinned
+release. Each operation restarts nothing, because verification changes no
+configuration.
+
+**The gate is closed by default.** Every operation refuses unless the operator
+passes `--enable-stage-c` on that invocation, and the helper refuses again unless
+mt-admin asks for it by name. The dispatch checks the gate before the writer lock
+is taken, so a disabled command cannot block a tenant's writer lock even briefly.
+No exported variable, registry entry or tenant state opens it. This is a release
+gate, not a security boundary against a compromised operator.
+
+**The operator path adds no evidence of its own.** It accepts exactly two
+verdicts, `verified` and `failed`: there is no success flag and no optimistic
+default. A verified verdict must carry its attestation on **stdin** — a path is
+refused, so no caller can point the helper at a file the tenant could have
+written, and `run_darkirc_key_helper` changes directory into the tenant's home,
+so a relative redirect would have resolved inside that tenant's tree. A failed
+verdict carries no attestation at all. Nothing in the operator path consults
+strict health or loaded-configuration evidence, and nothing in it restarts a
+service.
+
+`resume-verification` returns the recorded intent through
+`read_verification_intent`. The read is idempotent, takes the tenant lock and can
+finish recovery, and never reopens, extends or shortens a window, so retrying a
+resume cannot buy a caller more time. It is scoped to one contact under one scope
+and proves the intent's own bounded snapshot before returning it.
+
+These rules are covered by `ic/scripts/tests/test-darkirc-stage-c-gate.sh`, which
+drives the real lock wrappers and the real dispatch with a stubbed helper. It
+proves the gate and the argument contract; it does not prove the helper's own
+refusal on a live tenant.
+
 Remaining before Stage C acceptance: **real-host validation**. The transitions,
-the deadline, the binding and the crash boundaries are covered by committed
-tests, but no live round trip has been driven on a real host on either init
-system, and no secret-leak scan has been run against this path.
+the deadline, the binding, the crash boundaries and the gate are covered by
+committed tests, but no live round trip has been driven on a real host on either
+init system, and no secret-leak scan has been run against this path.
 
 ## Stage D: Rotation, Revocation, And Same-Host Pairing — Disabled
 
