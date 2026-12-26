@@ -353,15 +353,14 @@ is taken, so a disabled command cannot block a tenant's writer lock even briefly
 No exported variable, registry entry or tenant state opens it. This is a release
 gate, not a security boundary against a compromised operator.
 
-**The operator path adds no evidence of its own.** It accepts exactly two
-verdicts, `verified` and `failed`: there is no success flag and no optimistic
-default. A verified verdict must carry its attestation on **stdin** — a path is
-refused, so no caller can point the helper at a file the tenant could have
-written, and `run_darkirc_key_helper` changes directory into the tenant's home,
-so a relative redirect would have resolved inside that tenant's tree. A failed
-verdict carries no attestation at all. Nothing in the operator path consults
-strict health or loaded-configuration evidence, and nothing in it restarts a
-service.
+**Confirmation requires measured delivery.** Neither CLI accepts a supplied
+verdict or attestation. `confirm-verification` reads the recorded intent and
+uses a fresh probe bound to its transaction and challenge. The caller checks
+the peer's decrypted request and the locally decrypted reply, then rechecks the
+intent before submitting the result. A decryption failure submits `Failed`.
+Missing delivery evidence, interruption or an incorrect echo preserves the
+intent. Only the private test executable links an encrypted-DM transport;
+the shipped helper refuses confirmation pending live approval.
 
 `resume-verification` returns the recorded intent through
 `read_verification_intent`. The read is idempotent, takes the tenant lock and can
@@ -369,10 +368,10 @@ finish recovery, and never reopens, extends or shortens a window, so retrying a
 resume cannot buy a caller more time. It is scoped to one contact under one scope
 and proves the intent's own bounded snapshot before returning it.
 
-These rules are covered by `ic/scripts/tests/test-darkirc-stage-c-gate.sh`, which
-drives the real lock wrappers and the real dispatch with a stubbed helper. It
-proves the gate and the argument contract; it does not prove the helper's own
-refusal on a live tenant.
+`ic/scripts/tests/test-darkirc-stage-c-gate.sh` checks dispatch and the
+argument contract with a stubbed helper. The isolated round-trip harness
+additionally runs the attested helper on both simulated init paths, including
+the shipped executable's refusal to confirm without a transport.
 
 Remaining before Stage C acceptance: **real-host validation**. The transitions,
 the deadline, the binding, the crash boundaries and the gate are covered by

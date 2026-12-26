@@ -26,13 +26,12 @@ use lunarwing::darkirc_key_manager::{
     ActivationHealth, CompatibilityAttestation, CompleteExchange, ContactSummary,
     DEFAULT_OFFER_TTL_SECONDS, ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError,
     MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation,
-    PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution,
-    RoundTripAttestation, RoundTripOutcome, TenantPaths, VerificationIntent, VerificationOutcome,
-    activation_config_digest, active_config_digest, adopt_contacts, begin_activation,
-    begin_verification, cancel_exchange, complete_exchange, confirm_activation_verified,
-    confirm_verification, doctor_contacts, export_migration, import_migration, inspect_contacts,
-    inspect_exchanges, migration_ready, prepare_exchange_with_generator, read_ledger,
-    read_verification_intent, recover, resolve_rolled_back_activation,
+    PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution, TenantPaths,
+    VerificationIntent, VerificationOutcome, activation_config_digest, active_config_digest,
+    adopt_contacts, begin_activation, begin_verification, cancel_exchange, complete_exchange,
+    confirm_activation_verified, doctor_contacts, export_migration, import_migration,
+    inspect_contacts, inspect_exchanges, migration_ready, prepare_exchange_with_generator,
+    read_ledger, read_verification_intent, recover, resolve_rolled_back_activation,
     respond_exchange_with_generator, retire_verification, stage_migration, update_baseline,
     validate_migration, validate_migration_unbound,
 };
@@ -44,6 +43,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
+
+#[path = "verification.rs"]
+pub(crate) mod verification;
 
 const RELEASE_DAEMON_NAME: &str = "darkirc";
 const RELEASE_HELPER_NAME: &str = "lunarwing-darkirc-key-helper";
@@ -77,15 +79,10 @@ struct Options {
     health: Option<String>,
     resolution: Option<String>,
     expect_config_digest: Option<String>,
-    round_trip: Option<String>,
-    attestation_in: Option<String>,
     enable_verification: bool,
 }
 
-/// How the caller measured the encrypted-DM round trip.
-///
-/// This is the caller's own verdict, exactly as Stage B's health verdict is:
-/// the helper never measures a round trip itself and never infers one.
+/// Public result only. Neither direction's message belongs in the output.
 #[derive(Debug, Serialize)]
 struct VerificationStatusOutput {
     outcome: &'static str,
@@ -147,8 +144,8 @@ struct MigrationStatus<'a> {
     scope_id: Option<&'a str>,
 }
 
-pub(crate) fn main() -> ExitCode {
-    match run() {
+pub(crate) fn main(caller: Option<&dyn verification::EncryptedDm>) -> ExitCode {
+    match run(caller) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -157,7 +154,7 @@ pub(crate) fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+fn run(caller: Option<&dyn verification::EncryptedDm>) -> Result<()> {
     let (command, mut options) = parse_cli(std::env::args().skip(1))?;
     let validated = if command == "validate-migration" && options.unbound_validation {
         None
@@ -510,16 +507,12 @@ fn run() -> Result<()> {
                 .contact
                 .as_deref()
                 .ok_or(KeyManagerError::InvalidContact)?;
-            let verdict = round_trip_verdict(&options)?;
-            let attestation = read_round_trip_attestation(&options, verdict)?;
-            let (outcome, status) = confirm_verification(
-                &paths,
-                scope,
-                contact,
-                verdict,
-                attestation.as_ref(),
-                unix_now()?,
-            )?;
+            let Some(caller) = caller else {
+                eprintln!("Stage C live measurement is disabled; no verdict submitted");
+                return Err(KeyManagerError::InvalidExchangeState);
+            };
+            let (outcome, status) =
+                verification::measure_and_confirm(&paths, scope, contact, caller)?;
             print_json(&VerificationStatusOutput {
                 outcome: verification_outcome_name(outcome),
                 state: status.state,
@@ -566,46 +559,6 @@ fn require_verification_enabled(options: &Options) -> Result<()> {
     Err(KeyManagerError::InvalidExchangeState)
 }
 
-/// The round-trip verdict the caller measured.
-///
-/// Only the two verdicts the key manager defines are accepted. There is no
-/// "success" flag: a caller that cannot say which direction failed has not
-/// measured anything.
-fn round_trip_verdict(options: &Options) -> Result<RoundTripOutcome> {
-    match options.round_trip.as_deref() {
-        Some("verified") => Ok(RoundTripOutcome::Verified),
-        Some("failed") => Ok(RoundTripOutcome::Failed),
-        _ => Err(KeyManagerError::InvalidExchangeState),
-    }
-}
-
-/// Read the caller's attestation for a verified verdict.
-///
-/// A verified verdict without evidence is refused here rather than in the key
-/// manager, so no state is opened at all. A failed verdict carries no
-/// attestation: the measured failure is the evidence.
-fn read_round_trip_attestation(
-    options: &Options,
-    verdict: RoundTripOutcome,
-) -> Result<Option<RoundTripAttestation>> {
-    if verdict == RoundTripOutcome::Failed {
-        return Ok(None);
-    }
-    let path = options
-        .attestation_in
-        .as_deref()
-        .ok_or(KeyManagerError::InvalidRoundTrip)?;
-    if path != "-" {
-        return Err(KeyManagerError::UnsafePath);
-    }
-    let bytes = read_bounded_artifact(io::stdin())?;
-    serde_json::from_slice(&bytes).map(Some).map_err(|_| {
-        // The parse error may quote the caller's own bytes; report only the
-        // library's refusal so nothing from the payload reaches stderr.
-        KeyManagerError::InvalidRoundTrip
-    })
-}
-
 /// The wire name of a resolved verification outcome.
 fn verification_outcome_name(outcome: VerificationOutcome) -> &'static str {
     match outcome {
@@ -648,8 +601,6 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<(String, Options)
             "--health" => options.health = Some(next_value(&mut args)?),
             "--resolution" => options.resolution = Some(next_value(&mut args)?),
             "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
-            "--round-trip" => options.round_trip = Some(next_value(&mut args)?),
-            "--attestation-in" => options.attestation_in = Some(next_value(&mut args)?),
             "--enable-verification" => options.enable_verification = true,
             _ => return Err(KeyManagerError::InvalidTenant),
         }
@@ -2217,10 +2168,6 @@ mod tests {
             "00112233445566778899aabbccddeeff",
             "--contact",
             "bob",
-            "--round-trip",
-            "verified",
-            "--attestation-in",
-            "-",
             "--json",
         ]
         .map(str::to_owned);
@@ -2231,71 +2178,30 @@ mod tests {
         ));
     }
 
-    /// Only the two verdicts the key manager defines are accepted.
     #[test]
-    fn round_trip_verdict_accepts_only_the_two_measured_verdicts() {
-        for (name, expected) in [
-            ("verified", RoundTripOutcome::Verified),
-            ("failed", RoundTripOutcome::Failed),
-        ] {
-            let options = Options {
-                round_trip: Some(name.to_owned()),
-                ..Options::default()
-            };
-            assert!(round_trip_verdict(&options).expect("documented verdict") == expected);
-        }
-        // No success flag, no optimistic default and no case folding.
-        for rejected in [
-            None,
-            Some("success"),
-            Some("Verified"),
-            Some("ok"),
-            Some(""),
-        ] {
-            let options = Options {
-                round_trip: rejected.map(str::to_owned),
-                ..Options::default()
-            };
-            assert!(matches!(
-                round_trip_verdict(&options),
-                Err(KeyManagerError::InvalidExchangeState)
-            ));
+    fn confirm_verification_never_takes_a_supplied_verdict() {
+        for verdict in ["verified", "failed", "success", "healthy", ""] {
+            let args = [
+                "confirm-verification",
+                "--enable-verification",
+                "--round-trip",
+                verdict,
+            ];
+            assert!(parse_cli(args.map(str::to_owned)).is_err());
         }
     }
 
-    /// A verified verdict must carry evidence; a measured failure carries none.
     #[test]
-    fn verified_verdict_requires_evidence_and_failed_verdict_carries_none() {
-        let failed = Options {
-            round_trip: Some("failed".to_owned()),
-            ..Options::default()
-        };
-        assert!(
-            read_round_trip_attestation(&failed, RoundTripOutcome::Failed)
-                .expect("a measured failure needs no attestation")
-                .is_none()
-        );
-
-        let missing = Options {
-            round_trip: Some("verified".to_owned()),
-            ..Options::default()
-        };
-        assert!(matches!(
-            read_round_trip_attestation(&missing, RoundTripOutcome::Verified),
-            Err(KeyManagerError::InvalidRoundTrip)
-        ));
-
-        // Only stdin is accepted, so the evidence can never be a path the
-        // caller chose inside the tenant's own state.
-        let path = Options {
-            round_trip: Some("verified".to_owned()),
-            attestation_in: Some("attestation.json".to_owned()),
-            ..Options::default()
-        };
-        assert!(matches!(
-            read_round_trip_attestation(&path, RoundTripOutcome::Verified),
-            Err(KeyManagerError::UnsafePath)
-        ));
+    fn confirm_verification_never_takes_supplied_evidence() {
+        for source in ["-", "attestation.json"] {
+            let args = [
+                "confirm-verification",
+                "--enable-verification",
+                "--attestation-in",
+                source,
+            ];
+            assert!(parse_cli(args.map(str::to_owned)).is_err());
+        }
     }
 
     /// A resumed intent is printed as public metadata only.

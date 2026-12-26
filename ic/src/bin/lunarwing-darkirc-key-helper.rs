@@ -4,7 +4,9 @@ mod unix;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
-    unix::main()
+    // Live encrypted-DM transport requires separate release approval. Only the
+    // isolated test executable links a transport; no CLI or env switch selects it.
+    unix::main(None)
 }
 
 #[cfg(not(unix))]

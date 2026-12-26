@@ -33,7 +33,6 @@ fail() {
 TENANT=alice
 SCOPE=0123456789abcdef0123456789abcdef
 CONTACT=bob
-ATTESTATION="$fixture/attestation.json"
 
 tenant_exists_in_registry() { [[ "$1" == "$TENANT" ]]; }
 tenant_darkirc_enabled() { [[ "$1" == "$TENANT" ]]; }
@@ -100,9 +99,8 @@ run_darkirc_key_helper() {
   done
   printf '%s\n' END >>"$calls"
   printf 'helper:%s\n' "$operation" >>"$order"
-  # Only this command ever reads stdin, so the capture proves what reached the
-  # helper and what did not.
-  if [[ ! -t 0 ]]; then
+  # Confirmation must disconnect any operator-supplied stdin.
+  if [[ "$operation" == confirm-verification && ! -t 0 ]]; then
     cat >"$stdin_capture" 2>/dev/null || true
   fi
   case "$operation" in
@@ -217,34 +215,19 @@ assert_call_count 1
 assert_lock_count "$locks" 1
 assert_lock_count "$restarts" 0
 
-# A measured failure carries no attestation and nothing may reach the helper's
-# stdin.
+# Confirmation initiates measurement. Even redirected stdin cannot supply
+# a result, and no verdict can travel in argv.
 reset_records
 darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --round-trip failed --enable-stage-c --json
+  --enable-stage-c --json <<<'{"outbound_decrypted":true,"inbound_decrypted":true}'
 assert_call_contains confirm-verification
-assert_call_contains --round-trip
-assert_call_contains failed
+assert_call_contains --enable-verification
+assert_call_lacks --round-trip
 assert_call_lacks --attestation-in
 assert_call_count 1
 assert_lock_count "$locks" 1
 assert_lock_count "$restarts" 0
-[[ ! -s "$stdin_capture" ]] || fail "a failed verdict sent bytes to the helper"
-
-# A verified verdict carries the caller's evidence on stdin, and only there.
-printf '{"schema":"lunarwing.darkirc.roundtrip.v1"}\n' >"$ATTESTATION"
-reset_records
-darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --round-trip verified --attestation-in - --enable-stage-c --json <"$ATTESTATION"
-assert_call_contains --attestation-in
-assert_call_contains -
-assert_call_contains --enable-verification
-assert_call_count 1
-assert_lock_count "$locks" 1
-assert_lock_count "$restarts" 0
-[[ -s "$stdin_capture" ]] || fail "the measured attestation never reached the helper"
-grep -Fq 'lunarwing.darkirc.roundtrip.v1' "$stdin_capture" \
-  || fail "the helper received something other than the measured attestation"
+[[ ! -s "$stdin_capture" ]] || fail "operator input reached the measurement caller"
 
 reset_records
 darkirc_contact_command retire-verification "$TENANT" --contact "$CONTACT" \
@@ -268,8 +251,8 @@ for verb in "${VERBS[@]}"; do
   assert_lock_count "$restarts" 0
 done
 
-# Only the two measured verdicts exist: there is no success flag.
-for rejected in success ok Verified true healthy; do
+# Even the former verdict spellings are no longer accepted.
+for rejected in verified failed success ok Verified true healthy; do
   reset_records
   if ( darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
     --round-trip "$rejected" --enable-stage-c --json ) >/dev/null 2>&1; then
@@ -278,39 +261,21 @@ for rejected in success ok Verified true healthy; do
   assert_call_count 0
 done
 
-# A verified verdict without evidence is refused before the helper is reached.
-# The writer lock is already held by then, which is harmless: nothing commits.
-reset_records
-if ( darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --round-trip verified --enable-stage-c --json ) >/dev/null 2>&1; then
-  fail "a verified verdict without evidence was accepted"
-fi
-assert_call_count 0
-assert_lock_count "$locks" 1
-assert_lock_count "$restarts" 0
+for source in - "$fixture/attestation.json"; do
+  reset_records
+  if ( darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
+    --attestation-in "$source" --enable-stage-c --json ) >/dev/null 2>&1; then
+    fail "confirm-verification accepted supplied evidence"
+  fi
+  assert_call_count 0
+  assert_lock_count "$locks" 0
+done
 
-# The evidence can only be stdin, never a path a caller chose.
-reset_records
-if ( darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --round-trip verified --attestation-in "$ATTESTATION" --enable-stage-c --json ) >/dev/null 2>&1; then
-  fail "confirm-verification accepted an attestation path"
-fi
-assert_call_count 0
-assert_lock_count "$locks" 0
-
-# A measured failure carries no attestation at all.
-reset_records
-if ( darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --round-trip failed --attestation-in - --enable-stage-c --json ) >/dev/null 2>&1; then
-  fail "a failed verdict accepted an attestation"
-fi
-assert_call_count 0
-
-# Only confirm-verification takes a verdict or evidence.
-for verb in begin-verification resume-verification retire-verification; do
+# The former operator-supplied success path must stay closed even when gated.
+for verb in "${VERBS[@]}"; do
   reset_records
   if ( darkirc_contact_command "$verb" "$TENANT" --contact "$CONTACT" \
-    --round-trip verified --enable-stage-c --json ) >/dev/null 2>&1; then
+    --round-trip verified --attestation-in - --enable-stage-c --json ) >/dev/null 2>&1; then
     fail "$verb accepted a verdict"
   fi
   assert_call_count 0
@@ -356,7 +321,7 @@ assert_lock_count "$restarts" 0
 reset_records
 HELPER_STATUS_CONFIRM=42
 if ( darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --round-trip failed --enable-stage-c --json ) >/dev/null 2>&1; then
+  --enable-stage-c --json ) >/dev/null 2>&1; then
   fail "a refused confirm-verification returned success"
 fi
 assert_call_count 1
@@ -378,7 +343,7 @@ assert_lock_count "$restarts" 0
 
 reset_records
 darkirc_contact_command confirm-verification "$TENANT" --contact "$CONTACT" \
-  --round-trip verified --attestation-in - --enable-stage-c --json <"$ATTESTATION"
+  --enable-stage-c --json
 [[ "$(grep -c '^health$' "$order" || true)" == 0 ]] \
   || fail "a Stage C confirmation consulted local health"
 [[ "$(grep -c '^loaded-config$' "$order" || true)" == 0 ]] \

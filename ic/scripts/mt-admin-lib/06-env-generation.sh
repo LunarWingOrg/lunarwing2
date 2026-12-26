@@ -2622,14 +2622,9 @@ darkirc_activation_resolve_locked() {
 # so the default answer to every Stage C command is a refusal with no tenant
 # state written and no service touched.
 #
-# The measured exchange is the operator's: this layer only carries the verdict
-# and the evidence through the attested helper. It never measures a round trip
-# and never turns local health into evidence. Only an attestation the key
-# manager binds to the recorded challenge, transcript, full fingerprint, contact
-# ID, generation and time window can promote a contact to PeerVerified.
-#
-# The attestation reaches the helper on stdin and nothing else does: a caller
-# that names a file is refused rather than allowed to point at tenant state.
+# Confirmation runs the measured exchange inside the attested helper. Neither
+# mt-admin nor the helper accepts a verdict or evidence on the command line or
+# stdin. Only the isolated test executable has an encrypted-DM transport.
 #
 # Nothing here restarts a service. Verification changes no configuration, so
 # there is nothing for the daemon to reload; the key manager's own retirement
@@ -2655,7 +2650,7 @@ darkirc_verification_begin_locked() {  # <tenant> <scope> <contact>
       darkirc_verification_fail "verification intent refused for '$name'; no state was changed"
       return 1
     }
-  say "verification intent recorded for $name; measure the exchange, then run confirm-verification"
+  say "verification intent recorded for $name; confirm-verification measures the exchange in isolation"
 }
 
 darkirc_verification_resume_locked() {  # <tenant> <scope> <contact>
@@ -2670,35 +2665,12 @@ darkirc_verification_resume_locked() {  # <tenant> <scope> <contact>
     }
 }
 
-# <tenant> <scope> <contact> <verdict> [stdin-marker]
-darkirc_verification_confirm_locked() {  # <tenant> <scope> <contact> <verdict> [-]
-  local name="$1" scope_id="$2" contact="$3" verdict="$4" attestation="${5:-}"
+darkirc_verification_confirm_locked() {  # <tenant> <scope> <contact>
+  local name="$1" scope_id="$2" contact="$3"
   darkirc_verification_require_enabled confirm-verification || return 1
-  local -a confirm_args=(
-    confirm-verification --tenant "$name" --scope-id "$scope_id" --contact "$contact"
-    --round-trip "$verdict" --enable-verification --json
-  )
-  if [[ "$verdict" == verified ]]; then
-    # The measured evidence travels on stdin only. A path is refused so a caller
-    # can never make the helper read a file the tenant could have written.
-    [[ "$attestation" == "-" ]] \
-      || {
-        darkirc_verification_fail "a verified verdict requires --attestation-in -"
-        return 1
-      }
-    confirm_args+=(--attestation-in -)
-    # The evidence is piped, never opened as a path: `run_darkirc_key_helper`
-    # changes directory into the tenant's home, so a relative redirect here
-    # would resolve against the tenant's own tree. Only the caller's own
-    # standard input can carry it.
-    run_darkirc_key_helper "$name" "${confirm_args[@]}" \
-      || {
-        darkirc_verification_fail "verification confirmation refused for '$name'"
-        return 1
-      }
-    return 0
-  fi
-  run_darkirc_key_helper "$name" "${confirm_args[@]}" \
+  run_darkirc_key_helper "$name" confirm-verification \
+    --tenant "$name" --scope-id "$scope_id" --contact "$contact" \
+    --enable-verification --json </dev/null \
     || {
       darkirc_verification_fail "verification confirmation refused for '$name'"
       return 1
@@ -2725,40 +2697,20 @@ darkirc_verification_retire_locked() {  # <tenant> <scope> <contact>
 # operation here alone would return success with one lifecycle lock, zero
 # writer locks and zero helper calls.
 darkirc_verification_args() {  # <operation> [args...]
-  local operation="$1" contact="" verdict="" attestation="" enable=false json=false
+  local operation="$1" contact="" enable=false json=false
   shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --contact) [[ $# -ge 2 && -z "$contact" ]] || die "$operation requires one --contact value"; contact="$2"; shift 2 ;;
-      --round-trip) [[ "$operation" == confirm-verification && $# -ge 2 && -z "$verdict" ]] \
-        || die "only confirm-verification accepts one --round-trip value"; verdict="$2"; shift 2 ;;
-      --attestation-in) [[ "$operation" == confirm-verification && $# -ge 2 && -z "$attestation" ]] \
-        || die "only confirm-verification accepts one --attestation-in value"
-        # The evidence reaches the helper on stdin only. `-` is the caller's
-        # redirect of its own measured output; a path is refused so no caller
-        # can point the helper at a file the tenant could have written.
-        [[ "$2" == "-" ]] || die "--attestation-in accepts only -"
-        attestation="$2"; shift 2 ;;
       --enable-stage-c) [[ "$enable" == false ]] || die "duplicate --enable-stage-c"; enable=true; shift ;;
       --json) [[ "$json" == false ]] || die "duplicate --json"; json=true; shift ;;
       *) die "unknown $operation argument: $1" ;;
     esac
   done
   [[ -n "$contact" ]] || die "$operation requires --contact"
-  if [[ "$operation" == confirm-verification ]]; then
-    [[ "$verdict" == verified || "$verdict" == failed ]] \
-      || die "confirm-verification requires --round-trip verified|failed"
-    if [[ "$verdict" == failed && -n "$attestation" ]]; then
-      die "a failed verdict carries no attestation"
-    fi
-  elif [[ -n "$verdict" || -n "$attestation" ]]; then
-    die "$operation does not accept --round-trip or --attestation-in"
-  fi
   # These operations build their own helper arguments after the gate, so only
   # the parsed values are handed forward.
   DARKIRC_VERIFICATION_CONTACT="$contact"
-  DARKIRC_VERIFICATION_VERDICT="$verdict"
-  DARKIRC_VERIFICATION_ATTESTATION="$attestation"
   DARKIRC_VERIFICATION_ENABLED="$enable"
 }
 
@@ -2832,7 +2784,7 @@ _darkirc_contact_command_locked() {
     return 0
   fi
 
-  # The release gate, checked before any lock is taken: a disabled Stage C
+  # The lifecycle lock is held. Check the gate before the writer lock: a disabled Stage C
   # command must not be able to block a tenant's writer lock even briefly. The
   # gate is rechecked inside each callback, where it guards the helper call.
   if [[ "$operation" == begin-verification || "$operation" == resume-verification \
@@ -2867,8 +2819,7 @@ _darkirc_contact_command_locked() {
       ;;
     confirm-verification)
       with_darkirc_writer_lock "$name" darkirc_verification_confirm_locked \
-        "$name" "$scope_id" "$DARKIRC_VERIFICATION_CONTACT" \
-        "$DARKIRC_VERIFICATION_VERDICT" "$DARKIRC_VERIFICATION_ATTESTATION"
+        "$name" "$scope_id" "$DARKIRC_VERIFICATION_CONTACT"
       ;;
     retire-verification)
       with_darkirc_writer_lock "$name" darkirc_verification_retire_locked \

@@ -1,10 +1,8 @@
 //! Isolated, test-only Stage C round-trip driver with synthetic peers.
 //!
-//! This driver is the caller half of Stage C. It drives the real public key
-//! manager API — no test-only library entry point, no library change — and it
-//! measures the bidirectional encrypted-DM round trip itself, so the
-//! attestation it hands to `confirm_verification` is a measured verdict rather
-//! than a local health claim.
+//! Exercise the public key-manager API and the gated operator path with the
+//! same isolated peers. The operator cases run a fresh mt-admin and attested
+//! helper process for each command.
 //!
 //! Isolation contract:
 //!
@@ -13,8 +11,7 @@
 //!   resolves the production `/home/<tenant>/lunarwing/state/darkirc` path.
 //! * `ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh` runs this file inside
 //!   a private mount namespace with a fresh, empty directory bound over `/home`.
-//! * The production command surface is unchanged: no helper verb and no mt-admin
-//!   subcommand is added for Stage C. The harness asserts that separately.
+//! * Only the test helper links the isolated encrypted-DM transport.
 //!
 //! The peers are synthetic: real x25519 keypairs, real ECDH, real HKDF and
 //! AES-GCM, with keys installed through the normal Stage A/B path. No daemon,
@@ -27,9 +24,6 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
-use hkdf::Hkdf;
 use lunarwing::darkirc_key_manager::{
     ActivationHealth, ActivationOutcome, CompatibilityAttestation, CompleteExchange,
     DEFAULT_OFFER_TTL_SECONDS, ExchangeState, KeyManagerError, Ledger, MAX_CLOCK_SKEW_SECONDS,
@@ -43,6 +37,12 @@ use lunarwing::darkirc_key_manager::{
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
+#[path = "darkirc_stage_c/operator.rs"]
+mod operator;
+#[path = "darkirc_stage_c/peers.rs"]
+mod peers;
+use peers::DRIVER_KDF_DOMAIN;
+
 type DriverResult<T> = Result<T, Box<dyn Error>>;
 
 /// Synthetic clock base. Every timestamp in this driver is derived from it, so
@@ -51,13 +51,6 @@ const NOW: i64 = 1_700_000_000;
 
 /// The baseline both synthetic tenants start from.
 const BASELINE: &str = "irc_listen = \"tcp://127.0.0.1:21001\"\n\n[rpc]\nrpc_listen = \"tcp://127.0.0.1:21002\"\n\n[net]\noutbound_connections = 7\n";
-
-/// Domain separator for this driver's own DM key schedule. It is deliberately
-/// not a production separator: nothing here is a production code path.
-const DRIVER_KDF_DOMAIN: &str = "lunarwing.darkirc.stage-c.driver.v1";
-
-const NONCE_OUTBOUND: [u8; 12] = [0x11; 12];
-const NONCE_INBOUND: [u8; 12] = [0x22; 12];
 
 /// One synthetic tenant rooted at the production path shape.
 struct Tenant {
@@ -93,10 +86,6 @@ impl Tenant {
     fn seed_baseline(&self) -> DriverResult<()> {
         update_baseline(&self.paths, &self.scope, BASELINE.as_bytes())?;
         Ok(())
-    }
-
-    fn config(&self) -> DriverResult<String> {
-        Ok(fs::read_to_string(self.dir.join("darkirc_config.toml"))?)
     }
 
     fn ledger_bytes(&self) -> DriverResult<Vec<u8>> {
@@ -176,49 +165,6 @@ fn keypair(seed: u8) -> Keypair {
         public: bs58::encode(public.as_bytes()).into_string(),
         private: bs58::encode(secret.as_bytes()).into_string(),
     }
-}
-
-fn decode_key(encoded: &str) -> DriverResult<[u8; 32]> {
-    let decoded = bs58::decode(encoded).into_vec()?;
-    let bytes: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| "key material is not 32 bytes")?;
-    Ok(bytes)
-}
-
-/// The DM key both sides derive from the installed contact pair.
-fn dm_key(own_private: &str, peer_public: &str) -> DriverResult<[u8; 32]> {
-    let secret = StaticSecret::from(decode_key(own_private)?);
-    let peer = X25519PublicKey::from(decode_key(peer_public)?);
-    let shared = secret.diffie_hellman(&peer);
-    let hkdf = Hkdf::<Sha256>::new(Some(DRIVER_KDF_DOMAIN.as_bytes()), shared.as_bytes());
-    let mut key = [0_u8; 32];
-    hkdf.expand(b"dm-round-trip", &mut key)
-        .map_err(|_| "HKDF expansion into a 32-byte key cannot fail")?;
-    Ok(key)
-}
-
-fn seal(key: &[u8; 32], nonce: &[u8; 12], plaintext: &[u8]) -> DriverResult<Vec<u8>> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    Ok(cipher
-        .encrypt(Nonce::from_slice(nonce), plaintext)
-        .map_err(|_| "AES-GCM sealing failed")?)
-}
-
-fn open(key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8]) -> DriverResult<Vec<u8>> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    Ok(cipher
-        .decrypt(Nonce::from_slice(nonce), ciphertext)
-        .map_err(|_| "AES-GCM opening failed")?)
-}
-
-/// Corrupt one authenticated byte so the peer's decryption genuinely fails.
-fn corrupt(ciphertext: &[u8]) -> Vec<u8> {
-    let mut damaged = ciphertext.to_vec();
-    if let Some(byte) = damaged.first_mut() {
-        *byte ^= 0xff;
-    }
-    damaged
 }
 
 /// Which direction of the round trip the driver deliberately breaks.
@@ -367,14 +313,7 @@ fn run_stage_b(tenant: &Tenant, own_offer: &str, now: i64) -> DriverResult<()> {
 
 /// Read one installed contact field from the tenant's active configuration.
 fn installed_field(tenant: &Tenant, contact: &str, field: &str) -> DriverResult<String> {
-    let document: toml::Table = toml::from_str(&tenant.config()?)?;
-    document
-        .get("contact")
-        .and_then(|contacts| contacts.get(contact))
-        .and_then(|entry| entry.get(field))
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{contact}.{field} is absent from {}", tenant.name).into())
+    peers::installed_field(&tenant.dir, contact, field)
 }
 
 /// Measure the bidirectional encrypted-DM round trip over the installed keys.
@@ -390,37 +329,27 @@ fn measure_round_trip(
     intent: &VerificationIntent,
     tamper: Tamper,
 ) -> DriverResult<RoundTrip> {
-    let a_private = installed_field(a, a_contact, "my_dm_chacha_secret")?;
-    let a_peer = installed_field(a, a_contact, "dm_chacha_public")?;
-    let b_private = installed_field(b, b_contact, "my_dm_chacha_secret")?;
-    let b_peer = installed_field(b, b_contact, "dm_chacha_public")?;
-    let a_key = dm_key(&a_private, &a_peer)?;
-    let b_key = dm_key(&b_private, &b_peer)?;
-    if a_key != b_key {
-        return Err("the two tenants do not derive the same DM key".into());
-    }
-
+    let local = (a.dir.as_path(), a_contact);
+    let peer = (b.dir.as_path(), b_contact);
     let outbound_plaintext =
         format!("{DRIVER_KDF_DOMAIN}|outbound|{}", intent.challenge).into_bytes();
-    let outbound = seal(&a_key, &NONCE_OUTBOUND, &outbound_plaintext)?;
-    let delivered = if matches!(tamper, Tamper::Outbound | Tamper::Both) {
-        corrupt(&outbound)
-    } else {
-        outbound
-    };
-    let outbound_decrypted = open(&b_key, &NONCE_OUTBOUND, &delivered)
-        .is_ok_and(|plaintext| plaintext == outbound_plaintext);
+    let outbound_decrypted = peers::deliver(
+        local,
+        peer,
+        &outbound_plaintext,
+        matches!(tamper, Tamper::Outbound | Tamper::Both),
+    )?
+    .is_some_and(|plaintext| plaintext == outbound_plaintext);
 
     let inbound_plaintext =
         format!("{DRIVER_KDF_DOMAIN}|inbound|{}", intent.challenge).into_bytes();
-    let reply = seal(&b_key, &NONCE_INBOUND, &inbound_plaintext)?;
-    let returned = if matches!(tamper, Tamper::Inbound | Tamper::Both) {
-        corrupt(&reply)
-    } else {
-        reply
-    };
-    let inbound_decrypted = open(&a_key, &NONCE_INBOUND, &returned)
-        .is_ok_and(|plaintext| plaintext == inbound_plaintext);
+    let inbound_decrypted = peers::deliver(
+        peer,
+        local,
+        &inbound_plaintext,
+        matches!(tamper, Tamper::Inbound | Tamper::Both),
+    )?
+    .is_some_and(|plaintext| plaintext == inbound_plaintext);
 
     Ok(RoundTrip {
         outbound_decrypted,

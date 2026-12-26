@@ -248,14 +248,13 @@ round trip can be driven today. Only this stage may advance `LocallyActivated` t
 `PeerVerified`, and only from a round-trip verdict the caller measured — never
 from local health.
 
-The operator path adds no evidence of its own. It accepts exactly two verdicts,
-`verified` and `failed`; there is no success flag and no optimistic default. A
-verified verdict must carry its attestation on stdin — a path is refused, so no
-caller can point the helper at a file the tenant could have written — and a
-failed verdict carries no attestation at all. No Stage C operation consults strict
-health or loaded-configuration evidence, and none restarts a service: verification
-changes no configuration, so there is nothing for the daemon to reload. A
-resumed intent is the recorded intent, returned without reopening its window.
+`confirm-verification` asks the helper's caller to measure the encrypted
+request at the peer and its reply locally. Both CLIs reject supplied verdicts
+and attestations. The [isolated harness](DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md)
+links a test transport into the same helper dispatch. The shipped executable
+has no live transport and refuses confirmation even with `--enable-stage-c`.
+Stage C never consults local health or loaded-configuration evidence and
+never restarts a service. Resume preserves the original intent and deadline.
 
 The bidirectional encrypted-DM round trip stays with the caller. The library owns
 the binding: the challenge is derived from this tenant's own transcript, the full

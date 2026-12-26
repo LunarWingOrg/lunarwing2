@@ -73,6 +73,15 @@ run_driver() {
   local prior_state=stage-c-success-a/lunarwing/state/darkirc/key-exchange
   mkdir -p "$RUN_DIR/home" "$RUN_DIR/prior/$prior_state" \
     || die "could not prepare the synthetic homes"
+  # Keep the operator scripts and both exact Cargo artifacts available even
+  # when the checkout and target directory disappear behind the private home.
+  mkdir -p "$RUN_DIR/scripts/ic-infrastructure-health-check" || die "could not prepare mt-admin"
+  cp "$IC_DIR/../ic-infrastructure-health-check/openrc-proxy-unit-contract.sh" \
+    "$RUN_DIR/scripts/ic-infrastructure-health-check/" || die "could not stage OpenRC contract"
+  cp -R "$IC_DIR/scripts/mt-admin-lib" "$IC_DIR/scripts/lunarwing-mt-admin.sh" \
+    "$SCRIPT_DIR/darkirc-stage-c-operator.sh" "$RUN_DIR/scripts/" || die "could not stage mt-admin"
+  cp -- "${STAGE_C_HELPER:?}" "$RUN_DIR/isolated-helper" || die "could not stage test helper"
+  cp -- "${STAGE_C_RELEASE_HELPER:?}" "$RUN_DIR/release-helper" || die "could not stage shipped helper"
   printf 'synthetic prior state\n' > "$RUN_DIR/prior/$prior_state/ledger.json" \
     || die "could not seed the synthetic tenant"
 
@@ -111,6 +120,9 @@ run_driver() {
     [[ /home -ef home && ! -e /home/stage-c-success-a ]]
     echo "PASS: the driver home hides the pre-existing synthetic tenant"
     export LUNARWING_DARKIRC_STAGE_C_SANDBOX=1
+    mkdir /home/.stage-c
+    mount -t tmpfs -o mode=0700 tmpfs /home/.stage-c
+    bash scripts/darkirc-stage-c-operator.sh setup
     exec ./driver "$@"
   ' bash "$RUN_DIR" "$home_root" "$@" || die "could not isolate or run the Stage C driver"
 }
@@ -174,7 +186,8 @@ case "$MODE" in
       /^#\[test\]/ { test_case = 1 }
       /^fn / && test_case { sub(/\(.*/, "", $2); print $2; test_case = 0; count++ }
       END { if (!count) exit 1 }
-    ' "$IC_DIR/tests/${DRIVER_TEST}.rs" || die "could not list driver tests"
+    ' "$IC_DIR/tests/${DRIVER_TEST}.rs" "$IC_DIR/tests/darkirc_stage_c/operator.rs" \
+      || die "could not list driver tests"
     exit 0
     ;;
 esac
@@ -182,7 +195,7 @@ esac
 assert_no_stage_c_promotion
 assert_stage_c_gated
 
-for command in cargo rustc taskset unshare mount realpath; do
+for command in cargo rustc taskset unshare mount realpath jq; do
   command -v "$command" >/dev/null 2>&1 || die "missing required tool: $command"
 done
 
@@ -190,6 +203,17 @@ cd "$IC_DIR" || die "cannot enter $IC_DIR"
 host="$(rustc -vV | awk '/^host:/ {print $2}')" || die "cannot determine Rust host"
 [[ -n "$host" ]] || die "missing Rust host"
 printf 'Building the Stage C driver and running it with a disposable /home\n'
+# Select the actual compiler artifacts rather than guessing hashed filenames
+# or accepting a helper override from the environment.
+artifacts="$(CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 taskset -c "$TASKSET_CPUS" \
+  cargo test -j"$JOBS" --test darkirc_stage_c_helper --no-run --message-format=json-render-diagnostics \
+  | jq -c 'select(.reason == "compiler-artifact" and .executable) | {name:.target.name,executable}')" \
+  || die "could not compile the Stage C helpers"
+STAGE_C_HELPER="$(jq -er 'select(.name == "darkirc_stage_c_helper").executable' <<<"$artifacts")" \
+  || die "missing isolated helper"
+STAGE_C_RELEASE_HELPER="$(jq -er 'select(.name == "lunarwing-darkirc-key-helper").executable' <<<"$artifacts")" \
+  || die "missing shipped helper"
+export STAGE_C_HELPER STAGE_C_RELEASE_HELPER
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 taskset -c "$TASKSET_CPUS" \
   cargo test -j"$JOBS" --test "$DRIVER_TEST" \
   --config "target.$host.runner=['bash','scripts/live-tests/darkirc-stage-c-roundtrip.sh','--cargo-runner']" \

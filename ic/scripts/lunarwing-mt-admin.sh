@@ -740,9 +740,9 @@ Commands:
                                    without --enable-stage-c, which is not
                                    authorized for live operation)
   darkirc-contact confirm-verification <tenant> --contact <c>
-        --round-trip verified|failed [--attestation-in -]
-                                   Commit the operator's measured verdict; a
-                                   verified verdict needs its evidence on stdin
+                                   Measure both encrypted deliveries for the
+                                   recorded intent (isolated harness only;
+                                   live confirmation is disabled)
   darkirc-contact retire-verification <tenant> --contact <c>
                                    Explicit retirement of a failed or overdue
                                    verification intent

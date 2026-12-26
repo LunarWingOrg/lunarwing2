@@ -1,11 +1,9 @@
 # DarkIRC Stage C isolated round-trip runbook
 
-**Status (2026-12-26):** the Stage C caller exists as an isolated, test-only
-driver, and the operator path now exists behind a release gate that is **closed
-by default**. The attested helper and `mt-admin` carry the four Stage C verbs,
-but every one of them refuses unless the invocation passes `--enable-stage-c`,
-which is not authorized for live operation. The harness proves that default
-refusal and the gated dispatch on every run. Live enablement is still gated on a
+**Status (2026-12-26):** Stage C is **disabled for live use**. The operator
+harness drives `mt-admin` through the attested helper with isolated peers.
+Only the test executable links the encrypted-DM transport. The shipped helper
+refuses confirmation even with the release gate open. Live enablement requires
 separate approval.
 
 Companion documents:
@@ -16,10 +14,10 @@ Companion documents:
 
 ## What this harness does and does not prove
 
-It proves that a caller which *measures* a bidirectional encrypted-DM round
-trip can drive Stage C end to end through the public key-manager API, and that
-every refusal, timeout, interruption, retirement and isolation case behaves as
-specified.
+The library cases exercise the public key-manager API. The operator cases
+use separate mt-admin and helper processes to measure both encrypted
+deliveries, interrupt and resume the original intent, and inspect the ledger
+after recovery.
 
 It does **not** prove a live round trip. Both peers are synthetic: real x25519
 keypairs, real ECDH, real HKDF and AES-GCM, with contacts installed through the
@@ -39,16 +37,16 @@ which is tracked as a separate Stage B follow-up.
 | File | Role |
 | --- | --- |
 | `ic/tests/darkirc_stage_c_roundtrip.rs` | isolated driver; every case is `#[ignore]`d and refuses to run outside the sandbox |
+| `ic/tests/darkirc_stage_c/` | operator cases, test helper entry point and isolated peer transport |
+| `ic/src/bin/lunarwing-darkirc-key-helper/verification.rs` | challenge, reply, measurement and confirmation |
 | `ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh` | operator harness; runs the compiled tests with an empty `/home` in a private mount namespace |
-
-The two files are deliberately separate: the driver is the caller, the harness
-is the operator wrapper. Neither one changes production behaviour.
+| `ic/scripts/live-tests/darkirc-stage-c-operator.sh` | disposable accounts, registry and pinned releases for the mt-admin dispatcher |
 
 ## Run
 
 Use an unprivileged Linux operator account with Bash, `cargo`, `rustc`,
-`taskset`, `unshare`, `mount`, `realpath` and `awk`. The host must allow
-unprivileged user and mount namespaces and bind mounts. No tenant account or
+`taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock` and `awk`. The host must allow
+unprivileged user and mount namespaces, bind mounts and executable tmpfs. No tenant account or
 service restart is required.
 
 ```bash
@@ -72,7 +70,7 @@ ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh --keep
 ```
 
 The defaults are `taskset -c 0-11` and `-j12`. Use `--taskset` and `--jobs`
-to select a subset of those CPUs or fewer build jobs. The nine driver cases
+to select a subset of those CPUs or fewer build jobs. The driver cases
 run serially. With `--keep`, the retained directory contains synthetic private
 keys; keep it owner-only and remove it after inspection.
 
@@ -115,31 +113,30 @@ init-specific call.
 
 ## The operator path
 
-The driver calls the **library** directly; it does not invoke the attested
-helper binary. The operator path that does invoke it is implemented and gated:
+Run the harness above to exercise these steps. The commands below describe its
+private namespace. Do not run them against live tenants.
 
 | Step | Library call the driver uses | Gated operator command |
 | --- | --- | --- |
 | open the window | `begin_verification(paths, scope, contact, now)` | `darkirc-contact begin-verification <tenant> --contact <c> --enable-stage-c` |
-| measure | driver-side round trip | none — the round trip is the caller's, never the helper's |
-| decide | `confirm_verification(paths, scope, contact, outcome, attestation, now)` | `darkirc-contact confirm-verification <tenant> --contact <c> --round-trip verified\|failed [--attestation-in -] --enable-stage-c` |
+| measure and decide | `read_verification_intent`, encrypted request and reply, `confirm_verification` | `darkirc-contact confirm-verification <tenant> --contact <c> --enable-stage-c` |
 | retire | `retire_verification(paths, scope, contact, now)` | `darkirc-contact retire-verification <tenant> --contact <c> --enable-stage-c` |
 | resume | `recover`, then `read_verification_intent(paths, scope, contact)` | `darkirc-contact resume-verification <tenant> --contact <c> --enable-stage-c` |
 
-Rules the operator path enforces, each covered by
-`ic/scripts/tests/test-darkirc-stage-c-gate.sh`:
+The shell gate fixture checks argument handling and locks. The isolated
+operator cases check the following behavior against real tenant state:
 
 - **Refusal is the default.** Without `--enable-stage-c` every command refuses
   before the writer lock is taken, so a disabled command cannot block a tenant's
   writer lock even briefly. No exported variable opens the gate; the helper
   refuses again unless mt-admin asks for it by name.
-- **Only measured evidence can promote.** The helper accepts exactly two
-  verdicts, `verified` and `failed`. There is no success flag and no optimistic
-  default. A verified verdict must carry its attestation on **stdin** — a path
-  is refused, so no caller can point the helper at a file the tenant could have
-  written, and `run_darkirc_key_helper` changes directory into the tenant's home
-  so a relative redirect would have resolved there. A failed verdict carries no
-  attestation at all.
+- **Confirmation measures the exchange.** Both CLIs reject `--round-trip` and
+  `--attestation-in`. The helper reads the original intent, sends its transaction
+  ID, challenge and a fresh probe to the peer, checks the decrypted request,
+  and checks the peer's distinct reply after local decryption. It rechecks the
+  intent before submission. Only a complete exchange produces an attestation.
+  A decryption failure produces a failed verdict. A missing observation,
+  interruption or wrong echo leaves the intent available for resume.
 - **Local health is never Stage C evidence.** No Stage C operation consults
   strict health or loaded-configuration evidence, and none restarts a service:
   verification changes no configuration, so there is nothing for the daemon to
@@ -272,8 +269,7 @@ in `src/agent/session.rs`, `src/channels/web/util.rs` and
 
 ## Known limits
 
-- The round trip is a driver-side simulation of an encrypted DM exchange, not a
-  live IRC/OMEMO exchange.
+- The transport connects two isolated peers. No live IRC exchange takes place.
 - The Stage B loaded-configuration evidence is the library's own read, not a
   daemon measurement (see above).
 - A synthetic pair proves the caller's contract, not the peer's implementation.
