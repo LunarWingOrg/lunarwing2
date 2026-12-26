@@ -979,18 +979,21 @@ mod tests {
         }
     }
 
-    /// Definitions that must stay behind `cfg(test)`.
-    ///
-    /// Each entry is written with its leading space, so a scan cannot match the
-    /// definition itself or a `mod`/`use` line that merely contains the word.
-    const TEST_ONLY_DEFINITIONS: [&str; 3] = [
-        " pub struct PeerOmemoCapabilities",
-        " impl PeerOmemoCapabilities",
-        " pub const PEER_PQ_NAMESPACE",
+    /// Definitions that must stay behind `cfg(test)`, each written as the
+    /// prefix its own definition line starts with.
+    const TEST_ONLY_DEFINITIONS: [&str; 4] = [
+        "pub struct PeerOmemoCapabilities",
+        "impl PeerOmemoCapabilities",
+        "pub const PEER_PQ_NAMESPACE",
+        "pub const PEER_PQ_DIAGNOSTIC_FEATURES",
     ];
 
-    /// The attribute that must sit directly above each gated definition.
+    /// The attribute that must appear in each gated definition's own
+    /// attribute block.
     const TEST_ONLY_ATTRIBUTE: &str = "#[cfg(test)]";
+
+    /// The line that opens this module's `#[cfg(test)] mod tests` block.
+    const TESTS_MODULE_LINE: &str = "mod tests {";
 
     /// Names no other module may reference, because none of them exist in a
     /// production build.
@@ -1018,11 +1021,61 @@ mod tests {
         source.lines().map(str::to_string).collect()
     }
 
-    /// Index of the line this module defines `definition` on, if it does.
-    fn definition_index(lines: &[String], definition: &str) -> Option<usize> {
-        lines
+    /// The lines of this module that a production build compiles: everything
+    /// before its own `#[cfg(test)] mod tests` block.
+    ///
+    /// Scanning only this region is what keeps the check from matching the
+    /// needles and prose that state the boundary, which live in the test module
+    /// below and are not production code.
+    fn production_source() -> Vec<String> {
+        let lines = this_module_source();
+        let tests_start = lines
             .iter()
-            .position(|line| is_scannable_code_line(line) && line.contains(definition))
+            .position(|line| line.trim() == TESTS_MODULE_LINE)
+            .unwrap_or_else(|| panic!("this module must still declare {TESTS_MODULE_LINE}"));
+        lines.into_iter().take(tests_start).collect()
+    }
+
+    /// The definitions this module gates, and the lines they are defined on.
+    ///
+    /// Panics when a definition is missing, so the boundary cannot pass
+    /// vacuously by a definition being renamed or moved out of the region.
+    fn gated_definition_lines(lines: &[String]) -> Vec<(String, usize)> {
+        TEST_ONLY_DEFINITIONS
+            .iter()
+            .map(|definition| {
+                let index = lines
+                    .iter()
+                    .position(|line| line.trim_start().starts_with(definition))
+                    .unwrap_or_else(|| {
+                        panic!("{definition} must be defined in this module's production region")
+                    });
+                ((*definition).to_string(), index)
+            })
+            .collect()
+    }
+
+    /// Whether the contiguous attribute block directly above `index` contains
+    /// `TEST_ONLY_ATTRIBUTE`.
+    ///
+    /// Attributes may sit in any order among themselves — `#[cfg(test)]` and
+    /// `#[derive(..)]` above a struct are both attributes of that struct — so
+    /// the check walks the whole block rather than only the line above. It
+    /// stops at the first line that is not an attribute, which keeps an
+    /// attribute belonging to an unrelated item from satisfying it.
+    fn has_test_only_attribute(lines: &[String], index: usize) -> bool {
+        let mut cursor = index;
+        while cursor > 0 {
+            cursor -= 1;
+            let above = lines[cursor].trim();
+            if above == TEST_ONLY_ATTRIBUTE {
+                return true;
+            }
+            if !above.starts_with("#[") || !above.ends_with(']') {
+                return false;
+            }
+        }
+        false
     }
 
     /// Every `.rs` file under `root`, recursively.
@@ -1081,24 +1134,42 @@ mod tests {
         // not be able to name the reader at all, so wiring a peer's
         // `disco#info` into a send or receive decision fails to compile
         // instead of passing a review.
-        let lines = this_module_source();
+        let lines = production_source();
+        let definitions = gated_definition_lines(&lines);
 
-        for definition in TEST_ONLY_DEFINITIONS {
-            let index = definition_index(&lines, definition)
-                .unwrap_or_else(|| panic!("{definition} must still be defined in this module"));
-
-            // The attribute must be the line directly above, so it applies to
-            // this definition rather than to an unrelated item nearby.
-            let attribute = lines
-                .get(index.wrapping_sub(1))
-                .map(String::as_str)
-                .unwrap_or_default();
-            assert_eq!(
-                attribute.trim(),
-                TEST_ONLY_ATTRIBUTE,
-                "{definition} must carry {TEST_ONLY_ATTRIBUTE} on the line directly above it"
+        for (definition, index) in definitions {
+            assert!(
+                has_test_only_attribute(&lines, index),
+                "{definition} must carry {TEST_ONLY_ATTRIBUTE} in its own attribute block"
             );
         }
+    }
+
+    #[test]
+    fn the_gate_check_fails_for_an_ungated_definition() {
+        // A control that cannot fail is not a control. This checks the checker
+        // against a definition whose gate is missing, and against one whose
+        // gate belongs to an unrelated item above it, so the boundary test
+        // above cannot pass vacuously.
+        let ungated = vec![
+            "pub struct Unrelated;".to_string(),
+            "pub struct PeerOmemoCapabilities {".to_string(),
+        ];
+        assert!(!has_test_only_attribute(&ungated, 1));
+
+        let borrowed_attribute = vec![
+            "#[cfg(test)]".to_string(),
+            "pub struct Unrelated;".to_string(),
+            "pub struct PeerOmemoCapabilities {".to_string(),
+        ];
+        assert!(!has_test_only_attribute(&borrowed_attribute, 2));
+
+        let gated = vec![
+            "#[cfg(test)]".to_string(),
+            "#[derive(Debug)]".to_string(),
+            "pub struct PeerOmemoCapabilities {".to_string(),
+        ];
+        assert!(has_test_only_attribute(&gated, 2));
     }
 
     #[test]
