@@ -197,6 +197,31 @@ downgrade is still visible:
   the manager. Session lookups leave it unchanged, and the bridge omits it.
   See G5 point 4 in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
+- **OMEMO per-conversation stack selection is persisted, test-only.** G5
+  point 3 requires that which stack serves a conversation is a stored
+  property of that conversation, never inferred from a session that happens
+  to exist. `pq::ConversationStack` names the two values a selection record
+  may hold, and the test-only `stack_selection` module in
+  `ic/src/channels/xmpp/omemo/store.rs` persists the choice per conversation
+  in `conversation-stacks.json` under the account root — outside `v2`, so a
+  profile migration cannot retire, move or rewrite it. `selected_stack` reads
+  that record and nothing else; a session staged in either store never decides
+  it. A missing record and an explicit legacy record are both served by the
+  legacy path. An unrecognised label, an unsupported version and a malformed
+  record are each refused, and an unavailable selected store is refused with no
+  silent fallback. The record is published by an `fsync`ed sibling rename, so an
+  interruption leaves the previous committed record and never serves an
+  uncommitted choice. The second stack in the harness is a clearly labelled
+  test double (`SecondStackTestDouble`) that reuses the classical record format
+  at its own root; it is not a post-quantum stack, and the isolation it proves
+  (distinct roots, identities, device IDs, device lists, bundle caches, prekey
+  pools and PEP node names, with one peer address reused across both stores)
+  cannot discharge G2 or G7. Everything in this bullet is compiled only under
+  `cfg(test)`: a production build cannot name `ConversationStack` or reach a
+  selection record, and a source scan keeps every reference inside a test-only
+  module. No key material, no session state, and production publishing stays
+  disabled. See G5 in
+  [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **Local OMEMO device IDs must be in `1..=2^31−1`.** If
   `XMPP_OMEMO_DEVICE_ID` exceeds that range, the open fails before recovery.
   Otherwise, recovery may clean up staging before the store reads the ID

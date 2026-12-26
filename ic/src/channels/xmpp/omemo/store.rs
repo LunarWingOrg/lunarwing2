@@ -1595,7 +1595,7 @@ mod tests {
 
     use super::*;
 
-    fn store_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    pub(super) fn store_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -2031,7 +2031,7 @@ mod tests {
 
     /// Apply the first `applied` steps of a real migration plan against a
     /// synthetic staging tree, then abandon it as a killed process would.
-    fn interrupt_migration(store: &OmemoStore, applied: usize) -> PathBuf {
+    pub(super) fn interrupt_migration(store: &OmemoStore, applied: usize) -> PathBuf {
         interrupt_migration_up_to(store, 0, applied)
     }
 
@@ -2775,5 +2775,986 @@ mod tests {
         assert!(!staging.exists());
         assert!(!store.identity_path().exists());
         assert!(store_files(dir.path()) == before);
+    }
+}
+
+
+/// Test-only harness for G5's per-conversation stack selection.
+///
+/// Gate G5 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` states three rules this
+/// module makes checkable while LunarWing has no second session stack:
+///
+/// 1. Which stack serves a conversation is a **stored property of that
+///    conversation**, never inferred from a session that happens to exist.
+/// 2. The two stacks keep **separate everything** — roots, identities, device
+///    lists, PEP nodes, prekeys, session records and trust data — and neither
+///    may look up or consume the other's records.
+/// 3. Every new persistence step is **restart-safe**: an interruption leaves
+///    the previous committed record, a retry succeeds, and a refused write
+///    changes nothing.
+///
+/// Nothing here ships. The whole module is behind `#[cfg(test)]`, so a
+/// production build cannot name [`ConversationStack`] or reach a selection
+/// record at all; `pq.rs` keeps the same boundary under a source scan.
+///
+/// The second stack is modelled by [`SecondStackTestDouble`], which is
+/// explicitly **not** a post-quantum stack: it reuses the classical record
+/// format at a distinct root so isolation can be proven, and it cannot
+/// discharge G2 or G7.
+#[cfg(test)]
+mod stack_selection {
+    use std::collections::BTreeSet;
+
+    use tempfile::TempDir;
+
+    use super::tests::{interrupt_migration, store_files};
+    use super::*;
+    use pq::ConversationStack;
+
+    /// Selection record file, under the account root and deliberately outside
+    /// `v2`: a profile migration retires directories inside `v2`, and the
+    /// account's stack choice must not be moved, retired or rewritten by one.
+    const SELECTION_FILE: &str = "conversation-stacks.json";
+    const SELECTION_VERSION: u32 = 1;
+
+    const CONVERSATION_A: &str = "carol@example.com";
+    const CONVERSATION_B: &str = "dave@example.com";
+
+    /// The legacy stack's PEP nodes, as `xmpp/mod.rs` requests them.
+    const LEGACY_DEVICES_NODE: &str = "eu.siacs.conversations.axolotl.devicelist";
+    const LEGACY_BUNDLES_NODE: &str = "eu.siacs.conversations.axolotl.bundles";
+
+    /// The second stack's PEP nodes, as proto-XEP 0.0.16 §4.2 states them.
+    ///
+    /// Names only. Production publishes nothing under either node: the
+    /// advertising half of discovery stays classical.
+    const SECOND_DEVICES_NODE: &str = "urn:monocles:omemo-pq:1:devices";
+    const SECOND_BUNDLES_NODE: &str = "urn:monocles:omemo-pq:1:bundles";
+
+    /// Why a selection could not be read, written or served.
+    ///
+    /// No variant carries a persisted label or conversation key: a rejected
+    /// value is reported as a fixed reason, the same rule the profile-tag
+    /// refusal follows.
+    #[derive(Debug, thiserror::Error)]
+    pub(super) enum StackSelectionError {
+        #[error("I/O error: {0}")]
+        Io(#[from] io::Error),
+        #[error("malformed OMEMO stack selection record")]
+        Malformed,
+        #[error("unsupported OMEMO stack selection record version")]
+        UnsupportedVersion,
+        #[error("unsupported OMEMO stack selection label")]
+        UnsupportedLabel,
+        #[error("invalid OMEMO conversation key")]
+        InvalidConversation,
+        #[error("selected OMEMO stack store is unavailable")]
+        StoreUnavailable(ConversationStack),
+    }
+
+    /// The persisted record: conversation key -> stack label.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct SelectionDisk {
+        version: u32,
+        #[serde(default)]
+        selections: BTreeMap<String, String>,
+    }
+
+    impl SelectionDisk {
+        fn empty() -> Self {
+            Self {
+                version: SELECTION_VERSION,
+                selections: BTreeMap::new(),
+            }
+        }
+    }
+
+    fn validate_conversation(conversation: &str) -> Result<(), StackSelectionError> {
+        if conversation.trim().is_empty() {
+            return Err(StackSelectionError::InvalidConversation);
+        }
+        Ok(())
+    }
+
+    impl OmemoStore {
+        /// Where the account's per-conversation stack choices are persisted.
+        pub(super) fn selection_path(&self) -> PathBuf {
+            self.root.join(SELECTION_FILE)
+        }
+
+        /// The uncommitted sibling an interrupted write leaves behind.
+        pub(super) fn selection_tmp_path(&self) -> PathBuf {
+            self.selection_path().with_extension("tmp")
+        }
+
+        /// Read and validate the whole record.
+        ///
+        /// A missing file is an empty record, which is what keeps every
+        /// existing conversation on the legacy path. Anything present but not
+        /// fully understood is refused — never partially served and never
+        /// defaulted.
+        fn read_selection_record(&self) -> Result<SelectionDisk, StackSelectionError> {
+            let path = self.selection_path();
+            if !path.try_exists()? {
+                return Ok(SelectionDisk::empty());
+            }
+            let disk: SelectionDisk = serde_json::from_slice(&fs::read(&path)?)
+                .map_err(|_| StackSelectionError::Malformed)?;
+            if disk.version != SELECTION_VERSION {
+                return Err(StackSelectionError::UnsupportedVersion);
+            }
+            for (conversation, label) in &disk.selections {
+                validate_conversation(conversation)?;
+                if ConversationStack::from_label(label).is_none() {
+                    return Err(StackSelectionError::UnsupportedLabel);
+                }
+            }
+            Ok(disk)
+        }
+
+        /// The stack that serves `conversation`.
+        ///
+        /// Read from the record only. A session that happens to exist in
+        /// either store is never consulted: inferring the choice from cached
+        /// session state is exactly what G5 point 3 forbids.
+        pub(super) fn selected_stack(
+            &self,
+            conversation: &str,
+        ) -> Result<ConversationStack, StackSelectionError> {
+            validate_conversation(conversation)?;
+            let disk = self.read_selection_record()?;
+            match disk.selections.get(conversation) {
+                None => Ok(ConversationStack::Legacy),
+                Some(label) => ConversationStack::from_label(label)
+                    .ok_or(StackSelectionError::UnsupportedLabel),
+            }
+        }
+
+        /// Persist an explicit choice.
+        ///
+        /// The write is atomic: a sibling temporary file is written and
+        /// `fsync`ed, then renamed over the record, so an interruption leaves
+        /// either the previous committed record or the new one.
+        pub(super) fn select_stack(
+            &self,
+            conversation: &str,
+            stack: ConversationStack,
+        ) -> Result<(), StackSelectionError> {
+            let mut disk = self.read_selection_record()?;
+            validate_conversation(conversation)?;
+            disk.selections
+                .insert(conversation.to_string(), stack.as_str().to_string());
+            let body =
+                serde_json::to_vec_pretty(&disk).map_err(|_| StackSelectionError::Malformed)?;
+            write_atomic_bytes(&self.selection_path(), &body)?;
+            Ok(())
+        }
+
+        /// Persist a choice named by label, refusing a label this build cannot
+        /// serve. An unknown label changes nothing on disk.
+        pub(super) fn select_by_label(
+            &self,
+            conversation: &str,
+            label: &str,
+        ) -> Result<ConversationStack, StackSelectionError> {
+            let stack = ConversationStack::from_label(label)
+                .ok_or(StackSelectionError::UnsupportedLabel)?;
+            self.select_stack(conversation, stack)?;
+            Ok(stack)
+        }
+
+        /// Remove the temporary file an interrupted write leaves behind.
+        ///
+        /// Safe because the record is published by rename: a temporary file
+        /// that never reached the record is an uncommitted write.
+        pub(super) fn discard_interrupted_selection_write(
+            &self,
+        ) -> Result<(), StackSelectionError> {
+            let tmp = self.selection_tmp_path();
+            if tmp.try_exists()? {
+                fs::remove_file(tmp)?;
+            }
+            Ok(())
+        }
+
+        /// Test fixture: place arbitrary bytes where the record lives.
+        fn write_raw_selection(&self, body: &[u8]) -> Result<(), StackSelectionError> {
+            fs::write(self.selection_path(), body)?;
+            Ok(())
+        }
+
+        /// Test fixture: an uncommitted write stopped at one of its steps.
+        fn stage_interrupted_selection_write(&self, body: &[u8], window: &str) {
+            let tmp = self.selection_tmp_path();
+            match window {
+                "tmp-created" => fs::write(&tmp, b"").unwrap(),
+                "tmp-written" => {
+                    let mut file = fs::File::create(&tmp).unwrap();
+                    file.write_all(body).unwrap();
+                    file.sync_all().unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A clearly labelled stand-in for the second session stack.
+    ///
+    /// It is **not** a post-quantum stack and cannot discharge G2 or G7: it
+    /// reuses the classical record format at its own root so that isolation,
+    /// selection and recovery can be proven while LunarWing has no compatible
+    /// session implementation.
+    struct SecondStackTestDouble {
+        root: PathBuf,
+        store: Option<OmemoStore>,
+    }
+
+    impl SecondStackTestDouble {
+        const LABEL: &'static str = "second-stack-test-double";
+
+        fn open(root: &Path) -> Self {
+            let store = OmemoStore::new(root).ok();
+            Self {
+                root: root.to_path_buf(),
+                store,
+            }
+        }
+
+        /// A double whose store cannot be opened — the "selected store is
+        /// unavailable" case, which must refuse rather than fall back.
+        fn unavailable(root: &Path) -> Self {
+            Self {
+                root: root.to_path_buf(),
+                store: None,
+            }
+        }
+
+        fn label(&self) -> &'static str {
+            Self::LABEL
+        }
+
+        fn root(&self) -> &Path {
+            &self.root
+        }
+
+        fn store(&self) -> Result<&OmemoStore, StackSelectionError> {
+            self.store
+                .as_ref()
+                .ok_or(StackSelectionError::StoreUnavailable(
+                    ConversationStack::SecondTest,
+                ))
+        }
+
+        fn devices_node(&self) -> &'static str {
+            SECOND_DEVICES_NODE
+        }
+
+        fn bundles_node(&self) -> &'static str {
+            SECOND_BUNDLES_NODE
+        }
+    }
+
+    /// One account, two stacks, and the record that says which serves what.
+    struct StackHarness {
+        legacy: OmemoStore,
+        second: SecondStackTestDouble,
+    }
+
+    impl StackHarness {
+        fn new(legacy_root: &Path, second_root: &Path) -> Self {
+            Self {
+                legacy: OmemoStore::new(legacy_root).unwrap(),
+                second: SecondStackTestDouble::open(second_root),
+            }
+        }
+
+        /// The store that serves `conversation`, refusing an unavailable
+        /// selection instead of silently falling back to the legacy path.
+        fn resolve(&self, conversation: &str) -> Result<&OmemoStore, StackSelectionError> {
+            match self.legacy.selected_stack(conversation)? {
+                ConversationStack::Legacy => Ok(&self.legacy),
+                ConversationStack::SecondTest => self.second.store(),
+            }
+        }
+    }
+
+    /// A peer address reused across both stores, so any cross-store lookup
+    /// would show up as the wrong record being served.
+    fn shared_address() -> Address {
+        Address::new(b"bob@example.com", 9)
+    }
+
+    fn stage_peer_record(
+        store: &OmemoStore,
+        address: &Address,
+        session: &[u8],
+        pin: &[u8],
+        devices: &[u32],
+        bundle_xml: &str,
+    ) {
+        let session_path = store.session_path_for_addr(address);
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let disk = SessionDisk {
+            session_b64: B64.encode(session),
+            extra_data_b64: None,
+        };
+        fs::write(session_path, serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
+
+        let pin_path = store.trusted_identity_path_for_addr(address);
+        fs::create_dir_all(pin_path.parent().unwrap()).unwrap();
+        fs::write(pin_path, pin).unwrap();
+
+        store
+            .save_remote_device_list("bob@example.com", devices)
+            .unwrap();
+        store
+            .save_remote_bundle("bob@example.com", address.device_id() as u32, bundle_xml)
+            .unwrap();
+    }
+
+    fn has_session(store: &OmemoStore, address: &Address) -> bool {
+        store
+            .open_signal_state(0)
+            .unwrap()
+            .store_context
+            .contains_session(address)
+            .unwrap()
+    }
+
+    fn selection_bytes(store: &OmemoStore) -> Option<Vec<u8>> {
+        fs::read(store.selection_path()).ok()
+    }
+
+    /// Two roots, two initialised stores, one shared peer address.
+    fn isolated_harness() -> (TempDir, TempDir, StackHarness) {
+        let legacy_dir = TempDir::new().unwrap();
+        let second_dir = TempDir::new().unwrap();
+        let harness = StackHarness::new(legacy_dir.path(), second_dir.path());
+        harness.legacy.initialize(0).unwrap();
+        harness.second.store().unwrap().initialize(0).unwrap();
+        (legacy_dir, second_dir, harness)
+    }
+
+    /// G5 item 1: one conversation stays classical, the other is explicitly
+    /// switched to the test profile, and two reopens serve the same stores.
+    #[test]
+    fn two_conversations_keep_their_selection_across_two_reopens() {
+        let (legacy_dir, second_dir, harness) = isolated_harness();
+        assert_eq!(
+            harness.legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy,
+            "a conversation with no stored selection stays on the legacy path"
+        );
+
+        harness
+            .legacy
+            .select_stack(CONVERSATION_B, ConversationStack::SecondTest)
+            .unwrap();
+
+        for reopen in 1..=2 {
+            let reopened = StackHarness::new(legacy_dir.path(), second_dir.path());
+            assert_eq!(
+                reopened.legacy.selected_stack(CONVERSATION_A).unwrap(),
+                ConversationStack::Legacy,
+                "reopen {reopen} must keep the classical conversation classical"
+            );
+            assert_eq!(
+                reopened.legacy.selected_stack(CONVERSATION_B).unwrap(),
+                ConversationStack::SecondTest,
+                "reopen {reopen} must keep the switched conversation switched"
+            );
+            assert_eq!(
+                reopened.resolve(CONVERSATION_A).unwrap().v2_dir(),
+                reopened.legacy.v2_dir(),
+                "reopen {reopen} must serve the classical conversation from the legacy store"
+            );
+            assert_eq!(
+                reopened.resolve(CONVERSATION_B).unwrap().v2_dir(),
+                reopened.second.store().unwrap().v2_dir(),
+                "reopen {reopen} must serve the switched conversation from the second store"
+            );
+        }
+    }
+
+    /// G5 item 1: an existing conversation keeps working on the legacy path
+    /// when another conversation is switched, and an explicitly written legacy
+    /// selection is indistinguishable from no record at all.
+    #[test]
+    fn switching_one_conversation_leaves_the_other_on_the_legacy_path() {
+        let (legacy_dir, second_dir, harness) = isolated_harness();
+        let address = shared_address();
+        stage_peer_record(
+            &harness.legacy,
+            &address,
+            b"legacy-session",
+            &[1u8; 33],
+            &[9],
+            "<legacy/>",
+        );
+        let legacy_before = store_files(harness.legacy.v2_dir());
+
+        harness
+            .legacy
+            .select_stack(CONVERSATION_B, ConversationStack::SecondTest)
+            .unwrap();
+        harness
+            .legacy
+            .select_stack(CONVERSATION_A, ConversationStack::Legacy)
+            .unwrap();
+
+        let reopened = StackHarness::new(legacy_dir.path(), second_dir.path());
+        assert_eq!(
+            reopened.legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy
+        );
+        assert!(
+            has_session(&reopened.legacy, &address),
+            "the legacy session must still serve the classical conversation"
+        );
+        let legacy_after = store_files(reopened.legacy.v2_dir());
+        for (path, bytes) in &legacy_before {
+            let relative = path.strip_prefix(reopened.legacy.v2_dir()).unwrap();
+            if relative.starts_with("sessions") || relative.starts_with("trusted_identities") {
+                assert_eq!(
+                    legacy_after.get(path),
+                    Some(bytes),
+                    "switching must not rewrite {relative:?}"
+                );
+            }
+        }
+        let session_records = legacy_after
+            .keys()
+            .filter(|path| path.starts_with(reopened.legacy.sessions_dir()))
+            .count();
+        assert_eq!(
+            session_records, 1,
+            "the legacy store must keep exactly its own session record"
+        );
+        assert!(
+            !has_session(reopened.second.store().unwrap(), &address),
+            "the second store must not have gained a legacy session"
+        );
+    }
+
+    /// G5 item 1: selection is read from the record alone. A session that
+    /// happens to exist in either store never decides which stack serves a
+    /// conversation.
+    #[test]
+    fn selection_is_never_inferred_from_a_cached_session() {
+        let (_legacy_dir, _second_dir, harness) = isolated_harness();
+        let address = shared_address();
+        // A second-stack session exists for conversation A's peer, and a legacy
+        // session for conversation B's peer. Neither may be inferred.
+        stage_peer_record(
+            harness.second.store().unwrap(),
+            &address,
+            b"second-session",
+            &[2u8; 33],
+            &[9],
+            "<second/>",
+        );
+        let other = Address::new(CONVERSATION_B.as_bytes(), 9);
+        stage_peer_record(
+            &harness.legacy,
+            &other,
+            b"legacy-session-b",
+            &[3u8; 33],
+            &[9],
+            "<legacy/>",
+        );
+
+        assert!(has_session(harness.second.store().unwrap(), &address));
+        assert!(has_session(&harness.legacy, &other));
+        assert_eq!(
+            harness.legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy,
+            "a second-store session must not switch an unselected conversation"
+        );
+        assert_eq!(
+            harness.legacy.selected_stack(CONVERSATION_B).unwrap(),
+            ConversationStack::Legacy,
+            "a legacy session must not decide an unselected conversation either"
+        );
+    }
+
+    /// G5 item 1: an invalid choice is refused and leaves no record behind.
+    #[test]
+    fn an_invalid_choice_is_refused_without_writing_a_record() {
+        let (_legacy_dir, _second_dir, harness) = isolated_harness();
+        let before = selection_bytes(&harness.legacy);
+
+        for label in [
+            "",
+            "urn:monocles:omemo-pq:1",
+            "legacy-omemo-0.3.0 ",
+            "Legacy-Omemo-0.3.0",
+            "second-stack",
+        ] {
+            let refused = harness.legacy.select_by_label(CONVERSATION_A, label);
+            assert!(
+                matches!(refused, Err(StackSelectionError::UnsupportedLabel)),
+                "label {label:?} must be refused, got {refused:?}"
+            );
+        }
+        assert_eq!(
+            selection_bytes(&harness.legacy),
+            before,
+            "a refused choice must not create or change the record"
+        );
+
+        let refused = harness.legacy.select_stack("", ConversationStack::Legacy);
+        assert!(matches!(
+            refused,
+            Err(StackSelectionError::InvalidConversation)
+        ));
+        assert_eq!(selection_bytes(&harness.legacy), before);
+    }
+
+    /// G5 item 1: an unavailable selected store is refused. There is no silent
+    /// fallback to the legacy stack.
+    #[test]
+    fn an_unavailable_selected_store_is_refused_without_falling_back() {
+        let (legacy_dir, second_dir, harness) = isolated_harness();
+        harness
+            .legacy
+            .select_stack(CONVERSATION_B, ConversationStack::SecondTest)
+            .unwrap();
+
+        let unavailable = StackHarness {
+            legacy: OmemoStore::new(legacy_dir.path()).unwrap(),
+            second: SecondStackTestDouble::unavailable(second_dir.path()),
+        };
+
+        let refused = unavailable.resolve(CONVERSATION_B);
+        assert!(
+            matches!(
+                refused,
+                Err(StackSelectionError::StoreUnavailable(
+                    ConversationStack::SecondTest
+                ))
+            ),
+            "an unavailable selected store must refuse, got {refused:?}"
+        );
+        assert!(
+            unavailable.resolve(CONVERSATION_A).is_ok(),
+            "the classical conversation must still be served"
+        );
+    }
+
+    /// G5 item 2: distinct roots, identities, device IDs, device lists, PEP
+    /// nodes, prekey pools, session records and trust data.
+    #[test]
+    fn the_two_stacks_share_no_root_identity_device_list_or_pep_node() {
+        let (_legacy_dir, _second_dir, harness) = isolated_harness();
+        let legacy = &harness.legacy;
+        let second = harness.second.store().unwrap();
+
+        assert_ne!(legacy.v2_dir(), second.v2_dir(), "roots must differ");
+        assert_ne!(legacy.root, second.root);
+
+        let legacy_meta = legacy.initialize(0).unwrap();
+        let second_meta = second.initialize(0).unwrap();
+        assert_ne!(
+            legacy_meta.fingerprint, second_meta.fingerprint,
+            "each stack must own its identity"
+        );
+        assert_ne!(
+            legacy_meta.device_id, second_meta.device_id,
+            "each stack must own its device ID"
+        );
+
+        let address = shared_address();
+        stage_peer_record(
+            legacy,
+            &address,
+            b"legacy-session",
+            &[1u8; 33],
+            &[9, 11],
+            "<legacy/>",
+        );
+        stage_peer_record(
+            second,
+            &address,
+            b"second-session",
+            &[2u8; 33],
+            &[9, 12],
+            "<second/>",
+        );
+
+        let legacy_device_list =
+            fs::read(legacy.device_list_cache_path("bob@example.com")).unwrap();
+        let second_device_list =
+            fs::read(second.device_list_cache_path("bob@example.com")).unwrap();
+        assert_ne!(
+            legacy_device_list, second_device_list,
+            "device lists must be separate records"
+        );
+        assert_ne!(
+            fs::read(legacy.bundle_cache_path("bob@example.com", 9)).unwrap(),
+            fs::read(second.bundle_cache_path("bob@example.com", 9)).unwrap(),
+            "bundle caches must be separate records"
+        );
+
+        let legacy_prekeys: BTreeSet<Vec<u8>> = store_files(&legacy.prekeys_dir())
+            .into_values()
+            .collect();
+        let second_prekeys: BTreeSet<Vec<u8>> = store_files(&second.prekeys_dir())
+            .into_values()
+            .collect();
+        assert!(
+            legacy_prekeys.is_disjoint(&second_prekeys),
+            "the two prekey pools must not share key material"
+        );
+
+        assert_eq!(
+            LEGACY_DEVICES_NODE,
+            "eu.siacs.conversations.axolotl.devicelist"
+        );
+        assert_eq!(
+            LEGACY_BUNDLES_NODE,
+            "eu.siacs.conversations.axolotl.bundles"
+        );
+        assert_eq!(
+            harness.second.devices_node(),
+            "urn:monocles:omemo-pq:1:devices"
+        );
+        assert_eq!(
+            harness.second.bundles_node(),
+            "urn:monocles:omemo-pq:1:bundles"
+        );
+        assert_ne!(harness.second.devices_node(), LEGACY_DEVICES_NODE);
+        assert_ne!(harness.second.bundles_node(), LEGACY_BUNDLES_NODE);
+        assert_eq!(harness.second.label(), "second-stack-test-double");
+        assert_eq!(
+            harness.second.root(),
+            second.root.as_path(),
+            "the double must report its own root"
+        );
+    }
+
+    /// G5 item 2: reusing one peer address across both stores proves there is
+    /// no cross-store lookup — each store serves only its own record.
+    #[test]
+    fn one_peer_address_in_both_stores_never_serves_the_other_records() {
+        let (_legacy_dir, _second_dir, harness) = isolated_harness();
+        let legacy = &harness.legacy;
+        let second = harness.second.store().unwrap();
+        let address = shared_address();
+
+        stage_peer_record(
+            legacy,
+            &address,
+            b"legacy-session",
+            &[1u8; 33],
+            &[9],
+            "<legacy/>",
+        );
+        stage_peer_record(
+            second,
+            &address,
+            b"second-session",
+            &[2u8; 33],
+            &[9],
+            "<second/>",
+        );
+
+        assert!(has_session(legacy, &address));
+        assert!(has_session(second, &address));
+
+        let legacy_session = fs::read(legacy.session_path_for_addr(&address)).unwrap();
+        let second_session = fs::read(second.session_path_for_addr(&address)).unwrap();
+        assert_ne!(
+            legacy_session, second_session,
+            "the same address must not resolve to one shared record"
+        );
+        assert!(String::from_utf8_lossy(&legacy_session).contains("bGVnYWN5"));
+        assert!(String::from_utf8_lossy(&second_session).contains("c2Vjb25k"));
+
+        let legacy_pin = fs::read(legacy.trusted_identity_path_for_addr(&address)).unwrap();
+        let second_pin = fs::read(second.trusted_identity_path_for_addr(&address)).unwrap();
+        assert_eq!(legacy_pin, [1u8; 33]);
+        assert_eq!(second_pin, [2u8; 33]);
+
+        // A peer that exists only in the second store must be invisible to the
+        // legacy stack.
+        let second_only = Address::new(b"erin@example.com", 9);
+        stage_peer_record(
+            second,
+            &second_only,
+            b"second-only",
+            &[4u8; 33],
+            &[9],
+            "<second/>",
+        );
+        assert!(
+            !has_session(legacy, &second_only),
+            "the legacy stack must not see a second-store session"
+        );
+        assert!(has_session(second, &second_only));
+    }
+
+    /// G5 item 2: switching a conversation to the second stack leaves the
+    /// legacy session and pins intact, and switching back cannot consume
+    /// second-store records.
+    #[test]
+    fn switching_in_both_directions_leaves_both_stores_intact() {
+        let (_legacy_dir, _second_dir, harness) = isolated_harness();
+        let legacy = &harness.legacy;
+        let second = harness.second.store().unwrap();
+        let address = shared_address();
+        stage_peer_record(
+            legacy,
+            &address,
+            b"legacy-session",
+            &[1u8; 33],
+            &[9],
+            "<legacy/>",
+        );
+        stage_peer_record(
+            second,
+            &address,
+            b"second-session",
+            &[2u8; 33],
+            &[9],
+            "<second/>",
+        );
+        let legacy_before = store_files(legacy.v2_dir());
+        let second_before = store_files(second.v2_dir());
+
+        legacy
+            .select_stack(CONVERSATION_A, ConversationStack::SecondTest)
+            .unwrap();
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::SecondTest
+        );
+        assert_eq!(
+            store_files(legacy.v2_dir()),
+            legacy_before,
+            "switching away must not delete or rewrite a legacy record"
+        );
+        assert!(
+            legacy.session_path_for_addr(&address).exists(),
+            "the legacy session must survive the switch"
+        );
+        assert_eq!(
+            fs::read(legacy.trusted_identity_path_for_addr(&address)).unwrap(),
+            [1u8; 33],
+            "the legacy pin must survive the switch"
+        );
+
+        legacy
+            .select_stack(CONVERSATION_A, ConversationStack::Legacy)
+            .unwrap();
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy
+        );
+        assert_eq!(
+            store_files(second.v2_dir()),
+            second_before,
+            "switching back must not consume or rewrite a second-store record"
+        );
+        assert_eq!(
+            store_files(legacy.v2_dir()),
+            legacy_before,
+            "switching back must leave the legacy store exactly as it was"
+        );
+        assert_ne!(
+            fs::read(legacy.session_path_for_addr(&address)).unwrap(),
+            fs::read(second.session_path_for_addr(&address)).unwrap(),
+            "switching back must not make the legacy store read the second record"
+        );
+    }
+
+    /// G5 item 3: an interrupted write leaves the previous committed record,
+    /// and a retry after discarding the uncommitted file succeeds.
+    #[test]
+    fn an_interrupted_selection_write_keeps_the_committed_record_and_permits_a_retry() {
+        let (_legacy_dir, _second_dir, harness) = isolated_harness();
+        let legacy = &harness.legacy;
+        legacy
+            .select_stack(CONVERSATION_A, ConversationStack::Legacy)
+            .unwrap();
+        let committed = selection_bytes(legacy).unwrap();
+
+        let mut next = SelectionDisk::empty();
+        next.selections.insert(
+            CONVERSATION_B.to_string(),
+            ConversationStack::SecondTest.as_str().to_string(),
+        );
+        let next_body = serde_json::to_vec_pretty(&next).unwrap();
+
+        for window in ["before-write", "tmp-created", "tmp-written"] {
+            legacy.stage_interrupted_selection_write(&next_body, window);
+            assert_eq!(
+                selection_bytes(legacy),
+                Some(committed.clone()),
+                "window {window} must leave the previous committed record"
+            );
+            assert_eq!(
+                legacy.selected_stack(CONVERSATION_B).unwrap(),
+                ConversationStack::Legacy,
+                "window {window} must not serve an uncommitted selection"
+            );
+
+            legacy.discard_interrupted_selection_write().unwrap();
+            assert!(
+                !legacy.selection_tmp_path().exists(),
+                "window {window} must leave no uncommitted file after cleanup"
+            );
+            legacy
+                .select_stack(CONVERSATION_B, ConversationStack::SecondTest)
+                .unwrap();
+            assert_eq!(
+                legacy.selected_stack(CONVERSATION_B).unwrap(),
+                ConversationStack::SecondTest,
+                "window {window} must permit a retry"
+            );
+            // Reset to the committed record for the next window.
+            legacy
+                .select_stack(CONVERSATION_B, ConversationStack::Legacy)
+                .unwrap();
+        }
+    }
+
+    /// G5 item 3: new, current, unsupported and malformed records.
+    #[test]
+    fn every_record_shape_is_either_served_or_refused_without_changing_files() {
+        let (_legacy_dir, _second_dir, harness) = isolated_harness();
+        let legacy = &harness.legacy;
+
+        // New account: no record at all.
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy
+        );
+
+        // Current record.
+        legacy
+            .select_stack(CONVERSATION_B, ConversationStack::SecondTest)
+            .unwrap();
+        let current = selection_bytes(legacy).unwrap();
+        let current_files = store_files(legacy.v2_dir());
+
+        // An unsupported version.
+        legacy
+            .write_raw_selection(br#"{"version": 99, "selections": {}}"#)
+            .unwrap();
+        assert!(matches!(
+            legacy.selected_stack(CONVERSATION_A),
+            Err(StackSelectionError::UnsupportedVersion)
+        ));
+
+        // An unknown label.
+        legacy
+            .write_raw_selection(
+                br#"{"version": 1, "selections": {"carol@example.com": "urn:monocles:omemo-pq:1"}}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            legacy.selected_stack(CONVERSATION_A),
+            Err(StackSelectionError::UnsupportedLabel)
+        ));
+
+        // Malformed JSON, a shape that is not an object, and an empty key.
+        for body in [
+            &b"{"[..],
+            &b"[]"[..],
+            &br#"{"version": 1, "selections": "nope"}"#[..],
+            &br#"{"version": 1, "selections": {"": "legacy-omemo-0.3.0"}}"#[..],
+        ] {
+            legacy.write_raw_selection(body).unwrap();
+            let refused = legacy.selected_stack(CONVERSATION_A);
+            assert!(
+                refused.is_err(),
+                "body {body:?} must be refused, got {refused:?}"
+            );
+        }
+
+        assert_eq!(
+            store_files(legacy.v2_dir()),
+            current_files,
+            "a refused record must not change any store file"
+        );
+
+        // Restoring the committed record serves it again.
+        fs::write(legacy.selection_path(), &current).unwrap();
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_B).unwrap(),
+            ConversationStack::SecondTest
+        );
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy
+        );
+    }
+
+    /// G5 item 3: a protected export restores the selection with the stores,
+    /// and an import over an existing account is refused.
+    #[test]
+    fn a_protected_export_restores_the_selection_and_refuses_an_existing_account() {
+        let (legacy_dir, _second_dir, harness) = isolated_harness();
+        let legacy = &harness.legacy;
+        legacy
+            .select_stack(CONVERSATION_B, ConversationStack::SecondTest)
+            .unwrap();
+        let exported: Vec<ExportedRecord> = export_records(legacy_dir.path())
+            .into_iter()
+            .map(|(path, bytes)| ExportedRecord { path, bytes })
+            .collect();
+
+        let refused = import_records(legacy_dir.path(), &exported);
+        assert!(
+            matches!(refused, Err(OmemoStoreError::ImportDestinationExists(_))),
+            "an import over a live account must be refused, got {refused:?}"
+        );
+
+        let restored_root = legacy_dir.path().join("restored");
+        import_records(&restored_root, &exported).unwrap();
+        let restored = OmemoStore::new(&restored_root).unwrap();
+        assert_eq!(
+            restored.selected_stack(CONVERSATION_B).unwrap(),
+            ConversationStack::SecondTest,
+            "a restored account must keep its persisted selection"
+        );
+        assert_eq!(
+            restored.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy
+        );
+    }
+
+    /// G5 item 3: the existing invalid-ID and recovery regressions still hold
+    /// next to a persisted selection.
+    #[test]
+    fn a_persisted_selection_does_not_disturb_device_id_validation_or_recovery() {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store
+            .select_stack(CONVERSATION_A, ConversationStack::Legacy)
+            .unwrap();
+
+        let refused = store.open_signal_state(MAX_DEVICE_ID + 1).err();
+        assert!(
+            matches!(refused, Some(OmemoStoreError::InvalidDeviceId(_))),
+            "an out-of-range requested ID must still be refused, got {refused:?}"
+        );
+        assert_eq!(
+            store.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy,
+            "a refused open must not change the selection"
+        );
+
+        // An interrupted profile migration is still recovered, and the
+        // selection record — which lives outside `v2` — is untouched by it.
+        let staging = interrupt_migration(&store, 1);
+        assert!(staging.exists());
+        store.initialize(0).unwrap();
+        assert!(!staging.exists(), "recovery must still complete");
+        assert_eq!(
+            store.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy
+        );
     }
 }
