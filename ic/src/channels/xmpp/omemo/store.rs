@@ -3564,16 +3564,16 @@ mod stack_selection {
         );
     }
 
-    /// G5 item 3: an interrupted write leaves the previous committed record,
-    /// and a retry after discarding the uncommitted file succeeds.
-    #[test]
-    fn an_interrupted_selection_write_keeps_the_committed_record_and_permits_a_retry() {
-        let (_legacy_dir, _second_dir, harness) = isolated_harness();
-        let legacy = &harness.legacy;
-        legacy
+    /// One account whose record already commits conversation A to the legacy
+    /// stack, plus the bytes a write of conversation B would publish.
+    fn committed_selection_fixture() -> (TempDir, OmemoStore, Vec<u8>, Vec<u8>) {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        store.initialize(0).unwrap();
+        store
             .select_stack(CONVERSATION_A, ConversationStack::Legacy)
             .unwrap();
-        let committed = selection_bytes(legacy).unwrap();
+        let committed = selection_bytes(&store).unwrap();
 
         let mut next = SelectionDisk::empty();
         next.selections.insert(
@@ -3585,37 +3585,62 @@ mod stack_selection {
             ConversationStack::SecondTest.as_str().to_string(),
         );
         let next_body = serde_json::to_vec_pretty(&next).unwrap();
+        (dir, store, committed, next_body)
+    }
 
+    /// G5 item 3: an interrupted write leaves the previous committed record,
+    /// never serves the uncommitted choice, and permits a retry that a reopen
+    /// then serves.
+    ///
+    /// Each window starts from the same committed record, so the comparison
+    /// against the pre-commit state is exact rather than cumulative.
+    #[test]
+    fn an_interrupted_selection_write_keeps_the_committed_record_and_permits_a_retry() {
         for window in ["before-write", "tmp-created", "tmp-written"] {
-            legacy.stage_interrupted_selection_write(&next_body, window);
+            let (dir, store, committed, next_body) = committed_selection_fixture();
+            store.stage_interrupted_selection_write(&next_body, window);
+
             assert_eq!(
-                selection_bytes(legacy),
+                selection_bytes(&store),
                 Some(committed.clone()),
                 "window {window} must leave the previous committed record"
             );
             assert_eq!(
-                legacy.selected_stack(CONVERSATION_B).unwrap(),
+                store.selected_stack(CONVERSATION_B).unwrap(),
                 ConversationStack::Legacy,
                 "window {window} must not serve an uncommitted selection"
             );
+            assert_eq!(
+                store.selected_stack(CONVERSATION_A).unwrap(),
+                ConversationStack::Legacy,
+                "window {window} must keep the committed selection"
+            );
 
-            legacy.discard_interrupted_selection_write().unwrap();
+            store.discard_interrupted_selection_write().unwrap();
             assert!(
-                !legacy.selection_tmp_path().exists(),
+                !store.selection_tmp_path().exists(),
                 "window {window} must leave no uncommitted file after cleanup"
             );
-            legacy
+            assert_eq!(
+                selection_bytes(&store),
+                Some(committed),
+                "window {window} must still hold the committed record after cleanup"
+            );
+
+            store
                 .select_stack(CONVERSATION_B, ConversationStack::SecondTest)
                 .unwrap();
+            let reopened = OmemoStore::new(dir.path()).unwrap();
             assert_eq!(
-                legacy.selected_stack(CONVERSATION_B).unwrap(),
+                reopened.selected_stack(CONVERSATION_B).unwrap(),
                 ConversationStack::SecondTest,
-                "window {window} must permit a retry"
+                "window {window} must permit a retry that a reopen serves"
             );
-            // Reset to the committed record for the next window.
-            legacy
-                .select_stack(CONVERSATION_B, ConversationStack::Legacy)
-                .unwrap();
+            assert_eq!(
+                reopened.selected_stack(CONVERSATION_A).unwrap(),
+                ConversationStack::Legacy,
+                "window {window} must not disturb the other conversation"
+            );
         }
     }
 
