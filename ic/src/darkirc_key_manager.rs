@@ -256,9 +256,27 @@ fn contact_has_activation_intent(contact: &LedgerContact) -> bool {
 /// overlap an activation. The state name distinguishes which stage owns them —
 /// `Installed` for an activation intent, `LocallyActivated` for a verification
 /// intent — so a settled name never has to carry an unfinished decision.
+///
+/// BJY-1: this predicate answers "which stage owns the columns", so it stays
+/// state-scoped and is deliberately *not* the tenant-wide overlap guard.
+/// `contact_has_stage_intent` is that guard.
 fn contact_has_verification_intent(contact: &LedgerContact) -> bool {
     contact.state == ExchangeState::LocallyActivated.as_str()
         && contact_has_activation_intent(contact)
+}
+
+/// Whether this contact carries any recorded Stage B or Stage C intent.
+///
+/// BJY-1: both stages write the same three columns, so this is the one
+/// predicate both entry points use. The state name only says which stage owns
+/// an intent, never whether one is outstanding: an activation in flight leaves
+/// its contact at `Installed`, which a `LocallyActivated`-scoped scan cannot
+/// see. `begin_verification` used to scan with that narrower predicate, so a
+/// verification could open a second rollback snapshot alongside a live
+/// activation and wedge the first intent's exclusivity check. Sharing this
+/// check keeps one outstanding decision per tenant in both orders.
+fn contact_has_stage_intent(contact: &LedgerContact) -> bool {
+    contact_has_activation_intent(contact)
 }
 
 /// Whether this contact carries no unfinished Stage B–D decision.
@@ -5370,7 +5388,10 @@ fn begin_activation_with_crash(
     let mut ledger = parse_ledger(&old_ledger, scope_id)?;
     // One intent per tenant keeps the intent-scoped digest read unambiguous:
     // every live rollback snapshot belongs to the exchange being confirmed.
-    if ledger.contacts.values().any(contact_has_activation_intent) {
+    // BJY-1: `contact_has_stage_intent` is the shared predicate both stages
+    // apply, so an outstanding Stage C verification blocks a new activation
+    // exactly the way an outstanding Stage B activation blocks a verification.
+    if ledger.contacts.values().any(contact_has_stage_intent) {
         return Err(KeyManagerError::InvalidExchangeState);
     }
     if !installed_reservation_matches(&secret, &ledger)? {
@@ -6865,12 +6886,12 @@ fn begin_verification_with_crash(
     let old_config = workspace.read_required(CONFIG_FILE)?;
     let mut ledger = parse_ledger(&old_ledger, scope_id)?;
     // One intent per tenant keeps the intent-scoped reads unambiguous, exactly
-    // as Stage B's activation window does.
-    if ledger
-        .contacts
-        .values()
-        .any(contact_has_verification_intent)
-    {
+    // as Stage B's activation window does. BJY-1: this must be the same
+    // stage-agnostic check `begin_activation` applies. Scanning only for
+    // verification intents let a Stage C intent open beside a live Stage B
+    // activation, which committed a second rollback snapshot and then failed
+    // the first intent's exclusivity check closed with `RecoveryRequired`.
+    if ledger.contacts.values().any(contact_has_stage_intent) {
         return Err(KeyManagerError::InvalidExchangeState);
     }
     let (contact_name, contact) = verification_target_contact(&ledger, contact_name)?;
