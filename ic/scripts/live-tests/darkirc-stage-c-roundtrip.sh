@@ -169,7 +169,7 @@ assert_stage_c_gated() {
   local gate_test="$IC_DIR/scripts/tests/$GATE_TEST"
   [[ -r "$gate_test" ]] || die "gate harness not found at $gate_test"
   bash "$gate_test" || die "the Stage C gate harness reported a failure"
-  pass "the shipped helper and mt-admin refuse Stage C by default and dispatch it when gated"
+  pass "mt-admin refuses Stage C by default and dispatches gated commands to the helper"
 }
 
 case "$MODE" in
@@ -195,7 +195,7 @@ esac
 assert_no_stage_c_promotion
 assert_stage_c_gated
 
-for command in cargo rustc taskset unshare mount realpath jq; do
+for command in cargo rustc taskset unshare mount realpath jq flock sha256sum install; do
   command -v "$command" >/dev/null 2>&1 || die "missing required tool: $command"
 done
 

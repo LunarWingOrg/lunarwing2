@@ -18,10 +18,23 @@ use lunarwing::darkirc_key_manager::{
 use unix::verification::{Direction, EncryptedDm};
 
 #[cfg(unix)]
-struct IsolatedPeers;
+struct IsolatedPeers {
+    times: std::cell::RefCell<std::vec::IntoIter<i64>>,
+}
 
 #[cfg(unix)]
 impl EncryptedDm for IsolatedPeers {
+    fn now(&self) -> Result<i64> {
+        if let Some(time) = self.times.borrow_mut().next() {
+            return Ok(time);
+        }
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| KeyManagerError::InvalidExchangeState)?
+            .as_secs();
+        i64::try_from(seconds).map_err(|_| KeyManagerError::InvalidExchangeState)
+    }
+
     fn deliver(
         &self,
         paths: &TenantPaths,
@@ -53,10 +66,11 @@ impl EncryptedDm for IsolatedPeers {
             eprintln!("fixture: interrupted after peer decryption");
             std::process::exit(75);
         }
-        let message = if direction == Direction::ToLocal && fault == "wrong-echo" {
-            b"stage-c-reply:another-intent"
-        } else {
-            message
+        let message: &[u8] = match (direction, fault.as_str()) {
+            (Direction::ToPeer, "missing") => return Err(KeyManagerError::InvalidRoundTrip),
+            (Direction::ToPeer, "wrong-request") => b"stage-c-request:another-intent",
+            (Direction::ToLocal, "wrong-echo") => b"stage-c-reply:another-intent",
+            _ => message,
         };
         peers::deliver(from, to, message, corrupt).map_err(|_| KeyManagerError::InvalidRoundTrip)
     }
@@ -77,7 +91,18 @@ fn main() -> std::process::ExitCode {
     {
         return std::process::ExitCode::FAILURE;
     }
-    unix::main(Some(&IsolatedPeers))
+    // Only this test executable can control observation and decision times.
+    let times = std::env::var("TEST_DM_TIMES").unwrap_or_default();
+    let Ok(times) = times
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return std::process::ExitCode::FAILURE;
+    };
+    unix::main(Some(&IsolatedPeers {
+        times: std::cell::RefCell::new(times.into_iter()),
+    }))
 }
 
 #[cfg(not(unix))]

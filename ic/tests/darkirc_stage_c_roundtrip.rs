@@ -45,8 +45,8 @@ use peers::DRIVER_KDF_DOMAIN;
 
 type DriverResult<T> = Result<T, Box<dyn Error>>;
 
-/// Synthetic clock base. Every timestamp in this driver is derived from it, so
-/// no test depends on wall-clock time or on a live exchange TTL.
+/// Clock base for seeding the peers and exercising the library directly.
+/// Operator cases get their window from the helper's recorded intent.
 const NOW: i64 = 1_700_000_000;
 
 /// The baseline both synthetic tenants start from.
@@ -63,6 +63,10 @@ struct Tenant {
 impl Tenant {
     /// Create a disposable tenant directory and resolve its production paths.
     fn create(name: &str) -> DriverResult<Self> {
+        Self::create_in_scope(name, scope_for(name))
+    }
+
+    fn create_in_scope(name: &str, scope: String) -> DriverResult<Self> {
         require_sandbox()?;
         let home = Path::new("/home").join(name);
         // Fixed names must never reuse or change permissions on an existing tree.
@@ -72,7 +76,6 @@ impl Tenant {
         secure_tenant_tree(&dir)?;
         let metadata = fs::metadata(&dir)?;
         let paths = TenantPaths::for_tenant(name, Some(metadata.uid()), Some(metadata.gid()))?;
-        let scope = scope_for(name);
         let tenant = Self {
             name: name.to_owned(),
             scope,
@@ -123,7 +126,9 @@ impl Tenant {
 
 /// Refuse to write anywhere unless the harness put us in a disposable `/home`.
 fn require_sandbox() -> DriverResult<()> {
-    if std::env::var("LUNARWING_DARKIRC_STAGE_C_SANDBOX").as_deref() == Ok("1") {
+    if std::env::var("LUNARWING_DARKIRC_STAGE_C_SANDBOX").as_deref() == Ok("1")
+        && Path::new("/home/.stage-c-sandbox").is_file()
+    {
         return Ok(());
     }
     Err("refusing to run outside the disposable /home namespace; \
@@ -401,7 +406,7 @@ fn assert_absent(dir: &Path, needles: &[&str]) -> DriverResult<()> {
                 .windows(needle.len())
                 .any(|window| window == needle.as_bytes())
             {
-                return Err(format!("{needle} leaked into {}", path.display()).into());
+                return Err(format!("private material leaked into {}", path.display()).into());
             }
         }
     }
@@ -489,6 +494,12 @@ fn attested_round_trip_promotes_and_settles_the_contact() -> DriverResult<()> {
 /// Install a second, unrelated contact on one tenant through a full Stage A
 /// exchange with a third synthetic tenant, so it has real ledger state.
 fn install_unrelated_contact(tenant: &Tenant, slug: &str) -> DriverResult<Unrelated> {
+    let unrelated = install_unrelated_stage_a(tenant, slug)?;
+    run_stage_b(tenant, unrelated.plan.a_offer, NOW + 12)?;
+    Ok(unrelated)
+}
+
+fn install_unrelated_stage_a(tenant: &Tenant, slug: &str) -> DriverResult<Unrelated> {
     let peer = Tenant::create(&format!("stage-c-{slug}-unrelated"))?;
     let plan = ExchangePlan {
         a_contact: "carol",
@@ -502,7 +513,6 @@ fn install_unrelated_contact(tenant: &Tenant, slug: &str) -> DriverResult<Unrela
     };
     let attestation = attestation()?;
     run_stage_a(tenant, &peer, &plan, &attestation)?;
-    run_stage_b(tenant, plan.a_offer, NOW + 12)?;
     Ok(Unrelated {
         tenant: peer,
         plan,
@@ -977,9 +987,9 @@ fn a_verification_window_preserves_an_unrelated_contact() -> DriverResult<()> {
         installed_field(&pair.a, unrelated.plan.a_contact, "dm_chacha_public")?,
         carol_public
     );
-    assert_eq!(
-        installed_field(&pair.a, unrelated.plan.a_contact, "my_dm_chacha_secret")?,
-        carol_private
+    assert!(
+        installed_field(&pair.a, unrelated.plan.a_contact, "my_dm_chacha_secret")? == carol_private,
+        "unrelated contact's private key changed"
     );
     assert_eq!(
         pair.a.contact_state(unrelated.plan.a_contact)?,

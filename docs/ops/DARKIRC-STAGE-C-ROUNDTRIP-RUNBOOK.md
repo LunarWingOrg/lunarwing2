@@ -24,11 +24,10 @@ keypairs, real ECDH, real HKDF and AES-GCM, with contacts installed through the
 normal Stage A/B path. No daemon, adapter, IRC server or network listener is
 involved, so nothing here is evidence for live enablement.
 
-The Stage B loaded-configuration gate is *not* exercised as a live gate. The
-driver has no daemon, so it passes the library's own intent-scoped digest to
-`confirm_activation_verified`. That is legitimate only because there is no
-running process to disagree with. A live caller must pass independently measured
-loaded-configuration evidence; see
+The driver seeds Stage B using the library's own intent-scoped digest.
+For the overlap cases the operator fixture simulates restart and health, and
+reads the configuration on disk. A live caller must pass independently
+measured loaded-configuration evidence; see
 [note 36984](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111#note_36984),
 which is tracked as a separate Stage B follow-up.
 
@@ -45,9 +44,9 @@ which is tracked as a separate Stage B follow-up.
 ## Run
 
 Use an unprivileged Linux operator account with Bash, `cargo`, `rustc`,
-`taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock` and `awk`. The host must allow
-unprivileged user and mount namespaces, bind mounts and executable tmpfs. No tenant account or
-service restart is required.
+`taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock` and `awk`. The host
+must allow unprivileged user and mount namespaces, bind mounts and executable
+tmpfs. No tenant account or service restart is required.
 
 ```bash
 ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh
@@ -98,10 +97,13 @@ init-specific call.
   and refuses any other shape, so the driver deliberately uses the production
   path shape and gets its isolation from the namespace instead of from a
   test-only path constructor.
-- Cargo builds outside the namespace. Its test runner bind-mounts the selected
-  executable and any home-based runtime library directories into a private
-  work directory before hiding `/home`. The checkout and Rust toolchain can
-  live under `/home`.
+- Cargo builds outside the namespace. The runner stages the operator scripts
+  and both helper executables and bind-mounts the driver and any home-based
+  runtime library directories before hiding `/home`.
+- The fixture installs two digest-pinned releases on a private tmpfs. It uses
+  the shipping helper for every step except isolated measurement. The test
+  helper uses the same CLI, release checks and key manager. The registry and
+  account mapping are disposable; no host service manager is invoked.
 - As a control, the runner first mounts a synthetic home containing the
   `stage-c-success-a` tenant. It then binds a new, empty directory over `/home`
   and checks both the mount identity and the absence of that tenant before
@@ -148,7 +150,10 @@ operator cases check the following behavior against real tenant state:
   reload. Retirement removes the contact, and the operator's next restart picks
   that up.
 
-## Operator outcomes
+## Operator and library outcomes
+
+The operator cases exercise the encrypted exchange. Direct library cases
+also check missing and mismatched attestation fields that neither CLI accepts.
 
 | Situation | Expected result | Contact state | Migration |
 | --- | --- | --- | --- |
@@ -169,7 +174,7 @@ and leaves the intent recoverable.
 
 ## Recovery steps
 
-1. **Interrupted before the round trip.** Run `recover` and resume the original
+1. **Interrupted before or during the round trip.** Run `recover` and resume the original
    intent through `read_verification_intent`, which is the public read from
    [#1278](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1278)
    (BJY-2). The driver compares the entire resumed intent with the original,
@@ -183,9 +188,10 @@ and leaves the intent recoverable.
    `key-exchange/ledger.json` directly, but only to assert the ledger state a
    decision actually recorded. No caller reads the ledger file to reconstruct an
    intent.
-2. **Interrupted after a committed decision.** Recovery retires the snapshot the
-   committed decision no longer references, so the contact does not stay
-   unsettled forever.
+2. **Interrupted after a committed decision.** The ledger commits the verified
+   state and clears the snapshot reference first. Deletion follows. Recovery
+   finishes interrupted cleanup and preserves snapshots still referenced by
+   open, failed or overdue decisions.
 3. **Overdue.** The intent can only be retired. Retirement is an explicit
    operator decision: nothing in this stage restores a key a failed or overdue
    verification could not attest.
@@ -198,86 +204,59 @@ and leaves the intent recoverable.
    to one contact; the snapshot is the configuration rebuilt *without* that
    contact, and a contact installed during the window survives it.
 
-## Coordination with #1278
+## Recovery and migration checks
 
-This harness deliberately touches none of the files #1278 owns:
-`ic/src/darkirc_key_manager.rs`, the migration classifier and preflight, and
-their tests are untouched, and no BJY-4 documentation edit is made here.
+- The overlap cases start Stage B activation and Stage C verification in both
+  orders for different contacts on one tenant. Recovery preserves the first
+  ledger and its single snapshot after the second command is refused. The
+  first operation can still complete.
+- Missing observations, wrong decrypted messages and invalid observation
+  times leave the original intent intact. After each refusal a new process
+  runs `recover`, checks the protected snapshot and verifies that
+  `export-migration` refuses to create a manifest. A correct retry can
+  succeed at the original deadline. A decision one second later is overdue.
+- For `PeerVerified`, the driver runs `export-migration`, feeds the mode
+  `0600` manifest to `validate-migration --in -` and `stage-migration --in -`
+  on protected file descriptors, then runs `import-migration` in a fresh
+  home with the same scope. A different scope must reject staging and retain
+  its own ledger. Treat the manifest as private key material.
+  Never print it or put it in argv, logs or environment variables.
+- Fresh helper processes run `recover`, `status` and `migration-ready` on
+  the destination. The test compares the full ledger, peer fingerprint and
+  installed key, and checks that no pending records or snapshots arrived.
+  This exercises process restart and recovery without starting a daemon.
 
-- **Resume contract.** `read_verification_intent(paths, scope, contact_name)` is
-  merged and the driver uses it after `recover`, keeping the complete intent
-  comparison and the migration checks.
-- **Challenge derivation.** The driver no longer reimplements the published
-  binding. The challenge is read back from the recorded intent, so a change to
-  the derivation can no longer be masked by a test-local copy of it.
-- **Overlapping operations.** A second intent while one is open must be refused
-  in either order, and the first operation must still be able to finish (BJY-1).
-  This driver covers the verification-side refusal only; the cross-stage
-  overlap belongs to #1278's regressions.
-- **Rejected observations block migration.** After missing evidence, each
-  mismatched field and an observation outside the clock skew, the driver checks
-  that `migration_ready` returns `RecoveryRequired` before retry or exit.
-  A successful retry restores migration eligibility.
+The separate shell regression `ic/scripts/tests/test-darkirc-migration-safeguards.sh`
+needs an executable `TMPDIR` for its scripts. Its former `/tmp` refusal check
+derived the forbidden path from `TMPDIR`, so it failed when the fixtures were
+elsewhere. It now creates that one directory explicitly under `/tmp`. Production
+import staging still requires a protected absolute path outside `/tmp`.
 
 ## Verification performed
 
-On 2026-12-26 all nine cases passed in the full workspace with the default
-limits. A second check used a minimal offline package on Linux with
-Rust 1.96.1, `taskset -c 0-11` and `--jobs 4`. The checkout, target directory,
-temporary directory and dynamically linked Rust toolchain were under a
-synthetic `/home` containing a prior `stage-c-success-a` ledger. The ledger
-was unchanged after each run.
-
-| Key manager | Driver cases passed | Key-manager tests passed |
-| --- | --- | --- |
-| Release `8ff1a0551` | 9/9 | 137/137 |
-| !3527 `b0055fbeb` | 9/9 | 147/147 |
-
-A separate scratch run with !3527's `read_verification_intent` also passed
-all nine cases and returned the same intent as the stub. A failed mount and
-a mount that reported success without changing `/home` both stopped the
-runner before the test executable started.
-
-Since then the stub was replaced by the public read and the operator path was
-added behind a release gate. At this revision the driver was rerun in the
-isolated namespace and all nine cases passed again, including the resume case
-with the public read and the migration assertions. The new gate harness,
-`ic/scripts/tests/test-darkirc-stage-c-gate.sh`, passes, and the Stage B
-activation, writer-lifecycle, attestation, Stage A, loaded-config and
-shell-review harnesses still pass.
+The isolated Linux checks use a minimal offline package pointing at the
+repository's key manager, helper and test sources. The namespace runner
+verifies that the prior synthetic tenant is hidden before starting the driver.
 
 | Check at this revision | Result |
 | --- | --- |
-| isolated driver, nine cases | 9/9 |
+| direct key-manager driver | 9/9 |
+| isolated mt-admin cases | 7/7 |
 | key-manager tests | 147/147 |
 | helper tests | 34/34 |
 | Stage C gate harness | all passed |
-| Stage B activation, writer-lifecycle, attestation, Stage A, loaded-config, shell-review harnesses | all passed |
-| `cargo clippy` on the helper and the driver | no warning in either file |
+| migration safeguards with `TMPDIR` inside and outside `/tmp` | 100/100 each |
+| Stage B activation, writer-lifecycle, attestation, release-selector, Stage A, loaded-config, shell-review harnesses | all passed |
+| `cargo clippy` on the isolated package | clean with warnings denied |
 | `check_no_panics.py` over the changed Rust | clean |
-| repo `shell-syntax.sh` and `shellcheck.sh` | clean |
-
-The migration-safeguards harness reports one failure, `import rejects
-secret-bearing staging under /tmp`. It fails identically on the unmodified
-baseline commit and touches none of the files changed here, so it is a
-pre-existing failure and not a regression from this work.
-
-Not verified: a live round trip, either init system's service path, and any
-host-level secret-leak scan. The driver runs no daemon, so the OpenRC and
-systemd-user statements above are about the *absence* of init-specific code in
-this harness and in the Stage C operator path, not about tested init behaviour.
-The gate harness exercises the real lock wrappers and the real dispatch, but with
-a stubbed helper: it proves the gate and the argument contract, not the helper's
-own refusal on a live tenant. `cargo clippy` reports three pre-existing warnings
-in `src/agent/session.rs`, `src/channels/web/util.rs` and
-`src/db/libsql/reflex.rs`; none is in a file this work touches.
 
 ## Known limits
 
 - The transport connects two isolated peers. No live IRC exchange takes place.
-- The Stage B loaded-configuration evidence is the library's own read, not a
-  daemon measurement (see above).
-- A synthetic pair proves the caller's contract, not the peer's implementation.
-- Secret-leak coverage is a substring scan of tenant state for the synthetic
-  private keys and the driver domain separator; it is not a transformed,
-  truncated or encoded leak scan.
+- The host acceptance runs still require separate approval on systemd-user
+  and OpenRC: Stage A H3 isolation, Stage B loaded-configuration evidence,
+  rollback and recovery, and bidirectional Stage C delivery with real peers.
+- The isolated tests scan output and tenant state for exact synthetic key
+  values and payload markers. Process, environment and service-log checks
+  remain part of host acceptance. Encoded or truncated leaks can evade these
+  substring checks.

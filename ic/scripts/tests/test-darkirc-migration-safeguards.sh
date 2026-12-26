@@ -157,7 +157,10 @@ fi
 
 echo "=== unsafe archive rejection happens before mt-admin mutation ==="
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp" "$KAWARIMI_IMPORT_STAGE_ROOT"' EXIT
+# This refusal tests the literal /tmp policy even when the executable fixtures
+# live under a different TMPDIR (for example, on hosts with a noexec /tmp).
+forbidden_stage="$(mktemp -d /tmp/lunarwing-forbidden-stage.XXXXXX)"
+trap 'rm -rf "$tmp" "$forbidden_stage" "$KAWARIMI_IMPORT_STAGE_ROOT"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/bin" "$tmp/bundle/state/darkirc"
 cp "$IMPORT_SRC" "$tmp/scripts/import-tenant.sh"
 cp "$IC_DIR/scripts/kawarimi-volumes.sh" "$tmp/scripts/"
@@ -215,7 +218,7 @@ chmod 0600 "$tmp/unsafe.tar"
 printf '{"tenants":{}}\n' >"$tmp/ports.json"
 
 if PATH="$tmp/bin:$PATH" \
-   KAWARIMI_IMPORT_STAGE_ROOT="$tmp/forbidden-stage" \
+   KAWARIMI_IMPORT_STAGE_ROOT="$forbidden_stage" \
    LUNARWING_PORTS_REGISTRY="$tmp/ports.json" \
    DARKIRC_IMPORT_TEST_WORK="$tmp" \
    bash "$tmp/scripts/import-tenant.sh" "$tmp/unsafe.tar" --yes \

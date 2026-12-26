@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage C operator-path regressions: default refusal, gated dispatch, and the
-# rule that only caller-measured evidence can reach the helper.
+# refusal of operator-supplied verdicts and attestations.
 #
 # The shipped helper and mt-admin now carry the four Stage C verbs. Every one of
 # them must refuse unless the invocation enables it, so the default answer is a

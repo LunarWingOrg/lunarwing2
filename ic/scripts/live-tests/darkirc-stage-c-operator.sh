@@ -7,9 +7,9 @@ umask 077
   || { printf 'Stage C requires the private /home runner\n' >&2; exit 1; }
 
 root=/home/.stage-c
-[[ ${TEST_HELPER:-isolated} == isolated || ${TEST_HELPER:-} == release ]] || exit 1
+[[ ${TEST_HELPER:-release} == release || ${TEST_HELPER:-} == isolated ]] || exit 1
 export LUNARWING_MT_LOCK_ROOT="$root/locks"
-export LUNARWING_MT_DARKIRC_RELEASE_ROOT="$root/${TEST_HELPER:-isolated}-helper"
+export LUNARWING_MT_DARKIRC_RELEASE_ROOT="$root/${TEST_HELPER:-release}-helper"
 export LUNARWING_MT_OPENRC_INITD_DIR="$root/init.d"
 # shellcheck source=../lunarwing-mt-admin.sh
 source "$PWD/scripts/lunarwing-mt-admin.sh"
@@ -46,7 +46,8 @@ if [[ $1 == setup ]]; then
 set -eu
 [[ $1 == -u && $2 == stage-c-op-* && $3 == env && $4 == -i ]]
 shift 4
-exec env -i LUNARWING_DARKIRC_STAGE_C_SANDBOX=1 TEST_DM_FAULT="${TEST_DM_FAULT:-}" "$@"
+exec env -i LUNARWING_DARKIRC_STAGE_C_SANDBOX=1 TEST_DM_FAULT="${TEST_DM_FAULT:-}" \
+  TEST_DM_TIMES="${TEST_DM_TIMES:-}" "$@"
 SH
   chmod 0700 "$root/sudo"
   exit 0
@@ -63,6 +64,14 @@ id() {
 export INIT_SYSTEM="${TEST_INIT:-systemd}"
 PORTS_REGISTRY="$root/ports.json"
 ports_registry_init() { :; }
+# The overlap cases exercise Stage B dispatch without a host daemon or init.
+# Keep the actual intent digest and confirmation checks in the helper.
+darkirc_restart_services() { [[ $operation == activate ]]; }
+darkirc_health_strict() { [[ $operation == confirm-activation ]]; }
+darkirc_loaded_config_digest() {
+  [[ $operation == confirm-activation ]] || return 1
+  printf 'sha256:%s\n' "$(sha256sum "$(tenant_state_dir "$1")/darkirc/darkirc_config.toml" | cut -d' ' -f1)"
+}
 [[ $1 == stage-c-op-* ]] || die "expected a synthetic tenant"
 jq -n --arg name "$1" --arg scope "$2" \
   '{tenants:{($name):{enable_darkirc:true,darkirc_scope_id:$scope}}}' >"$PORTS_REGISTRY"

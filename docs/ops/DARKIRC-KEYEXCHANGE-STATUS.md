@@ -248,8 +248,8 @@ round trip can be driven today. Only this stage may advance `LocallyActivated` t
 `PeerVerified`, and only from a round-trip verdict the caller measured — never
 from local health.
 
-`confirm-verification` asks the helper's caller to measure the encrypted
-request at the peer and its reply locally. Both CLIs reject supplied verdicts
+On `confirm-verification`, the helper measures decryption of the request at
+the peer and the reply locally. Both CLIs reject supplied verdicts
 and attestations. The [isolated harness](DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md)
 links a test transport into the same helper dispatch. The shipped executable
 has no live transport and refuses confirmation even with `--enable-stage-c`.
@@ -286,15 +286,16 @@ recorded `rollback_contact_toml_hash` before any reader trusts it. It is never
 exported: pending records and rollback snapshots are excluded from migration
 bundles, and a contact holding one does not travel at all.
 
-Retention is bounded by the decision, not by a timer. A verified verdict clears
-the contact's stage columns and retires the snapshot in the same commit;
-`retire_verification` removes it once the operator resolves a failed or overdue
-intent; `finalize_verification_cleanup` removes a snapshot a committed decision
-no longer references, so a crash between the commit and the cleanup converges;
-and `recover` removes a snapshot no ledger contact still names. The transitions,
-the deadline, the binding and the crash boundaries are covered by committed
-tests, but no live round trip has been driven on a real host on either init
-system and no secret-leak scan has been run against this path.
+On success, the ledger commits `PeerVerified` and clears the contact's stage
+columns first. The key manager then deletes the unreferenced snapshot. Failed
+and overdue decisions retain it until `retire_verification` commits the
+contact's removal. If cleanup is interrupted, `recover` finishes journal
+cleanup and removes orphan snapshots. A snapshot still referenced by the
+ledger survives recovery.
+
+The isolated harness covers the transitions, deadline, binding, recovery
+and migration of a verified contact. Live delivery and host-level leak checks
+remain pending on both init systems.
 
 These later surfaces remain separately disabled and gated:
 

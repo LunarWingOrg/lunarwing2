@@ -307,10 +307,6 @@ alone against the configuration as it stands, so a contact installed during the
 verification window survives it, and it marks both offer IDs `Cancelled` in one
 ledger update so the retired exchange can never be replayed into a fresh contact.
 
-`finalize_verification_cleanup` retires a snapshot a committed decision no longer
-references, so a crash between the commit and the cleanup converges instead of
-leaving the contact unsettled forever.
-
 Only a digest of the attestation reaches the journal, and the attestation type
 refuses unknown fields so a round-trip payload or plaintext cannot be smuggled
 into that digest. Nothing else about the attestation is recorded.
@@ -325,12 +321,12 @@ mode, referenced by the contact's `rollback_tx_id`, and checked against the
 recorded `rollback_contact_toml_hash` before any reader trusts it. It never
 travels in a migration bundle, and a contact holding one does not travel either.
 
-Its retention is bounded by the decision rather than by a timer: a verified
-verdict clears the stage columns and retires the snapshot in the same commit,
-`retire_verification` removes it once the operator resolves a failed or overdue
-intent, `finalize_verification_cleanup` removes a snapshot a committed decision
-no longer references, and `recover` removes a snapshot no ledger contact still
-names.
+For a verified verdict the ledger commits `PeerVerified` and clears the stage
+columns first. Snapshot deletion follows that commit. Failed and overdue
+decisions keep their snapshot until explicit retirement commits the contact's
+removal. If the process stops between commit and deletion, recovery finishes
+the cleanup: `finalize_verification_cleanup` checks the ledger reference on
+journal replay, and `recover` also removes orphan snapshots.
 
 `PeerVerified` is settled and may travel in a bundle. `VerificationOverdue` and
 `VerificationFailed` are writable but deferred: they carry an unfinished decision
@@ -343,8 +339,8 @@ mt-admin exposes `begin-verification`, `resume-verification`,
 `confirm-verification` and `retire-verification` through the attested helper, in
 the same shape as the Stage B operations: tenant and scope checks, the lifecycle
 lock, the DarkIRC writer lock, and the helper's own attestation of the pinned
-release. Each operation restarts nothing, because verification changes no
-configuration.
+release. None of these commands restarts a service. Retirement removes the
+contact from the configuration; the next operator restart applies the change.
 
 **The gate is closed by default.** Every operation refuses unless the operator
 passes `--enable-stage-c` on that invocation, and the helper refuses again unless
@@ -373,10 +369,8 @@ argument contract with a stubbed helper. The isolated round-trip harness
 additionally runs the attested helper on both simulated init paths, including
 the shipped executable's refusal to confirm without a transport.
 
-Remaining before Stage C acceptance: **real-host validation**. The transitions,
-the deadline, the binding, the crash boundaries and the gate are covered by
-committed tests, but no live round trip has been driven on a real host on either
-init system, and no secret-leak scan has been run against this path.
+Live Stage C still requires separate approval, a live transport, and validation
+of delivery and secret handling on systemd-user and OpenRC hosts.
 
 ## Stage D: Rotation, Revocation, And Same-Host Pairing — Disabled
 
