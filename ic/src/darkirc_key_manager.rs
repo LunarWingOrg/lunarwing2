@@ -6866,7 +6866,11 @@ fn begin_verification_with_crash(
     let mut ledger = parse_ledger(&old_ledger, scope_id)?;
     // One intent per tenant keeps the intent-scoped reads unambiguous, exactly
     // as Stage B's activation window does.
-    if ledger.contacts.values().any(contact_has_verification_intent) {
+    if ledger
+        .contacts
+        .values()
+        .any(contact_has_verification_intent)
+    {
         return Err(KeyManagerError::InvalidExchangeState);
     }
     let (contact_name, contact) = verification_target_contact(&ledger, contact_name)?;
@@ -6955,7 +6959,15 @@ pub fn confirm_verification(
     attestation: Option<&RoundTripAttestation>,
     now: i64,
 ) -> Result<(VerificationOutcome, ExchangeStatus)> {
-    confirm_verification_with_crash(paths, scope_id, contact_name, outcome, attestation, now, None)
+    confirm_verification_with_crash(
+        paths,
+        scope_id,
+        contact_name,
+        outcome,
+        attestation,
+        now,
+        None,
+    )
 }
 
 fn confirm_verification_with_crash(
@@ -7051,7 +7063,9 @@ fn commit_verification(
             ..contact
         }
     };
-    ledger.contacts.insert(intent.contact_name.clone(), resolved);
+    ledger
+        .contacts
+        .insert(intent.contact_name.clone(), resolved);
     let new_ledger = ledger_bytes(ledger)?;
     exchange_journal(
         workspace,
@@ -12939,9 +12953,18 @@ my_dm_chacha_secret = "{bob_private}"
             ),
             Err(KeyManagerError::InvalidExchangeState)
         ));
-        retire_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, intent.verification_deadline + 3)
-            .expect("retire overdue verification");
-        assert!(!ledger_of(&pair.initiator).contacts.contains_key(VERIFY_CONTACT));
+        retire_verification(
+            &pair.initiator,
+            SCOPE,
+            VERIFY_CONTACT,
+            intent.verification_deadline + 3,
+        )
+        .expect("retire overdue verification");
+        assert!(
+            !ledger_of(&pair.initiator)
+                .contacts
+                .contains_key(VERIFY_CONTACT)
+        );
     }
 
     // One intent per tenant, and no second transition on a resolved contact.
@@ -13014,13 +13037,8 @@ my_dm_chacha_secret = "{bob_private}"
         // A second contact is installed while the verification window is open.
         let workspace = Workspace::open(pair.initiator.clone()).expect("workspace");
         let config = workspace.read_required(CONFIG_FILE).expect("config");
-        let extra = config_with_contact(
-            &config,
-            "carol",
-            &valid_public(91),
-            &valid_private(92),
-        )
-        .expect("config with second contact");
+        let extra = config_with_contact(&config, "carol", &valid_public(91), &valid_private(92))
+            .expect("config with second contact");
         replace_file(&workspace, CONFIG_FILE, &extra).expect("install second contact");
         let mut ledger = ledger_of(&pair.initiator);
         ledger.contacts.insert(
@@ -13131,8 +13149,8 @@ my_dm_chacha_secret = "{bob_private}"
                 "{crash_point:?} must recover to {expected:?}"
             );
             let workspace = Workspace::open_read_only(pair.initiator.clone()).expect("workspace");
-            let snapshots = secure_directory_files(&workspace, ROLLBACK_DIR)
-                .expect("rollback directory");
+            let snapshots =
+                secure_directory_files(&workspace, ROLLBACK_DIR).expect("rollback directory");
             if expected == ExchangeState::PeerVerified {
                 assert!(
                     snapshots.is_empty(),
@@ -13187,8 +13205,8 @@ my_dm_chacha_secret = "{bob_private}"
                 "{crash_point:?} must recover to the retired state: {retired}"
             );
             let workspace = Workspace::open_read_only(pair.initiator.clone()).expect("workspace");
-            let snapshots = secure_directory_files(&workspace, ROLLBACK_DIR)
-                .expect("rollback directory");
+            let snapshots =
+                secure_directory_files(&workspace, ROLLBACK_DIR).expect("rollback directory");
             if retired {
                 assert!(
                     snapshots.is_empty(),
@@ -13245,8 +13263,9 @@ my_dm_chacha_secret = "{bob_private}"
             );
         }
         // The attestation itself carries no key material at all.
-        let rendered = String::from_utf8(canonical_artifact_bytes(&attestation).expect("canonical"))
-            .expect("utf8 attestation");
+        let rendered =
+            String::from_utf8(canonical_artifact_bytes(&attestation).expect("canonical"))
+                .expect("utf8 attestation");
         assert!(!rendered.contains(&private));
         assert!(!rendered.contains(&local_public));
     }
@@ -13259,14 +13278,12 @@ my_dm_chacha_secret = "{bob_private}"
         let intent = begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
             .expect("record verification intent");
         let attestation = bound_attestation(&intent, EXCHANGE_NOW + 40);
-        let mut value =
-            serde_json::to_value(&attestation).expect("attestation value");
-        value
-            .as_object_mut()
-            .expect("attestation object")
-            .insert("round_trip_plaintext".to_owned(), serde_json::json!("hello"));
-        let smuggled =
-            serde_json::to_vec(&value).expect("smuggled attestation");
+        let mut value = serde_json::to_value(&attestation).expect("attestation value");
+        value.as_object_mut().expect("attestation object").insert(
+            "round_trip_plaintext".to_owned(),
+            serde_json::json!("hello"),
+        );
+        let smuggled = serde_json::to_vec(&value).expect("smuggled attestation");
         assert!(
             serde_json::from_slice::<RoundTripAttestation>(&smuggled).is_err(),
             "an unknown field must be refused"
@@ -13292,11 +13309,7 @@ my_dm_chacha_secret = "{bob_private}"
                 }
                 LedgerStateClass::Deferred => {
                     assert!(writable, "{} must be writable", state.as_str());
-                    assert!(
-                        !migrates,
-                        "{} must not permit migration",
-                        state.as_str()
-                    );
+                    assert!(!migrates, "{} must not permit migration", state.as_str());
                 }
                 other => panic!("{} classified as {other:?}", state.as_str()),
             }
