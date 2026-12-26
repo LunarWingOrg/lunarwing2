@@ -287,7 +287,7 @@ G2/G7 a runnable preflight. **No gate moved.**
 - **Per-conversation selection is persisted, never inferred (G5 item 1).**
   `pq::ConversationStack` names the two stacks a selection record may hold, and
   the test-only `stack_selection` module in `store.rs` persists the choice per
-  conversation in `conversation-stacks.json` under the account root —
+  conversation in `legacy/conversation-stacks.json` under the test account —
   deliberately outside `v2`, so a profile migration cannot retire, move or
   rewrite it. Two conversations on one account are used: one stays classical,
   the other is explicitly switched to the test profile, and two reopens serve
@@ -308,14 +308,13 @@ G2/G7 a runnable preflight. **No gate moved.**
   second stack is a clearly labelled test double (`SecondStackTestDouble`) that
   reuses the classical record format at its own root; it is **not** a
   post-quantum stack and cannot discharge G2 or G7.
-- **Recovery and backup (G5 item 3).** New, current, unsupported-version,
-  unknown-label and malformed records are each either served or refused without
-  changing a store file. An interrupted write stopped at three windows leaves
-  the previous committed record, is never served, and permits a retry once the
-  uncommitted sibling is discarded. A protected export restores the selection
-  together with the stores, and an import over a live account is refused. The
-  existing invalid-device-ID and interrupted-migration regressions still hold
-  next to a persisted selection.
+- **Recovery and backup (G5 item 3).** An absent selection file defaults to
+  legacy. A present file must contain the named `selections` map. Malformed
+  records block reads and updates without changing either store. Interrupting
+  a write at any of three points leaves the committed record and permits a
+  retry after cleanup. The backup test restores both roots and the selection
+  into a fresh account, resolves both conversations twice and compares the
+  original and restored records. Import over a live account is refused.
 - **G2/G7 gained a runnable preflight and a runbook.**
   `ic/scripts/omemo-pq-interop-preflight.py` reports fixtures, peer
   availability and session-implementation state as three separate claims, and
@@ -1170,20 +1169,23 @@ implemented rather than re-derived:
 Points 1, 2 and 3 above were written design until this pass; they are now
 exercised by a test-only harness, `stack_selection`, at the end of `store.rs`.
 It is deliberately **not** a second stack: the second one is
-[`SecondStackTestDouble`], which reuses the classical record format at its own
+`SecondStackTestDouble`, which reuses the classical record format at its own
 root and is labelled as a double in its own documentation. It cannot discharge
-G2 or G7.
+G2 or G7. The source scan permits references outside `pq.rs` only inside the
+`#[cfg(test)]` harness. Two `line!()` markers inside that module delimit its
+body, so a function after the closing brace cannot inherit the module's gate.
 
 - **The selection is a stored property of the conversation** (point 3).
   `pq::ConversationStack` names the two values a record may hold; the choice is
-  persisted per conversation in `conversation-stacks.json` under the account
-  root, outside `v2`, so a profile migration cannot retire or rewrite it.
+  persisted per conversation in `legacy/conversation-stacks.json`, outside
+  both `v2` trees, so a profile migration cannot retire or rewrite it.
   `selected_stack` reads the record and nothing else — a session staged in
   either store never decides which stack serves a conversation. A missing
-  record and an explicit legacy record are both served by the legacy path, so
-  existing conversations keep working. An unrecognised label, an unsupported
-  version and a malformed record are each refused, and an unavailable selected
-  store is refused rather than silently served by the legacy one.
+  file or an unlisted conversation in a valid map selects legacy. A present
+  file must be an object with `version` and `selections`. Missing, misspelled
+  or extra fields, an unsupported version or an unknown label invalidate the
+  entire record for reads and updates. Reopening an account never provisions a
+  store. A missing selected root or identity returns `StoreUnavailable`.
 - **Everything is separate** (points 1 and 2). The two stores have distinct
   roots, identities, device IDs, device lists, bundle caches, prekey pools and
   PEP node names — the legacy `eu.siacs.conversations.axolotl.devicelist` /
@@ -1196,8 +1198,12 @@ G2 or G7.
 - **The new persistence step is restart-safe.** The record is published by an
   `fsync`ed sibling rename, so an interruption at any of three windows leaves
   the previous committed record, is never served as a selection, and permits a
-  retry once the uncommitted sibling is discarded. A protected export restores
-  the selection with the stores, and an import over a live account is refused.
+  retry once the uncommitted sibling is discarded. The test exports the
+  `legacy` and `second` roots together, verifies refusal to overwrite a live
+  account, then removes the source account before restoring to a fresh path.
+  On each of two reopens it resolves both conversations and compares identities,
+  sessions, pins, caches and prekeys byte for byte before and after building
+  bundles. The selection file must also match the original.
   The existing invalid-device-ID and interrupted-migration regressions still
   hold beside a persisted selection.
 
@@ -1659,7 +1665,7 @@ completed gate, G3 stays partial, and G1/G6 remain deferred.
 
 [`OmemoKexPolicy`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoKexPolicy::permits_plaintext_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs
-[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L522
+[`OmemoKexPolicy::permits_failed_negotiation_fallback`]: ../../ic/src/channels/xmpp/omemo/pq.rs#L594
 [`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
@@ -1693,7 +1699,7 @@ completed gate, G3 stays partial, and G1/G6 remain deferred.
    `hybrid_required_never_reinterprets_classical_as_success` pins that a
    classical result under `hybrid-required` is the *only* violation.
 6. **Check the startup report.** `omemo::pq::tests` covers
-   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L579)
+   [`OmemoKexStartup::resolve`](../../ic/src/channels/xmpp/omemo/pq.rs#L651)
    for unset, blank, configured and invalid inputs. Invalid names and, on
    Unix, non-Unicode bytes keep `hybrid-first`. Tests capture the warning
    and check that neither it nor the Debug output includes the rejected marker.

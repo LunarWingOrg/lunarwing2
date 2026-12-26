@@ -149,7 +149,7 @@ pub(super) const TEST_SECOND_PROFILE_TAG: &str = "test-second-omemo-profile";
 ///
 /// Production has exactly one stack, so a production build cannot name a
 /// second one. The boundary is the compiler rather than a comment: every
-/// reference to these items — here and in `store.rs` / `mod.rs` — sits behind
+/// reference to these items — here and in `store.rs` — sits behind
 /// `#[cfg(test)]`, so wiring a per-conversation selection into a shipped send
 /// fails to compile instead of failing a review. The harness that uses it is
 /// the test double the work item asks for until a compatible session
@@ -1160,13 +1160,16 @@ mod tests {
 
     /// Skip blanks and whole-line `//` comments (including `///` and `//!`).
     /// Search the rest of each line as text, including trailing comments.
-    fn outside_reference_lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
-        source.lines().enumerate().filter_map(|(index, line)| {
+    fn outside_reference_lines<'a>(
+        source: &'a str,
+        names: &'static [&str],
+    ) -> impl Iterator<Item = (usize, &'a str)> {
+        source.lines().enumerate().filter_map(move |(index, line)| {
             let line = line.trim();
             if line.is_empty() || line.starts_with("//") {
                 return None;
             }
-            TEST_ONLY_NAMES
+            names
                 .iter()
                 .any(|name| line.contains(name))
                 .then_some((index + 1, line))
@@ -1189,7 +1192,7 @@ mod tests {
                 continue;
             };
             scanned += 1;
-            for (number, line) in outside_reference_lines(&source) {
+            for (number, line) in outside_reference_lines(&source, &TEST_ONLY_NAMES) {
                 offenders.push(format!("{}:{number}: {line}", path.display()));
             }
         }
@@ -1211,7 +1214,7 @@ mod tests {
             "let other = 1;",
         ]
         .join("\n");
-        let flagged: Vec<_> = outside_reference_lines(&source)
+        let flagged: Vec<_> = outside_reference_lines(&source, &TEST_ONLY_NAMES)
             .map(|(number, _)| number)
             .collect();
         assert_eq!(flagged, [1, 6, 7, 8, 9]);
@@ -1285,32 +1288,27 @@ mod tests {
         "impl ConversationStack {",
     ];
 
-    /// Names that may appear outside this module only inside a test-only
-    /// module: the harness in `store.rs` uses them, a production build cannot
-    /// name them at all.
+    /// Only the test harness in `store.rs` uses these names outside `pq.rs`.
     const STACK_SELECTION_NAMES: [&str; 2] = ["ConversationStack", "TEST_SECOND_PROFILE_TAG"];
 
-    /// The nearest module-opening line above `index`.
-    ///
-    /// The harness keeps every reference inside one `#[cfg(test)]` module with
-    /// no nested module, so this is the module a reference belongs to.
-    fn enclosing_module_line(lines: &[String], index: usize) -> Option<usize> {
-        const MODULE_PREFIXES: [&str; 5] = [
-            "mod ",
-            "pub mod ",
-            "pub(crate) mod ",
-            "pub(super) mod ",
-            "pub(in ",
-        ];
-        let mut cursor = index;
-        while cursor > 0 {
-            cursor -= 1;
-            let line = lines[cursor].trim();
-            if line.ends_with('{') && MODULE_PREFIXES.iter().any(|p| line.starts_with(p)) {
-                return Some(cursor);
+    /// Check the gate on the module itself and let the compiler delimit its
+    /// body. A production item following the closing brace is outside it.
+    fn stack_reference_violations(source: &str, is_store: bool) -> Vec<usize> {
+        let mut allowed = 0..0;
+        if is_store {
+            let lines: Vec<_> = source.lines().map(str::to_owned).collect();
+            if let Some(index) = lines
+                .iter()
+                .position(|line| line == "mod stack_selection {")
+                && has_test_only_attribute(&lines, index)
+            {
+                allowed = super::super::store::STACK_SELECTION_BODY;
             }
         }
-        None
+        outside_reference_lines(source, &STACK_SELECTION_NAMES)
+            .map(|(number, _)| number)
+            .filter(|number| !allowed.contains(number))
+            .collect()
     }
 
     #[test]
@@ -1338,35 +1336,20 @@ mod tests {
 
     #[test]
     fn every_outside_reference_to_the_conversation_stack_is_test_only() {
-        // Unlike the peer reader, these names are used by the harness in
-        // `store.rs` and `mod.rs` — inside test-only modules. A production
-        // reference would not compile, and this keeps the property visible.
         let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let store = source_root.join("channels/xmpp/omemo/store.rs");
+        let this_module = source_root.join("channels/xmpp/omemo/pq.rs");
         let mut offenders = Vec::new();
         let mut files = 0usize;
 
         for path in rust_sources_under(&source_root) {
-            if path.ends_with("channels/xmpp/omemo/pq.rs") {
+            if path == this_module {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(&path) else {
-                continue;
-            };
+            let source = std::fs::read_to_string(&path).unwrap();
             files += 1;
-            let lines: Vec<String> = source.lines().map(str::to_string).collect();
-            for (index, line) in lines.iter().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with("//") {
-                    continue;
-                }
-                if !STACK_SELECTION_NAMES.iter().any(|name| line.contains(name)) {
-                    continue;
-                }
-                let test_only = enclosing_module_line(&lines, index)
-                    .is_some_and(|module| has_test_only_attribute(&lines, module));
-                if !test_only {
-                    offenders.push(format!("{}:{}: {trimmed}", path.display(), index + 1));
-                }
+            for number in stack_reference_violations(&source, path == store) {
+                offenders.push(format!("{}:{number}", path.display()));
             }
         }
 
@@ -1379,27 +1362,23 @@ mod tests {
 
     #[test]
     fn the_enclosing_module_control_rejects_a_production_reference() {
-        // A control that cannot fail is not a control: a reference under a
-        // module without the gate must be reported, one under a gated module
-        // must not, and a reference with no enclosing module must be reported.
-        let ungated = vec![
-            "mod harness {".to_string(),
-            "    let stack = ConversationStack::Legacy;".to_string(),
-        ];
-        let gated = vec![
-            "#[cfg(test)]".to_string(),
-            "mod harness {".to_string(),
-            "    let stack = ConversationStack::Legacy;".to_string(),
-        ];
-        let toplevel = vec!["let stack = ConversationStack::Legacy;".to_string()];
+        let store = include_str!("store.rs").replace("\r\n", "\n");
+        assert!(stack_reference_violations(&store, true).is_empty());
+        assert!(!stack_reference_violations(&store, false).is_empty());
 
-        let ungated_module = enclosing_module_line(&ungated, 1);
-        assert!(!ungated_module.is_some_and(|line| has_test_only_attribute(&ungated, line)));
+        let ungated = store.replace(
+            "#[cfg(test)]\nmod stack_selection {",
+            "\nmod stack_selection {",
+        );
+        assert!(!stack_reference_violations(&ungated, true).is_empty());
 
-        let gated_module = enclosing_module_line(&gated, 2);
-        assert!(gated_module.is_some_and(|line| has_test_only_attribute(&gated, line)));
-
-        assert!(enclosing_module_line(&toplevel, 0).is_none());
+        let production = "fn production() { let _ = ConversationStack::Legacy; }";
+        let after_module = format!("{store}\n{production}");
+        assert_eq!(
+            stack_reference_violations(&after_module, true),
+            [after_module.lines().count()]
+        );
+        assert_eq!(stack_reference_violations(production, false), [1]);
     }
 
     #[test]

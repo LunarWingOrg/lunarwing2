@@ -203,13 +203,14 @@ downgrade is still visible:
   to exist. `pq::ConversationStack` names the two values a selection record
   may hold, and the test-only `stack_selection` module in
   `ic/src/channels/xmpp/omemo/store.rs` persists the choice per conversation
-  in `conversation-stacks.json` under the account root — outside `v2`, so a
+  in `legacy/conversation-stacks.json` under the test account — outside `v2`, so a
   profile migration cannot retire, move or rewrite it. `selected_stack` reads
   that record and nothing else; a session staged in either store never decides
-  it. A missing record and an explicit legacy record are both served by the
-  legacy path. An unrecognised label, an unsupported version and a malformed
-  record are each refused, and an unavailable selected store is refused with no
-  silent fallback. The record is published by an `fsync`ed sibling rename, so an
+  it. An absent file or an unlisted conversation in a valid map selects legacy.
+  An incomplete or unknown record blocks reads and updates for the account.
+  The backup test restores the selection and both store roots together.
+  A missing selected store fails resolution without fallback or creation
+  of a new identity. The record is published by an `fsync`ed sibling rename, so an
   interruption leaves the previous committed record and never serves an
   uncommitted choice. The second stack in the harness is a clearly labelled
   test double (`SecondStackTestDouble`) that reuses the classical record format
@@ -218,9 +219,8 @@ downgrade is still visible:
   pools and PEP node names, with one peer address reused across both stores)
   cannot discharge G2 or G7. Everything in this bullet is compiled only under
   `cfg(test)`: a production build cannot name `ConversationStack` or reach a
-  selection record, and a source scan keeps every reference inside a test-only
-  module. No key material, no session state, and production publishing stays
-  disabled. See G5 in
+  selection record. A source scan restricts references outside `pq.rs` to the
+  body of the test harness. Production PQ publishing stays disabled. See G5 in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **Local OMEMO device IDs must be in `1..=2^31−1`.** If
   `XMPP_OMEMO_DEVICE_ID` exceeds that range, the open fails before recovery.
