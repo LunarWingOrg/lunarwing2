@@ -6975,6 +6975,47 @@ fn begin_verification_with_crash(
     Ok(context.intent)
 }
 
+/// Read back the one verification intent this tenant currently holds.
+///
+/// BJY-2: `begin_verification` commits its intent before it returns, so a
+/// caller that loses the return value — a crash after the ledger commit, a
+/// dropped handle, a restarted process — has no way to reconstruct the
+/// challenge, the window or the snapshot from the public surface. This is that
+/// read. It returns exactly what `begin_verification` returned for the same
+/// recorded intent, so resuming through it and confirming with the result is
+/// equivalent to never having lost the handle.
+///
+/// The read is idempotent and records nothing: it never opens, extends or
+/// shortens a window, so retrying it cannot buy a caller more time, and it
+/// never writes a second rollback snapshot. It is scoped to one contact under
+/// one scope — a different contact or a different scope is refused rather than
+/// answered — and it proves the intent's own bounded snapshot under its
+/// recorded hash before returning, so a caller never receives an intent it
+/// could not confirm against.
+pub fn read_verification_intent(
+    paths: &TenantPaths,
+    scope_id: &str,
+    contact_name: &str,
+) -> Result<VerificationIntent> {
+    validate_scope_id(scope_id)?;
+    let workspace = Workspace::open(paths.clone())?;
+    let _lock = workspace.lock()?;
+    recover_locked(&workspace, scope_id)?;
+    let ledger_bytes = workspace.read_required(LEDGER_FILE)?;
+    let ledger = parse_ledger(&ledger_bytes, scope_id)?;
+    let (contact_name, contact) = recorded_verification_contact(&ledger, contact_name)?;
+    rollback_snapshot_bytes(&workspace, &contact.rollback_tx_id, &contact)?;
+    let context = VerificationContext::open(
+        &ledger,
+        scope_id,
+        &contact_name,
+        &contact,
+        &contact.rollback_tx_id,
+        recorded_opened_at(&contact),
+    )?;
+    Ok(context.intent)
+}
+
 /// Resolve a recorded verification intent against the caller's round-trip
 /// verdict.
 ///
