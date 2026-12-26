@@ -26,13 +26,15 @@ use lunarwing::darkirc_key_manager::{
     ActivationHealth, CompatibilityAttestation, CompleteExchange, ContactSummary,
     DEFAULT_OFFER_TTL_SECONDS, ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError,
     MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation,
-    PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution, TenantPaths,
+    PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution,
+    RoundTripAttestation, RoundTripOutcome, TenantPaths, VerificationIntent, VerificationOutcome,
     activation_config_digest, active_config_digest, adopt_contacts, begin_activation,
-    cancel_exchange, complete_exchange, confirm_activation_verified, doctor_contacts,
-    export_migration, import_migration, inspect_contacts, inspect_exchanges, migration_ready,
-    prepare_exchange_with_generator, read_ledger, recover, resolve_rolled_back_activation,
-    respond_exchange_with_generator, stage_migration, update_baseline, validate_migration,
-    validate_migration_unbound,
+    begin_verification, cancel_exchange, complete_exchange, confirm_activation_verified,
+    confirm_verification, doctor_contacts, export_migration, import_migration, inspect_contacts,
+    inspect_exchanges, migration_ready, prepare_exchange_with_generator, read_ledger,
+    read_verification_intent, recover, resolve_rolled_back_activation,
+    respond_exchange_with_generator, retire_verification, stage_migration, update_baseline,
+    validate_migration, validate_migration_unbound,
 };
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -75,6 +77,62 @@ struct Options {
     health: Option<String>,
     resolution: Option<String>,
     expect_config_digest: Option<String>,
+    round_trip: Option<String>,
+    attestation_in: Option<String>,
+    enable_verification: bool,
+}
+
+/// How the caller measured the encrypted-DM round trip.
+///
+/// This is the caller's own verdict, exactly as Stage B's health verdict is:
+/// the helper never measures a round trip itself and never infers one.
+#[derive(Debug, Serialize)]
+struct VerificationStatusOutput {
+    outcome: &'static str,
+    state: String,
+    contact_name: String,
+    contact_id: String,
+    offer_id: String,
+    peer_fingerprint: String,
+}
+
+/// What a recorded verification intent committed, for the caller's round trip.
+///
+/// Every field is public metadata already recorded for the exchange; no key
+/// material and no round-trip payload belongs here.
+#[derive(Debug, Serialize)]
+struct VerificationIntentOutput {
+    contact_name: String,
+    contact_id: String,
+    offer_id: String,
+    transaction_id: String,
+    peer_fingerprint: String,
+    challenge: String,
+    transcript: String,
+    generation: u64,
+    opened_at: i64,
+    verification_deadline: i64,
+    created_at: i64,
+    expires_at: i64,
+}
+
+impl From<&VerificationIntent> for VerificationIntentOutput {
+    fn from(intent: &VerificationIntent) -> Self {
+        Self {
+            contact_name: intent.contact_name.clone(),
+            contact_id: intent.contact_id.clone(),
+            offer_id: intent.offer_id.clone(),
+            transaction_id: intent.transaction_id.clone(),
+            peer_fingerprint: intent.peer_fingerprint.clone(),
+            challenge: intent.challenge.clone(),
+            transcript: intent.transcript.clone(),
+            generation: intent.generation,
+            opened_at: intent.opened_at,
+            verification_deadline: intent.verification_deadline,
+            created_at: intent.created_at,
+            expires_at: intent.expires_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -416,7 +474,145 @@ fn run() -> Result<()> {
             )?;
             print_json(&status)
         }
+        "begin-verification" => {
+            require_verification_enabled(&options)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let intent = begin_verification(&paths, scope, contact, unix_now()?)?;
+            print_json(&VerificationIntentOutput::from(&intent))
+        }
+        "resume-verification" => {
+            require_verification_enabled(&options)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let intent = read_verification_intent(&paths, scope, contact)?;
+            print_json(&VerificationIntentOutput::from(&intent))
+        }
+        "confirm-verification" => {
+            require_verification_enabled(&options)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let verdict = round_trip_verdict(&options)?;
+            let attestation = read_round_trip_attestation(&options, verdict)?;
+            let (outcome, status) = confirm_verification(
+                &paths,
+                scope,
+                contact,
+                verdict,
+                attestation.as_ref(),
+                unix_now()?,
+            )?;
+            print_json(&VerificationStatusOutput {
+                outcome: verification_outcome_name(outcome),
+                state: status.state,
+                contact_name: status.contact_name,
+                contact_id: status.contact_id,
+                offer_id: status.offer_id,
+                peer_fingerprint: status.peer_fingerprint,
+            })
+        }
+        "retire-verification" => {
+            require_verification_enabled(&options)?;
+            let scope = options
+                .scope_id
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidScope)?;
+            let contact = options
+                .contact
+                .as_deref()
+                .ok_or(KeyManagerError::InvalidContact)?;
+            let (outcome, status) = retire_verification(&paths, scope, contact, unix_now()?)?;
+            print_json(&VerificationStatusOutput {
+                outcome: verification_outcome_name(outcome),
+                state: status.state,
+                contact_name: status.contact_name,
+                contact_id: status.contact_id,
+                offer_id: status.offer_id,
+                peer_fingerprint: status.peer_fingerprint,
+            })
+        }
         _ => Err(KeyManagerError::InvalidTenant),
+    }
+}
+
+/// Refuse every Stage C verb unless this invocation explicitly enabled it.
+///
+/// Stage C peer verification is not enabled for live operation. The gate is
+/// per-invocation and opt-in, so the shipped helper refuses by default and no
+/// environment, config or tenant state can turn it on: mt-admin must ask for it
+/// by name. Refusal happens before any tenant state is opened.
+fn require_verification_enabled(options: &Options) -> Result<()> {
+    if options.enable_verification {
+        return Ok(());
+    }
+    Err(KeyManagerError::InvalidExchangeState)
+}
+
+/// The round-trip verdict the caller measured.
+///
+/// Only the two verdicts the key manager defines are accepted. There is no
+/// "success" flag: a caller that cannot say which direction failed has not
+/// measured anything.
+fn round_trip_verdict(options: &Options) -> Result<RoundTripOutcome> {
+    match options.round_trip.as_deref() {
+        Some("verified") => Ok(RoundTripOutcome::Verified),
+        Some("failed") => Ok(RoundTripOutcome::Failed),
+        _ => Err(KeyManagerError::InvalidExchangeState),
+    }
+}
+
+/// Read the caller's attestation for a verified verdict.
+///
+/// A verified verdict without evidence is refused here rather than in the key
+/// manager, so no state is opened at all. A failed verdict carries no
+/// attestation: the measured failure is the evidence.
+fn read_round_trip_attestation(
+    options: &Options,
+    verdict: RoundTripOutcome,
+) -> Result<Option<RoundTripAttestation>> {
+    if verdict == RoundTripOutcome::Failed {
+        return Ok(None);
+    }
+    let path = options
+        .attestation_in
+        .as_deref()
+        .ok_or(KeyManagerError::InvalidRoundTrip)?;
+    if path != "-" {
+        return Err(KeyManagerError::UnsafePath);
+    }
+    let bytes = read_bounded_artifact(io::stdin())?;
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+        // The parse error may quote the caller's own bytes; report only the
+        // library's refusal so nothing from the payload reaches stderr.
+        KeyManagerError::InvalidRoundTrip
+    })
+}
+
+/// The wire name of a resolved verification outcome.
+fn verification_outcome_name(outcome: VerificationOutcome) -> &'static str {
+    match outcome {
+        VerificationOutcome::PeerVerified => "peer-verified",
+        VerificationOutcome::Failed => "failed",
+        VerificationOutcome::Overdue => "overdue",
+        VerificationOutcome::Retired => "retired",
     }
 }
 
@@ -452,6 +648,9 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<(String, Options)
             "--health" => options.health = Some(next_value(&mut args)?),
             "--resolution" => options.resolution = Some(next_value(&mut args)?),
             "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
+            "--round-trip" => options.round_trip = Some(next_value(&mut args)?),
+            "--attestation-in" => options.attestation_in = Some(next_value(&mut args)?),
+            "--enable-verification" => options.enable_verification = true,
             _ => return Err(KeyManagerError::InvalidTenant),
         }
     }
