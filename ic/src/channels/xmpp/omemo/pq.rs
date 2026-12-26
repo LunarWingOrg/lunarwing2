@@ -1005,8 +1005,9 @@ mod tests {
 
     /// Whether a line is code the boundary has to hold for.
     ///
-    /// Comments and doc comments are excluded, so the checks below are about
-    /// what compiles rather than about the prose that explains the boundary.
+    /// Only a line that is *entirely* a comment is excluded: the code before a
+    /// trailing `//` is still scanned, because a reference hidden behind a
+    /// comment is still a reference that compiles.
     fn is_scannable_code_line(line: &str) -> bool {
         let trimmed = line.trim_start();
         !trimmed.is_empty() && !trimmed.starts_with("//")
@@ -1126,6 +1127,62 @@ mod tests {
             }
         }
         (offenders, scanned)
+    }
+
+    /// The references the outside scan finds, when the caller supplies sources
+    /// instead of walking `ic/src`.
+    ///
+    /// Production callers pass the real tree; a control passes a fixed list so
+    /// both directions of the boundary can be checked without a scratch file.
+    fn outside_offenders(sources: &[(String, String)]) -> Vec<String> {
+        let mut offenders = Vec::new();
+        for (path, source) in sources {
+            for (number, line) in source.lines().enumerate() {
+                if !is_scannable_code_line(line) {
+                    continue;
+                }
+                if TEST_ONLY_NAMES.iter().any(|name| line.contains(name)) {
+                    offenders.push(format!("{path}:{}: {}", number + 1, line.trim()));
+                }
+            }
+        }
+        offenders
+    }
+
+    /// A control that cannot fail is not a control: this states exactly which
+    /// line shapes the outside-reference scan does and does not flag.
+    #[test]
+    fn the_outside_reference_scan_covers_trailing_comments_and_skips_whole_lines() {
+        let flagged = outside_offenders(&[
+            (
+                "trailing.rs".to_string(),
+                "const N: u8 = 1; // PeerOmemoCapabilities".to_string(),
+            ),
+            (
+                "call.rs".to_string(),
+                "let c = PeerOmemoCapabilities::default();".to_string(),
+            ),
+            (
+                "constant.rs".to_string(),
+                "use super::pq::PEER_PQ_NAMESPACE;".to_string(),
+            ),
+            (
+                "blank.rs".to_string(),
+                "    // a standalone mention of PEER_PQ_DIAGNOSTIC_FEATURES".to_string(),
+            ),
+            ("empty.rs".to_string(), String::new()),
+        ]);
+
+        assert_eq!(
+            flagged.len(),
+            3,
+            "a trailing comment hides a reference the scan must still flag: {flagged:?}"
+        );
+        assert!(flagged.iter().any(|line| line.starts_with("trailing.rs:1")));
+        assert!(flagged.iter().any(|line| line.starts_with("call.rs:1")));
+        assert!(flagged.iter().any(|line| line.starts_with("constant.rs:1")));
+        assert!(!flagged.iter().any(|line| line.starts_with("blank.rs")));
+        assert!(!flagged.iter().any(|line| line.starts_with("empty.rs")));
     }
 
     #[test]
