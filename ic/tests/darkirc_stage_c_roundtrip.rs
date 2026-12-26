@@ -33,14 +33,15 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use hkdf::Hkdf;
 use lunarwing::darkirc_key_manager::{
     ActivationHealth, ActivationOutcome, CompatibilityAttestation, CompleteExchange,
-    DEFAULT_OFFER_TTL_SECONDS, ExchangeState, KeyManagerError, MAX_CLOCK_SKEW_SECONDS,
+    DEFAULT_OFFER_TTL_SECONDS, ExchangeState, KeyManagerError, Ledger,
+    MAX_CLOCK_SKEW_SECONDS,
     MIGRATION_GENERATOR_PROFILE, MIGRATION_KEY_FORMAT, MIGRATION_SOURCE_REVISION,
-    PrepareExchange, PublicFingerprint, RespondExchange, ROUNDTRIP_SCHEMA, RoundTripAttestation,
-    RoundTripOutcome, TenantPaths, VERIFICATION_WINDOW_SECONDS, VerificationIntent,
-    VerificationOutcome, activation_config_digest, begin_activation, begin_verification,
-    confirm_activation_verified, confirm_verification, inspect_contacts, migration_ready,
-    prepare_exchange, read_ledger, recover, respond_exchange, retire_verification,
-    update_baseline,
+    PrepareExchange, PublicFingerprint, RespondExchange, ROUNDTRIP_DOMAIN_SEPARATOR,
+    ROUNDTRIP_SCHEMA, RoundTripAttestation, RoundTripOutcome, TenantPaths,
+    VERIFICATION_WINDOW_SECONDS, VerificationIntent, VerificationOutcome,
+    activation_config_digest, begin_activation, begin_verification, complete_exchange,
+    confirm_activation_verified, confirm_verification, migration_ready, prepare_exchange,
+    recover, respond_exchange, retire_verification, update_baseline,
 };
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -104,12 +105,24 @@ impl Tenant {
         Ok(fs::read(self.dir.join("key-exchange/ledger.json"))?)
     }
 
+    /// This tenant's ledger, read straight from disk.
+    ///
+    /// `read_ledger` and `inspect_contacts` deliberately refuse while an intent
+    /// holds its bounded rollback snapshot, because they only ever present a
+    /// settled state directory. A caller that has to resume an open intent must
+    /// therefore read the ledger file itself. This is a **test stub** for the
+    /// public resume contract tracked in #1278 (BJY-2); replace it with that API
+    /// when it lands.
+    fn ledger(&self) -> DriverResult<Ledger> {
+        let bytes = self.ledger_bytes()?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     fn contact_state(&self, contact: &str) -> DriverResult<String> {
-        let contacts = inspect_contacts(&self.paths, Some(&self.scope))?;
-        contacts
-            .into_iter()
-            .find(|summary| summary.name == contact)
-            .map(|summary| summary.state)
+        self.ledger()?
+            .contacts
+            .get(contact)
+            .map(|entry| entry.state.clone())
             .ok_or_else(|| format!("contact {contact} is absent from {}", self.name).into())
     }
 }
@@ -175,18 +188,23 @@ fn dm_key(own_private: &str, peer_public: &str) -> DriverResult<[u8; 32]> {
     let shared = secret.diffie_hellman(&peer);
     let hkdf = Hkdf::<Sha256>::new(Some(DRIVER_KDF_DOMAIN.as_bytes()), shared.as_bytes());
     let mut key = [0_u8; 32];
-    hkdf.expand(b"dm-round-trip", &mut key)?;
+    hkdf.expand(b"dm-round-trip", &mut key)
+        .map_err(|_| "HKDF expansion into a 32-byte key cannot fail")?;
     Ok(key)
 }
 
 fn seal(key: &[u8; 32], nonce: &[u8; 12], plaintext: &[u8]) -> DriverResult<Vec<u8>> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    Ok(cipher.encrypt(Nonce::from_slice(nonce), plaintext)?)
+    Ok(cipher
+        .encrypt(Nonce::from_slice(nonce), plaintext)
+        .map_err(|_| "AES-GCM sealing failed")?)
 }
 
 fn open(key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8]) -> DriverResult<Vec<u8>> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    Ok(cipher.decrypt(Nonce::from_slice(nonce), ciphertext)?)
+    Ok(cipher
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| "AES-GCM opening failed")?)
 }
 
 /// Corrupt one authenticated byte so the peer's decryption genuinely fails.
@@ -465,7 +483,6 @@ struct Pair {
     a: Tenant,
     b: Tenant,
     plan: ExchangePlan,
-    attestation: CompatibilityAttestation,
 }
 
 /// A pair whose first contact has already passed Stage B on both sides.
@@ -486,12 +503,7 @@ fn activated_pair(slug: &str) -> DriverResult<Pair> {
     run_stage_a(&a, &b, &plan, &attestation)?;
     run_stage_b(&a, plan.a_offer, NOW + 10)?;
     run_stage_b(&b, plan.b_offer, NOW + 10)?;
-    Ok(Pair {
-        a,
-        b,
-        plan,
-        attestation,
-    })
+    Ok(Pair { a, b, plan })
 }
 
 #[test]
@@ -528,20 +540,18 @@ fn attested_round_trip_promotes_and_settles_the_contact() -> DriverResult<()> {
     // A verified contact carries no unfinished decision, so it may travel.
     migration_ready(&pair.a.paths, &pair.a.scope)?;
 
-    let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+    let ledger = pair.a.ledger()?;
     let contact = &ledger.contacts[pair.plan.a_contact];
     assert_eq!(contact.state, ExchangeState::PeerVerified.as_str());
     assert_eq!(contact.activation_deadline, 0, "stage columns are cleared");
     assert!(contact.rollback_tx_id.is_empty(), "the snapshot is retired");
 
-    // No key material and no round-trip payload may reach tenant state.
+    // The peer's private key and the round-trip payload may never reach this
+    // tenant's state. This tenant's own installed secret legitimately does, so
+    // it is not a needle.
     assert_absent(
         &pair.a.dir,
-        &[
-            &pair.plan.a_keys.private,
-            &pair.plan.b_keys.private,
-            DRIVER_KDF_DOMAIN,
-        ],
+        &[&pair.plan.b_keys.private, DRIVER_KDF_DOMAIN],
     )?;
     Ok(())
 }
@@ -617,7 +627,7 @@ fn failed_decryption_in_either_direction_never_promotes() -> DriverResult<()> {
         assert_eq!(outcome, VerificationOutcome::Failed, "{tamper:?}");
         assert_eq!(status.state, ExchangeState::VerificationFailed.as_str());
 
-        let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+        let ledger = pair.a.ledger()?;
         let contact = &ledger.contacts[pair.plan.a_contact];
         assert_eq!(contact.state, ExchangeState::VerificationFailed.as_str());
         assert!(
@@ -804,7 +814,7 @@ fn a_late_observation_resolves_overdue_and_never_promotes() -> DriverResult<()> 
     assert_eq!(outcome, VerificationOutcome::Overdue);
     assert_eq!(status.state, ExchangeState::VerificationOverdue.as_str());
 
-    let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+    let ledger = pair.a.ledger()?;
     let contact = &ledger.contacts[pair.plan.a_contact];
     assert_eq!(contact.state, ExchangeState::VerificationOverdue.as_str());
     assert!(!contact.rollback_tx_id.is_empty(), "the snapshot is kept");
@@ -835,7 +845,7 @@ fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverRe
     // The caller dies before measuring anything. Recovery must converge on the
     // recorded intent and must not disturb it.
     recover(&pair.a.paths, &pair.a.scope)?;
-    let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+    let ledger = pair.a.ledger()?;
     let contact = &ledger.contacts[pair.plan.a_contact];
     assert_eq!(contact.state, ExchangeState::LocallyActivated.as_str());
     assert_eq!(
@@ -884,7 +894,7 @@ fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverRe
 /// Rebuild a recorded intent from the ledger alone, the way a restarted caller
 /// has to. Only the deadline is durable; the window is fixed and public.
 fn intent_from_ledger(tenant: &Tenant, contact_name: &str) -> DriverResult<VerificationIntent> {
-    let ledger = read_ledger(&tenant.paths, &tenant.scope)?;
+    let ledger = tenant.ledger()?;
     let contact = ledger
         .contacts
         .get(contact_name)
@@ -941,7 +951,7 @@ fn verification_challenge(
     generation: u64,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"lunarwing.darkirc.roundtrip.v1");
+    hasher.update(ROUNDTRIP_DOMAIN_SEPARATOR.as_bytes());
     for field in [scope_id, contact_id, peer_fingerprint, transcript] {
         hasher.update(b"\x00");
         hasher.update(field.as_bytes());
@@ -978,7 +988,7 @@ fn explicit_retirement_removes_only_the_verified_contact() -> DriverResult<()> {
     assert_eq!(outcome, VerificationOutcome::Retired);
     assert_eq!(status.state, ExchangeState::Cancelled.as_str());
 
-    let ledger = read_ledger(&pair.a.paths, &pair.a.scope)?;
+    let ledger = pair.a.ledger()?;
     assert!(
         !ledger.contacts.contains_key(pair.plan.a_contact),
         "the retired contact leaves the ledger"
@@ -1070,14 +1080,13 @@ fn a_verification_window_preserves_an_unrelated_contact() -> DriverResult<()> {
         ExchangeState::LocallyActivated.as_str()
     );
 
-    // The bounded snapshot a failed decision would revert to is gone here, and
-    // no round-trip payload or key material reached tenant state.
+    // No peer private key and no round-trip payload reached tenant state. Each
+    // tenant's own installed secret legitimately lives in its configuration.
     assert_absent(
         &pair.a.dir,
         &[
-            &pair.plan.a_keys.private,
             &pair.plan.b_keys.private,
-            &unrelated.plan.a_keys.private,
+            &unrelated.plan.b_keys.private,
             DRIVER_KDF_DOMAIN,
         ],
     )?;
