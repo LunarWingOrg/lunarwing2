@@ -2778,7 +2778,6 @@ mod tests {
     }
 }
 
-
 /// Test-only harness for G5's per-conversation stack selection.
 ///
 /// Gate G5 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` states three rules this
@@ -3395,12 +3394,10 @@ mod stack_selection {
             "bundle caches must be separate records"
         );
 
-        let legacy_prekeys: BTreeSet<Vec<u8>> = store_files(&legacy.prekeys_dir())
-            .into_values()
-            .collect();
-        let second_prekeys: BTreeSet<Vec<u8>> = store_files(&second.prekeys_dir())
-            .into_values()
-            .collect();
+        let legacy_prekeys: BTreeSet<Vec<u8>> =
+            store_files(&legacy.prekeys_dir()).into_values().collect();
+        let second_prekeys: BTreeSet<Vec<u8>> =
+            store_files(&second.prekeys_dir()).into_values().collect();
         assert!(
             legacy_prekeys.is_disjoint(&second_prekeys),
             "the two prekey pools must not share key material"

@@ -187,9 +187,7 @@ impl ConversationStack {
     /// rather than defaulting: an unrecognised stored choice is refused, not
     /// silently served by the legacy stack.
     pub(super) fn from_label(label: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|stack| stack.as_str() == label)
+        Self::ALL.into_iter().find(|stack| stack.as_str() == label)
     }
 }
 
