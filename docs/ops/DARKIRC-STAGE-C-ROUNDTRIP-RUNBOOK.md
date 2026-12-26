@@ -141,6 +141,40 @@ and leaves the intent recoverable.
    populated, the original deadline is preserved, and the challenge and opening
    time are recomputable from public metadata. Resume with the *same* deadline;
    never open a second window.
+
+   Note the gap this driver works around: while an intent holds its bounded
+   snapshot, `read_ledger` and `inspect_contacts` deliberately refuse
+   (`RecoveryRequired`), because they only ever present a settled state
+   directory. The driver therefore reads `key-exchange/ledger.json` directly and
+   recomputes the challenge from public metadata. **That is a test stub for the
+   public resume contract tracked in
+   [#1278](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1278)
+   (BJY-2)** — replace it with the real API when it lands, and do not ship a
+   caller that reads the ledger file itself.
+
+## Coordination with #1278
+
+This harness deliberately touches none of the files #1278 owns:
+`ic/src/darkirc_key_manager.rs`, the migration classifier and preflight, and
+their tests are untouched, and no BJY-4 documentation edit is made here.
+
+Test assumptions that #1278 should either confirm or correct:
+
+- **Resume contract.** A restarted caller needs the recorded intent — contact
+  name and ID, offer ID, transaction ID, peer fingerprint, deadline, challenge,
+  transcript, generation and opening time — from a *public* read that tolerates
+  an open intent. Until then this driver reconstructs it from the ledger file.
+- **Challenge derivation.** The driver reimplements the published binding
+  (`ROUNDTRIP_DOMAIN_SEPARATOR`, then scope ID, contact ID, peer fingerprint and
+  transcript each prefixed with a NUL byte, then the generation in big-endian)
+  and asserts it against the recorded challenge. If the derivation changes, this
+  driver's resume test fails loudly rather than silently passing.
+- **Overlapping operations.** A second intent while one is open must be refused
+  in either order, and the first operation must still be able to finish (BJY-1).
+  This driver covers the verification-side refusal only; the cross-stage
+  overlap belongs to #1278's regressions.
+- **Rejected observations block migration.** Every refused verdict in this
+  driver leaves `migration_ready` failing, which is what the caller relies on.
 2. **Interrupted after a committed decision.** Recovery retires the snapshot the
    committed decision no longer references, so the contact does not stay
    unsettled forever.
@@ -158,13 +192,41 @@ and leaves the intent recoverable.
 
 ## Verification performed
 
-Recorded from an actual run on the branch that introduced this harness; re-run
-before relying on it.
+Recorded from an actual run of `ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh`
+on the branch that introduced this harness. Re-run before relying on it.
 
 ```text
-(host, date, kernel and rustc version recorded here)
-result: <pass/fail per case>
+date:    2026-12-26 (UTC)
+host:    Linux 6.18.63-gentoo-dist-bin, unprivileged user, user namespaces available
+toolchain: rustc 1.96.1 (31fca3adb 2026-06-26), cargo 1.96.1
+taskset: 0-17, -j18
+
+PASS: the shipped helper and mt-admin expose no Stage C command
+running 9 tests
+test a_late_observation_resolves_overdue_and_never_promotes ... ok
+test a_verification_window_preserves_an_unrelated_contact ... ok
+test attested_round_trip_promotes_and_settles_the_contact ... ok
+test clock_skew_is_bounded_and_the_window_is_fixed ... ok
+test explicit_retirement_removes_only_the_verified_contact ... ok
+test failed_decryption_in_either_direction_never_promotes ... ok
+test interruption_leaves_the_intent_resumable_with_the_same_deadline ... ok
+test mismatched_evidence_is_refused_field_by_field ... ok
+test missing_evidence_refuses_without_committing ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored
+PASS: isolated Stage C round-trip driver: every case passed
 ```
+
+Additional checks on the same tree:
+
+- `cargo fmt --all -- --check` — clean.
+- `taskset -c 0-17 cargo clippy -j18 --test darkirc_stage_c_roundtrip -- -D warnings`
+  — clean, no warnings.
+- `shellcheck ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh` — clean.
+
+Not verified: a live round trip, either init system's service path, and any
+host-level secret-leak scan. The driver runs no daemon, so the OpenRC and
+systemd-user statements above are about the *absence* of init-specific code in
+this harness, not about tested init behaviour.
 
 ## Known limits
 
