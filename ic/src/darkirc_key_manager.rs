@@ -531,6 +531,8 @@ pub enum KeyManagerError {
     VerificationOverdue,
     #[error("compromised key cannot be restored")]
     CompromisedKey,
+    #[error("peer verification round-trip attestation is invalid")]
+    InvalidRoundTrip,
     #[error("exchange operation not found")]
     ExchangeNotFound,
     #[error("pending exchange capacity exceeded")]
@@ -836,9 +838,9 @@ struct JournalFile {
     /// Kind of exchange operation for recovery routing.
     /// One of: exchange-prepare, exchange-respond, exchange-complete,
     /// exchange-cancel, exchange-activation, exchange-rollback,
-    /// exchange-roundtrip, rotation-prepare, rotation-respond,
-    /// rotation-complete, revocation-tombstone, revocation-removal,
-    /// pair-local-coordinator.
+    /// exchange-verification, rotation-prepare,
+    /// rotation-respond, rotation-complete, revocation-tombstone,
+    /// revocation-removal, pair-local-coordinator.
     #[serde(default)]
     operation_kind: String,
     /// Hash of the contact TOML captured for semantic rollback.
@@ -859,6 +861,14 @@ struct JournalFile {
     /// Canonical public peer artifact needed to settle completion recovery.
     #[serde(default)]
     peer_artifact: String,
+    /// Stage C: the expected round-trip challenge, bound to this exchange's
+    /// transcript, full peer fingerprint, local contact ID and generation.
+    #[serde(default)]
+    verification_challenge: String,
+    /// Stage C: SHA-256 of the round-trip attestation the caller supplied.
+    /// Only the digest is journalled, so no round-trip payload reaches disk.
+    #[serde(default)]
+    verification_proof: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2690,6 +2700,8 @@ fn commit_transaction(
         contact_name: String::new(),
         peer_generation: 0,
         peer_artifact: String::new(),
+        verification_challenge: String::new(),
+        verification_proof: String::new(),
     };
     write_journal(workspace, &journal_path, &journal)?;
     inject_crash(crash_point, CrashPoint::AfterJournal)?;
@@ -2779,6 +2791,7 @@ fn finish_committed_journal(
 ) -> Result<()> {
     finalize_exchange_pending(workspace, journal)?;
     finalize_activation_cleanup(workspace, journal)?;
+    finalize_verification_cleanup(workspace, journal)?;
     finish_journal(workspace, path, journal)
 }
 
@@ -4199,6 +4212,8 @@ struct ExchangeJournalRequest<'a> {
     rollback_contact_toml_hash: Option<&'a str>,
     confirmed_peer_fingerprint: Option<&'a str>,
     rollback_tx_id: Option<&'a str>,
+    verification_challenge: &'a str,
+    verification_proof: &'a str,
     crash_point: Option<CrashPoint>,
 }
 
@@ -4210,7 +4225,7 @@ fn exchange_journal(
     let ledger_hash = sha256(request.new_ledger);
     if request.old_config == Some(request.new_config)
         && request.old_ledger == Some(request.new_ledger)
-        && request.operation_kind == "exchange-roundtrip"
+        && request.operation_kind == "exchange-verification"
     {
         return Ok(UpdateResult {
             transaction_id: None,
@@ -4264,6 +4279,8 @@ fn exchange_journal(
         contact_name: request.contact_name.to_owned(),
         peer_generation: request.peer_generation,
         peer_artifact: request.peer_artifact.unwrap_or_default().to_owned(),
+        verification_challenge: request.verification_challenge.to_owned(),
+        verification_proof: request.verification_proof.to_owned(),
     };
     write_journal(workspace, &journal_path, &journal)?;
     inject_crash(request.crash_point, CrashPoint::AfterJournal)?;
@@ -5003,6 +5020,8 @@ fn complete_exchange_with_crash(
             rollback_contact_toml_hash: None,
             confirmed_peer_fingerprint: Some(peer.public_fingerprint.as_str()),
             rollback_tx_id: None,
+            verification_challenge: "",
+            verification_proof: "",
             crash_point,
         },
     )?;
@@ -5408,6 +5427,8 @@ fn begin_activation_with_crash(
             rollback_contact_toml_hash: Some(&previous_config_hash),
             confirmed_peer_fingerprint: Some(peer.public_fingerprint.as_str()),
             rollback_tx_id: Some(&transaction_id),
+            verification_challenge: "",
+            verification_proof: "",
             crash_point,
         },
     )?;
@@ -5608,6 +5629,8 @@ fn confirm_activation_with_crash(
             rollback_contact_toml_hash: Some(&contact.rollback_contact_toml_hash),
             confirmed_peer_fingerprint: Some(&peer_fingerprint),
             rollback_tx_id: Some(&snapshot_tx_id),
+            verification_challenge: "",
+            verification_proof: "",
             crash_point,
         },
     )?;
@@ -5725,6 +5748,8 @@ pub fn resolve_rolled_back_activation(
             rollback_contact_toml_hash: None,
             confirmed_peer_fingerprint: Some(&peer_fingerprint),
             rollback_tx_id: None,
+            verification_challenge: "",
+            verification_proof: "",
             crash_point: None,
         },
     )?;
@@ -6361,6 +6386,7 @@ fn parse_journal_unbound(bytes: &[u8], path: &str) -> Result<JournalFile> {
             | "migration-import"
             | "exchange-complete"
             | "exchange-activation"
+            | "exchange-verification"
     ) || !valid_hash(&journal.new_config_hash)
         || !valid_hash(&journal.new_ledger_hash)
         || journal
@@ -6378,7 +6404,9 @@ fn parse_journal_unbound(bytes: &[u8], path: &str) -> Result<JournalFile> {
     // empty. Stage B drives the standard commit phases, so its journals recover
     // through the same path as a completion.
     let expected_kind = match journal.operation.as_str() {
-        "exchange-complete" | "exchange-activation" => journal.operation.as_str(),
+        "exchange-complete" | "exchange-activation" | "exchange-verification" => {
+            journal.operation.as_str()
+        }
         _ => "",
     };
     if !matches!(
@@ -6461,6 +6489,699 @@ fn recover_ledger_committed(
 
 fn hash_optional(bytes: Option<&[u8]>) -> Option<String> {
     bytes.map(sha256)
+}
+
+// ── Stage C: peer verification ──────────────────────────────────────────────
+//
+// Stage B leaves a `LocallyActivated` contact whose own daemon and adapter
+// passed the strict health gate. That proves nothing about the peer: the peer
+// may never have installed matching keys, or may hold a different key. Stage C
+// is the only stage that may advance `LocallyActivated` to `PeerVerified`, and
+// it does so from a round-trip verdict the caller measured, never from local
+// health:
+//
+//   LocallyActivated ──begin_verification──▶ verification intent (snapshot held)
+//       ├──confirm_verification(Verified)──▶ PeerVerified   (snapshot retired)
+//       ├──confirm_verification(Failed)────▶ VerificationFailed (snapshot held)
+//       └──past the deadline───────────────▶ VerificationOverdue (snapshot held)
+//                                                   └──retire_verification──▶ Cancelled
+//
+// The bidirectional encrypted-DM round trip stays entirely with the caller.
+// This module owns tenant state and must not open an adapter connection or
+// restart a service — the same split that makes Stage B testable without a live
+// daemon. What the library owns is the binding: the challenge is derived from
+// this tenant's own transcript, full peer fingerprint, local contact ID and
+// generation, so an attestation captured for another exchange, another peer or
+// an earlier generation cannot satisfy this one. It never claims to prove the
+// round trip happened; that is the caller's verdict, exactly like Stage B's
+// health.
+
+/// Whether the caller observed a bidirectional encrypted-DM round trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundTripOutcome {
+    /// Both directions decrypted, and the caller produced an attestation bound
+    /// to this exchange's challenge.
+    Verified,
+    /// The round trip did not complete in both directions, or the attestation
+    /// did not answer this exchange's challenge.
+    Failed,
+}
+
+/// What the caller measured, bound to one exchange.
+///
+/// Every field is public metadata already recorded for this exchange; no key
+/// material, plaintext or round-trip payload belongs here. `deny_unknown_fields`
+/// keeps an attestation from smuggling anything else into the journal digest.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoundTripAttestation {
+    pub schema: String,
+    /// Must equal the challenge this intent recorded.
+    pub challenge: String,
+    pub transcript: String,
+    pub peer_fingerprint: String,
+    pub contact_id: String,
+    pub generation: u64,
+    /// The locally sent direction decrypted at the peer.
+    pub outbound_decrypted: bool,
+    /// The peer's reply decrypted locally.
+    pub inbound_decrypted: bool,
+    pub observed_at: i64,
+}
+
+/// Schema an attestation must declare.
+pub const ROUNDTRIP_SCHEMA: &str = "lunarwing.darkirc.roundtrip.v1";
+
+/// What `begin_verification` recorded, for the caller's round-trip driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerificationIntent {
+    pub contact_name: String,
+    pub contact_id: String,
+    pub offer_id: String,
+    pub transaction_id: String,
+    pub peer_fingerprint: String,
+    /// POSIX deadline for the round-trip verdict. Past it the intent may only
+    /// be retired, never promoted.
+    pub verification_deadline: i64,
+    /// Domain-separated challenge the caller's attestation must answer.
+    pub challenge: String,
+    /// The transcript this exchange was bound to. A round trip over any other
+    /// transcript is not evidence for this contact.
+    pub transcript: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+impl VerificationIntent {
+    /// Status for a verification intent that has been resolved.
+    fn status(&self, state: ExchangeState) -> ExchangeStatus {
+        ExchangeStatus {
+            contact_name: self.contact_name.clone(),
+            contact_id: self.contact_id.clone(),
+            offer_id: self.offer_id.clone(),
+            state: state.as_str().to_owned(),
+            peer_fingerprint: self.peer_fingerprint.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            confirmed_at: Some(self.created_at),
+            installed_at: Some(self.created_at),
+            activation_deadline: Some(self.verification_deadline),
+        }
+    }
+}
+
+/// Outcome of a resolved verification intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    /// The contact advanced to `PeerVerified`.
+    PeerVerified,
+    /// The attestation was refused and the contact advanced to
+    /// `VerificationFailed`, still holding its bounded snapshot.
+    Failed,
+    /// The intent passed its deadline and advanced to `VerificationOverdue`,
+    /// still holding its bounded snapshot.
+    Overdue,
+    /// The contact was removed from the configuration and marked `Cancelled`.
+    Retired,
+}
+
+/// The domain-separated challenge one verification intent expects.
+///
+/// Every input is a public binding already recorded for this exchange, so the
+/// challenge carries no secret material. Binding the full peer fingerprint, the
+/// transcript, the local contact ID and the generation is what stops an
+/// attestation captured for a different exchange, a different peer, or an
+/// earlier generation from satisfying this one.
+fn verification_challenge(
+    scope_id: &str,
+    contact_id: &str,
+    peer_fingerprint: &str,
+    transcript: &str,
+    generation: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ROUNDTRIP_DOMAIN_SEPARATOR.as_bytes());
+    for field in [scope_id, contact_id, peer_fingerprint, transcript] {
+        hasher.update(b"\x00");
+        hasher.update(field.as_bytes());
+    }
+    hasher.update(b"\x00");
+    hasher.update(generation.to_be_bytes());
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+/// The durable reservation that binds one contact to its exchange transcript.
+///
+/// Stage A retired the secret-bearing pending record when Stage B confirmed a
+/// healthy activation, so the transcript a verification must be bound to lives
+/// only in the ledger's replay history. Refusing an empty, malformed or
+/// disagreeing record is what keeps a verification from being attested against
+/// an exchange this tenant never completed.
+fn verification_reservation(
+    ledger: &Ledger,
+    contact_name: &str,
+    contact: &LedgerContact,
+) -> Result<ExchangeTombstone> {
+    if contact.contact_id.is_empty() || !valid_hash(&contact.peer_fingerprint) {
+        return Err(KeyManagerError::InvalidLedger);
+    }
+    let mut selected: Option<ExchangeTombstone> = None;
+    for (offer_id, tombstone) in &ledger.consumed_exchange_ids {
+        if tombstone.state != ExchangeState::Installed.as_str()
+            || tombstone.contact_name != contact_name
+            || tombstone.contact_id != contact.contact_id
+            || tombstone.peer_fingerprint != contact.peer_fingerprint
+            || tombstone.local_fingerprint != contact.local_fingerprint
+            || !valid_hash(&tombstone.transcript)
+        {
+            continue;
+        }
+        // Every record naming this contact must agree; a disagreement is an
+        // ambiguous binding, not a choice to make.
+        if let Some(existing) = &selected
+            && existing != tombstone
+        {
+            return Err(KeyManagerError::OfferConflict);
+        }
+        // Prefer the record stored under this tenant's own offer ID.
+        if selected.is_none() || *offer_id == tombstone.local_offer_id {
+            selected = Some(tombstone.clone());
+        }
+    }
+    selected.ok_or(KeyManagerError::InvalidExchangeState)
+}
+
+/// Resolve the ledger contact a verification may open on.
+///
+/// The intent deliberately keeps the settled `LocallyActivated` name and moves
+/// only the stage columns, so this is the inverse of the Stage B target: the
+/// contact must sit at Stage B's terminal state with no stage column populated.
+fn verification_target_contact(
+    ledger: &Ledger,
+    contact_name: &str,
+) -> Result<(String, LedgerContact)> {
+    validate_contact_name(contact_name)?;
+    let Some(contact) = ledger.contacts.get(contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    if contact.state != ExchangeState::LocallyActivated.as_str()
+        || contact.generation == 0
+        || contact.activation_deadline != 0
+        || !contact.rollback_tx_id.is_empty()
+        || !contact.rollback_contact_toml_hash.is_empty()
+        || !contact.pending_offer_id.is_empty()
+        || contact.compromised
+        || contact.revocation_generation != 0
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok((contact_name.to_owned(), contact.clone()))
+}
+
+/// Resolve the contact a recorded verification intent belongs to.
+fn recorded_verification_contact(
+    ledger: &Ledger,
+    contact_name: &str,
+) -> Result<(String, LedgerContact)> {
+    validate_contact_name(contact_name)?;
+    let Some(contact) = ledger.contacts.get(contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    if contact.state != ExchangeState::LocallyActivated.as_str()
+        || contact.activation_deadline == 0
+        || contact.rollback_tx_id.is_empty()
+        || contact.rollback_contact_toml_hash.is_empty()
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok((contact_name.to_owned(), contact.clone()))
+}
+
+/// The contact a retirement may act on.
+fn retireable_verification_contact(
+    ledger: &Ledger,
+    contact_name: &str,
+) -> Result<(String, LedgerContact)> {
+    validate_contact_name(contact_name)?;
+    let Some(contact) = ledger.contacts.get(contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    if !matches!(
+        contact.state.as_str(),
+        "VerificationOverdue" | "VerificationFailed"
+    ) || contact.activation_deadline == 0
+        || contact.rollback_tx_id.is_empty()
+        || contact.rollback_contact_toml_hash.is_empty()
+    {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    Ok((contact_name.to_owned(), contact.clone()))
+}
+
+/// One verification intent's resolved view of its own contact.
+struct VerificationContext {
+    intent: VerificationIntent,
+    snapshot_tx_id: String,
+    rollback_hash: String,
+}
+
+impl VerificationContext {
+    fn open(
+        ledger: &Ledger,
+        scope_id: &str,
+        contact_name: &str,
+        contact: &LedgerContact,
+        transaction_id: &str,
+    ) -> Result<Self> {
+        let reservation = verification_reservation(ledger, contact_name, contact)?;
+        Ok(Self {
+            intent: VerificationIntent {
+                contact_name: contact_name.to_owned(),
+                contact_id: contact.contact_id.clone(),
+                offer_id: reservation.local_offer_id.clone(),
+                transaction_id: transaction_id.to_owned(),
+                peer_fingerprint: contact.peer_fingerprint.clone(),
+                verification_deadline: contact.activation_deadline,
+                challenge: verification_challenge(
+                    scope_id,
+                    &contact.contact_id,
+                    &contact.peer_fingerprint,
+                    &reservation.transcript,
+                    contact.generation,
+                ),
+                transcript: reservation.transcript,
+                created_at: reservation.created_at,
+                expires_at: reservation.expires_at,
+            },
+            snapshot_tx_id: transaction_id.to_owned(),
+            rollback_hash: contact.rollback_contact_toml_hash.clone(),
+        })
+    }
+}
+
+/// Whether an attestation answers this intent's challenge, both ways.
+///
+/// The binding is checked field by field against the ledger rather than against
+/// anything the caller supplied, so a round trip over another transcript, with
+/// another peer, or under an earlier generation cannot be replayed here.
+fn attestation_is_bound(
+    attestation: &RoundTripAttestation,
+    intent: &VerificationIntent,
+    now: i64,
+) -> bool {
+    let opened_at = intent
+        .verification_deadline
+        .saturating_sub(VERIFICATION_WINDOW_SECONDS);
+    attestation.schema == ROUNDTRIP_SCHEMA
+        && attestation.challenge == intent.challenge
+        && attestation.transcript == intent.transcript
+        && attestation.peer_fingerprint == intent.peer_fingerprint
+        && attestation.contact_id == intent.contact_id
+        && attestation.outbound_decrypted
+        && attestation.inbound_decrypted
+        && attestation.observed_at >= opened_at
+        && attestation.observed_at <= now.saturating_add(MAX_CLOCK_SKEW_SECONDS)
+}
+
+/// Record a durable verification intent: hold the bounded snapshot this
+/// contact's retirement reverts to, and mark the contact's stage columns.
+///
+/// The active configuration and the contact's own ledger fields stay
+/// byte-identical; only the stage columns move. The intent is a normal
+/// journaled transaction, so a crash at any point recovers to the
+/// pre-verification state or to the intent, never to a half-applied one.
+pub fn begin_verification(
+    paths: &TenantPaths,
+    scope_id: &str,
+    contact_name: &str,
+    now: i64,
+) -> Result<VerificationIntent> {
+    begin_verification_with_crash(paths, scope_id, contact_name, now, None)
+}
+
+fn begin_verification_with_crash(
+    paths: &TenantPaths,
+    scope_id: &str,
+    contact_name: &str,
+    now: i64,
+    crash_point: Option<CrashPoint>,
+) -> Result<VerificationIntent> {
+    validate_scope_id(scope_id)?;
+    if now < 0 {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let workspace = Workspace::open(paths.clone())?;
+    let _lock = workspace.lock()?;
+    recover_locked(&workspace, scope_id)?;
+
+    let old_ledger = workspace.read_required(LEDGER_FILE)?;
+    let old_config = workspace.read_required(CONFIG_FILE)?;
+    let mut ledger = parse_ledger(&old_ledger, scope_id)?;
+    // One intent per tenant keeps the intent-scoped reads unambiguous, exactly
+    // as Stage B's activation window does.
+    if ledger.contacts.values().any(contact_has_verification_intent) {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let (contact_name, contact) = verification_target_contact(&ledger, contact_name)?;
+    // The verification window may span another contact's install, so refuse to
+    // open an intent on a configuration that already disagrees with the ledger.
+    contacts_agree_with_ledger(&old_config, &ledger)?;
+
+    let previous_config = config_without_contact(&old_config, &contact_name)?;
+    let transaction_id = Uuid::new_v4().simple().to_string();
+    workspace.write_new(
+        &format!("{ROLLBACK_DIR}/{transaction_id}.toml"),
+        &previous_config,
+    )?;
+    let previous_config_hash = sha256(&previous_config);
+
+    let mut intent_contact = contact.clone();
+    intent_contact.activation_deadline = now.saturating_add(VERIFICATION_WINDOW_SECONDS);
+    intent_contact.rollback_tx_id = transaction_id.clone();
+    intent_contact.rollback_contact_toml_hash = previous_config_hash.clone();
+    ledger.contacts.insert(contact_name.clone(), intent_contact);
+
+    let context = VerificationContext::open(&ledger, scope_id, &contact_name, &contact, &transaction_id)?;
+    let new_ledger = ledger_bytes(&ledger)?;
+    exchange_journal(
+        &workspace,
+        ExchangeJournalRequest {
+            scope_id,
+            operation: "exchange-verification",
+            contact_name: &contact_name,
+            contact_id: &contact.contact_id,
+            offer_id: &context.intent.offer_id,
+            peer_contact_id: None,
+            transcript: Some(&context.intent.transcript),
+            generation: contact.generation,
+            peer_generation: 0,
+            peer_artifact: None,
+            old_config: Some(&old_config),
+            old_ledger: Some(&old_ledger),
+            new_config: &old_config,
+            new_ledger: &new_ledger,
+            operation_kind: "exchange-verification",
+            rollback_contact_toml_hash: Some(&previous_config_hash),
+            confirmed_peer_fingerprint: Some(&contact.peer_fingerprint),
+            rollback_tx_id: Some(&transaction_id),
+            verification_challenge: &context.intent.challenge,
+            verification_proof: "",
+            crash_point,
+        },
+    )?;
+    Ok(context.intent)
+}
+
+/// Resolve a recorded verification intent against the caller's round-trip
+/// verdict.
+///
+/// A verified verdict advances the contact to `PeerVerified` and retires the
+/// bounded snapshot. A failed verdict advances it to `VerificationFailed` and
+/// keeps the snapshot, so the operator's retirement still has something to
+/// verify against. An intent past its deadline advances to
+/// `VerificationOverdue` and keeps the snapshot too; a late verdict never
+/// promotes.
+pub fn confirm_verification(
+    paths: &TenantPaths,
+    scope_id: &str,
+    contact_name: &str,
+    outcome: RoundTripOutcome,
+    attestation: Option<&RoundTripAttestation>,
+    now: i64,
+) -> Result<(VerificationOutcome, ExchangeStatus)> {
+    confirm_verification_with_crash(paths, scope_id, contact_name, outcome, attestation, now, None)
+}
+
+fn confirm_verification_with_crash(
+    paths: &TenantPaths,
+    scope_id: &str,
+    contact_name: &str,
+    outcome: RoundTripOutcome,
+    attestation: Option<&RoundTripAttestation>,
+    now: i64,
+    crash_point: Option<CrashPoint>,
+) -> Result<(VerificationOutcome, ExchangeStatus)> {
+    validate_scope_id(scope_id)?;
+    if now < 0 {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let workspace = Workspace::open(paths.clone())?;
+    let _lock = workspace.lock()?;
+    recover_locked(&workspace, scope_id)?;
+
+    let old_ledger = workspace.read_required(LEDGER_FILE)?;
+    let old_config = workspace.read_required(CONFIG_FILE)?;
+    let mut ledger = parse_ledger(&old_ledger, scope_id)?;
+    let (contact_name, contact) = recorded_verification_contact(&ledger, contact_name)?;
+    let context = VerificationContext::open(
+        &ledger,
+        scope_id,
+        &contact_name,
+        &contact,
+        &contact.rollback_tx_id,
+    )?;
+    // A late verdict never promotes: it resolves the intent to the overdue
+    // state and keeps the snapshot so a retirement stays verifiable.
+    let state = if now > context.intent.verification_deadline {
+        ExchangeState::VerificationOverdue
+    } else {
+        match outcome {
+            RoundTripOutcome::Verified => {
+                let bound = attestation
+                    .filter(|value| attestation_is_bound(value, &context.intent, now))
+                    .ok_or(KeyManagerError::InvalidRoundTrip)?;
+                if canonical_artifact_bytes(bound)?.len() > MAX_ROUNDTRIP_ATTESTATION_BYTES {
+                    return Err(KeyManagerError::InvalidRoundTrip);
+                }
+                ExchangeState::PeerVerified
+            }
+            RoundTripOutcome::Failed => ExchangeState::VerificationFailed,
+        }
+    };
+    let proof = match attestation {
+        Some(value) if state == ExchangeState::PeerVerified => {
+            sha256(&canonical_artifact_bytes(value)?)
+        }
+        _ => String::new(),
+    };
+    commit_verification(
+        &workspace,
+        &mut ledger,
+        &old_ledger,
+        &old_config,
+        &context,
+        state,
+        &proof,
+        crash_point,
+    )
+}
+
+/// Commit one verification decision and retire what that decision retires.
+#[allow(clippy::too_many_arguments)]
+fn commit_verification(
+    workspace: &Workspace,
+    ledger: &mut Ledger,
+    old_ledger: &[u8],
+    old_config: &[u8],
+    context: &VerificationContext,
+    state: ExchangeState,
+    proof: &str,
+    crash_point: Option<CrashPoint>,
+) -> Result<(VerificationOutcome, ExchangeStatus)> {
+    let intent = &context.intent;
+    let Some(contact) = ledger.contacts.get(&intent.contact_name).cloned() else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    let verified = state == ExchangeState::PeerVerified;
+    // Only a verified contact may travel in a migration bundle, so its stage
+    // columns are cleared with the decision. Every other outcome keeps them,
+    // which is what keeps the contact unsettled until an operator retires it.
+    let resolved = if verified {
+        resolved_contact(contact, state)
+    } else {
+        LedgerContact {
+            state: state.as_str().to_owned(),
+            ..contact
+        }
+    };
+    ledger.contacts.insert(intent.contact_name.clone(), resolved);
+    let new_ledger = ledger_bytes(ledger)?;
+    exchange_journal(
+        workspace,
+        ExchangeJournalRequest {
+            scope_id: ledger.scope_id.as_str(),
+            operation: "exchange-verification",
+            contact_name: &intent.contact_name,
+            contact_id: &intent.contact_id,
+            offer_id: &intent.offer_id,
+            peer_contact_id: None,
+            transcript: Some(&intent.transcript),
+            generation: 0,
+            peer_generation: 0,
+            peer_artifact: None,
+            old_config: Some(old_config),
+            old_ledger: Some(old_ledger),
+            new_config: old_config,
+            new_ledger: &new_ledger,
+            operation_kind: "exchange-verification",
+            rollback_contact_toml_hash: Some(&context.rollback_hash),
+            confirmed_peer_fingerprint: Some(&intent.peer_fingerprint),
+            rollback_tx_id: Some(&context.snapshot_tx_id),
+            verification_challenge: &intent.challenge,
+            verification_proof: proof,
+            crash_point,
+        },
+    )?;
+    if verified {
+        workspace.remove_if_present(&format!("{ROLLBACK_DIR}/{}.toml", context.snapshot_tx_id))?;
+    }
+    let outcome = match state {
+        ExchangeState::PeerVerified => VerificationOutcome::PeerVerified,
+        ExchangeState::VerificationOverdue => VerificationOutcome::Overdue,
+        ExchangeState::Cancelled => VerificationOutcome::Retired,
+        _ => VerificationOutcome::Failed,
+    };
+    Ok((outcome, intent.status(state)))
+}
+
+/// Retire a verification intent and remove this contact from the
+/// configuration.
+///
+/// This is the only path out of `VerificationOverdue` and
+/// `VerificationFailed`, and it is deliberately an explicit operator decision:
+/// nothing here ever restores a key a failed or overdue verification could not
+/// attest. The contact is removed against the configuration as it stands, so a
+/// contact installed during the verification window survives it.
+pub fn retire_verification(
+    paths: &TenantPaths,
+    scope_id: &str,
+    contact_name: &str,
+    now: i64,
+) -> Result<(VerificationOutcome, ExchangeStatus)> {
+    retire_verification_with_crash(paths, scope_id, contact_name, now, None)
+}
+
+fn retire_verification_with_crash(
+    paths: &TenantPaths,
+    scope_id: &str,
+    contact_name: &str,
+    now: i64,
+    crash_point: Option<CrashPoint>,
+) -> Result<(VerificationOutcome, ExchangeStatus)> {
+    validate_scope_id(scope_id)?;
+    if now < 0 {
+        return Err(KeyManagerError::InvalidExchangeState);
+    }
+    let workspace = Workspace::open(paths.clone())?;
+    let _lock = workspace.lock()?;
+    recover_locked(&workspace, scope_id)?;
+
+    let old_ledger = workspace.read_required(LEDGER_FILE)?;
+    let old_config = workspace.read_required(CONFIG_FILE)?;
+    let mut ledger = parse_ledger(&old_ledger, scope_id)?;
+    let (contact_name, contact) = retireable_verification_contact(&ledger, contact_name)?;
+    let context = VerificationContext::open(
+        &ledger,
+        scope_id,
+        &contact_name,
+        &contact,
+        &contact.rollback_tx_id,
+    )?;
+    // The bounded snapshot must still be the one this intent recorded; a
+    // mismatched or missing snapshot fails closed rather than reverting blind.
+    rollback_snapshot_bytes(&workspace, &context.snapshot_tx_id, &contact)?;
+    let reverted = config_without_contact(&old_config, &contact_name)?;
+    retire_verified_exchange(&mut ledger, &contact_name)?;
+    contacts_agree_with_ledger(&reverted, &ledger)?;
+    let new_ledger = ledger_bytes(&ledger)?;
+
+    exchange_journal(
+        &workspace,
+        ExchangeJournalRequest {
+            scope_id,
+            operation: "exchange-verification",
+            contact_name: &contact_name,
+            contact_id: &contact.contact_id,
+            offer_id: &context.intent.offer_id,
+            peer_contact_id: None,
+            transcript: Some(&context.intent.transcript),
+            generation: contact.generation,
+            peer_generation: 0,
+            peer_artifact: None,
+            old_config: Some(&old_config),
+            old_ledger: Some(&old_ledger),
+            new_config: &reverted,
+            new_ledger: &new_ledger,
+            operation_kind: "exchange-verification",
+            rollback_contact_toml_hash: Some(&context.rollback_hash),
+            confirmed_peer_fingerprint: Some(&contact.peer_fingerprint),
+            rollback_tx_id: Some(&context.snapshot_tx_id),
+            verification_challenge: &context.intent.challenge,
+            verification_proof: "",
+            crash_point,
+        },
+    )?;
+    workspace.remove_if_present(&format!("{ROLLBACK_DIR}/{}.toml", context.snapshot_tx_id))?;
+    Ok((
+        VerificationOutcome::Retired,
+        context.intent.status(ExchangeState::Cancelled),
+    ))
+}
+
+/// Commit the retired contact's removal and both replay records in one ledger
+/// update. Only the state changes on the reservation verified above.
+fn retire_verified_exchange(ledger: &mut Ledger, contact_name: &str) -> Result<()> {
+    let Some(contact) = ledger.contacts.remove(contact_name) else {
+        return Err(KeyManagerError::ContactNotFound);
+    };
+    let mut reservation = verification_reservation(ledger, contact_name, &contact)
+        .or_else(|_| {
+            // The contact is already out of the map, so resolve the record from
+            // the replay history by its own identifiers.
+            ledger
+                .consumed_exchange_ids
+                .values()
+                .find(|tombstone| {
+                    tombstone.state == ExchangeState::Installed.as_str()
+                        && tombstone.contact_name == contact_name
+                        && tombstone.contact_id == contact.contact_id
+                })
+                .cloned()
+                .ok_or(KeyManagerError::InvalidExchangeState)
+        })?;
+    reservation.state = ExchangeState::Cancelled.as_str().to_owned();
+    for offer_id in [
+        reservation.local_offer_id.clone(),
+        reservation.peer_offer_id.clone(),
+    ] {
+        if offer_id.is_empty() {
+            continue;
+        }
+        insert_exchange_tombstone(ledger, &offer_id, &reservation)?;
+    }
+    Ok(())
+}
+
+/// Retire the snapshot a committed verification decision no longer references.
+///
+/// A committed `begin_verification` leaves its intent live — the ledger contact
+/// still names this operation's snapshot — so there is nothing to retire yet. A
+/// committed decision that cleared the columns, or removed the contact, retires
+/// the snapshot here, so a crash between the commit and the cleanup converges.
+fn finalize_verification_cleanup(workspace: &Workspace, journal: &JournalFile) -> Result<()> {
+    if journal.operation_kind != "exchange-verification" || journal.rollback_tx_id.is_empty() {
+        return Ok(());
+    }
+    validate_transaction_id(&journal.rollback_tx_id)?;
+    let ledger = parse_ledger(&workspace.read_required(LEDGER_FILE)?, &journal.scope_id)?;
+    if ledger
+        .contacts
+        .get(&journal.contact_name)
+        .is_some_and(|contact| contact.rollback_tx_id == journal.rollback_tx_id)
+    {
+        return Ok(());
+    }
+    workspace.remove_if_present(&format!("{ROLLBACK_DIR}/{}.toml", journal.rollback_tx_id))
 }
 
 #[cfg(test)]
@@ -9420,14 +10141,13 @@ my_dm_chacha_secret = "{bob_private}"
     }
 
     // A state reserved for a later stage stays unreadable. `LocallyActivated`
-    // is no longer one of them — Stage B writes it — but every Stage C/D state
-    // still must fail closed rather than pass as a merely unexportable ledger.
+    // and `PeerVerified` are no longer among them — Stages B and C write them —
+    // but every remaining Stage D state still must fail closed rather than pass
+    // as a merely unexportable ledger.
     #[test]
     fn ledger_rejects_deferred_future_stage_state() {
         let peer_fingerprint = public_fingerprint(&valid_public(54)).expect("peer fingerprint");
         for state in [
-            ExchangeState::PeerVerified,
-            ExchangeState::VerificationOverdue,
             ExchangeState::Expired,
             ExchangeState::Cancelled,
             ExchangeState::Revoked,
@@ -9487,7 +10207,8 @@ my_dm_chacha_secret = "{bob_private}"
                 "legacy-active",
                 "legacy-noncompliant",
                 ExchangeState::Installed.as_str(),
-                ExchangeState::LocallyActivated.as_str()
+                ExchangeState::LocallyActivated.as_str(),
+                ExchangeState::PeerVerified.as_str()
             ]
         );
         assert_eq!(
