@@ -6568,6 +6568,11 @@ pub struct VerificationIntent {
     /// The transcript this exchange was bound to. A round trip over any other
     /// transcript is not evidence for this contact.
     pub transcript: String,
+    /// The locally authorized generation this exchange was bound to.
+    pub generation: u64,
+    /// When the intent was recorded. An attestation observed before this is not
+    /// evidence for this intent.
+    pub opened_at: i64,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -6738,6 +6743,17 @@ fn retireable_verification_contact(
     Ok((contact_name.to_owned(), contact.clone()))
 }
 
+/// The opening time a recorded intent's deadline implies.
+///
+/// The intent stores only its deadline, so a later caller recovers the opening
+/// time from the fixed window. An attestation observed before it cannot be
+/// evidence for this intent.
+fn recorded_opened_at(contact: &LedgerContact) -> i64 {
+    contact
+        .activation_deadline
+        .saturating_sub(VERIFICATION_WINDOW_SECONDS)
+}
+
 /// One verification intent's resolved view of its own contact.
 struct VerificationContext {
     intent: VerificationIntent,
@@ -6752,6 +6768,7 @@ impl VerificationContext {
         contact_name: &str,
         contact: &LedgerContact,
         transaction_id: &str,
+        opened_at: i64,
     ) -> Result<Self> {
         let reservation = verification_reservation(ledger, contact_name, contact)?;
         Ok(Self {
@@ -6770,6 +6787,8 @@ impl VerificationContext {
                     contact.generation,
                 ),
                 transcript: reservation.transcript,
+                generation: contact.generation,
+                opened_at,
                 created_at: reservation.created_at,
                 expires_at: reservation.expires_at,
             },
@@ -6789,17 +6808,15 @@ fn attestation_is_bound(
     intent: &VerificationIntent,
     now: i64,
 ) -> bool {
-    let opened_at = intent
-        .verification_deadline
-        .saturating_sub(VERIFICATION_WINDOW_SECONDS);
     attestation.schema == ROUNDTRIP_SCHEMA
         && attestation.challenge == intent.challenge
         && attestation.transcript == intent.transcript
         && attestation.peer_fingerprint == intent.peer_fingerprint
         && attestation.contact_id == intent.contact_id
+        && attestation.generation == intent.generation
         && attestation.outbound_decrypted
         && attestation.inbound_decrypted
-        && attestation.observed_at >= opened_at
+        && attestation.observed_at >= intent.opened_at
         && attestation.observed_at <= now.saturating_add(MAX_CLOCK_SKEW_SECONDS)
 }
 
@@ -6861,7 +6878,14 @@ fn begin_verification_with_crash(
     intent_contact.rollback_contact_toml_hash = previous_config_hash.clone();
     ledger.contacts.insert(contact_name.clone(), intent_contact);
 
-    let context = VerificationContext::open(&ledger, scope_id, &contact_name, &contact, &transaction_id)?;
+    let context = VerificationContext::open(
+        &ledger,
+        scope_id,
+        &contact_name,
+        &contact,
+        &transaction_id,
+        now,
+    )?;
     let new_ledger = ledger_bytes(&ledger)?;
     exchange_journal(
         &workspace,
@@ -6939,6 +6963,7 @@ fn confirm_verification_with_crash(
         &contact_name,
         &contact,
         &contact.rollback_tx_id,
+        recorded_opened_at(&contact),
     )?;
     // A late verdict never promotes: it resolves the intent to the overdue
     // state and keeps the snapshot so a retirement stays verifiable.
@@ -7086,12 +7111,14 @@ fn retire_verification_with_crash(
         &contact_name,
         &contact,
         &contact.rollback_tx_id,
+        recorded_opened_at(&contact),
     )?;
     // The bounded snapshot must still be the one this intent recorded; a
     // mismatched or missing snapshot fails closed rather than reverting blind.
     rollback_snapshot_bytes(&workspace, &context.snapshot_tx_id, &contact)?;
     let reverted = config_without_contact(&old_config, &contact_name)?;
-    retire_verified_exchange(&mut ledger, &contact_name)?;
+    let reservation = verification_reservation(&ledger, &contact_name, &contact)?;
+    retire_verified_exchange(&mut ledger, &contact_name, reservation)?;
     contacts_agree_with_ledger(&reverted, &ledger)?;
     let new_ledger = ledger_bytes(&ledger)?;
 
@@ -7130,25 +7157,14 @@ fn retire_verification_with_crash(
 
 /// Commit the retired contact's removal and both replay records in one ledger
 /// update. Only the state changes on the reservation verified above.
-fn retire_verified_exchange(ledger: &mut Ledger, contact_name: &str) -> Result<()> {
-    let Some(contact) = ledger.contacts.remove(contact_name) else {
+fn retire_verified_exchange(
+    ledger: &mut Ledger,
+    contact_name: &str,
+    mut reservation: ExchangeTombstone,
+) -> Result<()> {
+    if ledger.contacts.remove(contact_name).is_none() {
         return Err(KeyManagerError::ContactNotFound);
-    };
-    let mut reservation = verification_reservation(ledger, contact_name, &contact)
-        .or_else(|_| {
-            // The contact is already out of the map, so resolve the record from
-            // the replay history by its own identifiers.
-            ledger
-                .consumed_exchange_ids
-                .values()
-                .find(|tombstone| {
-                    tombstone.state == ExchangeState::Installed.as_str()
-                        && tombstone.contact_name == contact_name
-                        && tombstone.contact_id == contact.contact_id
-                })
-                .cloned()
-                .ok_or(KeyManagerError::InvalidExchangeState)
-        })?;
+    }
     reservation.state = ExchangeState::Cancelled.as_str().to_owned();
     for offer_id in [
         reservation.local_offer_id.clone(),
