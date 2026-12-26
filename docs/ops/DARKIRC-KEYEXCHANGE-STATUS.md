@@ -53,8 +53,8 @@ an exhaustive match over `ExchangeState` with no wildcard arm, so a new variant
 cannot arrive unclassified and quietly decide for itself whether a bundle may
 carry it. The export preflight carries its own copy of the settled list, and
 `ic/scripts/tests/test-darkirc-migration-safeguards.sh` asserts the two agree —
-in both directions, over every deferred and unwritable state and all four
-settled ones. The two lists were previously independent hand-maintained copies
+in both directions, over every deferred and unwritable state and every settled
+one. The two lists were previously independent hand-maintained copies
 that drifted in both directions at once: the shell refused `Installed` while Rust
 accepted it, and the shell admitted four Stage B–D states Rust rejects.
 
@@ -259,9 +259,26 @@ stage ever restores a key a failed or overdue verification could not attest. It
 removes this contact alone against the configuration as it stands, so a contact
 installed during the verification window survives it.
 
-Only a digest of the attestation reaches the journal; no round-trip payload,
-plaintext or key material is written anywhere, and the attestation type refuses
-unknown fields so a payload cannot be smuggled into that digest. The transitions,
+Only a digest of the attestation reaches the journal, and the attestation type
+refuses unknown fields so a round-trip payload or plaintext cannot be smuggled
+into that digest. Nothing else about the attestation is recorded.
+
+The bounded rollback snapshot is a separate, protected artifact. It is the
+active configuration with this contact removed, so while an intent is open it
+still holds every *other* contact's private configuration — only the verified
+contact's own key material is excluded. It is written under
+`key-exchange/rollback/<transaction>.toml` with the tenant's own ownership and
+mode, referenced by the contact's `rollback_tx_id`, and checked against the
+recorded `rollback_contact_toml_hash` before any reader trusts it. It is never
+exported: pending records and rollback snapshots are excluded from migration
+bundles, and a contact holding one does not travel at all.
+
+Retention is bounded by the decision, not by a timer. A verified verdict clears
+the contact's stage columns and retires the snapshot in the same commit;
+`retire_verification` removes it once the operator resolves a failed or overdue
+intent; `finalize_verification_cleanup` removes a snapshot a committed decision
+no longer references, so a crash between the commit and the cleanup converges;
+and `recover` removes a snapshot no ledger contact still names. The transitions,
 the deadline, the binding and the crash boundaries are covered by committed
 tests, but no live round trip has been driven on a real host on either init
 system and no secret-leak scan has been run against this path.

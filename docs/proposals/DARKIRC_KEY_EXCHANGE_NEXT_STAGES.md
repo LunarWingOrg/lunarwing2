@@ -309,9 +309,26 @@ ledger update so the retired exchange can never be replayed into a fresh contact
 references, so a crash between the commit and the cleanup converges instead of
 leaving the contact unsettled forever.
 
-Only a digest of the attestation reaches the journal. No round-trip payload,
-plaintext or key material is written anywhere, and the attestation type refuses
-unknown fields so a payload cannot be smuggled into that digest.
+Only a digest of the attestation reaches the journal, and the attestation type
+refuses unknown fields so a round-trip payload or plaintext cannot be smuggled
+into that digest. Nothing else about the attestation is recorded.
+
+The bounded rollback snapshot is a separate, protected artifact, and the
+"nothing else is written" claim does not extend to it. It is the active
+configuration with this contact removed, so while an intent is open it still
+holds every *other* contact's private configuration; only the verified contact's
+own key material is excluded. It is written under
+`key-exchange/rollback/<transaction>.toml` with the tenant's own ownership and
+mode, referenced by the contact's `rollback_tx_id`, and checked against the
+recorded `rollback_contact_toml_hash` before any reader trusts it. It never
+travels in a migration bundle, and a contact holding one does not travel either.
+
+Its retention is bounded by the decision rather than by a timer: a verified
+verdict clears the stage columns and retires the snapshot in the same commit,
+`retire_verification` removes it once the operator resolves a failed or overdue
+intent, `finalize_verification_cleanup` removes a snapshot a committed decision
+no longer references, and `recover` removes a snapshot no ledger contact still
+names.
 
 `PeerVerified` is settled and may travel in a bundle. `VerificationOverdue` and
 `VerificationFailed` are writable but deferred: they carry an unfinished decision

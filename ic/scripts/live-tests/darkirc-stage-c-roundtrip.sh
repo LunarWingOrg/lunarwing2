@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Isolated Stage C round-trip operator harness. Never run from CI, never a
+# production tenant. The driver sees an empty /home in a private mount
+# namespace, independent of the host's tenant names and prior exchanges.
+#
+# This harness is test-only. It adds no Stage C verb to the attested helper or
+# to mt-admin: the production command surface is unchanged, and
+# `--assert-no-stage-c-surface` proves that.
+set -uo pipefail
+umask 077
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+IC_DIR="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+DRIVER_TEST="darkirc_stage_c_roundtrip"
+DEFAULT_TASKSET="0-11"
+DEFAULT_JOBS=12
+RUN_DIR=""
+unset LUNARWING_DARKIRC_STAGE_C_SANDBOX
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: darkirc-stage-c-roundtrip.sh [options]
+
+  --assert-no-stage-c-surface   check the helper and mt-admin for Stage C verbs
+  --keep                        retain the disposable namespace artifacts
+  --taskset CPUSET              taskset CPU list (default: 0-11)
+  --jobs N                      cargo jobs (default: 12)
+  --list                        list the driver tests and exit
+  -h, --help                    this message
+
+Run as an unprivileged user. No root, no tenant account, no daemon and no
+network listener is required: both synthetic peers are real x25519 keypairs
+driven through the public key-manager API inside the namespace.
+USAGE
+  exit 2
+}
+
+die() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+pass() {
+  printf 'PASS: %s\n' "$*"
+}
+
+cleanup() {
+  if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
+    if [[ "${LUNARWING_DARKIRC_STAGE_C_KEEP:-0}" == 1 ]]; then
+      printf 'Retained disposable artifacts at %s\n' "$RUN_DIR" >&2
+    else
+      rm -rf -- "$RUN_DIR"
+    fi
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+
+# Cargo calls this script as its native test runner, after building the driver
+# and setting LD_LIBRARY_PATH. No checkout, Cargo or rustup is needed once the
+# namespace hides /home.
+run_driver() {
+  local tmp home_root
+  home_root="$(realpath -e /home)" || die "cannot resolve /home"
+  tmp="$(realpath -- "${TMPDIR:-/tmp}")" || die "cannot resolve the temporary directory"
+  case "$tmp" in "$home_root"|"$home_root"/*) tmp=/tmp ;; esac
+  RUN_DIR="$(mktemp -d "$tmp/lunarwing-darkirc-stage-c.XXXXXX")" \
+    || die "could not create a disposable work directory"
+  local prior_state=stage-c-success-a/lunarwing/state/darkirc/key-exchange
+  mkdir -p "$RUN_DIR/home" "$RUN_DIR/prior/$prior_state" \
+    || die "could not prepare the synthetic homes"
+  printf 'synthetic prior state\n' > "$RUN_DIR/prior/$prior_state/ledger.json" \
+    || die "could not seed the synthetic tenant"
+
+  # shellcheck disable=SC2016  # expanded only inside the private namespace
+  unshare --user --map-root-user --mount --propagation private bash -euc '
+    run=$1
+    home_root=$2
+    binary=$(realpath -e -- "$3")
+    shift 3
+    cd "$run"
+
+    # Pin the exact executable Cargo selected, plus any runtime library paths
+    # that would disappear with a home-based target directory or toolchain.
+    : > driver
+    mount --bind "$binary" driver
+    IFS=: read -ra libs <<< "${LD_LIBRARY_PATH:-}"
+    for i in "${!libs[@]}"; do
+      [[ -d ${libs[i]} ]] || continue
+      path=$(realpath -- "${libs[i]}")
+      if [[ $path == "$home_root"/* ]]; then
+        mkdir "lib-$i"
+        mount --bind "$path" "lib-$i"
+        libs[i]="$run/lib-$i"
+      else
+        libs[i]=$path
+      fi
+    done
+    IFS=:
+    export LD_LIBRARY_PATH="${libs[*]}"
+
+    # Regression control: the success case already has a synthetic tenant in
+    # the preceding home. A copy-on-write overlay over it would still see it.
+    mount --bind prior /home
+    [[ /home -ef prior && -d /home/stage-c-success-a ]]
+    mount --bind home /home
+    [[ /home -ef home && ! -e /home/stage-c-success-a ]]
+    echo "PASS: the driver home hides the pre-existing synthetic tenant"
+    export LUNARWING_DARKIRC_STAGE_C_SANDBOX=1
+    exec ./driver "$@"
+  ' bash "$RUN_DIR" "$home_root" "$@" || die "could not isolate or run the Stage C driver"
+}
+
+[[ "$EUID" -ne 0 ]] || die "run as an unprivileged user, never root"
+if [[ "${1:-}" == --cargo-runner ]]; then
+  shift
+  run_driver "$@"
+  exit 0
+fi
+
+MODE="run"
+TASKSET_CPUS="$DEFAULT_TASKSET"
+JOBS="$DEFAULT_JOBS"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --assert-no-stage-c-surface) MODE="surface"; shift ;;
+    --keep) export LUNARWING_DARKIRC_STAGE_C_KEEP=1; shift ;;
+    --taskset) [[ $# -ge 2 ]] || usage; TASKSET_CPUS="$2"; shift 2 ;;
+    --jobs) [[ $# -ge 2 ]] || usage; JOBS="$2"; shift 2 ;;
+    --list) MODE="list"; shift ;;
+    -h|--help) usage ;;
+    *) usage ;;
+  esac
+done
+
+[[ "$JOBS" =~ ^([1-9]|1[0-2])$ ]] || die "--jobs must be between 1 and 12"
+cpu='([0-9]|1[01])'
+[[ "$TASKSET_CPUS" =~ ^$cpu(-$cpu)?(,$cpu(-$cpu)?)*$ ]] || die "--taskset must stay within 0-11"
+
+# Check the delegated operation cases as well as the top-level dispatch.
+assert_no_stage_c_surface() {
+  local helper="$IC_DIR/src/bin/lunarwing-darkirc-key-helper/unix.rs"
+  local mt_admin="$IC_DIR/scripts/lunarwing-mt-admin.sh"
+  local dispatch="$IC_DIR/scripts/mt-admin-lib/06-env-generation.sh"
+  local verbs='begin-verification|confirm-verification|retire-verification|resume-verification'
+  local source
+  verbs+='|verification|begin-verify|confirm-verify|retire-verify|peer-verify'
+  for source in "$helper" "$mt_admin" "$dispatch"; do
+    [[ -r "$source" ]] || die "dispatch source not found at $source"
+    # Match whole tokens, including quoted Rust arms and grouped shell cases.
+    awk -v verbs="$verbs" '
+      /^[[:space:]]*(#|\/\/)/ { next }
+      $0 ~ ("(^|[^[:alnum:]_-])(" verbs ")([^[:alnum:]_-]|$)") { exit 1 }
+    ' "$source" || die "Stage C command surface check failed in $source"
+  done
+
+  # And the library must not have grown a Stage C entry point that bypasses the
+  # caller-measured verdict.
+  awk '/pub fn (apply|promote)_verification/ { exit 1 }' \
+    "$IC_DIR/src/darkirc_key_manager.rs" || die "key manager promotion shortcut check failed"
+  pass "the shipped helper and mt-admin expose no Stage C command"
+}
+
+case "$MODE" in
+  surface)
+    assert_no_stage_c_surface
+    exit 0
+    ;;
+  list)
+    awk '
+      /^#\[test\]/ { test_case = 1 }
+      /^fn / && test_case { sub(/\(.*/, "", $2); print $2; test_case = 0; count++ }
+      END { if (!count) exit 1 }
+    ' "$IC_DIR/tests/${DRIVER_TEST}.rs" || die "could not list driver tests"
+    exit 0
+    ;;
+esac
+
+assert_no_stage_c_surface
+
+for command in cargo rustc taskset unshare mount realpath; do
+  command -v "$command" >/dev/null 2>&1 || die "missing required tool: $command"
+done
+
+cd "$IC_DIR" || die "cannot enter $IC_DIR"
+host="$(rustc -vV | awk '/^host:/ {print $2}')" || die "cannot determine Rust host"
+[[ -n "$host" ]] || die "missing Rust host"
+printf 'Building the Stage C driver and running it with a disposable /home\n'
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 taskset -c "$TASKSET_CPUS" \
+  cargo test -j"$JOBS" --test "$DRIVER_TEST" \
+  --config "target.$host.runner=['bash','scripts/live-tests/darkirc-stage-c-roundtrip.sh','--cargo-runner']" \
+  -- --ignored --nocapture --test-threads=1 || die "the Stage C driver reported a failure"
+
+pass "isolated Stage C round-trip driver: every case passed"
+pass "no Stage C command was added to the shipped helper or mt-admin"

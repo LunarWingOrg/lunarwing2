@@ -1003,15 +1003,6 @@ mod tests {
         "PEER_PQ_DIAGNOSTIC_FEATURES",
     ];
 
-    /// Whether a line is code the boundary has to hold for.
-    ///
-    /// Comments and doc comments are excluded, so the checks below are about
-    /// what compiles rather than about the prose that explains the boundary.
-    fn is_scannable_code_line(line: &str) -> bool {
-        let trimmed = line.trim_start();
-        !trimmed.is_empty() && !trimmed.starts_with("//")
-    }
-
     /// The lines of this module's own source, in file order.
     fn this_module_source() -> Vec<String> {
         let path =
@@ -1095,6 +1086,21 @@ mod tests {
         sources
     }
 
+    /// Skip blanks and whole-line `//` comments (including `///` and `//!`).
+    /// Search the rest of each line as text, including trailing comments.
+    fn outside_reference_lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
+        source.lines().enumerate().filter_map(|(index, line)| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                return None;
+            }
+            TEST_ONLY_NAMES
+                .iter()
+                .any(|name| line.contains(name))
+                .then_some((index + 1, line))
+        })
+    }
+
     /// Every line outside this module that names a test-only item, with its
     /// location, together with how many files were read.
     fn outside_references() -> (Vec<String>, usize) {
@@ -1111,21 +1117,32 @@ mod tests {
                 continue;
             };
             scanned += 1;
-            for (number, line) in source.lines().enumerate() {
-                if !is_scannable_code_line(line) {
-                    continue;
-                }
-                if TEST_ONLY_NAMES.iter().any(|name| line.contains(name)) {
-                    offenders.push(format!(
-                        "{}:{}: {}",
-                        path.display(),
-                        number + 1,
-                        line.trim()
-                    ));
-                }
+            for (number, line) in outside_reference_lines(&source) {
+                offenders.push(format!("{}:{number}: {line}", path.display()));
             }
         }
         (offenders, scanned)
+    }
+
+    #[test]
+    fn the_outside_reference_scan_covers_trailing_comments_and_skips_whole_lines() {
+        let source = [
+            "const N: u8 = 1; // PeerOmemoCapabilities",
+            "    // PEER_PQ_DIAGNOSTIC_FEATURES",
+            "/// PeerOmemoCapabilities",
+            "\t//! PEER_PQ_NAMESPACE",
+            "",
+            "let c = PeerOmemoCapabilities::default();",
+            "use super::pq::PEER_PQ_NAMESPACE;",
+            "/* PEER_PQ_DIAGNOSTIC_FEATURES */",
+            r#"let label = "PEER_PQ_NAMESPACE";"#,
+            "let other = 1;",
+        ]
+        .join("\n");
+        let flagged: Vec<_> = outside_reference_lines(&source)
+            .map(|(number, _)| number)
+            .collect();
+        assert_eq!(flagged, [1, 6, 7, 8, 9]);
     }
 
     #[test]

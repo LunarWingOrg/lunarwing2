@@ -827,6 +827,64 @@ LEDGER
   fi
   rm -f "$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/ledger.json"
 done
+# WI#1278 BJY-1: a settled state name is not a settled contact. Stage B and
+# Stage C both record an outstanding decision in the shared intent columns
+# (activation_deadline, rollback_tx_id, rollback_contact_toml_hash) while the
+# state name stays settled, so the shell state preflight cannot see it. The
+# authoritative refusal is the Rust layer (ledger_contact_permits_migration),
+# which is why the Rust regression builds exactly this shape and asserts the
+# refusal. Pin the layer boundary here so a shell change that tried to re-derive
+# the verdict from the state name alone would fail instead of silently passing.
+echo "=== settled state names with outstanding intent columns are the Rust layer's call ==="
+assert_file_contains \
+  "migration classifier refuses any outstanding stage intent" \
+  "$RUST_SRC" "&& !contact_has_activation_intent(contact)"
+assert_file_contains \
+  "migration classifier refuses a settled name carrying an intent" \
+  "$RUST_SRC" "ledger_contact_state_permits_migration(&contact.state)"
+assert_file_contains \
+  "both Stage B and Stage C entry points share one tenant-wide guard" \
+  "$RUST_SRC" "any(contact_has_stage_intent)"
+intent_guard_uses="$(grep -c 'any(contact_has_stage_intent)' "$RUST_SRC" || true)"
+if [[ "$intent_guard_uses" == 2 ]]; then
+  pass "begin_activation and begin_verification both apply the shared guard"
+else
+  fail "begin_activation and begin_verification both apply the shared guard"
+  printf '        found %s uses, expected 2\n' "$intent_guard_uses"
+fi
+
+# WI#1278 BJY-1: an outstanding intent commits a bounded rollback snapshot, and
+# a snapshot must never reach a bundle. The shell refuses any non-empty
+# rollback directory before any lifecycle mutation, which is what keeps the
+# protected snapshot out of the generic archive.
+echo "=== a retained rollback snapshot blocks export before lifecycle mutation ==="
+rollback_dir="$export_tmp/home/alpha/lunarwing/state/darkirc/key-exchange/rollback"
+mkdir -p "$rollback_dir"
+printf 'protected-snapshot\n' >"$rollback_dir/0123456789abcdef0123456789abcdef.toml"
+rm -f "$export_tmp/mt.log"
+if PATH="$export_tmp/bin:$PATH" \
+   LUNARWING_PORTS_REGISTRY="$export_tmp/ports.json" \
+   LUNARWING_CONTAINER_RUNTIME=podman \
+   LUNARWING_MIGRATE_DIR="$export_out" \
+   bash "$export_tmp/scripts/export-tenant.sh" alpha --no-quiesce \
+     >"$export_tmp/export-rollback.out" 2>&1; then
+  fail "export rejects a retained rollback snapshot"
+else
+  pass "export rejects a retained rollback snapshot"
+fi
+if grep -Fq 'rollback state' "$export_tmp/export-rollback.out" \
+    && ! grep -Fq 'protected-snapshot' "$export_tmp/export-rollback.out"; then
+  pass "rollback rejection names the state without printing the snapshot"
+else
+  fail "rollback rejection names the state without printing the snapshot"
+fi
+if [[ ! -e "$export_tmp/mt.log" ]]; then
+  pass "rollback rejection occurs before lifecycle mutation"
+else
+  fail "rollback rejection occurs before lifecycle mutation"
+fi
+rm -rf "$rollback_dir"
+
 rm -rf "$export_tmp"
 
 echo "=== structured DarkIRC import is contact-only and same-scope ==="
