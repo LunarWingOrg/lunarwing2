@@ -1,41 +1,23 @@
 #!/usr/bin/env python3
-"""Preflight for the OMEMO post-quantum independent-client harness (G2/G7).
+"""Offline inventory for the OMEMO independent-client harness (G2/G7).
 
-This script does **not** run an exchange. It checks, one prerequisite at a
-time, whether a live two-way exchange between LunarWing and the pinned
-independent client is possible on this host, and reports the precise missing
-prerequisite when it is not.
+Run the transcript fixtures, inspect a candidate client file, list tools on
+PATH and search the vendored Rust sources for text. No device or server is
+contacted. An operator must verify the build, device, server and session
+compatibility separately (docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md).
 
-It reports three things separately, because they are three different claims:
-
-1. **Fixtures** — whether the three published transcript vectors still
-   reproduce (delegated to ``verify-omemo-pq-transcripts.py``).
-2. **Peer availability** — whether the pinned client build and a disposable
-   XMPP server are reachable from here.
-3. **Session implementation** — whether LunarWing has a session stack that can
-   produce and consume the peer's bundle. This is a *source* check, not a
-   capability claim: it reports what the vendored library does and does not
-   contain.
-
-Fixtures and test doubles cannot discharge G2 or G7. An exchange result is
-reported by the operator running the runbook; this script never reports one.
-
-Exit codes:
-
-* ``0`` — every prerequisite this script can check is present.
-* ``2`` — blocked: at least one prerequisite is missing (the expected result
-  today, and the honest one).
-* ``1`` — a check failed in a way that is not a missing prerequisite (for
-  example an unreadable source tree).
-
-Standard library only.
+An evaluated inventory exits 2 (exchange blocked, live prerequisites
+unverified). A failed fixture or unevaluable check exits 1. The offline
+inventory cannot certify readiness or report an exchange.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -50,16 +32,10 @@ PROTO_XEP_REVISION = "0.0.16"
 
 TRANSCRIPT_VERIFIER = "verify-omemo-pq-transcripts.py"
 
-# Names a compatible session implementation would have to bring into the
-# vendored session library. Their absence is what blocks G2.
-REQUIRED_SESSION_SYMBOLS = ("pqxdh", "ml-kem", "mlkem", "kyber", "ml-dsa", "mldsa", "spqr")
-
-# Optional host tools an operator needs for the disposable-server half of the
-# runbook. A missing tool is a missing prerequisite, not a failure.
+# Substrings can also occur in comments, examples and disabled code.
+SESSION_TERMS = ("pqxdh", "ml-kem", "mlkem", "kyber", "ml-dsa", "mldsa", "spqr")
 SERVER_TOOLS = ("prosodyctl", "ejabberdctl", "podman", "docker")
 
-OK = "ok"
-MISSING = "missing"
 FAILED = "failed"
 
 
@@ -72,11 +48,8 @@ class Report:
     def add(self, group: str, name: str, status: str, detail: str) -> None:
         self.rows.append((group, name, status, detail))
 
-    def blocked(self) -> list[tuple[str, str, str, str]]:
-        return [row for row in self.rows if row[1] and row[2] == MISSING]
-
-    def failed(self) -> list[tuple[str, str, str, str]]:
-        return [row for row in self.rows if row[2] == FAILED]
+    def failed(self) -> bool:
+        return any(status == FAILED for _, _, status, _ in self.rows)
 
     def render(self) -> str:
         width = max((len(row[1]) for row in self.rows), default=0)
@@ -86,7 +59,7 @@ class Report:
             if row_group != group:
                 group = row_group
                 lines.append(f"\n{group}")
-            lines.append(f"  {status:<8} {name:<{width}}  {detail}")
+            lines.append(f"  {status:<10} {name:<{width}}  {detail}")
         return "\n".join(lines)
 
 
@@ -101,110 +74,101 @@ def check_fixtures(report: Report, scripts_dir: pathlib.Path) -> None:
             f"verifier not found at {verifier}",
         )
         return
-    result = subprocess.run(
-        [sys.executable, str(verifier)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [sys.executable, str(verifier)], capture_output=True, check=False
+        )
+    except OSError as error:
+        report.add("1. Fixtures", TRANSCRIPT_VERIFIER, FAILED, str(error))
+        return
     matched = result.returncode == 0
     report.add(
         "1. Fixtures",
         "transcript vectors",
-        OK if matched else FAILED,
+        "ok" if matched else FAILED,
         "all three published vectors reproduce"
         if matched
-        else f"verifier exited {result.returncode}; fixtures no longer match the pin",
+        else f"verifier exited {result.returncode}",
     )
     report.add(
         "1. Fixtures",
-        "gates G2/G7",
-        MISSING,
-        "matching fixtures exercise no LunarWing session code and contact no peer",
+        "scope",
+        "info",
+        "embedded vectors only; no LunarWing session code or peer involved",
     )
+
+
+def client_file_status(path: pathlib.Path | None) -> tuple[str, str]:
+    if path is None:
+        return "missing", "no --client-path supplied"
+    try:
+        metadata = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", "client path does not exist"
+    except OSError as error:
+        return FAILED, f"cannot inspect client file: {error.strerror}"
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size == 0:
+        return "invalid", "expected a nonempty regular file"
+    return "present", "nonempty regular file; build identity unverified"
 
 
 def check_peer(report: Report, client_path: pathlib.Path | None) -> None:
-    """Whether the pinned client build and a disposable server are available."""
+    """Inspect local files without launching the client or any server tool."""
+    group = "2. Local peer inputs"
     report.add(
-        "2. Peer availability",
-        "client pin",
-        OK,
+        group,
+        "expected client",
+        "info",
         f"{CLIENT_NAME} {CLIENT_VERSION} ({CLIENT_COMMIT[:9]}), "
         f"F-Droid {FDROID_VERSION_CODE}, proto-XEP {PROTO_XEP_REVISION}",
     )
-    if client_path is None:
-        report.add(
-            "2. Peer availability",
-            "authorized device/emulator",
-            MISSING,
-            "pass --client-path with the pinned APK or a desktop build of the same commit",
-        )
-    elif client_path.exists():
-        report.add(
-            "2. Peer availability",
-            "authorized device/emulator",
-            OK,
-            f"pinned build found at {client_path}",
-        )
-    else:
-        report.add(
-            "2. Peer availability",
-            "authorized device/emulator",
-            MISSING,
-            f"no pinned build at {client_path}",
-        )
-
+    report.add(group, "client file", *client_file_status(client_path))
     present = [tool for tool in SERVER_TOOLS if shutil.which(tool)]
     report.add(
-        "2. Peer availability",
-        "disposable XMPP server",
-        OK if present else MISSING,
-        f"found {', '.join(present)}" if present else f"none of {', '.join(SERVER_TOOLS)} on PATH",
+        group,
+        "server tools on PATH",
+        "present" if present else "missing",
+        ", ".join(present) if present else f"none of {', '.join(SERVER_TOOLS)}",
     )
+    report.add(group, "device authorization", "unverified", "no device or emulator contacted")
+    report.add(group, "disposable XMPP server", "unverified", "no server contacted")
+
+
+def raise_walk_error(error: OSError) -> None:
+    # A partial scan cannot establish that a term is absent.
+    raise error
 
 
 def check_session_stack(report: Report, source_root: pathlib.Path) -> None:
-    """Report what the vendored session library does and does not contain."""
+    """Inventory text independently of session compatibility."""
+    group = "3. Vendored session sources"
     vendored = source_root.parent / "vendor" / "libsignal-protocol"
-    if not vendored.is_dir():
-        report.add(
-            "3. Session implementation",
-            "vendored session library",
-            FAILED,
-            f"expected a vendored library at {vendored}",
-        )
-        return
-
     found: set[str] = set()
-    for path in vendored.rglob("*.rs"):
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore").lower()
-        except OSError:
-            continue
-        for symbol in REQUIRED_SESSION_SYMBOLS:
-            if symbol in text:
-                found.add(symbol)
-
+    scanned = 0
+    try:
+        for directory, _, files in os.walk(vendored, onerror=raise_walk_error):
+            for name in files:
+                if not name.endswith(".rs"):
+                    continue
+                path = pathlib.Path(directory) / name
+                if not path.is_file():
+                    raise OSError(f"expected a regular source file at {path}")
+                text = path.read_text(encoding="utf-8").lower()
+                scanned += 1
+                found.update(term for term in SESSION_TERMS if term in text)
+    except (OSError, UnicodeError) as error:
+        report.add(group, "vendor scan", FAILED, str(error))
+    else:
+        if scanned:
+            matches = ", ".join(sorted(found)) or "none"
+            report.add(group, "vendor text matches", "info", f"{matches} ({scanned} Rust files)")
+        else:
+            report.add(group, "vendor scan", FAILED, f"no Rust files in {vendored}")
     report.add(
-        "3. Session implementation",
+        group,
         f"{SESSION_FORK} compatibility",
-        MISSING,
-        "the pinned client uses a libsignal fork with PQXDH, ML-KEM, SPQR and a "
-        "hybrid identity; LunarWing's vendored library has none of them",
-    )
-    report.add(
-        "3. Session implementation",
-        "post-quantum symbols in vendor",
-        MISSING,
-        "found: " + (", ".join(sorted(found)) if found else "none of " + ", ".join(REQUIRED_SESSION_SYMBOLS)),
-    )
-    report.add(
-        "3. Session implementation",
-        "bundle production/consumption",
-        MISSING,
-        "LunarWing can neither produce the §4.3 bundle nor consume one, so no "
-        "exchange can be attempted",
+        "unverified",
+        "requires evidence of both producing and consuming the peer's §4.3 bundle",
     )
 
 
@@ -220,7 +184,7 @@ def main() -> int:
         "--client-path",
         type=pathlib.Path,
         default=None,
-        help="path to the pinned client build (APK or desktop build of the same commit)",
+        help="candidate APK or desktop build; only file type and size are checked",
     )
     args = parser.parse_args()
 
@@ -233,26 +197,13 @@ def main() -> int:
     print(f"OMEMO post-quantum interop preflight — {CLIENT_NAME} {CLIENT_VERSION}")
     print(report.render())
 
-    blocked = report.blocked()
-    failed = report.failed()
     print()
-    if failed:
-        print(f"FAILED: {len(failed)} check(s) could not be evaluated.")
-        for _, name, _, detail in failed:
-            print(f"  - {name}: {detail}")
+    if report.failed():
+        print("FAILED: a local check failed; no exchange attempted.")
         return 1
-    if blocked:
-        print(f"BLOCKED: {len(blocked)} prerequisite(s) missing; no exchange can run.")
-        print("Missing prerequisites:")
-        for _, name, _, detail in blocked:
-            print(f"  - {name}: {detail}")
-        print()
-        print("Fixtures and LunarWing loopback cannot discharge G2 or G7.")
-        print("See docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md for the full runbook.")
-        return 2
-    print("READY: every prerequisite this script can check is present.")
-    print("Run the exchange by hand and report negotiated algorithm names only.")
-    return 0
+    print("BLOCKED: live prerequisites and session compatibility unverified; no exchange attempted.")
+    print("See docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md for independent verification.")
+    return 2
 
 
 if __name__ == "__main__":

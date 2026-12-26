@@ -3,11 +3,9 @@
 **Tracker:** [#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240)
 · **Plan:** [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md)
 
-This runbook is the operator half of the independent-client harness. It states
-what a live two-way exchange between LunarWing and the pinned client requires,
-how to preflight it, what evidence an interop run must produce, and — because
-none of the prerequisites exist yet — how to report an explicit **blocked**
-result instead of an implied pass.
+The offline preflight inventories local inputs. The operator verifies the
+live prerequisites and records any exchange separately. On this tree G2 and
+G7 remain **blocked**: LunarWing lacks a compatible session implementation.
 
 **Nothing in this runbook discharges G2 or G7.** Fixtures, test doubles and a
 LunarWing-to-LunarWing loopback cannot: the gate names a real second
@@ -33,24 +31,31 @@ python3 ic/scripts/omemo-pq-interop-preflight.py \
     --client-path /path/to/monocles-chat-v2.3.2.apk
 ```
 
-The preflight reports **three claims separately**, because conflating them is
-how an unverifiable pass gets recorded:
+Run the preflight before preparing a test environment. Omitting `--client-path`
+records the candidate file as missing. The report has three sections:
 
 1. **Fixtures** — the three published transcript vectors, via
    `ic/scripts/verify-omemo-pq-transcripts.py`. Matching fixtures exercise no
    LunarWing session code and contact no peer.
-2. **Peer availability** — the pinned client build on an authorized
-   device/emulator, and a disposable XMPP server.
-3. **Session implementation** — whether LunarWing's vendored session library
-   can produce and consume the peer's bundle. This is a source check, not a
-   capability claim.
+2. **Local peer inputs** — a nonempty regular file and any of `prosodyctl`,
+   `ejabberdctl`, `podman` or `docker` found on `PATH`. A directory or empty
+   file is invalid. The script does not authenticate the build, execute these
+   tools, contact a device or check a server.
+3. **Vendored session sources** — case-insensitive text matches in the Rust
+   files under `ic/vendor/libsignal-protocol`. Comments count. Even a match
+   for every term leaves bundle production and consumption unverified.
 
-Exit codes: `0` every checkable prerequisite is present; `2` **blocked** (the
-expected result today); `1` a check could not be evaluated.
+| Exit | Meaning | Action |
+|---|---|---|
+| `1` | A local check failed, such as a fixture mismatch or unreadable vendor sources. | Correct the failure and rerun. |
+| `2` | The inventory completed. The exchange is **blocked** pending independent verification. | Check §3 and report outstanding prerequisites under §6. |
 
-Run it before every attempt and paste its output into the work item. An
-exchange result is reported by the operator running the runbook — the
-preflight never reports one.
+There is no offline ready result. An operator can establish prerequisites
+independently of this report. To test the inventory without live services:
+
+```bash
+python3 -B -m unittest discover -s ic/scripts/tests -p 'test_omemo_pq_interop_preflight.py'
+```
 
 ## 3. Prerequisites
 
@@ -58,11 +63,12 @@ preflight never reports one.
    is `libsignal-protocol` 0.1.0 over `libsignal-protocol-c`, vendored under
    `ic/vendor/libsignal-protocol{,-sys}`. It has no PQXDH, no KEM, no
    post-quantum ratchet and no hybrid identity, so LunarWing can neither
-   produce the §4.3 bundle nor consume one. Adopting `monocles/pq-omemo-2`
-   means a second session stack with its own store, PEP nodes and device-id
-   list — G5's design, not a library bump.
-2. **An authorized device or emulator** running the exact pinned build against
-   a disposable XMPP server, or a desktop build of the same commit. The client
+   produce the §4.3 bundle nor consume one. Before proceeding, require
+   evidence that the test build's session implementation produces and
+   consumes that bundle with its own store, PEP nodes and device list.
+2. **An authorized device or emulator** running the exact pinned build, or
+   an authorized desktop running a build of the same commit. Verify the
+   installed version and build provenance against §1. The client
    repository documents a Linux/macOS/Windows desktop build as buildable from
    source; it is not a released artifact, so it is not pinned here.
 3. **The G1/G6 decisions.** Even with a compatible stack, a bundle LunarWing
@@ -70,20 +76,21 @@ preflight never reports one.
    both are deferred maintainer decisions
    ([note 35555](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555)).
 
-While any of the three is missing, the correct result is **blocked**, with the
-missing prerequisite named. Record that; do not record a partial pass.
+If any prerequisite is missing or unverified, record it under §6 and stop.
 
 ## 4. Running the exchange
 
-Only after the preflight reports every prerequisite present:
+After independently confirming §3, use an isolated test environment:
 
-1. Start the disposable XMPP server. Do not point the harness at a production
-   or tenant server.
-2. Register two accounts: one for the pinned client, one for LunarWing.
+1. Start a disposable XMPP server. Never use a production or tenant server.
+2. Register separate test accounts for the pinned client and LunarWing.
+   Verify both can connect and authenticate before recording server
+   availability. If either cannot, stop and report the block.
 3. On the client, enable the post-quantum OMEMO profile and publish the PQ
    device list and bundles.
-4. On LunarWing, keep **production publishing disabled**: `OFFERS_POST_QUANTUM`
-   stays `false`, and no PQ feature and no PQ PEP node may be advertised.
+4. Use the approved test implementation for the LunarWing test account.
+   Keep **production publishing disabled**: `OFFERS_POST_QUANTUM` stays
+   `false` and production advertises no PQ feature or PQ PEP node.
 5. Exchange one message in each direction, then one deliberate refusal case
    (see §5).
 
@@ -114,13 +121,13 @@ Report these as separate results — never as one merged "interop passed":
 
 ## 6. Reporting a blocked run
 
-When the preflight exits `2`, post into
+If prerequisites remain outstanding, post into
 [#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240):
 
-- the preflight output verbatim, including its three groups;
+- the three preflight sections, redacting any private local paths;
 - the tested SHA and the commands run;
-- which prerequisite is missing, named precisely (session library, device, or a
-  deferred G1/G6 decision);
+- which prerequisites are missing and which are unverified (session library,
+  client build, device authorization, server availability or G1/G6 decisions);
 - the statement that **no exchange was attempted**, and that G2 and G7 remain
   open.
 

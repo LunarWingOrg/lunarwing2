@@ -315,14 +315,12 @@ G2/G7 a runnable preflight. **No gate moved.**
   retry after cleanup. The backup test restores both roots and the selection
   into a fresh account, resolves both conversations twice and compares the
   original and restored records. Import over a live account is refused.
-- **G2/G7 gained a runnable preflight and a runbook.**
-  `ic/scripts/omemo-pq-interop-preflight.py` reports fixtures, peer
-  availability and session-implementation state as three separate claims, and
-  exits `2` with the missing prerequisite named;
-  [`../ops/OMEMO_PQ_INTEROP_RUNBOOK.md`](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md)
-  states what an interop run must produce and how to report an explicit blocked
-  result. On this tree the preflight exits `2` (blocked): the fixtures
-  reproduce, and the session implementation does not exist.
+- **G2/G7 gained an offline preflight and a runbook.**
+  `ic/scripts/omemo-pq-interop-preflight.py` reports fixture results, local
+  file and tool presence, and text matches in the vendored Rust sources.
+  The [runbook](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md) separates these checks
+  from operator verification of the device, server and session implementation.
+  The three fixtures reproduce. The exchange remains blocked (exit `2`).
 
 **No gate moved, and none was expected to.** G5 stays **partial**: what it
 gained is a checked per-conversation selection, an isolation proof and a
@@ -631,15 +629,14 @@ section records was re-read against that revision and is unchanged:
 `monocles:omemo2:pqid:v1`.
 
 **The preflight and runbook (2026-12-26, nineteenth pass).**
-`ic/scripts/omemo-pq-interop-preflight.py` checks the prerequisites one at a
-time and reports three claims **separately**: the fixtures, peer availability,
-and whether LunarWing's session library can produce and consume the peer's
-bundle. It exits `2` with the missing prerequisite named when an exchange
-cannot run, and it never reports an exchange result — the operator running
-[`../ops/OMEMO_PQ_INTEROP_RUNBOOK.md`](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md)
-does. On this tree it exits `2`: the fixtures reproduce and the session
-implementation does not exist. That is the honest blocked result, and it is
-what the work item asks for when a prerequisite is unavailable.
+`ic/scripts/omemo-pq-interop-preflight.py` runs the fixtures, checks for a
+nonempty regular client file, lists server tools on `PATH` and reports text
+matches in the vendored session sources. No device or server is contacted.
+Even if all inputs are present, the build identity, device authorization,
+server availability and session compatibility remain unverified. The script
+exits `2` after an evaluated inventory (exchange blocked) and `1` on a local
+check failure. The [runbook](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md) describes
+how to verify prerequisites independently and report the exchange separately.
 
 **What ran.** `ic/scripts/verify-omemo-pq-transcripts.py` recomputes the three
 known-answer vectors and reports all three matching. That exercises no LunarWing
