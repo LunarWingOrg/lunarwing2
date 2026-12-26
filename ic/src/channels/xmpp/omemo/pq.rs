@@ -127,6 +127,78 @@ const _: () = {
     assert!(!serves_profile("omemo-pq-1"));
 };
 
+/// Persisted label of the second stack's own store profile.
+///
+/// Test-only, and deliberately neither servable nor migratable by this path:
+/// the legacy stack must never serve records written under it and must never
+/// rewrite its own store into it. It exists so the two-store harness can show
+/// that a second stack keeps its own records instead of reaching into the
+/// legacy one, which is G5's "separate everything" rule in
+/// `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`.
+#[cfg(test)]
+pub(super) const TEST_SECOND_PROFILE_TAG: &str = "test-second-omemo-profile";
+
+/// Which session stack serves a conversation's sends.
+///
+/// G5 point 3 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md`: the choice is a
+/// *stored property of the conversation*, never inferred from a session that
+/// happens to exist. This type is that stored value; the selection record
+/// that persists it lives in `store.rs`.
+///
+/// ## Why this type is test-only
+///
+/// Production has exactly one stack, so a production build cannot name a
+/// second one. The boundary is the compiler rather than a comment: every
+/// reference to these items — here and in `store.rs` — sits behind
+/// `#[cfg(test)]`, so wiring a per-conversation selection into a shipped send
+/// fails to compile instead of failing a review. The harness that uses it is
+/// the test double the work item asks for until a compatible session
+/// implementation exists.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConversationStack {
+    /// The shipped legacy stack, and the default for a conversation with no
+    /// stored selection.
+    Legacy,
+    /// A clearly labelled test double for the second stack LunarWing lacks.
+    SecondTest,
+}
+
+#[cfg(test)]
+impl ConversationStack {
+    /// Every stack a selection record may name, in a fixed order.
+    pub(super) const ALL: [Self; 2] = [Self::Legacy, Self::SecondTest];
+
+    /// The label a selection record persists for this stack.
+    ///
+    /// `Legacy` reuses [`PROFILE_TAG`] rather than a second literal, so the
+    /// selection label and the profile tag of the store it names cannot drift
+    /// apart.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => PROFILE_TAG,
+            Self::SecondTest => TEST_SECOND_PROFILE_TAG,
+        }
+    }
+
+    /// Read a persisted label.
+    ///
+    /// `None` means "not a stack this build knows". A caller reports that
+    /// rather than defaulting: an unrecognised stored choice is refused, not
+    /// silently served by the legacy stack.
+    pub(super) fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|stack| stack.as_str() == label)
+    }
+}
+
+#[cfg(test)]
+const _: () = {
+    // safety: compile-time only, no runtime panic
+    assert!(!serves_profile(TEST_SECOND_PROFILE_TAG));
+    // safety: compile-time only, no runtime panic
+    assert!(serves_profile(ConversationStack::Legacy.as_str()));
+};
+
 /// How an inbound `<encrypted>` element must be routed.
 ///
 /// Gate G3 in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` states the rule: a
@@ -1088,13 +1160,16 @@ mod tests {
 
     /// Skip blanks and whole-line `//` comments (including `///` and `//!`).
     /// Search the rest of each line as text, including trailing comments.
-    fn outside_reference_lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
-        source.lines().enumerate().filter_map(|(index, line)| {
+    fn outside_reference_lines<'a>(
+        source: &'a str,
+        names: &'static [&str],
+    ) -> impl Iterator<Item = (usize, &'a str)> {
+        source.lines().enumerate().filter_map(move |(index, line)| {
             let line = line.trim();
             if line.is_empty() || line.starts_with("//") {
                 return None;
             }
-            TEST_ONLY_NAMES
+            names
                 .iter()
                 .any(|name| line.contains(name))
                 .then_some((index + 1, line))
@@ -1117,7 +1192,7 @@ mod tests {
                 continue;
             };
             scanned += 1;
-            for (number, line) in outside_reference_lines(&source) {
+            for (number, line) in outside_reference_lines(&source, &TEST_ONLY_NAMES) {
                 offenders.push(format!("{}:{number}: {line}", path.display()));
             }
         }
@@ -1139,7 +1214,7 @@ mod tests {
             "let other = 1;",
         ]
         .join("\n");
-        let flagged: Vec<_> = outside_reference_lines(&source)
+        let flagged: Vec<_> = outside_reference_lines(&source, &TEST_ONLY_NAMES)
             .map(|(number, _)| number)
             .collect();
         assert_eq!(flagged, [1, 6, 7, 8, 9]);
@@ -1203,6 +1278,143 @@ mod tests {
             offenders.is_empty(),
             "no module may name the test-only peer reader: {offenders:?}"
         );
+    }
+
+    /// Definitions of the per-conversation stack selection, each written as the
+    /// prefix its own definition line starts with.
+    const STACK_SELECTION_DEFINITIONS: [&str; 3] = [
+        "pub(super) const TEST_SECOND_PROFILE_TAG",
+        "pub(super) enum ConversationStack",
+        "impl ConversationStack {",
+    ];
+
+    /// Only the test harness in `store.rs` uses these names outside `pq.rs`.
+    const STACK_SELECTION_NAMES: [&str; 2] = ["ConversationStack", "TEST_SECOND_PROFILE_TAG"];
+
+    /// Check the gate on the module itself and let the compiler delimit its
+    /// body. A production item following the closing brace is outside it.
+    fn stack_reference_violations(source: &str, is_store: bool) -> Vec<usize> {
+        let mut allowed = 0..0;
+        if is_store {
+            let lines: Vec<_> = source.lines().map(str::to_owned).collect();
+            if let Some(index) = lines
+                .iter()
+                .position(|line| line == "mod stack_selection {")
+                && has_test_only_attribute(&lines, index)
+            {
+                allowed = super::super::store::STACK_SELECTION_BODY;
+            }
+        }
+        outside_reference_lines(source, &STACK_SELECTION_NAMES)
+            .map(|(number, _)| number)
+            .filter(|number| !allowed.contains(number))
+            .collect()
+    }
+
+    #[test]
+    fn the_conversation_stack_definitions_stay_behind_cfg_test() {
+        let lines = production_source();
+        let mut checked = 0usize;
+        for definition in STACK_SELECTION_DEFINITIONS {
+            let Some(index) = lines
+                .iter()
+                .position(|line| line.trim_start().starts_with(definition))
+            else {
+                continue;
+            };
+            checked += 1;
+            assert!(
+                has_test_only_attribute(&lines, index),
+                "{definition} must carry {TEST_ONLY_ATTRIBUTE} in its own attribute block"
+            );
+        }
+        assert!(
+            checked >= 3,
+            "the stack selection definitions must still exist in this module: {checked}"
+        );
+    }
+
+    #[test]
+    fn every_outside_reference_to_the_conversation_stack_is_test_only() {
+        let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let store = source_root.join("channels/xmpp/omemo/store.rs");
+        let this_module = source_root.join("channels/xmpp/omemo/pq.rs");
+        let mut offenders = Vec::new();
+        let mut files = 0usize;
+
+        for path in rust_sources_under(&source_root) {
+            if path == this_module {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            files += 1;
+            for number in stack_reference_violations(&source, path == store) {
+                offenders.push(format!("{}:{number}", path.display()));
+            }
+        }
+
+        assert!(files > 100, "the scan must cover the source tree");
+        assert!(
+            offenders.is_empty(),
+            "the stack selection may only be named inside a test-only module: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn the_enclosing_module_control_rejects_a_production_reference() {
+        let store = include_str!("store.rs").replace("\r\n", "\n");
+        assert!(stack_reference_violations(&store, true).is_empty());
+        assert!(!stack_reference_violations(&store, false).is_empty());
+
+        let ungated = store.replace(
+            "#[cfg(test)]\nmod stack_selection {",
+            "\nmod stack_selection {",
+        );
+        assert!(!stack_reference_violations(&ungated, true).is_empty());
+
+        let production = "fn production() { let _ = ConversationStack::Legacy; }";
+        let after_module = format!("{store}\n{production}");
+        assert_eq!(
+            stack_reference_violations(&after_module, true),
+            [after_module.lines().count()]
+        );
+        assert_eq!(stack_reference_violations(production, false), [1]);
+    }
+
+    #[test]
+    fn a_conversation_stack_label_round_trips_and_refuses_unknown_names() {
+        for stack in ConversationStack::ALL {
+            assert_eq!(ConversationStack::from_label(stack.as_str()), Some(stack));
+        }
+        assert_eq!(
+            ConversationStack::Legacy.as_str(),
+            PROFILE_TAG,
+            "the selection label must be the profile tag of the store it names"
+        );
+        for label in [
+            "",
+            "legacy-omemo-0.3.0 ",
+            "Legacy-Omemo-0.3.0",
+            "urn:monocles:omemo-pq:1",
+            "omemo-pq-1",
+            TEST_PRIOR_PROFILE,
+        ] {
+            assert_eq!(
+                ConversationStack::from_label(label),
+                None,
+                "label {label:?} must not name a stack this build can serve"
+            );
+        }
+    }
+
+    #[test]
+    fn the_second_stack_profile_is_neither_served_nor_migrated_by_this_path() {
+        // The legacy stack must never serve records written under the second
+        // stack's tag, and must never rewrite its own store into it.
+        assert!(!serves_profile(TEST_SECOND_PROFILE_TAG));
+        assert!(!can_migrate_profile(TEST_SECOND_PROFILE_TAG));
+        assert_ne!(TEST_SECOND_PROFILE_TAG, PROFILE_TAG);
+        assert_ne!(TEST_SECOND_PROFILE_TAG, TEST_PRIOR_PROFILE);
     }
 
     #[test]
