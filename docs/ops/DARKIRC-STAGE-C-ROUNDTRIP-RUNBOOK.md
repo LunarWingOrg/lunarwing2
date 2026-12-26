@@ -237,21 +237,38 @@ a mount that reported success without changing `/home` both stopped the
 runner before the test executable started.
 
 Since then the stub was replaced by the public read and the operator path was
-added behind a release gate. The nine driver cases have not been rerun in the
-isolated namespace in this revision — see *Not verified* below. The new gate
-harness, `ic/scripts/tests/test-darkirc-stage-c-gate.sh`, passes, and the
-Stage B activation, writer-lifecycle, attestation, Stage A, loaded-config and
+added behind a release gate. At this revision the driver was rerun in the
+isolated namespace and all nine cases passed again, including the resume case
+with the public read and the migration assertions. The new gate harness,
+`ic/scripts/tests/test-darkirc-stage-c-gate.sh`, passes, and the Stage B
+activation, writer-lifecycle, attestation, Stage A, loaded-config and
 shell-review harnesses still pass.
 
-Not verified: the nine driver cases in the isolated namespace **at this
-revision** (only `cargo check` and the helper's 34 unit tests were run here), a
-live round trip, either init system's service path, and any host-level
-secret-leak scan. The driver runs no daemon, so the OpenRC and systemd-user
-statements above are about the *absence* of init-specific code in this harness
-and in the Stage C operator path, not about tested init behaviour. The gate
-harness exercises the real lock wrappers and the real dispatch, but with a
-stubbed helper: it proves the gate and the argument contract, not the helper's
-own refusal on a live tenant.
+| Check at this revision | Result |
+| --- | --- |
+| isolated driver, nine cases | 9/9 |
+| key-manager tests | 147/147 |
+| helper tests | 34/34 |
+| Stage C gate harness | all passed |
+| Stage B activation, writer-lifecycle, attestation, Stage A, loaded-config, shell-review harnesses | all passed |
+| `cargo clippy` on the helper and the driver | no warning in either file |
+| `check_no_panics.py` over the changed Rust | clean |
+| repo `shell-syntax.sh` and `shellcheck.sh` | clean |
+
+The migration-safeguards harness reports one failure, `import rejects
+secret-bearing staging under /tmp`. It fails identically on the unmodified
+baseline commit and touches none of the files changed here, so it is a
+pre-existing failure and not a regression from this work.
+
+Not verified: a live round trip, either init system's service path, and any
+host-level secret-leak scan. The driver runs no daemon, so the OpenRC and
+systemd-user statements above are about the *absence* of init-specific code in
+this harness and in the Stage C operator path, not about tested init behaviour.
+The gate harness exercises the real lock wrappers and the real dispatch, but with
+a stubbed helper: it proves the gate and the argument contract, not the helper's
+own refusal on a live tenant. `cargo clippy` reports three pre-existing warnings
+in `src/agent/session.rs`, `src/channels/web/util.rs` and
+`src/db/libsql/reflex.rs`; none is in a file this work touches.
 
 ## Known limits
 
