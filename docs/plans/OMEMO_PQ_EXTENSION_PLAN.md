@@ -238,8 +238,8 @@ would have compiled a production caller into the shipped binary. The reader, its
 under `cfg(test)`, so a production build cannot name them at all and wiring a
 peer's `disco#info` into a send or receive decision fails to compile rather than
 passing a review. Two negative controls keep that from eroding: this module's
-own definitions must each carry `#[cfg(test)]` on the line directly above them,
-and no other module under `ic/src` may reference the test-only names. The
+own definitions must each carry `#[cfg(test)]` in each definition's own attribute
+block, and no other module under `ic/src` may reference the test-only names. The
 downgrade rule and its seven tests are unchanged — they now live in the test
 build only, which is where they were already exercised.
 
@@ -252,6 +252,37 @@ G2 and G7 remain blocked on a compatible session stack and a real client
 exchange. No PQ wire code was written, `OFFERS_POST_QUANTUM` is unchanged, the
 production profile-transition list is still empty, and the shipped path remains
 classical at every layer.
+
+**Status as of 2026-12-26, eighteenth #1240 pass:** this pass closed the
+seventeenth pass's two review notes and did the work the work item's next batch
+asks for on the two items that do not need a second stack. **No gate moved.**
+
+- **BJZ-1 and BJZ-2 are closed.** The outside-reference scan's rule is now
+  stated as what it does — only a line that is *entirely* a comment is skipped,
+  so a reference behind a trailing `//` is still flagged — and a new control,
+  `the_outside_reference_scan_covers_trailing_comments_and_skips_whole_lines`,
+  pins both directions without needing a scratch file. The summary above says
+  "in each definition's own attribute block" rather than "on the line directly
+  above", because a derive can sit between the gate and the struct.
+- **G5's upgrade matrix gained the cases it was missing that a single stack can
+  cover:** a backup taken before an upgrade and restored after it serves the
+  original identity, pins and sessions; an import over an existing store is
+  refused and changes nothing; and a completed transition never serves a retired
+  prekey or session after a reopen. All three are test-only, like the transition
+  they exercise. See [G5](#g5-migration-of-existing-sessions-and-persisted-state).
+- **One real defect, found while writing that matrix.** `XMPP_OMEMO_DEVICE_ID`
+  was accepted up to `u32::MAX`, while the device IDs this stack generates are
+  masked to 31 bits because that is what the legacy wire format carries. A
+  configured ID above `2^31−1` was persisted into a store no peer can address,
+  and the same held for a legacy `identity_key.json` carrying one. Both are now
+  refused before anything is read or written, including before the interrupted
+  migration recovery that runs at the top of an open. This is a runtime change,
+  and it is inside G5's existing-conversations scope rather than towards an open
+  gate.
+- **G2 and G7 are pinned to named builds instead of a candidate.** See
+  [Independent-client harness](#independent-client-harness-g2g7). The peer is
+  identified; the gates stay blocked because LunarWing's session library cannot
+  produce or consume the peer's bundle, and because no exchange has been run.
 
 **Status as of 2026-12-25, sixteenth #1240 pass:** this pass closed the
 fifteenth pass's review and made **no code change at all**. Two documentation
@@ -418,12 +449,12 @@ Two possible peers have been identified:
 | # | Gate | Status | Discharged by / blocked by |
 |---|---|---|---|
 | G1 | Versioned namespace distinct from `eu.siacs.conversations.axolotl` | **Design written, decision open** | Written in [G1](#g1-versioned-namespace). The namespace decision itself is a maintainer call: adopting `urn:monocles:omemo-pq:1` means adopting a third-party client's namespace and its churn. |
-| G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle. The shipped OMEMO stack cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
+| G2 | Bundle format with PQ material, plus a peer that parses it | **Open, blocked** | [G2](#g2-bundle-format-what-a-peer-would-have-to-parse) describes the peer's bundle, and the peer that parses it is now pinned to a named build — see [Independent-client harness](#independent-client-harness-g2g7). The shipped OMEMO stack still cannot produce or consume it. See [Why the extension is still not implemented](#why-the-extension-is-still-not-implemented). |
 | G3 | Capability discovery with the downgrade rule written down | **Partial: routing and published discovery enforced, classical only; the inbound reader is test-only and enforced as such** | Written in [G3](#g3-capability-discovery-and-the-downgrade-rule). The classification half is code (G4), the namespace-routing half is code ([`route_encrypted_namespace`] refuses every foreign namespace on the receive path), and the **discovery** half is now code on both sides: `disco#info` and the caps hash advertise [`ADVERTISED_NAMESPACES`], derived from that same routing list, and [`PeerOmemoCapabilities`] reads a **peer's** advertised features and states the downgrade rule against them. What discovery advertises is the legacy namespace alone — [`advertises_post_quantum_omemo`] is `false`, so no PQ capability and no PQ PEP node is published. G3 stays partial because a classical signal is not the PQ signal the gate's row is about, and because the features it reads are unauthenticated diagnostics that cannot authorize a downgrade. Since 2026-12-26 the inbound reader is compiled only under `cfg(test)`, so no production build can name it and no production caller can exist — the boundary is enforced by the compiler rather than recorded in prose. |
 | G4 | Downgrade rule never silently reinterprets a failed PQ negotiation as success | **Discharged** | `ic/src/channels/xmpp/omemo/pq.rs`: [`OmemoKexPolicy`], [`OmemoKexVerdict`], [`classify_omemo_kex`], [`OmemoManager::enforce_kex_policy`], on the inventory's own `hybrid-first` / `hybrid-required` / `classical-only` scale. |
-| G5 | Migration behaviour for existing sessions and persisted state | **Design written; partial implementation** | [G5](#g5-migration-of-existing-sessions-and-persisted-state) covers the classical store's tag validation, test-only migration pair (§7.6) and per-account locking (§7.7). An upgrade path for sessions predating the extension still requires a compatible second stack. |
+| G5 | Migration behaviour for existing sessions and persisted state | **Design written; partial implementation** | [G5](#g5-migration-of-existing-sessions-and-persisted-state) covers the classical store's tag validation, test-only migration pair (§7.6), per-account locking (§7.7), crash recovery, and — since 2026-12-26 — a backup-restore, retained-material and device-ID boundary. An upgrade path for sessions predating the extension still requires a compatible second stack. |
 | G6 | PQ authentication treated separately from PQ establishment | **Design written, decision open** | Written in [G6](#g6-post-quantum-authentication-is-a-separate-decision). The peer made a hybrid identity mandatory; whether LunarWing follows is a maintainer decision, and it is larger than this plan originally assumed. |
-| G7 | Test plan with a real second implementation | **Open, blocked** | [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) records the monocles chat examples. A live exchange between LunarWing and that client is still required. |
+| G7 | Test plan with a real second implementation | **Open, blocked** | [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on) records the monocles chat examples, and the named build both sides must agree with is pinned in [Independent-client harness](#independent-client-harness-g2g7). A live exchange between LunarWing and that client is still required. |
 
 A gate marked **design written** has the artefact its row in
 [Gates before implementation](#gates-before-implementation) asks for. It is not
@@ -498,6 +529,101 @@ an independent stack meeting the same requirements is another.
 A LunarWing-to-LunarWing loopback would not discharge G7 even if the library
 supported it: the gate names a real second implementation for exactly this
 reason.
+
+### Independent-client harness (G2/G7)
+
+Earlier passes named monocles chat a *candidate*. The work item's next batch
+asks for a pinned build and a session implementation, and that is now recorded
+here. **None of this discharges G2 or G7**: what follows identifies the peer and
+states the exact compatibility gap, which is the most either gate can be given
+while LunarWing's session library cannot produce or consume the peer's bundle.
+No live exchange was run, and no LunarWing code was changed to make one
+possible.
+
+**The client build, pinned.** All three rows were read from the peer's own
+repository on 2026-12-26.
+
+| What | Pin |
+|---|---|
+| Client | monocles chat **v2.3.2**, release commit `f2bfba88dbf229b6d65f490d9aba8c7a41efe590` (2026-12-07), F-Droid version code 20804 |
+| Session implementation | [`monocles/pq-omemo-2`][monocles-fork], a libsignal fork; `deps/libsignal` submodule of the same client commit |
+| proto-XEP revision | **0.0.16**, in `docs/proto-xep-omemo-pqxdh.md` |
+
+The client version and the proto-XEP revision are different things and the work
+item asks for both: the release is `v2.3.2`, while `0.0.16` is the revision the
+profile's wire format is at, and a later release can carry the same revision.
+Two earlier pre-releases of the same version are worth naming because they show
+how fast the surface moves: `Experimental14-v2.3.2` (`e0d0cea6f0`, 2026-12-05)
+added a post-quantum TLS-only option, and `Experimental15-v2.3.2` (`a07e6efe91`,
+2026-12-07) changed the OMEMO receiver rules — heal prekey collisions, and
+process OMEMO only in private rooms. `f2bfba88d` is the release that followed
+both, and it is the pin this plan uses.
+
+**The namespace and PEP nodes, as the pinned revision states them.** §4.2 puts
+the device list on `urn:monocles:omemo-pq:1:devices` (item id `current`) and the
+per-device bundle on `urn:monocles:omemo-pq:1:bundles` (item id = device ID).
+§1.2 states that the legacy stack and the OMEMO2/PQXDH stack use different PEP
+nodes, different device-id lists and different session stores — which is G5's
+"separate everything" rule, restated by the peer rather than inferred by us.
+
+**The bundle fields both sides must agree on.** §4.3 of the pinned revision
+extends the OMEMO2 bundle with **seven** new child elements, not six:
+`<kem-spk>`, `<kem-spks>`, `<kem-prekeys>`, `<pq-ik>`, `<pq-sig>`, `<ik-sig>`
+and — inside `<kem-prekeys>` — `<kem-pk>` entries carrying a per-key `sig`
+attribute. An earlier draft of [G2](#g2-bundle-format-what-a-peer-would-have-to-parse)
+counted six direct children and treated `<kem-pk>` as nested only; the count
+that matters for a parser is the one the pinned revision states. Every one of
+the three transcript labels this plan's [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on)
+section records was re-read against that revision and is unchanged:
+`monocles:omemo2:pq-bundle:v4`, `monocles:omemo2:kem-binding:v2` and
+`monocles:omemo2:kex-auth:v1`, with the FIPS 204 signing context
+`monocles:omemo2:pqid:v1`.
+
+**What ran.** `ic/scripts/verify-omemo-pq-transcripts.py` recomputes the three
+known-answer vectors and reports all three matching. That exercises no LunarWing
+session code and contacts no peer, which the script itself says.
+
+**What was blocked, precisely.** Not the peer — the peer exists and is pinned.
+Three things block a live exchange, and each is a LunarWing-side or
+operator-side gap rather than a missing client:
+
+1. **The session library.** `libsignal-protocol` 0.1.0 over
+   `libsignal-protocol-c` has no PQXDH, no KEM, no post-quantum ratchet and no
+   hybrid identity, so LunarWing cannot produce the bundle in §4.3 nor consume
+   one. Adopting `monocles/pq-omemo-2` would mean a second session stack
+   alongside the legacy one, with its own store, PEP nodes and device-id list —
+   which is G5's design, not a library bump.
+2. **No headless peer.** The pinned build is an Android APK. A local live
+   exchange needs either a device or emulator running that exact build against
+   a local XMPP server, or a desktop build of the same commit. The client
+   repository documents a Linux/macOS/Windows desktop build, but as "coming
+   soon" and buildable from source — it is not a released artifact, so it is
+   not pinned here.
+3. **The G1/G6 decisions.** Even with a compatible stack, a bundle LunarWing
+   publishes is a namespace choice (G1) and an authentication choice (G6), and
+   both are deferred maintainer decisions
+   ([maintainer direction](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_35555)).
+
+**What an interop run must produce.** The work item asks for the bundle fields
+and the exact transcripts each side must agree on, so they are stated as a
+checklist rather than left to the run:
+
+- both sides publish and fetch `urn:monocles:omemo-pq:1:bundles`, and LunarWing
+  publishes nothing under `eu.siacs.conversations.axolotl` for that account's PQ
+  identity;
+- both sides recompute the §4.9.1 identity transcript over the *same* bytes and
+  verify **both** `<pq-sig>` and `<ik-sig>`; a bundle missing either is refused,
+  never downgraded to classical-only;
+- both sides recompute `KEM-BINDING` over the same `<kem-pk>` set in the same
+  document order, so substituting the last-resort key or any one-time key fails
+  both signature checks;
+- a `<pq-auth>` handshake transcript over the same sender bare JID, `sid`,
+  identity keys and sorted `kex='true'` entries, verified before the
+  `PreKeySignalMessage` is processed;
+- a successful exchange and a refused one, reported as **negotiated algorithm
+  names only** — never key material, never private session data.
+
+[monocles-fork]: https://codeberg.org/monocles/pq-omemo-2
 
 ### Session stack requirements
 
