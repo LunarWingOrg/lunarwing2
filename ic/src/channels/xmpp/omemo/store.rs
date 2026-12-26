@@ -32,11 +32,7 @@ const ACTIVE_SIGNED_PRE_KEY_ID: u32 = 1;
 const TARGET_PRE_KEY_COUNT: u32 = 100;
 const MIN_PRE_KEY_COUNT: usize = 20;
 
-/// The largest device ID the legacy OMEMO wire format can carry.
-///
-/// Device IDs are 31-bit on the wire, which is why the generated ones are
-/// masked to that range. An explicit ID above it has never been publishable,
-/// so accepting one would write a store no peer can address.
+/// Upper bound for local device IDs, including those assigned by older builds.
 const MAX_DEVICE_ID: u32 = 0x7fff_ffff;
 
 /// Directory name prefix for an in-flight profile migration.
@@ -94,7 +90,7 @@ pub enum OmemoStoreError {
     JournalUnreadable,
     #[error("an exported OMEMO store cannot be imported over an existing one at {0:?}")]
     ImportDestinationExists(PathBuf),
-    #[error("OMEMO device ID {0} is outside the 31-bit range the wire format carries")]
+    #[error("invalid OMEMO device ID {0}: expected a positive 31-bit ID")]
     InvalidDeviceId(u32),
 }
 
@@ -300,10 +296,11 @@ impl OmemoStore {
         &self,
         requested_device_id: u32,
     ) -> Result<OpenSignalState, OmemoStoreError> {
-        // Refused before anything is read or written: an out-of-range ID must
-        // not create a store, nor reach a recovery pass that could discard an
-        // interrupted migration's staging directory first.
-        validate_device_id(requested_device_id)?;
+        // Zero requests automatic selection. Reject invalid configuration
+        // before recovery can change an interrupted migration's staging tree.
+        if requested_device_id != 0 {
+            validate_device_id(requested_device_id)?;
+        }
         let context =
             Context::new(DefaultCrypto).map_err(|e| OmemoStoreError::Signal(e.to_string()))?;
         // Before any account state is read: a store interrupted mid-migration
@@ -475,14 +472,15 @@ impl OmemoStore {
         Ok((state, ProfileTagState::Absent))
     }
 
-    /// Validate the profile before processing any keys or repairing the
-    /// envelope. A supported transition keeps the identity and device ID,
-    /// signs a new prekey and retires the incompatible material (G5 §7.6).
+    /// Validate the recovered identity before any profile or envelope rewrite.
+    /// Earlier releases could persist an out-of-range ID. A new configuration
+    /// must never silently renumber that account.
     fn load_persisted_state(
         &self,
         context: &Context,
         disk: IdentityDisk,
     ) -> Result<(LocalSignalState, ProfileTagState), OmemoStoreError> {
+        validate_device_id(disk.device_id)?;
         let tag_state = Self::resolve_profile_tag(disk.profile_tag.as_deref())?;
         let identity_key_pair =
             IdentityKeyPair::deserialize(&B64.decode(disk.identity_key_pair_b64.as_bytes())?)
@@ -1478,7 +1476,7 @@ fn choose_device_id(requested_device_id: u32, legacy_device_id: Option<u32>) -> 
 
 fn random_device_id() -> u32 {
     loop {
-        let candidate = rand::random::<u32>() & 0x7fff_ffff;
+        let candidate = rand::random::<u32>() & MAX_DEVICE_ID;
         if candidate != 0 {
             return candidate;
         }
@@ -1514,13 +1512,10 @@ fn address_path(base_dir: &Path, address: &Address, ext: &str) -> PathBuf {
         .join(format!("{}.{}", address.device_id(), ext))
 }
 
-/// Refuse a device ID the legacy wire format cannot carry.
-///
-/// Zero stays valid as "choose one for me"; only an ID above the 31-bit range
-/// is refused, because publishing one would leave the store addressable by no
-/// peer while looking configured.
+/// Zero can request automatic selection in configuration or a legacy file.
+/// An assigned `v2` identity must already have a usable ID.
 fn validate_device_id(device_id: u32) -> Result<(), OmemoStoreError> {
-    if device_id > MAX_DEVICE_ID {
+    if !(1..=MAX_DEVICE_ID).contains(&device_id) {
         return Err(OmemoStoreError::InvalidDeviceId(device_id));
     }
     Ok(())
@@ -1594,6 +1589,8 @@ fn import_records(dir: &Path, records: &[ExportedRecord]) -> Result<(), OmemoSto
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -1724,32 +1721,19 @@ mod tests {
         (dir, store, before)
     }
 
-    /// A replacement identity a later open can serve: this store's own
-    /// envelope carrying this path's profile tag, so recovery keeps it as
-    /// migrated instead of starting another transition.
-    fn servable_replacement_identity(store: &OmemoStore) -> Vec<u8> {
-        let mut disk: IdentityDisk =
-            serde_json::from_slice(&fs::read(store.identity_path()).unwrap()).unwrap();
-        disk.profile_tag = Some(pq::PROFILE_TAG.to_string());
-        disk.next_pre_key_id = disk.next_pre_key_id.saturating_add(1);
-        serde_json::to_vec_pretty(&disk).unwrap()
-    }
-
     /// A fully applied migration whose replacement identity a later open can
     /// serve, with the completion record published.
     fn completed_interrupted_migration_with_servable_replacement(store: &OmemoStore) -> PathBuf {
         let staging = store.v2_dir().join(".profile-interrupted");
-        let next = staging.join(PROFILE_STAGING_NEXT);
-        fs::create_dir_all(next.join("prekeys")).unwrap();
-        fs::create_dir_all(next.join("signed_prekeys")).unwrap();
-        fs::write(
-            next.join("identity.json"),
-            servable_replacement_identity(store),
-        )
-        .unwrap();
-        fs::write(next.join("prekeys/1.bin"), b"replacement-prekey").unwrap();
-
         let (backup, staged) = staging_views(store, &staging);
+        // Run the test transition on a copy to produce a signed prekey and a
+        // complete, publishable one-time pool before simulating interrupted cleanup.
+        fs::create_dir_all(staged.v2_dir()).unwrap();
+        fs::copy(store.identity_path(), staged.identity_path()).unwrap();
+        staged.retag_persisted_identity(Some(pq::TEST_PRIOR_PROFILE.to_string()));
+        let replacement = staged.initialize(0).unwrap();
+        assert_eq!(replacement.profile_tag_state, Some(ProfileTagState::Purged));
+
         let journal_path = staging.join(PROFILE_STAGING_JOURNAL);
         let mut journal = MigrationJournal::new();
         for step in store.migration_plan().unwrap() {
@@ -1884,11 +1868,10 @@ mod tests {
         assert!(store.prekeys_dir().exists());
     }
 
-    #[test]
-    fn migration_preserves_legacy_device_id() {
+    fn legacy_store(device_id: u32) -> (TempDir, OmemoStore) {
         let dir = TempDir::new().unwrap();
         let legacy = LegacyIdentityDisk {
-            device_id: 4242,
+            device_id,
             ik_priv: hex::encode([7u8; 32]),
             ik_pub: hex::encode([9u8; 32]),
         };
@@ -1899,12 +1882,26 @@ mod tests {
         .unwrap();
 
         let store = OmemoStore::new(dir.path()).unwrap();
-        let metadata = store.initialize(4242).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn migration_preserves_legacy_device_id() {
+        let (_dir, store) = legacy_store(4242);
+        let metadata = store.initialize(0).unwrap();
         assert_eq!(metadata.device_id, 4242);
         assert_eq!(
             metadata.migration_state,
             MigrationState::LegacyIdentityPreserved
         );
+    }
+
+    #[test]
+    fn a_zero_legacy_id_selects_a_valid_id_once() {
+        let (_dir, store) = legacy_store(0);
+        let assigned = store.initialize(0).unwrap().device_id;
+        assert!((1..=MAX_DEVICE_ID).contains(&assigned));
+        assert_eq!(store.initialize(0).unwrap().device_id, assigned);
     }
 
     #[test]
@@ -2601,9 +2598,7 @@ mod tests {
         assert!(!store.session_path_for_addr(&address).exists());
 
         let backup_dir = dir.path().join("backup");
-        // The export is keyed relative to the `v2` tree, and `OmemoStore::new`
-        // creates its own `v2` under the root it is given, so the import lands
-        // one level above the root.
+        // Export paths are relative to the `v2` directory under the store root.
         import_records(&backup_dir.join("v2"), &exported).unwrap();
         let restored = OmemoStore::new(&backup_dir).unwrap();
         let metadata = restored.initialize(0).unwrap();
@@ -2648,7 +2643,8 @@ mod tests {
         let (_dir, store, _) = migrated_store_fixture();
         let original = store.initialize(0).unwrap().fingerprint;
         let address = store.stage_peer_records();
-        let retired_pool = store_files(&store.prekeys_dir());
+        let retired_pool: BTreeSet<_> = store_files(&store.prekeys_dir()).into_values().collect();
+        assert_eq!(retired_pool.len(), TARGET_PRE_KEY_COUNT as usize);
         let staging = completed_interrupted_migration_with_servable_replacement(&store);
         assert!(
             staging.join("prekeys").exists(),
@@ -2656,38 +2652,97 @@ mod tests {
         );
 
         let first = store.initialize(0).unwrap();
-        let second = store.initialize(0).unwrap();
+        let (bundle, second) = store.build_local_bundle(0).unwrap();
 
         assert!(!staging.exists(), "staging retained after both opens");
         assert!(!store.session_path_for_addr(&address).exists());
         assert_eq!(second.fingerprint, original);
         assert_eq!(second.device_id, first.device_id);
         assert_eq!(second.profile_tag_state, Some(ProfileTagState::Current));
+        assert_eq!(
+            bundle.prekeys.unwrap().keys.len(),
+            TARGET_PRE_KEY_COUNT as usize
+        );
         let served_pool = store_files(&store.prekeys_dir());
-        for (path, bytes) in &retired_pool {
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            let served = served_pool
-                .iter()
-                .find(|(served, _)| served.file_name() == Some(name));
-            if let Some((_, served)) = served {
-                assert_ne!(
-                    served, bytes,
-                    "a retired prekey came back from staging: {name:?}"
-                );
+        assert!(
+            served_pool
+                .values()
+                .all(|record| !retired_pool.contains(record)),
+            "the reopened pool contains a retired prekey"
+        );
+    }
+
+    /// Reproduce the fresh-store writer from 8ff1a0551, which passed the
+    /// requested ID directly to initialisation without a range check.
+    fn prior_release_store(device_id: u32) -> (TempDir, OmemoStore) {
+        let dir = TempDir::new().unwrap();
+        let store = OmemoStore::new(dir.path()).unwrap();
+        let context = Context::new(DefaultCrypto).unwrap();
+        let (local, _) = store.load_or_init_local_state(&context, device_id).unwrap();
+        assert_eq!(local.device_id, device_id);
+        store.ensure_prekeys(&context, &local).unwrap();
+        store.stage_peer_records();
+        (dir, store)
+    }
+
+    #[test]
+    fn an_upgrade_refuses_an_invalid_v2_id_without_renumbering_or_rewriting() {
+        let (_dir, store) = prior_release_store(0x8000_0001);
+        let before = store_files(store.v2_dir());
+        let staging = store.v2_dir().join(".profile-interrupted");
+        fs::create_dir(&staging).unwrap();
+
+        for requested in [0, 42] {
+            assert!(matches!(
+                store.initialize(requested),
+                Err(OmemoStoreError::InvalidDeviceId(0x8000_0001))
+            ));
+            assert!(!staging.exists());
+            assert!(matches!(
+                store.build_local_bundle(requested),
+                Err(OmemoStoreError::InvalidDeviceId(0x8000_0001))
+            ));
+            assert!(store_files(store.v2_dir()) == before);
+        }
+    }
+
+    #[test]
+    fn an_upgrade_keeps_a_valid_v2_id_even_with_a_different_request() {
+        for stored in [42, MAX_DEVICE_ID] {
+            let (_dir, store) = prior_release_store(stored);
+            let before = store_files(store.v2_dir());
+            for requested in [0, 7] {
+                let (_, metadata) = store.build_local_bundle(requested).unwrap();
+                assert_eq!(metadata.device_id, stored);
+                assert!(store_files(store.v2_dir()) == before);
             }
         }
     }
 
-    /// A device id above the 31-bit range the legacy wire format carries must
-    /// be refused at the boundary rather than persisted. Zero stays valid as
-    /// "choose one for me": the peer's revision 0.0.16 widened its own device
-    /// ids, and LunarWing's classical stack has no such widening to inherit.
     #[test]
-    fn an_out_of_range_requested_device_id_is_refused_before_anything_is_written() {
+    fn an_invalid_v2_id_prevents_profile_migration() {
+        let (_dir, store, _) = migrated_store_fixture();
+        let path = store.identity_path();
+        let mut disk: IdentityDisk = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        disk.profile_tag = Some(pq::TEST_PRIOR_PROFILE.to_string());
+        for invalid in [0, MAX_DEVICE_ID + 1, u32::MAX] {
+            disk.device_id = invalid;
+            fs::write(&path, serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
+            let before = store_files(store.v2_dir());
+            assert!(matches!(
+                store.initialize(0),
+                Err(OmemoStoreError::InvalidDeviceId(id)) if id == invalid
+            ));
+            assert!(store_files(store.v2_dir()) == before);
+        }
+    }
+
+    #[test]
+    fn an_out_of_range_requested_device_id_is_refused_before_recovery() {
         let dir = TempDir::new().unwrap();
         let store = OmemoStore::new(dir.path()).unwrap();
+        let staging = store.v2_dir().join(".profile-interrupted");
+        fs::create_dir(&staging).unwrap();
 
         for requested in [0x8000_0000u32, u32::MAX] {
             let refused = store.initialize(requested);
@@ -2696,29 +2751,20 @@ mod tests {
                 "device id {requested} was accepted"
             );
             assert!(!store.identity_path().exists());
+            assert!(staging.is_dir());
         }
 
         let accepted = store.initialize(0x7fff_ffff).unwrap();
         assert_eq!(accepted.device_id, 0x7fff_ffff);
+        assert!(!staging.exists());
     }
 
-    /// The same boundary for the legacy identity a root-level
-    /// `identity_key.json` carries: an out-of-range id there is refused
-    /// rather than adopted.
     #[test]
-    fn an_out_of_range_legacy_device_id_is_refused() {
-        let dir = TempDir::new().unwrap();
-        let legacy = LegacyIdentityDisk {
-            device_id: 0x8000_0001,
-            ik_priv: hex::encode([7u8; 32]),
-            ik_pub: hex::encode([9u8; 32]),
-        };
-        fs::write(
-            dir.path().join("identity_key.json"),
-            serde_json::to_vec_pretty(&legacy).unwrap(),
-        )
-        .unwrap();
-        let store = OmemoStore::new(dir.path()).unwrap();
+    fn an_out_of_range_legacy_device_id_is_refused_after_recovery() {
+        let (dir, store) = legacy_store(0x8000_0001);
+        let before = store_files(dir.path());
+        let staging = store.v2_dir().join(".profile-interrupted");
+        fs::create_dir(&staging).unwrap();
 
         let refused = store.initialize(0);
 
@@ -2726,6 +2772,8 @@ mod tests {
             refused,
             Err(OmemoStoreError::InvalidDeviceId(0x8000_0001))
         ));
+        assert!(!staging.exists());
         assert!(!store.identity_path().exists());
+        assert!(store_files(dir.path()) == before);
     }
 }

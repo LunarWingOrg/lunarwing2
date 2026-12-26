@@ -135,11 +135,10 @@ downgrade is still visible:
   compiled only under `cfg(test)`, so no production build can name it and no
   production caller can exist: `PeerOmemoCapabilities`, its `impl` and the
   peer-side post-quantum constants are each gated, and a test scans `ic/src` to
-  confirm no other module references them. That scan skips only a line that is
-  *entirely* a comment, so a reference behind a trailing `//` is still caught,
-  and a control states both directions. Wiring it to a live peer's features
-  waits on the G2/G6 stack decision, and until then a caller would fail to
-  compile rather than failing a review.
+  confirm no other module references them. The scan and its control skip
+  blank lines and lines beginning with `//` after leading whitespace. They
+  check all other text, including trailing comments. Wiring the reader to a
+  live peer's features awaits the G2/G6 stack decision.
 - **OMEMO session access is serialised per account within one process.**
   `OmemoStore::new` creates missing directories and resolves the configured
   root and its `v2` directory. The process-wide registry keys one
@@ -198,17 +197,15 @@ downgrade is still visible:
   the manager. Session lookups leave it unchanged, and the bridge omits it.
   See G5 point 4 in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
-- **OMEMO device IDs are refused above the 31-bit range the wire format
-  carries.** The generated IDs are masked to `1..=2^31−1` because that is what
-  legacy OMEMO publishes. An explicit `XMPP_OMEMO_DEVICE_ID` above that range
-  was accepted and persisted, producing a store no peer can address, and a
-  legacy `identity_key.json` carrying one was adopted the same way. Both are
-  now refused with `InvalidDeviceId` before any state is read or written —
-  including before the interrupted-migration recovery that runs at the top of
-  an open, so a refused configuration cannot discard a staging directory on its
-  way out. Zero still means "choose one for me". The peer's own fork widens
-  device IDs to the full non-zero `u32`; LunarWing's classical stack has no
-  such widening to inherit.
+- **Local OMEMO device IDs must be in `1..=2^31−1`.** If
+  `XMPP_OMEMO_DEVICE_ID` exceeds that range, the open fails before recovery.
+  Otherwise, recovery may clean up staging before the store reads the ID
+  from `v2/identity.json` or, if absent, the root `identity_key.json`.
+  Zero requests automatic selection only in the configuration and legacy
+  file. An invalid persisted `v2` ID returns `InvalidDeviceId`
+  before profile migration, envelope repair or bundle construction. A valid
+  override cannot renumber that account. The peer fork's wider input range
+  does not change LunarWing's local ID range.
 - **PostgreSQL:** `DbTlsKexPolicy::kx_groups` applies the same rule to the DB
   connector's own provider, and `record_negotiated` logs every completed
   handshake's group at `info` and appends it to the in-process observation sink,
