@@ -2827,6 +2827,14 @@ _darkirc_contact_command_locked() {
     return 0
   fi
 
+  # The release gate, checked before any lock is taken: a disabled Stage C
+  # command must not be able to block a tenant's writer lock even briefly. The
+  # gate is rechecked inside each callback, where it guards the helper call.
+  if [[ "$operation" == begin-verification || "$operation" == resume-verification \
+    || "$operation" == confirm-verification || "$operation" == retire-verification ]]; then
+    darkirc_verification_require_enabled "$operation" || return 1
+  fi
+
   case "$operation" in
     activate)
       with_darkirc_writer_lock "$name" darkirc_activation_activate_locked \
