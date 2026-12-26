@@ -897,8 +897,14 @@ makes the compiler enforce it:
   rather than failing a review.
 - **Negative control, own definitions.** `the_peer_reader_is_compiled_only_under_cfg_test`
   reads this module's source and requires each gated definition to carry
-  `#[cfg(test)]` on the line directly above it, so moving or reformatting a
-  definition cannot quietly ungate it.
+  `#[cfg(test)]` in its own contiguous attribute block, so moving or
+  reformatting a definition cannot quietly ungate it. It scans only the
+  production region — everything before this module's own `#[cfg(test)] mod
+  tests` block — because the needles and prose that state the boundary live in
+  the test module and must not satisfy it. A third test,
+  `the_gate_check_fails_for_an_ungated_definition`, checks the checker itself
+  against an ungated definition and against a gate borrowed from an unrelated
+  item above, so the control cannot pass vacuously.
 - **Negative control, other modules.** `no_module_outside_this_one_names_the_peer_reader`
   walks every `.rs` file under `ic/src` and fails if any line outside this
   module names the reader or its peer-side constants. Comments and doc comments
