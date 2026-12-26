@@ -6759,6 +6759,7 @@ fn recorded_opened_at(contact: &LedgerContact) -> i64 {
     contact
         .activation_deadline
         .saturating_sub(VERIFICATION_WINDOW_SECONDS)
+        .max(0)
 }
 
 /// One verification intent's resolved view of its own contact.
@@ -6786,6 +6787,8 @@ impl VerificationContext {
                 transaction_id: transaction_id.to_owned(),
                 peer_fingerprint: contact.peer_fingerprint.clone(),
                 verification_deadline: contact.activation_deadline,
+                // The ledger is the record; a caller must never have to guess
+                // which deadline the intent actually committed.
                 challenge: verification_challenge(
                     scope_id,
                     &contact.contact_id,
@@ -6879,19 +6882,31 @@ fn begin_verification_with_crash(
     )?;
     let previous_config_hash = sha256(&previous_config);
 
+    // The opening time is clamped so `recorded_opened_at` recovers exactly this
+    // value from the stored deadline. Without the clamp a saturated deadline
+    // would make a later caller reconstruct a different opening time and reject
+    // an attestation this intent actually accepted.
+    let opened_at = now.min(i64::MAX.saturating_sub(VERIFICATION_WINDOW_SECONDS));
     let mut intent_contact = contact.clone();
-    intent_contact.activation_deadline = now.saturating_add(VERIFICATION_WINDOW_SECONDS);
+    intent_contact.activation_deadline = opened_at + VERIFICATION_WINDOW_SECONDS;
     intent_contact.rollback_tx_id = transaction_id.clone();
     intent_contact.rollback_contact_toml_hash = previous_config_hash.clone();
     ledger.contacts.insert(contact_name.clone(), intent_contact);
 
+    // The context is opened from the contact as recorded, so the returned intent
+    // carries the deadline the ledger now holds rather than the pre-intent zero.
+    let recorded = ledger
+        .contacts
+        .get(&contact_name)
+        .cloned()
+        .ok_or(KeyManagerError::ContactNotFound)?;
     let context = VerificationContext::open(
         &ledger,
         scope_id,
         &contact_name,
-        &contact,
+        &recorded,
         &transaction_id,
-        now,
+        opened_at,
     )?;
     let new_ledger = ledger_bytes(&ledger)?;
     exchange_journal(
@@ -12939,16 +12954,24 @@ my_dm_chacha_secret = "{bob_private}"
             begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 31),
             Err(KeyManagerError::InvalidExchangeState)
         ));
-        // A contact that is not in flight cannot be verified at all.
+        // The tenant-wide guard runs before the contact lookup, so an open intent
+        // cannot be used to probe which contact names exist.
         assert!(matches!(
-            begin_verification(&pair.initiator, SCOPE, "alice", EXCHANGE_NOW + 31),
-            Err(KeyManagerError::ContactNotFound)
+            begin_verification(&pair.initiator, SCOPE, "nobody", EXCHANGE_NOW + 31),
+            Err(KeyManagerError::InvalidExchangeState)
         ));
         // Retirement is refused while the intent is still open: an operator must
         // resolve the verdict first, so a snapshot is never dropped unverified.
         assert!(matches!(
             retire_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 32),
             Err(KeyManagerError::InvalidExchangeState)
+        ));
+
+        // With no intent open, a contact that does not exist is refused by name.
+        let (clean, _) = activated_pair();
+        assert!(matches!(
+            begin_verification(&clean.initiator, SCOPE, "nobody", EXCHANGE_NOW + 30),
+            Err(KeyManagerError::ContactNotFound)
         ));
     }
 
@@ -13072,13 +13095,15 @@ my_dm_chacha_secret = "{bob_private}"
             assert!(contact.activation_deadline != 0 || contact.rollback_tx_id.is_empty());
         }
 
-        // A crash inside the decision recovers to the decided state, with the
-        // snapshot retired exactly once.
-        for crash_point in [
-            CrashPoint::AfterCandidates,
-            CrashPoint::AfterJournal,
-            CrashPoint::AfterLedgerCommit,
-            CrashPoint::AfterConfig,
+        // A crash before the ledger commit recovers to the pre-decision intent;
+        // a crash after it recovers to the decided state. Neither may leave the
+        // contact half-decided, and a decided contact must not keep its
+        // snapshot.
+        for (crash_point, expected) in [
+            (CrashPoint::AfterCandidates, ExchangeState::LocallyActivated),
+            (CrashPoint::AfterJournal, ExchangeState::LocallyActivated),
+            (CrashPoint::AfterLedgerCommit, ExchangeState::PeerVerified),
+            (CrashPoint::AfterConfig, ExchangeState::PeerVerified),
         ] {
             let (pair, _) = activated_pair();
             let intent =
@@ -13102,24 +13127,34 @@ my_dm_chacha_secret = "{bob_private}"
             let ledger = ledger_of(&pair.initiator);
             assert_eq!(
                 ledger.contacts[VERIFY_CONTACT].state,
-                ExchangeState::PeerVerified.as_str(),
-                "{crash_point:?} must recover to the decided state"
+                expected.as_str(),
+                "{crash_point:?} must recover to {expected:?}"
             );
             let workspace = Workspace::open_read_only(pair.initiator.clone()).expect("workspace");
-            assert!(
-                secure_directory_files(&workspace, ROLLBACK_DIR)
-                    .expect("rollback directory")
-                    .is_empty(),
-                "{crash_point:?} must retire the snapshot exactly once"
-            );
+            let snapshots = secure_directory_files(&workspace, ROLLBACK_DIR)
+                .expect("rollback directory");
+            if expected == ExchangeState::PeerVerified {
+                assert!(
+                    snapshots.is_empty(),
+                    "{crash_point:?} must retire the snapshot exactly once"
+                );
+            } else {
+                assert_eq!(
+                    snapshots,
+                    vec![format!("{}.toml", intent.transaction_id)],
+                    "{crash_point:?} must keep the intent's own snapshot"
+                );
+            }
         }
 
-        // A crash inside a retirement recovers to the retired state.
-        for crash_point in [
-            CrashPoint::AfterCandidates,
-            CrashPoint::AfterJournal,
-            CrashPoint::AfterLedgerCommit,
-            CrashPoint::AfterConfig,
+        // A retirement crash before the ledger commit recovers to the
+        // pre-retirement state, so the operator's decision is not silently
+        // half-applied. A crash after it recovers to the retired state.
+        for (crash_point, retired) in [
+            (CrashPoint::AfterCandidates, false),
+            (CrashPoint::AfterJournal, false),
+            (CrashPoint::AfterLedgerCommit, true),
+            (CrashPoint::AfterConfig, true),
         ] {
             let (pair, _) = activated_pair();
             begin_verification(&pair.initiator, SCOPE, VERIFY_CONTACT, EXCHANGE_NOW + 30)
@@ -13145,12 +13180,27 @@ my_dm_chacha_secret = "{bob_private}"
                 "{crash_point:?} must inject"
             );
             recover(&pair.initiator, SCOPE).expect("recover retirement");
-            assert!(
-                !ledger_of(&pair.initiator)
-                    .contacts
-                    .contains_key(VERIFY_CONTACT),
-                "{crash_point:?} must recover to the retired state"
+            let ledger = ledger_of(&pair.initiator);
+            assert_eq!(
+                ledger.contacts.contains_key(VERIFY_CONTACT),
+                !retired,
+                "{crash_point:?} must recover to the retired state: {retired}"
             );
+            let workspace = Workspace::open_read_only(pair.initiator.clone()).expect("workspace");
+            let snapshots = secure_directory_files(&workspace, ROLLBACK_DIR)
+                .expect("rollback directory");
+            if retired {
+                assert!(
+                    snapshots.is_empty(),
+                    "{crash_point:?} must retire the snapshot exactly once"
+                );
+            } else {
+                assert_eq!(
+                    snapshots.len(),
+                    1,
+                    "{crash_point:?} must keep the intent's own snapshot"
+                );
+            }
         }
     }
 
