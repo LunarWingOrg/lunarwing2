@@ -249,32 +249,17 @@ fn contact_has_activation_intent(contact: &LedgerContact) -> bool {
         || !contact.rollback_contact_toml_hash.is_empty()
 }
 
-/// Whether this contact owns a recorded Stage C verification intent.
-///
-/// Stage C deliberately reuses the same three columns Stage B uses, for the
-/// same reason: one in-flight decision per tenant, and the verification cannot
-/// overlap an activation. The state name distinguishes which stage owns them —
-/// `Installed` for an activation intent, `LocallyActivated` for a verification
-/// intent — so a settled name never has to carry an unfinished decision.
-///
-/// BJY-1: this predicate answers "which stage owns the columns", so it stays
-/// state-scoped and is deliberately *not* the tenant-wide overlap guard.
-/// `contact_has_stage_intent` is that guard.
-fn contact_has_verification_intent(contact: &LedgerContact) -> bool {
-    contact.state == ExchangeState::LocallyActivated.as_str()
-        && contact_has_activation_intent(contact)
-}
-
 /// Whether this contact carries any recorded Stage B or Stage C intent.
 ///
-/// BJY-1: both stages write the same three columns, so this is the one
-/// predicate both entry points use. The state name only says which stage owns
-/// an intent, never whether one is outstanding: an activation in flight leaves
-/// its contact at `Installed`, which a `LocallyActivated`-scoped scan cannot
-/// see. `begin_verification` used to scan with that narrower predicate, so a
-/// verification could open a second rollback snapshot alongside a live
-/// activation and wedge the first intent's exclusivity check. Sharing this
-/// check keeps one outstanding decision per tenant in both orders.
+/// BJY-1: both stages write the same three columns — `Installed` for an
+/// activation intent, `LocallyActivated` for a verification intent — so this is
+/// the one predicate both entry points use. The state name only says which
+/// stage owns an intent, never whether one is outstanding: an activation in
+/// flight leaves its contact at `Installed`, which a `LocallyActivated`-scoped
+/// scan cannot see. `begin_verification` used to scan with that narrower
+/// predicate, so a verification could open a second rollback snapshot alongside
+/// a live activation and wedge the first intent's exclusivity check. Sharing
+/// this check keeps one outstanding decision per tenant in both orders.
 fn contact_has_stage_intent(contact: &LedgerContact) -> bool {
     contact_has_activation_intent(contact)
 }
