@@ -33,15 +33,14 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use hkdf::Hkdf;
 use lunarwing::darkirc_key_manager::{
     ActivationHealth, ActivationOutcome, CompatibilityAttestation, CompleteExchange,
-    DEFAULT_OFFER_TTL_SECONDS, ExchangeState, KeyManagerError, Ledger,
-    MAX_CLOCK_SKEW_SECONDS,
-    MIGRATION_GENERATOR_PROFILE, MIGRATION_KEY_FORMAT, MIGRATION_SOURCE_REVISION,
-    PrepareExchange, PublicFingerprint, RespondExchange, ROUNDTRIP_DOMAIN_SEPARATOR,
-    ROUNDTRIP_SCHEMA, RoundTripAttestation, RoundTripOutcome, TenantPaths,
-    VERIFICATION_WINDOW_SECONDS, VerificationIntent, VerificationOutcome,
-    activation_config_digest, begin_activation, begin_verification, complete_exchange,
-    confirm_activation_verified, confirm_verification, migration_ready, prepare_exchange,
-    recover, respond_exchange, retire_verification, update_baseline,
+    DEFAULT_OFFER_TTL_SECONDS, ExchangeState, KeyManagerError, Ledger, MAX_CLOCK_SKEW_SECONDS,
+    MIGRATION_GENERATOR_PROFILE, MIGRATION_KEY_FORMAT, MIGRATION_SOURCE_REVISION, PrepareExchange,
+    PublicFingerprint, ROUNDTRIP_DOMAIN_SEPARATOR, ROUNDTRIP_SCHEMA, RespondExchange,
+    RoundTripAttestation, RoundTripOutcome, TenantPaths, VERIFICATION_WINDOW_SECONDS,
+    VerificationIntent, VerificationOutcome, activation_config_digest, begin_activation,
+    begin_verification, complete_exchange, confirm_activation_verified, confirm_verification,
+    migration_ready, prepare_exchange, recover, respond_exchange, retire_verification,
+    update_baseline,
 };
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -361,11 +360,7 @@ fn run_stage_b(tenant: &Tenant, own_offer: &str, now: i64) -> DriverResult<()> {
 }
 
 /// Read one installed contact field from the tenant's active configuration.
-fn installed_field(
-    tenant: &Tenant,
-    contact: &str,
-    field: &str,
-) -> DriverResult<String> {
+fn installed_field(tenant: &Tenant, contact: &str, field: &str) -> DriverResult<String> {
     let document: toml::Table = toml::from_str(&tenant.config()?)?;
     document
         .get("contact")
@@ -519,7 +514,10 @@ fn attested_round_trip_promotes_and_settles_the_contact() -> DriverResult<()> {
         &intent,
         Tamper::None,
     )?;
-    assert!(trip.succeeded(), "the untampered round trip must decrypt both ways");
+    assert!(
+        trip.succeeded(),
+        "the untampered round trip must decrypt both ways"
+    );
 
     let attestation = attestation_for(&intent, trip, NOW + 30);
     let (outcome, status) = confirm_verification(
@@ -549,10 +547,7 @@ fn attested_round_trip_promotes_and_settles_the_contact() -> DriverResult<()> {
     // The peer's private key and the round-trip payload may never reach this
     // tenant's state. This tenant's own installed secret legitimately does, so
     // it is not a needle.
-    assert_absent(
-        &pair.a.dir,
-        &[&pair.plan.b_keys.private, DRIVER_KDF_DOMAIN],
-    )?;
+    assert_absent(&pair.a.dir, &[&pair.plan.b_keys.private, DRIVER_KDF_DOMAIN])?;
     Ok(())
 }
 
@@ -595,12 +590,8 @@ fn failed_decryption_in_either_direction_never_promotes() -> DriverResult<()> {
         ("both", Tamper::Both),
     ] {
         let pair = activated_pair(slug)?;
-        let intent = begin_verification(
-            &pair.a.paths,
-            &pair.a.scope,
-            pair.plan.a_contact,
-            NOW + 20,
-        )?;
+        let intent =
+            begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
         let trip = measure_round_trip(
             &pair.a,
             &pair.b,
@@ -758,7 +749,10 @@ fn mismatched_evidence_is_refused_field_by_field() -> DriverResult<()> {
         )
         .err()
         .ok_or_else(|| format!("mismatch {index} must be refused"))?;
-        assert!(matches!(error, KeyManagerError::InvalidRoundTrip), "case {index}");
+        assert!(
+            matches!(error, KeyManagerError::InvalidRoundTrip),
+            "case {index}"
+        );
         assert_eq!(
             before,
             pair.a.ledger_bytes()?,
@@ -849,19 +843,13 @@ fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverRe
     let contact = &ledger.contacts[pair.plan.a_contact];
     assert_eq!(contact.state, ExchangeState::LocallyActivated.as_str());
     assert_eq!(
-        contact.activation_deadline,
-        intent.verification_deadline,
+        contact.activation_deadline, intent.verification_deadline,
         "recovery preserves the original deadline"
     );
 
     // A second intent is refused while the first is open.
     assert!(matches!(
-        begin_verification(
-            &pair.a.paths,
-            &pair.a.scope,
-            pair.plan.a_contact,
-            NOW + 25
-        ),
+        begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 25),
         Err(KeyManagerError::InvalidExchangeState)
     ));
 
@@ -979,12 +967,8 @@ fn explicit_retirement_removes_only_the_verified_contact() -> DriverResult<()> {
     )?;
     assert_eq!(outcome, VerificationOutcome::Failed);
 
-    let (outcome, status) = retire_verification(
-        &pair.a.paths,
-        &pair.a.scope,
-        pair.plan.a_contact,
-        NOW + 40,
-    )?;
+    let (outcome, status) =
+        retire_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 40)?;
     assert_eq!(outcome, VerificationOutcome::Retired);
     assert_eq!(status.state, ExchangeState::Cancelled.as_str());
 
@@ -1015,22 +999,10 @@ fn explicit_retirement_removes_only_the_verified_contact() -> DriverResult<()> {
 
     // A retired contact cannot be verified or retired twice.
     assert!(
-        begin_verification(
-            &pair.a.paths,
-            &pair.a.scope,
-            pair.plan.a_contact,
-            NOW + 41
-        )
-        .is_err()
+        begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 41).is_err()
     );
     assert!(
-        retire_verification(
-            &pair.a.paths,
-            &pair.a.scope,
-            pair.plan.a_contact,
-            NOW + 42
-        )
-        .is_err()
+        retire_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 42).is_err()
     );
     let _ = intent;
     let _ = unrelated.tenant;
@@ -1043,10 +1015,8 @@ fn explicit_retirement_removes_only_the_verified_contact() -> DriverResult<()> {
 fn a_verification_window_preserves_an_unrelated_contact() -> DriverResult<()> {
     let pair = activated_pair("isolation")?;
     let unrelated = install_unrelated_contact(&pair.a, "isolation")?;
-    let carol_public =
-        installed_field(&pair.a, unrelated.plan.a_contact, "dm_chacha_public")?;
-    let carol_private =
-        installed_field(&pair.a, unrelated.plan.a_contact, "my_dm_chacha_secret")?;
+    let carol_public = installed_field(&pair.a, unrelated.plan.a_contact, "dm_chacha_public")?;
+    let carol_private = installed_field(&pair.a, unrelated.plan.a_contact, "my_dm_chacha_secret")?;
 
     let intent = begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 20)?;
     let trip = measure_round_trip(
@@ -1106,7 +1076,10 @@ fn clock_skew_is_bounded_and_the_window_is_fixed() -> DriverResult<()> {
         intent.opened_at + VERIFICATION_WINDOW_SECONDS,
         "the deadline is the fixed public window from the opening time"
     );
-    assert!(intent.opened_at <= NOW + 20, "an intent never opens in the future");
+    assert!(
+        intent.opened_at <= NOW + 20,
+        "an intent never opens in the future"
+    );
 
     // An observation a second past the accepted skew is not evidence.
     let trip = measure_round_trip(
