@@ -6834,11 +6834,23 @@ impl VerificationContext {
 /// The binding is checked field by field against the ledger rather than against
 /// anything the caller supplied, so a round trip over another transcript, with
 /// another peer, or under an earlier generation cannot be replayed here.
+///
+/// BJY-3: the observation window is bounded at both ends. `opened_at` is the
+/// lower bound, and the upper bound is the *tighter* of the recorded
+/// `verification_deadline` and the caller's clock plus skew. Bounding by the
+/// caller's clock alone accepted an observation stamped after the window the
+/// intent recorded, so a decision taken at the deadline promoted an
+/// attestation that claims to have happened past it. The skew allowance still
+/// covers a peer's clock running ahead of this one, and it can never widen the
+/// recorded window.
 fn attestation_is_bound(
     attestation: &RoundTripAttestation,
     intent: &VerificationIntent,
     now: i64,
 ) -> bool {
+    let latest_observation = now
+        .saturating_add(MAX_CLOCK_SKEW_SECONDS)
+        .min(intent.verification_deadline);
     attestation.schema == ROUNDTRIP_SCHEMA
         && attestation.challenge == intent.challenge
         && attestation.transcript == intent.transcript
@@ -6848,7 +6860,7 @@ fn attestation_is_bound(
         && attestation.outbound_decrypted
         && attestation.inbound_decrypted
         && attestation.observed_at >= intent.opened_at
-        && attestation.observed_at <= now.saturating_add(MAX_CLOCK_SKEW_SECONDS)
+        && attestation.observed_at <= latest_observation
 }
 
 /// Record a durable verification intent: hold the bounded snapshot this
@@ -7021,7 +7033,11 @@ fn confirm_verification_with_crash(
         recorded_opened_at(&contact),
     )?;
     // A late verdict never promotes: it resolves the intent to the overdue
-    // state and keeps the snapshot so a retirement stays verifiable.
+    // state and keeps the snapshot so a retirement stays verifiable. BJY-3:
+    // the presentation clock is its own leg from the observation window — a
+    // decision at or before the deadline still has to bind an observation
+    // inside it, and a decision after it is overdue whatever the attestation
+    // claims to have observed.
     let state = if now > context.intent.verification_deadline {
         ExchangeState::VerificationOverdue
     } else {
