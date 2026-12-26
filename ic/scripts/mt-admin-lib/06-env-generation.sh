@@ -2650,7 +2650,7 @@ darkirc_verification_unknown() {  # <operation> <tenant>
     advice="Use resume-verification to check for an open intent. If both checks fail, stop."
   fi
   darkirc_verification_fail \
-    "$operation outcome unknown for '$name'; run 'darkirc-contact recover $name', then inspect with 'darkirc-contact status $name <contact>' before retrying. $advice"
+    "$operation outcome unknown for '$name'; run 'darkirc-contact recover $name', then inspect status with 'darkirc-contact status $name <contact>' before retrying. $advice"
 }
 
 darkirc_verification_begin_locked() {  # <tenant> <scope> <contact>
