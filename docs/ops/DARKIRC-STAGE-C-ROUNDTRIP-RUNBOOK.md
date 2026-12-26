@@ -1,11 +1,12 @@
 # DarkIRC Stage C isolated round-trip runbook
 
-**Status (2026-12-26):** the Stage C *caller* exists only as an isolated,
-test-only driver. There is **no Stage C production command**: the attested
-helper and `mt-admin` are unchanged, and the harness asserts that on every run.
-Live enablement is still gated on
-[#1278](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1278) and
-on a separate approval.
+**Status (2026-12-26):** the Stage C caller exists as an isolated, test-only
+driver, and the operator path now exists behind a release gate that is **closed
+by default**. The attested helper and `mt-admin` carry the four Stage C verbs,
+but every one of them refuses unless the invocation passes `--enable-stage-c`,
+which is not authorized for live operation. The harness proves that default
+refusal and the gated dispatch on every run. Live enablement is still gated on a
+separate approval.
 
 Companion documents:
 
@@ -57,8 +58,11 @@ ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh
 Useful options:
 
 ```bash
-# prove only that no Stage C command reached the shipped surface
-ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh --assert-no-stage-c-surface
+# prove default refusal and correct gated dispatch on the shipped surface
+ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh --assert-stage-c-gated
+
+# prove the library grew no entry point that bypasses a measured verdict
+ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh --assert-no-stage-c-promotion
 
 # list the driver cases without running them
 ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh --list
@@ -83,8 +87,10 @@ empty `/home`.
 
 Identical. The harness contains no `systemctl` or `rc-service` call, which is
 why systemd-user and OpenRC are exercised by the same code path rather than by
-two divergent ones. Init-specific behaviour belongs to the Stage C operator
-integration, which is not implemented yet.
+two divergent ones. The Stage C operator path has the same property: it reaches
+the tenant only through the attested helper, exactly as the Stage A and Stage B
+operations do, and the gate harness asserts that no Stage C operation grew an
+init-specific call.
 
 ## Isolation contract
 
@@ -107,23 +113,38 @@ integration, which is not implemented yet.
 - Tenant state directories are created `0700` and files `0600`, matching the
   library's own path validation.
 
-## Helper requests this driver makes
+## The operator path
 
 The driver calls the **library** directly; it does not invoke the attested
-helper binary and it does not add a helper verb. The equivalent helper requests
-a future Stage C operator path would need are listed here so the contract is
-written down before it is implemented:
+helper binary. The operator path that does invoke it is implemented and gated:
 
-| Step | Library call used today | Helper request a Stage C operator path would need |
+| Step | Library call the driver uses | Gated operator command |
 | --- | --- | --- |
-| open the window | `begin_verification(paths, scope, contact, now)` | a `begin-verification` verb returning the recorded intent: contact, contact ID, offer ID, transaction ID, peer fingerprint, deadline, challenge, transcript, generation, opened time |
+| open the window | `begin_verification(paths, scope, contact, now)` | `darkirc-contact begin-verification <tenant> --contact <c> --enable-stage-c` |
 | measure | driver-side round trip | none — the round trip is the caller's, never the helper's |
-| decide | `confirm_verification(paths, scope, contact, outcome, attestation, now)` | a `confirm-verification` verb taking the measured verdict plus the attestation JSON, and returning the resolved state |
-| retire | `retire_verification(paths, scope, contact, now)` | an explicit `retire-verification` verb, operator-initiated only |
-| resume | `recover`, then the test stub `intent_from_ledger` reads `key-exchange/ledger.json` and recomputes the challenge | a `resume-verification` verb returning the recorded intent without reopening a window |
+| decide | `confirm_verification(paths, scope, contact, outcome, attestation, now)` | `darkirc-contact confirm-verification <tenant> --contact <c> --round-trip verified\|failed [--attestation-in -] --enable-stage-c` |
+| retire | `retire_verification(paths, scope, contact, now)` | `darkirc-contact retire-verification <tenant> --contact <c> --enable-stage-c` |
+| resume | `recover`, then `read_verification_intent(paths, scope, contact)` | `darkirc-contact resume-verification <tenant> --contact <c> --enable-stage-c` |
 
-The four helper verbs are proposals. The harness checks the helper, mt-admin
-entry point and delegated `06-env-generation.sh` operation cases for them.
+Rules the operator path enforces, each covered by
+`ic/scripts/tests/test-darkirc-stage-c-gate.sh`:
+
+- **Refusal is the default.** Without `--enable-stage-c` every command refuses
+  before the writer lock is taken, so a disabled command cannot block a tenant's
+  writer lock even briefly. No exported variable opens the gate; the helper
+  refuses again unless mt-admin asks for it by name.
+- **Only measured evidence can promote.** The helper accepts exactly two
+  verdicts, `verified` and `failed`. There is no success flag and no optimistic
+  default. A verified verdict must carry its attestation on **stdin** — a path
+  is refused, so no caller can point the helper at a file the tenant could have
+  written, and `run_darkirc_key_helper` changes directory into the tenant's home
+  so a relative redirect would have resolved there. A failed verdict carries no
+  attestation at all.
+- **Local health is never Stage C evidence.** No Stage C operation consults
+  strict health or loaded-configuration evidence, and none restarts a service:
+  verification changes no configuration, so there is nothing for the daemon to
+  reload. Retirement removes the contact, and the operator's next restart picks
+  that up.
 
 ## Operator outcomes
 
@@ -147,19 +168,19 @@ and leaves the intent recoverable.
 ## Recovery steps
 
 1. **Interrupted before the round trip.** Run `recover` and resume the original
-   intent. The driver compares the entire resumed intent with the original,
-   including the transaction ID, deadline, challenge and opening time. Never
-   open a second window.
-
-   Note the gap this driver works around: while an intent holds its bounded
-   snapshot, `read_ledger` and `inspect_contacts` deliberately refuse
-   (`RecoveryRequired`), because they only ever present a settled state
-   directory. The driver therefore reads `key-exchange/ledger.json` directly and
-   recomputes the challenge from public metadata. **That is a test stub for the
-   public resume contract tracked in
+   intent through `read_verification_intent`, which is the public read from
    [#1278](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1278)
-   (BJY-2)** — replace it with the real API when it lands, and do not ship a
-   caller that reads the ledger file itself.
+   (BJY-2). The driver compares the entire resumed intent with the original,
+   field by field — transaction ID, challenge, transcript, generation, opening
+   time and deadline — and reads it twice to prove the resume is idempotent and
+   never extends the window. Never open a second window.
+
+   While an intent holds its bounded snapshot, `read_ledger` and
+   `inspect_contacts` deliberately refuse (`RecoveryRequired`), because they
+   only ever present a settled state directory. The driver still reads
+   `key-exchange/ledger.json` directly, but only to assert the ledger state a
+   decision actually recorded. No caller reads the ledger file to reconstruct an
+   intent.
 2. **Interrupted after a committed decision.** Recovery retires the snapshot the
    committed decision no longer references, so the contact does not stay
    unsettled forever.
@@ -181,16 +202,12 @@ This harness deliberately touches none of the files #1278 owns:
 `ic/src/darkirc_key_manager.rs`, the migration classifier and preflight, and
 their tests are untouched, and no BJY-4 documentation edit is made here.
 
-- **Resume contract.** After [!3527](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3527)
-  merges, rebase onto the corrected release branch. Replace `intent_from_ledger`
-  with `read_verification_intent(paths, scope, contact_name)` after `recover`.
-  Keep the complete intent comparison and migration checks, then rerun the
-  driver and key-manager tests before any operator integration.
-- **Challenge derivation.** The driver reimplements the published binding
-  (`ROUNDTRIP_DOMAIN_SEPARATOR`, then scope ID, contact ID, peer fingerprint and
-  transcript each prefixed with a NUL byte, then the generation in big-endian)
-  and asserts it against the recorded challenge. If the derivation changes, this
-  driver's resume test fails loudly rather than silently passing.
+- **Resume contract.** `read_verification_intent(paths, scope, contact_name)` is
+  merged and the driver uses it after `recover`, keeping the complete intent
+  comparison and the migration checks.
+- **Challenge derivation.** The driver no longer reimplements the published
+  binding. The challenge is read back from the recorded intent, so a change to
+  the derivation can no longer be masked by a test-local copy of it.
 - **Overlapping operations.** A second intent while one is open must be refused
   in either order, and the first operation must still be able to finish (BJY-1).
   This driver covers the verification-side refusal only; the cross-stage
@@ -217,13 +234,24 @@ was unchanged after each run.
 A separate scratch run with !3527's `read_verification_intent` also passed
 all nine cases and returned the same intent as the stub. A failed mount and
 a mount that reported success without changing `/home` both stopped the
-runner before the test executable started. The command check rejected each
-of the four proposed verbs in each of the three dispatch files.
+runner before the test executable started.
 
-Not verified: a live round trip, either init system's service path, and any
-host-level secret-leak scan. The driver runs no daemon, so the OpenRC and
-systemd-user statements above are about the *absence* of init-specific code in
-this harness, not about tested init behaviour.
+Since then the stub was replaced by the public read and the operator path was
+added behind a release gate. The nine driver cases have not been rerun in the
+isolated namespace in this revision — see *Not verified* below. The new gate
+harness, `ic/scripts/tests/test-darkirc-stage-c-gate.sh`, passes, and the
+Stage B activation, writer-lifecycle, attestation, Stage A, loaded-config and
+shell-review harnesses still pass.
+
+Not verified: the nine driver cases in the isolated namespace **at this
+revision** (only `cargo check` and the helper's 34 unit tests were run here), a
+live round trip, either init system's service path, and any host-level
+secret-leak scan. The driver runs no daemon, so the OpenRC and systemd-user
+statements above are about the *absence* of init-specific code in this harness
+and in the Stage C operator path, not about tested init behaviour. The gate
+harness exercises the real lock wrappers and the real dispatch, but with a
+stubbed helper: it proves the gate and the argument contract, not the helper's
+own refusal on a live tenant.
 
 ## Known limits
 
