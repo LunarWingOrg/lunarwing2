@@ -2660,23 +2660,27 @@ mod tests {
         assert_eq!(second.fingerprint, original);
         assert_eq!(second.device_id, first.device_id);
         assert_eq!(second.profile_tag_state, Some(ProfileTagState::Current));
+        let served_pool = store_files(&store.prekeys_dir());
         for (path, bytes) in &retired_pool {
             let Some(name) = path.file_name() else {
                 continue;
             };
-            if let Ok(served) = fs::read(store.prekeys_dir().join(name)) {
+            let served = served_pool
+                .iter()
+                .find(|(served, _)| served.file_name() == Some(name));
+            if let Some((_, served)) = served {
                 assert_ne!(
-                    &served, bytes,
+                    served, bytes,
                     "a retired prekey came back from staging: {name:?}"
                 );
             }
         }
     }
 
-    /// A device id above the 31-bit range the legacy wire format carries, or
-    /// a zero one, must be refused at the boundary rather than persisted: the
-    /// peer's revision 0.0.16 widened its own device ids, and LunarWing's
-    /// classical stack has no such widening to inherit.
+    /// A device id above the 31-bit range the legacy wire format carries must
+    /// be refused at the boundary rather than persisted. Zero stays valid as
+    /// "choose one for me": the peer's revision 0.0.16 widened its own device
+    /// ids, and LunarWing's classical stack has no such widening to inherit.
     #[test]
     fn an_out_of_range_requested_device_id_is_refused_before_anything_is_written() {
         let dir = TempDir::new().unwrap();
