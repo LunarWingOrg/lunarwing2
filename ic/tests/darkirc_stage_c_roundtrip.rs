@@ -12,8 +12,7 @@
 //!   `LUNARWING_DARKIRC_STAGE_C_SANDBOX=1` is set, because `TenantPaths` only
 //!   resolves the production `/home/<tenant>/lunarwing/state/darkirc` path.
 //! * `ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh` runs this file inside
-//!   a disposable mount namespace whose `/home` is an overlay, so nothing here
-//!   can touch a real tenant.
+//!   a private mount namespace with a fresh, empty directory bound over `/home`.
 //! * The production command surface is unchanged: no helper verb and no mt-admin
 //!   subcommand is added for Stage C. The harness asserts that separately.
 //!
@@ -73,9 +72,10 @@ impl Tenant {
     /// Create a disposable tenant directory and resolve its production paths.
     fn create(name: &str) -> DriverResult<Self> {
         require_sandbox()?;
-        let dir = PathBuf::from("/home")
-            .join(name)
-            .join("lunarwing/state/darkirc");
+        let home = Path::new("/home").join(name);
+        // Fixed names must never reuse or change permissions on an existing tree.
+        fs::create_dir(&home)?;
+        let dir = home.join("lunarwing/state/darkirc");
         fs::create_dir_all(&dir)?;
         secure_tenant_tree(&dir)?;
         let metadata = fs::metadata(&dir)?;
@@ -108,10 +108,8 @@ impl Tenant {
     ///
     /// `read_ledger` and `inspect_contacts` deliberately refuse while an intent
     /// holds its bounded rollback snapshot, because they only ever present a
-    /// settled state directory. A caller that has to resume an open intent must
-    /// therefore read the ledger file itself. This is a **test stub** for the
-    /// public resume contract tracked in #1278 (BJY-2); replace it with that API
-    /// when it lands.
+    /// settled state directory. Only this test reconstructs the intent from
+    /// disk until #1278 (BJY-2) provides `read_verification_intent`.
     fn ledger(&self) -> DriverResult<Ledger> {
         let bytes = self.ledger_bytes()?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -123,6 +121,13 @@ impl Tenant {
             .get(contact)
             .map(|entry| entry.state.clone())
             .ok_or_else(|| format!("contact {contact} is absent from {}", self.name).into())
+    }
+
+    fn assert_migration_blocked(&self) {
+        assert!(matches!(
+            migration_ready(&self.paths, &self.scope),
+            Err(KeyManagerError::RecoveryRequired)
+        ));
     }
 }
 
@@ -625,10 +630,7 @@ fn failed_decryption_in_either_direction_never_promotes() -> DriverResult<()> {
             !contact.rollback_tx_id.is_empty(),
             "{tamper:?}: the snapshot is kept so retirement stays verifiable"
         );
-        assert!(
-            migration_ready(&pair.a.paths, &pair.a.scope).is_err(),
-            "{tamper:?}: an unfinished decision must block migration"
-        );
+        pair.a.assert_migration_blocked();
     }
     Ok(())
 }
@@ -661,6 +663,7 @@ fn missing_evidence_refuses_without_committing() -> DriverResult<()> {
     .ok_or("a verified verdict with no attestation must be refused")?;
     assert!(matches!(error, KeyManagerError::InvalidRoundTrip));
     assert_eq!(before, pair.a.ledger_bytes()?, "nothing may commit");
+    pair.a.assert_migration_blocked();
 
     // The intent stays recoverable: the same caller may retry with evidence.
     let (outcome, _) = confirm_verification(
@@ -672,6 +675,7 @@ fn missing_evidence_refuses_without_committing() -> DriverResult<()> {
         NOW + 31,
     )?;
     assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    migration_ready(&pair.a.paths, &pair.a.scope)?;
     Ok(())
 }
 
@@ -758,6 +762,7 @@ fn mismatched_evidence_is_refused_field_by_field() -> DriverResult<()> {
             pair.a.ledger_bytes()?,
             "case {index}: a refused attestation must commit nothing"
         );
+        pair.a.assert_migration_blocked();
     }
 
     // The correct binding still promotes afterwards.
@@ -778,6 +783,7 @@ fn mismatched_evidence_is_refused_field_by_field() -> DriverResult<()> {
         NOW + 31,
     )?;
     assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    migration_ready(&pair.a.paths, &pair.a.scope)?;
     Ok(())
 }
 
@@ -812,7 +818,7 @@ fn a_late_observation_resolves_overdue_and_never_promotes() -> DriverResult<()> 
     let contact = &ledger.contacts[pair.plan.a_contact];
     assert_eq!(contact.state, ExchangeState::VerificationOverdue.as_str());
     assert!(!contact.rollback_tx_id.is_empty(), "the snapshot is kept");
-    assert!(migration_ready(&pair.a.paths, &pair.a.scope).is_err());
+    pair.a.assert_migration_blocked();
 
     // An overdue intent may only be retired, never re-confirmed.
     assert!(
@@ -827,6 +833,7 @@ fn a_late_observation_resolves_overdue_and_never_promotes() -> DriverResult<()> 
         .is_err(),
         "an overdue contact must not accept a later verdict"
     );
+    pair.a.assert_migration_blocked();
     Ok(())
 }
 
@@ -852,12 +859,11 @@ fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverRe
         begin_verification(&pair.a.paths, &pair.a.scope, pair.plan.a_contact, NOW + 25),
         Err(KeyManagerError::InvalidExchangeState)
     ));
+    pair.a.assert_migration_blocked();
 
     // The restarted caller re-reads the intent from the ledger and finishes it.
     let reopened = intent_from_ledger(&pair.a, pair.plan.a_contact)?;
-    assert_eq!(reopened.verification_deadline, intent.verification_deadline);
-    assert_eq!(reopened.challenge, intent.challenge);
-    assert_eq!(reopened.opened_at, intent.opened_at);
+    assert_eq!(reopened, intent, "resume must preserve the complete intent");
 
     let trip = measure_round_trip(
         &pair.a,
@@ -876,11 +882,12 @@ fn interruption_leaves_the_intent_resumable_with_the_same_deadline() -> DriverRe
         NOW + 26,
     )?;
     assert_eq!(outcome, VerificationOutcome::PeerVerified);
+    migration_ready(&pair.a.paths, &pair.a.scope)?;
     Ok(())
 }
 
-/// Rebuild a recorded intent from the ledger alone, the way a restarted caller
-/// has to. Only the deadline is durable; the window is fixed and public.
+/// Temporary test stub until the #1278 rebase. Only the deadline is durable;
+/// the window is fixed and public.
 fn intent_from_ledger(tenant: &Tenant, contact_name: &str) -> DriverResult<VerificationIntent> {
     let ledger = tenant.ledger()?;
     let contact = ledger
@@ -1102,5 +1109,6 @@ fn clock_skew_is_bounded_and_the_window_is_fixed() -> DriverResult<()> {
     .err()
     .ok_or("an observation past the accepted skew must be refused")?;
     assert!(matches!(error, KeyManagerError::InvalidRoundTrip));
+    pair.a.assert_migration_blocked();
     Ok(())
 }
