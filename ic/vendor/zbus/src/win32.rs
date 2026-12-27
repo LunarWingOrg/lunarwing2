@@ -1,6 +1,6 @@
 use std::{
     ffi::{CStr, OsStr},
-    io::{Error, ErrorKind},
+    io::Error,
     net::SocketAddr,
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
@@ -11,28 +11,26 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        LocalFree, ERROR_INSUFFICIENT_BUFFER, FALSE, HANDLE, NO_ERROR, WAIT_ABANDONED,
+        ERROR_INSUFFICIENT_BUFFER, FALSE, HANDLE, LocalFree, NO_ERROR, WAIT_ABANDONED,
         WAIT_OBJECT_0,
     },
-    NetworkManagement::IpHelper::{GetTcpTable2, MIB_TCPTABLE2, MIB_TCP_STATE_ESTAB},
+    NetworkManagement::IpHelper::{GetTcpTable2, MIB_TCP_STATE_ESTAB, MIB_TCPTABLE2},
     Networking::WinSock::INADDR_LOOPBACK,
     Security::{
-        Authorization::ConvertSidToStringSidA, GetTokenInformation, IsValidSid, TokenUser,
-        TOKEN_QUERY, TOKEN_USER,
+        Authorization::ConvertSidToStringSidA, GetTokenInformation, IsValidSid, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
     },
     System::{
-        Memory::{MapViewOfFile, OpenFileMappingW, FILE_MAP_READ},
+        Memory::{FILE_MAP_READ, MapViewOfFile, OpenFileMappingW},
         Threading::{
-            CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, ReleaseMutex,
-            WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+            CreateMutexW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken,
+            PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, ReleaseMutex,
+            WaitForSingleObject,
         },
     },
 };
 
 use crate::Address;
-#[cfg(not(feature = "tokio"))]
-use uds_windows::UnixStream;
 
 struct Mutex(OwnedHandle);
 
@@ -52,9 +50,9 @@ impl Mutex {
     }
 
     pub fn lock(&self) -> MutexGuard<'_> {
-        match unsafe { WaitForSingleObject(self.0.as_raw_handle() as isize, INFINITE) } {
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), INFINITE) } {
             WAIT_ABANDONED | WAIT_OBJECT_0 => MutexGuard(self),
-            err => panic!("WaitForSingleObject() failed: return code {}", err),
+            err => panic!("WaitForSingleObject() failed: return code {err}"),
         }
     }
 }
@@ -63,15 +61,15 @@ struct MutexGuard<'a>(&'a Mutex);
 
 impl Drop for MutexGuard<'_> {
     fn drop(&mut self) {
-        unsafe { ReleaseMutex(self.0 .0.as_raw_handle() as isize) };
+        unsafe { ReleaseMutex(self.0.0.as_raw_handle()) };
     }
 }
 
-// A process handle
+/// A process handle.
 pub struct ProcessHandle(OwnedHandle);
 
 impl ProcessHandle {
-    // Open the process associated with the process_id (if None, the current process)
+    /// Open the process associated with the process_id (if None, the current process).
     pub fn open(
         process_id: Option<u32>,
         desired_access: PROCESS_ACCESS_RIGHTS,
@@ -82,7 +80,7 @@ impl ProcessHandle {
             unsafe { GetCurrentProcess() }
         };
 
-        if process == 0 {
+        if process.is_null() {
             Err(Error::last_os_error())
         } else {
             // SAFETY: We have exclusive ownership over the process handle
@@ -93,23 +91,23 @@ impl ProcessHandle {
     }
 }
 
-// A process token
-//
-// See MSDN documentation:
-// https://docs.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocesstoken
-//
-// Get the process security identifier with the `sid()` function.
+/// A process token.
+///
+/// See MSDN documentation:
+/// https://docs.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocesstoken
+///
+/// Get the process security identifier with the `sid()` function.
 pub struct ProcessToken(OwnedHandle);
 
 impl ProcessToken {
-    // Open the access token associated with the process_id (if None, the current process)
+    /// Open the access token associated with the process_id (if None, the current process).
     pub fn open(process_id: Option<u32>) -> Result<Self, Error> {
-        let mut process_token: HANDLE = HANDLE::default();
+        let mut process_token: HANDLE = ptr::null_mut();
         let process = ProcessHandle::open(process_id, PROCESS_QUERY_LIMITED_INFORMATION)?;
 
         if unsafe {
             OpenProcessToken(
-                process.0.as_raw_handle() as isize,
+                process.0.as_raw_handle(),
                 TOKEN_QUERY,
                 ptr::addr_of_mut!(process_token),
             ) == 0
@@ -123,7 +121,7 @@ impl ProcessToken {
         }
     }
 
-    // Return the process SID (security identifier) as a string
+    /// Return the process SID (security identifier) as a string.
     pub fn sid(&self) -> Result<String, Error> {
         let mut len = 256;
         let mut token_info;
@@ -133,7 +131,7 @@ impl ProcessToken {
 
             let result = unsafe {
                 GetTokenInformation(
-                    self.0.as_raw_handle() as isize,
+                    self.0.as_raw_handle(),
                     TokenUser,
                     token_info.as_mut_ptr().cast(),
                     len,
@@ -156,7 +154,7 @@ impl ProcessToken {
         let sid = unsafe { (*token_info.as_ptr().cast::<TOKEN_USER>()).User.Sid };
 
         if unsafe { IsValidSid(sid.cast()) == FALSE } {
-            return Err(Error::new(ErrorKind::Other, "Invalid SID"));
+            return Err(Error::other("Invalid SID"));
         }
 
         let mut pstr = ptr::null_mut();
@@ -167,7 +165,7 @@ impl ProcessToken {
         let sid = unsafe { CStr::from_ptr(pstr.cast()) };
         let ret = sid
             .to_str()
-            .map_err(|_| Error::new(ErrorKind::Other, "Invalid SID"))?
+            .map_err(|_| Error::other("Invalid SID"))?
             .to_owned();
         unsafe {
             LocalFree(pstr.cast());
@@ -177,7 +175,7 @@ impl ProcessToken {
     }
 }
 
-// Get the process ID of the local socket address
+/// Get the process ID of the local socket address.
 // TODO: add ipv6 support
 pub fn socket_addr_get_pid(addr: &SocketAddr) -> Result<u32, Error> {
     let mut len = 4096;
@@ -219,18 +217,9 @@ pub fn socket_addr_get_pid(addr: &SocketAddr) -> Result<u32, Error> {
         }
     }
 
-    Err(Error::new(ErrorKind::Other, "PID of TCP address not found"))
+    Err(Error::other("PID of TCP address not found"))
 }
 
-// Get the process ID of the connected peer
-#[cfg(any(test, not(feature = "tokio")))]
-pub fn tcp_stream_get_peer_pid(stream: &std::net::TcpStream) -> Result<u32, Error> {
-    let peer_addr = stream.peer_addr()?;
-
-    socket_addr_get_pid(&peer_addr)
-}
-
-#[cfg(not(feature = "tokio"))]
 fn last_err() -> std::io::Error {
     use windows_sys::Win32::Networking::WinSock::WSAGetLastError;
 
@@ -238,11 +227,38 @@ fn last_err() -> std::io::Error {
     std::io::Error::from_raw_os_error(err)
 }
 
-// Get the process ID of the connected peer
-#[cfg(not(feature = "tokio"))]
-pub fn unix_stream_get_peer_pid(stream: &UnixStream) -> Result<u32, Error> {
+/// The address family of `socket`, as the address it is bound to says.
+#[cfg(feature = "tokio")]
+pub fn socket_family(socket: std::os::windows::io::BorrowedSocket<'_>) -> Result<u16, Error> {
     use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, IOC_OUT, IOC_VENDOR, SOCKET_ERROR};
+    use windows_sys::Win32::Networking::WinSock::{
+        SOCKADDR, SOCKADDR_STORAGE, SOCKET_ERROR, getsockname,
+    };
+
+    // SAFETY: `SOCKADDR_STORAGE` is plain old data, for which all zeroes are a valid value.
+    let mut address: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&address) as i32;
+    // SAFETY: `socket` is open for as long as it is borrowed, and `address` has room for the `len`
+    // bytes that `getsockname` may write.
+    let r = unsafe {
+        getsockname(
+            socket.as_raw_socket() as _,
+            ptr::addr_of_mut!(address).cast::<SOCKADDR>(),
+            &mut len,
+        )
+    };
+    if r == SOCKET_ERROR {
+        return Err(last_err());
+    }
+
+    Ok(address.ss_family)
+}
+
+/// Get the process ID of the connected peer.
+pub fn unix_stream_get_peer_pid(
+    stream: &impl std::os::windows::io::AsRawSocket,
+) -> Result<u32, Error> {
+    use windows_sys::Win32::Networking::WinSock::{IOC_OUT, IOC_VENDOR, SOCKET_ERROR, WSAIoctl};
 
     macro_rules! _WSAIOR {
         ($x:expr, $y:expr) => {
@@ -285,7 +301,7 @@ fn read_shm(name: &str) -> Result<Vec<u8>, crate::Error> {
 
         let res = unsafe { OpenFileMappingW(FILE_MAP_READ, FALSE, wide_name.as_ptr()) };
 
-        if res != 0 {
+        if !res.is_null() {
             // SAFETY: We have exclusive ownership over the file mapping handle
             unsafe { OwnedHandle::from_raw_handle(res as RawHandle) }
         } else {
@@ -295,7 +311,7 @@ fn read_shm(name: &str) -> Result<Vec<u8>, crate::Error> {
         }
     };
 
-    let addr = unsafe { MapViewOfFile(handle.as_raw_handle() as isize, FILE_MAP_READ, 0, 0, 0) };
+    let addr = unsafe { MapViewOfFile(handle.as_raw_handle(), FILE_MAP_READ, 0, 0, 0) };
 
     if addr.Value.is_null() {
         return Err(crate::Error::Address("MapViewOfFile() failed".to_owned()));
@@ -311,7 +327,7 @@ pub fn autolaunch_bus_address() -> Result<Address, crate::Error> {
 
     let addr = read_shm("DBusDaemonAddressInfo")?;
     let addr = String::from_utf8(addr)
-        .map_err(|e| crate::Error::Address(format!("Unable to parse address as UTF-8: {}", e)))?;
+        .map_err(|e| crate::Error::Address(format!("Unable to parse address as UTF-8: {e}")))?;
 
     addr.parse()
 }
@@ -327,7 +343,7 @@ mod tests {
         let client = std::net::TcpStream::connect(addr).unwrap();
         let _server = listener.incoming().next().unwrap().unwrap();
 
-        let pid = tcp_stream_get_peer_pid(&client).unwrap();
+        let pid = socket_addr_get_pid(&client.peer_addr().unwrap()).unwrap();
         let process_token = ProcessToken::open(if pid != 0 { Some(pid) } else { None }).unwrap();
         let sid = process_token.sid().unwrap();
         assert!(!sid.is_empty());

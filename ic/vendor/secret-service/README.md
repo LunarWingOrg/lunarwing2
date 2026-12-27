@@ -2,98 +2,65 @@
 
 [![crates.io version](https://img.shields.io/crates/v/secret-service.svg)](https://crates.io/crates/secret-service)
 [![crate documentation](https://docs.rs/secret-service/badge.svg)](https://docs.rs/secret-service)
-![MSRV](https://img.shields.io/badge/rustc-1.75+-blue.svg)
+![MSRV](https://img.shields.io/badge/rustc-1.89+-blue.svg)
 [![crates.io downloads](https://img.shields.io/crates/d/secret-service.svg)](https://crates.io/crates/secret-service)
-![CI](https://github.com/hwchen/secret-service-rs/workflows/CI/badge.svg)
+![CI](https://github.com/hwchen/secret-service-rs/workflows/CI/badge.svg) [![codecov](https://codecov.io/gh/open-source-cooperative/secret-service-rs/graph/badge.svg)](https://codecov.io/gh/open-source-cooperative/secret-service-rs)
 
-A rust library for interacting with the FreeDesktop Secret Service API through DBus.
+A Rust library for interacting with the FreeDesktop Secret Service API through the DBus.
 
 ### Basic Usage
 
-`secret-service` is implemented in pure Rust by default, so it doesn't require any system libraries
-such as `libdbus-1-dev` or `libdbus-1-3` on Ubuntu.
-
-In Cargo.toml:
-
-When adding the crate, you must select a feature representing your selected runtime and cryptography backend. 
-For example:
+When specifying this crate as a dependency, you must select a feature representing your selected cryptography backend (either `crypto-rust` or `crypto-openssl`). For example:
 
 ```toml
 [dependencies]
-secret-service = { version = "3.0.0", features = ["rt-tokio-crypto-rust"] }
+secret-service = { version = "6", features = ["crypto-rust"] }
 ```
 
-Available feature flags:
-- `rt-async-io-crypto-rust`: Uses the `async-std` runtime and pure Rust crytography via `RustCrypto`.
-- `rt-async-io-crypto-openssl`: Uses the `async-std` runtime and OpenSSL as the cryptography provider.
-- `rt-tokio-crypto-rust`: Uses the `tokio` runtime and pure Rust cryptography via `RustCrypto`.
-- `rt-tokio-crypto-openssl`: Uses the `tokio` runtime and OpenSSL as the cryptography provider.
+Using OpenSSL cryptography requires the OpenSSL development libraries be installed on your build system. If they are not, you can activate the `bundled` feature of the `openssl` crate in your cargo dependencies to statically link OpenSSL cryptography into your application.
 
-Note that the `-openssl` feature sets require OpenSSL to be available on your system, or the `bundled` feature
-of `openssl` crate must be activated in your `cargo` dependency tree instead.
+This crate supports both blocking and async APIs for accessing the Secret Service. The funtionality provided by both APIs is the same, and includes:
 
-In source code (below example is for `--bin`, not `--lib`). This example uses `tokio` as
-the async runtime.
+- SecretService: initialize dbus or use existing connection, create plain or encrypted session (the use of encryption is highly recommended).
+- Collections: create, delete, search, get-by-path.
+- Items: create, delete, search, get-by-path, get/set secret.
 
-```rust
-use secret_service::SecretService;
-use secret_service::EncryptionType;
-use std::{collections::HashMap, error::Error};
+The crate comes with two example programs, named `async` and `blocking`, that demonstrate how to use these APIs.
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    // initialize secret service (dbus connection and encryption session)
-    let ss = SecretService::connect(EncryptionType::Dh).await?;
+### Advanced Usage
 
-    // get default collection
-    let collection = ss.get_default_collection().await?;
+Because this crate is built on top of the [`zbus`](https://crates.io/crates/zbus) crate, it supports two additional features, `rt-default` and `rt-tokio`, which map to the `default-rt` and `tokio` features, respectively, of the `zbus` crate. These features need only be used if your application has specialized async runtime requirements.
 
-    // create new item
-    collection.create_item(
-        "test_label", // label
-        HashMap::from([("test", "test_value")]), // properties
-        b"test_secret", // secret
-        false, // replace item with same attributes
-        "text/plain" // secret content type
-    ).await?;
+- This crate’s `rt-default` feature passes the `default-rt` feature to this crate’s `zbus` dependency. Note that `rt-default` is a _default_ feature of this crate, so if you don’t want `zbus` to be built with the `default-rt` feature then you must suppress the default features of this crate in your dependencies.
+- This crate’s `rt-tokio` feature passes the `tokio` feature to this crate’s `zbus` dependency. This is _not_ a default feature of this crate, and its not even required if your application is built using the `tokio` runtime. You only need this feature if you use the blocking API of this crate and you want to make sure blocking calls use the `tokio` executor rather than the `zbus` default executor.
 
-    // search items by properties
-    let search_items = ss.search_items(
-        HashMap::from([("test", "test_value")])
-    ).await?;
+The `rt-default` and `rt-tokio` features of this crate are _not_ mutually exclusive, just as their underlying features are not mutually exclusive in the `zbus` crate. See the [`zbus` docs](https://docs.rs/zbus/latest/zbus/) for more information about these features.
 
-    let item = search_items.unlocked.first().ok_or("Not found!")?;
-
-    // retrieve secret from item
-    let secret = item.get_secret().await?;
-    assert_eq!(secret, b"test_secret");
-
-    // delete item (deletes the dbus object, not the struct instance)
-    item.delete().await?;
-    Ok(())
-}
-```
-
-### Functionality
-
-- SecretService: initialize dbus, create plain/encrypted session.
-- Collections: create, delete, search.
-- Items: create, delete, search, get/set secret.
-
-### Changelog
-See [the list of GitHub releases and their release notes](https://github.com/hwchen/secret-service-rs/releases)
+Note: This crate always specifies the `proxy` feature (and no other default features) in its `zbus` dependency; there is no way to suppress this.
 
 ### Versioning
-This library is feature complete, has stabilized its API for the most part. However, as this
-crate is almost soley reliable on the `zbus` crate, we try and match major version releases
-with theirs to handle breaking changes and move with the wider `zbus` ecosystem.
 
-## License
+Since this crate is feature-complete, new major versions are not expected. However, because this crate is built on top of the [`zbus`](https://crates.io/crates/zbus) crate, and that crate is under active development, a new major version of this crate is typically released whenever a new major version of the `zbus` is released. When that happens, the major version number of this crate is matched to the major version number of the `zbus` crate it’s based on.
+
+### Migration from Version 5
+
+Version 6 of this crate uses `zbus` version 6 and requires Rust 1.89.
+
+Because there have been big changes in the `zbus` feature set going from version 5 to version 6, this crate has made similar changes. If you were using any of the the `rt-async-io` features in your version 5 code, they are no longer needed, just specify your encryption feature and you’re good to go. If you were using any of the `rt-tokio` features in your version 5 code, and you don’t use the blocking API, then you can just drop the runtime feature completely and specify your encryption. If you want to use the blocking API and be sure it’s running on your existing `tokio` executor, then specify the `rt-tokio` feature to this crate.
+
+The `blocking::SecretService::connect_with_existing` call now accepts a standard
+`zbus::Connection` because the `zbus::blocking::Connection` type has gone away in version 6.
+
+### Changelog
+
+See [the list of GitHub releases and their release notes](https://github.com/hwchen/secret-service-rs/releases).
+
+### License
 
 Licensed under either of
 
-* Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
-* MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
 
 at your option.
 

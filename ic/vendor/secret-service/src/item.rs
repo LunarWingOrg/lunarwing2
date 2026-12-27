@@ -1,24 +1,19 @@
-//Copyright 2022 secret-service-rs Developers
-//
-// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
-// http://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
-// http://opensource.org/licenses/MIT>, at your option. This file may not be
-// copied, modified, or distributed except according to those terms.
-
 use crate::error::Error;
 use crate::proxy::item::ItemProxy;
 use crate::proxy::service::ServiceProxy;
 use crate::session::decrypt;
-use crate::session::Session;
+use crate::session::{AesIv, Session};
 use crate::ss::SS_DBUS_NAME;
-use crate::util::{exec_prompt, format_secret, lock_or_unlock, LockAction};
+use crate::util::{LockAction, exec_prompt, format_secret, lock_or_unlock};
 
 use std::collections::HashMap;
-use zbus::{zvariant::OwnedObjectPath, CacheProperties};
+use zbus::{OwnedObjectPath, proxy::CacheProperties};
 
+/// A Secret Service item.
 pub struct Item<'a> {
     conn: zbus::Connection,
     session: &'a Session,
+    /// The dbus object path of the item.
     pub item_path: OwnedObjectPath,
     item_proxy: ItemProxy<'a>,
     service_proxy: &'a ServiceProxy<'a>,
@@ -32,8 +27,8 @@ impl<'a> Item<'a> {
         item_path: OwnedObjectPath,
     ) -> Result<Item<'a>, Error> {
         let item_proxy = ItemProxy::builder(&conn)
-            .destination(SS_DBUS_NAME)?
-            .path(item_path.clone())?
+            .destination(SS_DBUS_NAME)
+            .path(item_path.clone())
             .cache_properties(CacheProperties::No)
             .build()
             .await?;
@@ -47,10 +42,12 @@ impl<'a> Item<'a> {
         })
     }
 
+    /// Whether the item is locked.
     pub async fn is_locked(&self) -> Result<bool, Error> {
         Ok(self.item_proxy.locked().await?)
     }
 
+    /// Return [Error::Locked] if the item is locked.
     pub async fn ensure_unlocked(&self) -> Result<(), Error> {
         if self.is_locked().await? {
             Err(Error::Locked)
@@ -59,6 +56,7 @@ impl<'a> Item<'a> {
         }
     }
 
+    /// Unlock the item.
     pub async fn unlock(&self) -> Result<(), Error> {
         lock_or_unlock(
             self.conn.clone(),
@@ -69,6 +67,7 @@ impl<'a> Item<'a> {
         .await
     }
 
+    /// Lock the item.
     pub async fn lock(&self) -> Result<(), Error> {
         lock_or_unlock(
             self.conn.clone(),
@@ -79,18 +78,22 @@ impl<'a> Item<'a> {
         .await
     }
 
+    /// Get the item's attributes.
     pub async fn get_attributes(&self) -> Result<HashMap<String, String>, Error> {
         Ok(self.item_proxy.attributes().await?)
     }
 
+    /// Replace the item's attributes.
     pub async fn set_attributes(&self, attributes: HashMap<&str, &str>) -> Result<(), Error> {
         Ok(self.item_proxy.set_attributes(attributes).await?)
     }
 
+    /// Get the item's label.
     pub async fn get_label(&self) -> Result<String, Error> {
         Ok(self.item_proxy.label().await?)
     }
 
+    /// Set the item's label.
     pub async fn set_label(&self, new_label: &str) -> Result<(), Error> {
         Ok(self.item_proxy.set_label(new_label).await?)
     }
@@ -109,6 +112,8 @@ impl<'a> Item<'a> {
         Ok(())
     }
 
+    /// Get the item's secret, decrypted with the session key when one
+    /// is in use.
     pub async fn get_secret(&self) -> Result<Vec<u8>, Error> {
         let secret_struct = self
             .item_proxy
@@ -118,7 +123,10 @@ impl<'a> Item<'a> {
 
         if let Some(session_key) = self.session.get_aes_key() {
             // get "param" (aes_iv) field out of secret struct
-            let aes_iv = secret_struct.parameters;
+            let aes_iv: AesIv = secret_struct
+                .parameters
+                .try_into()
+                .map_err(|_| Error::Crypto("secret has an invalid initialization vector"))?;
 
             // decrypt
             let decrypted_secret = decrypt(&secret, session_key, &aes_iv)?;
@@ -129,6 +137,7 @@ impl<'a> Item<'a> {
         }
     }
 
+    /// Get the MIME type of the item's secret.
     pub async fn get_secret_content_type(&self) -> Result<String, Error> {
         let secret_struct = self
             .item_proxy
@@ -139,27 +148,27 @@ impl<'a> Item<'a> {
         Ok(content_type)
     }
 
+    /// Replace the item's secret and its MIME type.
     pub async fn set_secret(&self, secret: &[u8], content_type: &str) -> Result<(), Error> {
         let secret_struct = format_secret(self.session, secret, content_type)?;
         Ok(self.item_proxy.set_secret(secret_struct).await?)
     }
 
+    /// Get the time the item was created, in seconds since the Unix epoch.
     pub async fn get_created(&self) -> Result<u64, Error> {
         Ok(self.item_proxy.created().await?)
     }
 
+    /// Get the time the item was last modified, in seconds since the Unix epoch.
     pub async fn get_modified(&self) -> Result<u64, Error> {
         Ok(self.item_proxy.modified().await?)
     }
+}
 
-    /// Returns if an item is equal to `other`.
-    ///
-    /// This is the equivalent of the `PartialEq` trait, but `async`.
-    pub async fn equal_to(&self, other: &Item<'_>) -> Result<bool, Error> {
-        let this_attrs = self.get_attributes().await?;
-        let other_attrs = other.get_attributes().await?;
-
-        Ok(self.item_path == other.item_path && this_attrs == other_attrs)
+impl Eq for Item<'_> {}
+impl PartialEq for Item<'_> {
+    fn eq(&self, other: &Item) -> bool {
+        self.item_path == other.item_path
     }
 }
 
@@ -176,7 +185,7 @@ mod test {
 
     #[tokio::test]
     async fn should_create_and_delete_item() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 
@@ -189,7 +198,7 @@ mod test {
 
     #[tokio::test]
     async fn should_check_if_item_locked() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 
@@ -197,11 +206,13 @@ mod test {
         item.delete().await.unwrap();
     }
 
+    #[test_with::no_env(GITHUB_ACTIONS)] // does prompting, so can't use in CI
     #[tokio::test]
-    #[ignore]
     async fn should_lock_and_unlock() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
-        let collection = ss.get_default_collection().await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
+        // we have to make a collection to create the item to be locked,
+        // because locking the item really locks the collection!
+        let collection = ss.create_collection("AsyncLockTest", "").await.unwrap();
         let item = create_test_default_item(&collection).await;
 
         let locked = item.is_locked().await.unwrap();
@@ -219,11 +230,12 @@ mod test {
             assert!(!item.is_locked().await.unwrap());
         }
         item.delete().await.unwrap();
+        collection.delete().await.unwrap()
     }
 
     #[tokio::test]
     async fn should_get_and_set_item_label() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 
@@ -235,8 +247,28 @@ mod test {
     }
 
     #[tokio::test]
+    async fn should_get_item_by_path() {
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
+        let collection = ss.get_default_collection().await.unwrap();
+        let item = create_test_default_item(&collection).await;
+
+        // Set label to test and check
+        item.set_label("Tester").await.unwrap();
+        let label = item.get_label().await.unwrap();
+        assert_eq!(label, "Tester");
+
+        // get item by path and check label
+        let path = item.item_path.clone();
+        let item_prime = ss.get_item_by_path(path).await.unwrap();
+        let label_prime = item_prime.get_label().await.unwrap();
+        assert_eq!(label_prime, label);
+
+        item.delete().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn should_create_with_item_attributes() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = collection
             .create_item(
@@ -265,7 +297,7 @@ mod test {
 
     #[tokio::test]
     async fn should_get_and_set_item_attributes() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 
@@ -291,7 +323,7 @@ mod test {
 
     #[tokio::test]
     async fn should_get_modified_created_props() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 
@@ -303,7 +335,7 @@ mod test {
 
     #[tokio::test]
     async fn should_create_and_get_secret() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 
@@ -325,7 +357,7 @@ mod test {
 
     #[tokio::test]
     async fn should_get_secret_content_type() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 
@@ -336,7 +368,7 @@ mod test {
 
     #[tokio::test]
     async fn should_set_secret() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let item = create_test_default_item(&collection).await;
 

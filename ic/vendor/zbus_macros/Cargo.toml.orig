@@ -1,35 +1,57 @@
 [package]
 name = "zbus_macros"
 # Keep version in sync with zbus crate
-version = "4.4.0"
+version = "6.9.0"
 authors = [
     "Marc-André Lureau <marcandre.lureau@redhat.com>",
-    "Zeeshan Ali Khan <zeeshanak@gnome.org>",
+    "Zeeshan Ali Khan <zeenix@z-gala.xyz>",
 ]
-edition = "2021"
-rust-version = "1.75"
+edition = { workspace = true }
+rust-version = { workspace = true }
 
 description = "proc-macros for zbus"
-repository = "https://github.com/dbus2/zbus/"
+repository = { workspace = true }
 keywords = ["D-Bus", "DBus", "IPC"]
-license = "MIT"
+license = { workspace = true }
 categories = ["data-structures", "encoding", "parsing"]
 readme = "README.md"
+
+[features]
+default = ["comms", "proxy", "service"]
+# The D-Bus macro infrastructure and the `DBusError` derive (default). The wire-format derives
+# are always compiled.
+comms = ["syn/fold"]
+# The `proxy` macro and proxy generation from the `interface` macro (default).
+proxy = ["comms"]
+# The `interface` macro (default).
+service = ["comms"]
 
 [lib]
 proc-macro = true
 
 [dependencies]
-proc-macro2 = "1.0.81"
-syn = { version = "2.0.64", features = ["extra-traits", "fold", "full"] }
-quote = "1.0.36"
-proc-macro-crate = "3.1.0"
-zvariant_utils = { path = "../zvariant_utils", version = "=2.1.0" }
+proc-macro2.workspace = true
+syn = { workspace = true, features = ["extra-traits", "full"] }
+quote.workspace = true
+
+zbus_utils = { path = "../zbus_utils", version = "6.1.0" }
 
 [dev-dependencies]
-zbus = { path = "../zbus" }
-serde = { version = "1.0.200", features = ["derive"] }
-trybuild = "1.0.93"
-rustversion = "1.0.15"
-async-io = "2.3.2"
-futures-util = { version = "0.3.30", default-features = false }
+zbus.workspace = true
+serde.workspace = true
+serde_repr.workspace = true
+futures-util.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-gnu",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-freebsd",
+    "x86_64-unknown-netbsd",
+    "aarch64-linux-android",
+]
+
+[lints]
+workspace = true

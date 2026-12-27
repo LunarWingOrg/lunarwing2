@@ -1,16 +1,29 @@
-use super::encode_percents;
-use crate::{Error, Result};
-#[cfg(not(feature = "tokio"))]
-use async_io::Async;
-#[cfg(not(feature = "tokio"))]
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt::{Display, Formatter},
     str::FromStr,
 };
-#[cfg(feature = "tokio")]
-use tokio::net::TcpStream;
+#[cfg(feature = "comms")]
+use std::{
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    path::PathBuf,
+    sync::Arc,
+};
+
+#[cfg(feature = "comms")]
+use super::Stream;
+use super::encode_percents;
+#[cfg(feature = "comms")]
+use crate::{
+    Address,
+    connection::socket::{BoxedSplit, WriteHalf},
+    runtime::{
+        Runtime,
+        io::{RegisteredIo, TcpOps},
+    },
+};
+use crate::{Error, Result};
 
 /// A TCP transport in a D-Bus address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,22 +68,22 @@ impl Tcp {
         self
     }
 
-    /// Returns the `tcp:` address `host` value.
+    /// The `tcp:` address `host` value.
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// Returns the `tcp:` address `bind` value.
+    /// The `tcp:` address `bind` value.
     pub fn bind(&self) -> Option<&str> {
         self.bind.as_deref()
     }
 
-    /// Returns the `tcp:` address `port` value.
+    /// The `tcp:` address `port` value.
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// Returns the `tcp:` address `family` value.
+    /// The `tcp:` address `family` value.
     pub fn family(&self) -> Option<TcpTransportFamily> {
         self.family
     }
@@ -96,8 +109,12 @@ impl Tcp {
 
         let host = opts
             .get("host")
-            .ok_or_else(|| Error::Address("tcp address is missing `host`".into()))?
-            .to_string();
+            .ok_or_else(|| Error::Address("tcp address is missing `host`".into()))?;
+        let host = match super::decode_percents::<false>(host)? {
+            Cow::Borrowed(_) => (*host).to_owned(),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .map_err(|_| Error::Address("tcp `host` is invalid UTF-8".into()))?,
+        };
         let port = opts
             .get("port")
             .ok_or_else(|| Error::Address("tcp address is missing `port`".into()))?;
@@ -106,11 +123,19 @@ impl Tcp {
             .map_err(|_| Error::Address("invalid tcp `port`".into()))?;
         let family = opts
             .get("family")
-            .map(|f| TcpTransportFamily::from_str(f))
+            .map(|family| match super::decode_percents::<false>(family)? {
+                Cow::Borrowed(_) => TcpTransportFamily::from_str(family),
+                Cow::Owned(decoded) => {
+                    let family = std::str::from_utf8(&decoded)
+                        .map_err(|_| Error::Address("tcp `family` is invalid UTF-8".into()))?;
+
+                    TcpTransportFamily::from_str(family)
+                }
+            })
             .transpose()?;
         let nonce_file = opts
             .get("noncefile")
-            .map(|f| super::decode_percents(f))
+            .map(|f| super::decode_percents::<true>(f).map(Cow::into_owned))
             .transpose()?;
         if nonce_tcp_required && nonce_file.is_none() {
             return Err(Error::Address(
@@ -127,46 +152,128 @@ impl Tcp {
         })
     }
 
-    #[cfg(not(feature = "tokio"))]
-    pub(super) async fn connect(self) -> Result<Async<TcpStream>> {
-        let addrs = crate::Task::spawn_blocking(
-            move || -> Result<Vec<SocketAddr>> {
-                let addrs = (self.host(), self.port()).to_socket_addrs()?.filter(|a| {
-                    if let Some(family) = self.family() {
-                        if family == TcpTransportFamily::Ipv4 {
-                            a.is_ipv4()
-                        } else {
-                            a.is_ipv6()
-                        }
-                    } else {
-                        true
-                    }
-                });
-                Ok(addrs.collect())
-            },
-            "connect tcp",
-        )
-        .await
-        .map_err(|e| Error::Address(format!("Failed to receive TCP addresses: {e}")))?;
+    /// Connects to this address, passing the nonce it names along where there is one.
+    #[cfg(feature = "comms")]
+    pub(super) async fn connect(&self, address: &Address, runtime: &Runtime) -> Result<Stream> {
+        let nonce = match self.nonce_file() {
+            Some(path) => Some(read_nonce(path, runtime).await?),
+            None => None,
+        };
+        let addresses = self.resolve(address, runtime).await?;
+        let mut error = self.nothing_found(address);
 
-        // we could attempt connections in parallel?
-        let mut last_err = Error::Address("Failed to connect".into());
-        for addr in addrs {
-            match Async::<TcpStream>::connect(addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = e.into(),
+        for socket_address in addresses {
+            match runtime.connect_tcp(socket_address).await {
+                Ok(source) => {
+                    #[cfg(all(target_os = "linux", feature = "handover"))]
+                    let kept = source.clone();
+                    let mut split = BoxedSplit::from(RegisteredIo::new(runtime, source, TcpOps)?);
+                    if let Some(nonce) = nonce.as_deref() {
+                        write_all(split.write_mut(), nonce).await?;
+                    }
+
+                    return Ok(Stream::Tcp {
+                        split,
+                        #[cfg(all(target_os = "linux", feature = "handover"))]
+                        source: kept,
+                    });
+                }
+                Err(e) => error = Error::Connection(Arc::new(e), Box::new(address.clone())),
             }
         }
 
-        Err(last_err)
+        Err(error)
     }
 
-    #[cfg(feature = "tokio")]
-    pub(super) async fn connect(self) -> Result<TcpStream> {
-        TcpStream::connect((self.host(), self.port()))
-            .await
-            .map_err(|e| Error::InputOutput(e.into()))
+    /// The socket addresses this one names, in the order they should be tried.
+    ///
+    /// A host written as an IP address is one already. Anything else is a name for the resolver,
+    /// which goes to `runtime` because looking it up blocks.
+    #[cfg(feature = "comms")]
+    async fn resolve(&self, address: &Address, runtime: &Runtime) -> Result<Vec<SocketAddr>> {
+        let port = self.port();
+        let addresses = match self.host().parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => {
+                let host = self.host().to_owned();
+
+                runtime
+                    .spawn_blocking(move || {
+                        (host.as_str(), port).to_socket_addrs().map(Vec::from_iter)
+                    })
+                    .await
+                    .map_err(|e| Error::Connection(Arc::new(e), Box::new(address.clone())))?
+            }
+        };
+
+        Ok(match self.family() {
+            Some(TcpTransportFamily::Ipv4) => {
+                addresses.into_iter().filter(SocketAddr::is_ipv4).collect()
+            }
+            Some(TcpTransportFamily::Ipv6) => {
+                addresses.into_iter().filter(SocketAddr::is_ipv6).collect()
+            }
+            None => addresses,
+        })
     }
+
+    /// The error a connection attempt that found nowhere to go reports.
+    #[cfg(feature = "comms")]
+    fn nothing_found(&self, address: &Address) -> Error {
+        Error::Address(match self.family() {
+            Some(family) => format!("no `{family}` addresses found for `{address}`"),
+            None => format!("no addresses found for `{address}`"),
+        })
+    }
+}
+
+/// The nonce the server expects before anything else, read off `path`.
+#[cfg(feature = "comms")]
+async fn read_nonce(path: &[u8], runtime: &Runtime) -> Result<Vec<u8>> {
+    let path = nonce_path(path)?;
+
+    runtime
+        .spawn_blocking(move || std::fs::read(path))
+        .await
+        .map_err(Into::into)
+}
+
+/// `path`, as this platform names files.
+#[cfg(feature = "comms")]
+fn nonce_path(path: &[u8]) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+    // Windows names a file in UTF-16, and preview 2 of WASI in a string, of which std has no
+    // stable way to make a path from bytes: so the bytes have to be UTF-8 off unix.
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(path)
+            .map(PathBuf::from)
+            .map_err(|_| Error::Address("nonce file path is invalid UTF-8".to_owned()))
+    }
+}
+
+/// Writes the whole of `bytes` to `half`, however many writes that takes.
+#[cfg(feature = "comms")]
+async fn write_all(half: &mut impl WriteHalf, bytes: &[u8]) -> Result<()> {
+    let mut rest = bytes;
+
+    while !rest.is_empty() {
+        let written = half
+            .sendmsg(
+                rest,
+                #[cfg(unix)]
+                &[],
+            )
+            .await?;
+        rest = &rest[written..];
+    }
+
+    Ok(())
 }
 
 impl Display for Tcp {
@@ -201,7 +308,9 @@ impl Display for Tcp {
 /// A `tcp:` address family.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TcpTransportFamily {
+    /// IPv4, the `ipv4` value of the `family` key of a `tcp:` address.
     Ipv4,
+    /// IPv6, the `ipv6` value of the `family` key of a `tcp:` address.
     Ipv6,
 }
 

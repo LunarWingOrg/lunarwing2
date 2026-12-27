@@ -1,153 +1,100 @@
-//Copyright 2022 secret-service-rs Developers
-//
-// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
-// http://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
-// http://opensource.org/licenses/MIT>, at your option. This file may not be
-// copied, modified, or distributed except according to those terms.
-
-use crate::error::Error;
-use crate::proxy::item::ItemProxyBlocking;
-use crate::proxy::service::ServiceProxyBlocking;
-use crate::session::decrypt;
-use crate::session::Session;
-use crate::ss::SS_DBUS_NAME;
-use crate::util::{exec_prompt_blocking, format_secret, lock_or_unlock_blocking, LockAction};
-
+use crate::Error;
 use std::collections::HashMap;
-use zbus::{zvariant::OwnedObjectPath, CacheProperties};
+use zbus::OwnedObjectPath;
 
+/// A Secret Service item.
 pub struct Item<'a> {
-    conn: zbus::blocking::Connection,
-    session: &'a Session,
+    /// The dbus object path of the item.
     pub item_path: OwnedObjectPath,
-    item_proxy: ItemProxyBlocking<'a>,
-    service_proxy: &'a ServiceProxyBlocking<'a>,
+    pub(crate) inner: crate::Item<'a>,
 }
 
-impl<'a> Item<'a> {
-    pub(crate) fn new(
-        conn: zbus::blocking::Connection,
-        session: &'a Session,
-        service_proxy: &'a ServiceProxyBlocking<'a>,
-        item_path: OwnedObjectPath,
-    ) -> Result<Self, Error> {
-        let item_proxy = ItemProxyBlocking::builder(&conn)
-            .destination(SS_DBUS_NAME)?
-            .path(item_path.clone())?
-            .cache_properties(CacheProperties::No)
-            .build()?;
-        Ok(Item {
-            conn,
-            session,
-            item_path,
-            item_proxy,
-            service_proxy,
-        })
-    }
-
-    pub fn is_locked(&self) -> Result<bool, Error> {
-        Ok(self.item_proxy.locked()?)
-    }
-
-    pub fn ensure_unlocked(&self) -> Result<(), Error> {
-        if self.is_locked()? {
-            Err(Error::Locked)
-        } else {
-            Ok(())
+impl<'a> From<crate::Item<'a>> for Item<'a> {
+    fn from(inner: crate::Item<'a>) -> Self {
+        Self {
+            item_path: inner.item_path.clone(),
+            inner,
         }
     }
+}
 
+impl Item<'_> {
+    /// Whether the item is locked.
+    pub fn is_locked(&self) -> Result<bool, Error> {
+        zruntime::block_on(self.inner.is_locked())
+    }
+
+    /// Return [Error::Locked] if the item is locked.
+    pub fn ensure_unlocked(&self) -> Result<(), Error> {
+        zruntime::block_on(self.inner.ensure_unlocked())
+    }
+
+    /// Unlock the item.
     pub fn unlock(&self) -> Result<(), Error> {
-        lock_or_unlock_blocking(
-            self.conn.clone(),
-            self.service_proxy,
-            &self.item_path,
-            LockAction::Unlock,
-        )
+        zruntime::block_on(self.inner.unlock())
     }
 
+    /// Lock the item.
     pub fn lock(&self) -> Result<(), Error> {
-        lock_or_unlock_blocking(
-            self.conn.clone(),
-            self.service_proxy,
-            &self.item_path,
-            LockAction::Lock,
-        )
+        zruntime::block_on(self.inner.lock())
     }
 
+    /// Get the item's attributes.
     pub fn get_attributes(&self) -> Result<HashMap<String, String>, Error> {
-        Ok(self.item_proxy.attributes()?)
+        zruntime::block_on(self.inner.get_attributes())
     }
 
+    /// Replace the item's attributes.
     pub fn set_attributes(&self, attributes: HashMap<&str, &str>) -> Result<(), Error> {
-        Ok(self.item_proxy.set_attributes(attributes)?)
+        zruntime::block_on(self.inner.set_attributes(attributes))
     }
 
+    /// Get the item's label.
     pub fn get_label(&self) -> Result<String, Error> {
-        Ok(self.item_proxy.label()?)
+        zruntime::block_on(self.inner.get_label())
     }
 
+    /// Set the item's label.
     pub fn set_label(&self, new_label: &str) -> Result<(), Error> {
-        Ok(self.item_proxy.set_label(new_label)?)
+        zruntime::block_on(self.inner.set_label(new_label))
     }
 
     /// Deletes dbus object, but struct instance still exists (current implementation)
     pub fn delete(&self) -> Result<(), Error> {
-        // ensure_unlocked handles prompt for unlocking if necessary
-        self.ensure_unlocked()?;
-        let prompt_path = self.item_proxy.delete()?;
-
-        // "/" means no prompt necessary
-        if prompt_path.as_str() != "/" {
-            exec_prompt_blocking(self.conn.clone(), &prompt_path)?;
-        }
-
-        Ok(())
+        zruntime::block_on(self.inner.delete())
     }
 
+    /// Get the item's secret, decrypted with the session key when one
+    /// is in use.
     pub fn get_secret(&self) -> Result<Vec<u8>, Error> {
-        let secret_struct = self.item_proxy.get_secret(&self.session.object_path)?;
-        let secret = secret_struct.value;
-
-        if let Some(session_key) = self.session.get_aes_key() {
-            // get "param" (aes_iv) field out of secret struct
-            let aes_iv = secret_struct.parameters;
-
-            // decrypt
-            let decrypted_secret = decrypt(&secret, session_key, &aes_iv)?;
-
-            Ok(decrypted_secret)
-        } else {
-            Ok(secret)
-        }
+        zruntime::block_on(self.inner.get_secret())
     }
 
+    /// Get the MIME type of the item's secret.
     pub fn get_secret_content_type(&self) -> Result<String, Error> {
-        let secret_struct = self.item_proxy.get_secret(&self.session.object_path)?;
-        let content_type = secret_struct.content_type;
-
-        Ok(content_type)
+        zruntime::block_on(self.inner.get_secret_content_type())
     }
 
+    /// Replace the item's secret and its MIME type.
     pub fn set_secret(&self, secret: &[u8], content_type: &str) -> Result<(), Error> {
-        let secret_struct = format_secret(self.session, secret, content_type)?;
-        Ok(self.item_proxy.set_secret(secret_struct)?)
+        zruntime::block_on(self.inner.set_secret(secret, content_type))
     }
 
+    /// Get the time the item was created, in seconds since the Unix epoch.
     pub fn get_created(&self) -> Result<u64, Error> {
-        Ok(self.item_proxy.created()?)
+        zruntime::block_on(self.inner.get_created())
     }
 
+    /// Get the time the item was last modified, in seconds since the Unix epoch.
     pub fn get_modified(&self) -> Result<u64, Error> {
-        Ok(self.item_proxy.modified()?)
+        zruntime::block_on(self.inner.get_modified())
     }
 }
 
-impl<'a> Eq for Item<'a> {}
-impl<'a> PartialEq for Item<'a> {
-    fn eq(&self, other: &Item) -> bool {
+impl Eq for Item<'_> {}
+impl PartialEq for Item<'_> {
+    fn eq(&self, other: &Self) -> bool {
         self.item_path == other.item_path
-            && self.get_attributes().unwrap() == other.get_attributes().unwrap()
     }
 }
 
@@ -163,7 +110,7 @@ mod test {
 
     #[test]
     fn should_create_and_delete_item() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 
@@ -176,19 +123,39 @@ mod test {
 
     #[test]
     fn should_check_if_item_locked() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 
-        item.is_locked().unwrap();
+        assert!(!item.is_locked().unwrap());
         item.delete().unwrap();
     }
 
     #[test]
-    #[ignore]
-    fn should_lock_and_unlock() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+    fn deleted_item_does_not_report_a_lock_state() {
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
+        let item = create_test_default_item(&collection);
+        item.delete().unwrap();
+        assert!(item.is_locked().is_err());
+    }
+
+    #[test]
+    fn deleted_item_cannot_be_confirmed_unlocked() {
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
+        let collection = ss.get_default_collection().unwrap();
+        let item = create_test_default_item(&collection);
+        item.delete().unwrap();
+        assert!(item.ensure_unlocked().is_err());
+    }
+
+    #[test_with::no_env(GITHUB_ACTIONS)] // does prompting, so can't use in CI
+    #[test]
+    fn should_lock_and_unlock() {
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
+        // we have to make a collection to create the item to be locked,
+        // because locking the item really locks the collection!
+        let collection = ss.create_collection("BlockingLockTest", "").unwrap();
         let item = create_test_default_item(&collection);
 
         let locked = item.is_locked().unwrap();
@@ -206,11 +173,12 @@ mod test {
             assert!(!item.is_locked().unwrap());
         }
         item.delete().unwrap();
+        collection.delete().unwrap()
     }
 
     #[test]
     fn should_get_and_set_item_label() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 
@@ -222,8 +190,29 @@ mod test {
     }
 
     #[test]
+    fn should_get_item_by_path() {
+        let path: OwnedObjectPath;
+        // first create the item on one blocking call, set its label, and get its path
+        {
+            let ss = SecretService::connect(EncryptionType::Dh).unwrap();
+            let collection = ss.get_default_collection().unwrap();
+            let item = create_test_default_item(&collection);
+            item.set_label("Tester").unwrap();
+            path = item.item_path.clone();
+        }
+        // now get the item by path on another blocking call, check its label, and delete it
+        {
+            let ss = SecretService::connect(EncryptionType::Dh).unwrap();
+            let item = ss.get_item_by_path(path).unwrap();
+            let label = item.get_label().unwrap();
+            assert_eq!(label, "Tester");
+            item.delete().unwrap();
+        }
+    }
+
+    #[test]
     fn should_create_with_item_attributes() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = collection
             .create_item(
@@ -251,7 +240,7 @@ mod test {
 
     #[test]
     fn should_get_and_set_item_attributes() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 
@@ -276,19 +265,19 @@ mod test {
 
     #[test]
     fn should_get_modified_created_props() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 
         item.set_label("Tester").unwrap();
-        let _created = item.get_created().unwrap();
-        let _modified = item.get_modified().unwrap();
+        assert!(item.get_created().unwrap() > 1);
+        assert!(item.get_modified().unwrap() > 1);
         item.delete().unwrap();
     }
 
     #[test]
     fn should_create_and_get_secret() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 
@@ -310,7 +299,7 @@ mod test {
 
     #[test]
     fn should_get_secret_content_type() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 
@@ -321,7 +310,7 @@ mod test {
 
     #[test]
     fn should_set_secret() {
-        let ss = SecretService::connect(EncryptionType::Plain).unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).unwrap();
         let collection = ss.get_default_collection().unwrap();
         let item = create_test_default_item(&collection);
 

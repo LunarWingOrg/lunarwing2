@@ -1,30 +1,21 @@
-// Copyright 2022 secret-service-rs Developers
-//
-// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
-// http://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
-// http://opensource.org/licenses/MIT>, at your option. This file may not be
-// copied, modified, or distributed except according to those terms.
-
+use crate::Error;
+use crate::Item;
 use crate::proxy::collection::CollectionProxy;
 use crate::proxy::service::ServiceProxy;
 use crate::session::Session;
 use crate::ss::{SS_DBUS_NAME, SS_ITEM_ATTRIBUTES, SS_ITEM_LABEL};
-use crate::util::{exec_prompt, format_secret, lock_or_unlock, LockAction};
-use crate::Error;
-use crate::Item;
+use crate::util::{LockAction, exec_prompt, format_secret, lock_or_unlock};
 
 use std::collections::HashMap;
-use zbus::{
-    zvariant::{Dict, ObjectPath, OwnedObjectPath, Value},
-    CacheProperties,
-};
+use zbus::{Dict, ObjectPath, OwnedObjectPath, Variant, proxy::CacheProperties};
 
-// Collection struct.
-// Should always be created from the SecretService entry point,
-// whether through a new collection or a collection search
+/// Collection struct.
+/// Should always be created from the [`SecretService`](crate::SecretService) entry point,
+/// whether through a new collection or a collection search
 pub struct Collection<'a> {
     conn: zbus::Connection,
     session: &'a Session,
+    /// The dbus object path of the collection.
     pub collection_path: OwnedObjectPath,
     collection_proxy: CollectionProxy<'a>,
     service_proxy: &'a ServiceProxy<'a>,
@@ -38,8 +29,8 @@ impl<'a> Collection<'a> {
         collection_path: OwnedObjectPath,
     ) -> Result<Collection<'a>, Error> {
         let collection_proxy = CollectionProxy::builder(&conn)
-            .destination(SS_DBUS_NAME)?
-            .path(collection_path.clone())?
+            .destination(SS_DBUS_NAME)
+            .path(collection_path.clone())
             .cache_properties(CacheProperties::No)
             .build()
             .await?;
@@ -53,10 +44,12 @@ impl<'a> Collection<'a> {
         })
     }
 
+    /// Whether the collection is locked.
     pub async fn is_locked(&self) -> Result<bool, Error> {
         Ok(self.collection_proxy.locked().await?)
     }
 
+    /// Return [Error::Locked] if the collection is locked.
     pub async fn ensure_unlocked(&self) -> Result<(), Error> {
         if self.is_locked().await? {
             Err(Error::Locked)
@@ -65,6 +58,7 @@ impl<'a> Collection<'a> {
         }
     }
 
+    /// Unlock the collection.
     pub async fn unlock(&self) -> Result<(), Error> {
         lock_or_unlock(
             self.conn.clone(),
@@ -75,6 +69,7 @@ impl<'a> Collection<'a> {
         .await
     }
 
+    /// Lock the collection.
     pub async fn lock(&self) -> Result<(), Error> {
         lock_or_unlock(
             self.conn.clone(),
@@ -99,16 +94,16 @@ impl<'a> Collection<'a> {
         Ok(())
     }
 
+    /// Get all items in the collection.
     pub async fn get_all_items(&self) -> Result<Vec<Item<'_>>, Error> {
         let items = self.collection_proxy.items().await?;
 
-        // map array of item paths to Item
         futures_util::future::join_all(items.into_iter().map(|item_path| {
             Item::new(
                 self.conn.clone(),
                 self.session,
                 self.service_proxy,
-                item_path.into(),
+                item_path,
             )
         }))
         .await
@@ -116,6 +111,7 @@ impl<'a> Collection<'a> {
         .collect::<Result<_, _>>()
     }
 
+    /// Search the collection's items by attributes.
     pub async fn search_items(
         &self,
         attributes: HashMap<&str, &str>,
@@ -136,14 +132,17 @@ impl<'a> Collection<'a> {
         .collect::<Result<_, _>>()
     }
 
+    /// Get the collection's label.
     pub async fn get_label(&self) -> Result<String, Error> {
         Ok(self.collection_proxy.label().await?)
     }
 
+    /// Set the collection's label.
     pub async fn set_label(&self, new_label: &str) -> Result<(), Error> {
         Ok(self.collection_proxy.set_label(new_label).await?)
     }
 
+    /// Create a new item in the collection, replacing any item with the same attributes if `replace` is true.
     pub async fn create_item(
         &self,
         label: &str,
@@ -154,7 +153,7 @@ impl<'a> Collection<'a> {
     ) -> Result<Item<'_>, Error> {
         let secret_struct = format_secret(self.session, secret, content_type)?;
 
-        let mut properties: HashMap<&str, Value> = HashMap::new();
+        let mut properties: HashMap<&str, Variant> = HashMap::new();
         let attributes: Dict = attributes.into();
 
         properties.insert(SS_ITEM_LABEL, label.into());
@@ -199,70 +198,40 @@ mod test {
 
     #[tokio::test]
     async fn should_create_collection_struct() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let _ = ss.get_default_collection().await.unwrap();
         // tested under SecretService struct
     }
 
     #[tokio::test]
     async fn should_check_if_collection_locked() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let _ = collection.is_locked().await.unwrap();
     }
 
     #[tokio::test]
-    #[ignore] // should unignore this test this manually, otherwise will constantly prompt during tests.
-    async fn should_lock_and_unlock() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
-        let collection = ss.get_default_collection().await.unwrap();
-        let locked = collection.is_locked().await.unwrap();
-        if locked {
-            collection.unlock().await.unwrap();
-            collection.ensure_unlocked().await.unwrap();
-            assert!(!collection.is_locked().await.unwrap());
-            collection.lock().await.unwrap();
-            assert!(collection.is_locked().await.unwrap());
-        } else {
-            collection.lock().await.unwrap();
-            assert!(collection.is_locked().await.unwrap());
-            collection.unlock().await.unwrap();
-            collection.ensure_unlocked().await.unwrap();
-            assert!(!collection.is_locked().await.unwrap());
-        }
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn should_delete_collection() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
-        let collections = ss.get_all_collections().await.unwrap();
-        let count_before = collections.len();
-        for collection in collections {
-            let collection_path = &*collection.collection_path;
-            if collection_path.contains("Test") {
-                collection.unlock().await.unwrap();
-                collection.delete().await.unwrap();
-            }
-        }
-        //double check after
-        let collections = ss.get_all_collections().await.unwrap();
-        assert!(
-            collections.len() < count_before,
-            "collections before delete {count_before}"
-        );
-    }
-
-    #[tokio::test]
     async fn should_get_all_items() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
-        collection.get_all_items().await.unwrap();
+        let item = collection
+            .create_item(
+                "all_items_test",
+                HashMap::new(),
+                b"test",
+                false,
+                "text/plain",
+            )
+            .await
+            .unwrap();
+        let items = collection.get_all_items().await.unwrap();
+        assert!(items.iter().any(|found| found.item_path == item.item_path));
+        item.delete().await.unwrap();
     }
 
     #[tokio::test]
     async fn should_search_items() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
 
         // Create an item
@@ -298,25 +267,15 @@ mod test {
     }
 
     #[tokio::test]
-    #[ignore]
-    async fn should_get_and_set_collection_label() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+    async fn should_get_collection_by_path() {
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
         let label = collection.get_label().await.unwrap();
-        assert_eq!(label, "Login");
 
-        // Set label to test and check
-        collection.unlock().await.unwrap();
-        collection.set_label("Test").await.unwrap();
-        let label = collection.get_label().await.unwrap();
-        assert_eq!(label, "Test");
-
-        // Reset label to original and test
-        collection.unlock().await.unwrap();
-        collection.set_label("Login").await.unwrap();
-        let label = collection.get_label().await.unwrap();
-        assert_eq!(label, "Login");
-
-        collection.lock().await.unwrap();
+        // get collection by path
+        let path = collection.collection_path.clone();
+        let collection_prime = ss.get_collection_by_path(path).await.unwrap();
+        let label_prime = collection_prime.get_label().await.unwrap();
+        assert_eq!(label, label_prime);
     }
 }
