@@ -135,9 +135,14 @@ every check in *Before tagging* against the new head and re-pin this section.
   landed is gate G4 (under `hybrid-required`, a failed post-quantum negotiation
   is refused rather than silently reinterpreted as success) and the routing half
   of G3 (foreign-namespace encrypted payloads are refused on the receive path).
-  Capability discovery, the versioned namespace (G1), hybrid identity (G6),
-  migration (G5) and a real second implementation (G2/G7) are still open or
-  deferred.
+  Discovery now advertises the classical namespace on both sides and reads a
+  peer's advertised features, but the inbound reader is compiled only under
+  `cfg(test)`, so no production build can name it; G3 stays partial. G5's
+  conversation selection, isolation and restore run against a labelled test
+  double, and its preflight reports offline inventory only — exit 2 still means
+  the exchange is blocked, including when the bindings are unavailable. G1, G2,
+  G6 and G7 are still open, blocked or deferred maintainer decisions, and G4 is
+  the only discharged gate.
   ([WI#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240),
   [plan](docs/plans/OMEMO_PQ_EXTENSION_PLAN.md),
   [inventory](docs/security/crypto-inventory.md).)
@@ -148,15 +153,20 @@ every check in *Before tagging* against the new head and re-pin this section.
   acceptance; `ic/deny.toml` is byte-identical across the cycle delta
   `ae394c0f4..effa8d933`. Wasmtime and `wasmtime-wasi` stay at `48.0.12` with
   the matching `[bans]` floors. The audit's coverage point is `effa8d933`; the
-  pinned head of this draft is 160 commits later, over 27 non-vendor `.rs`
-  files, with no lockfile, manifest, vendor or `deny.toml` change in between.
+  pinned head of this draft is 506 commits later, over 70 non-vendor `.rs`
+  files, with no lockfile, vendor or `deny.toml` change in between. The one
+  manifest change in that window adds a private-mount test executable to
+  `ic/Cargo.toml`.
   ([WI#1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227),
   [audit](docs/ops/v2.2.6.0_CARGO_DENY_AUDIT.md).)
-- **The secret-history gate is gone, with no replacement.** The gate, its
-  baseline files and its refresh tooling were removed by operator decision in
-  v2.2.5.1 and forward-ported here. The v2.2.6.0 pre-tag refresh item was closed
-  as obsolete. No historical-scan control replaces it; current-tree secret
-  detection is unaffected.
+- **The blocking secret-history gate is retired; a non-blocking advisory scan
+  replaces it.** v2.2.5.1 retired the blocking history gate and its
+  commit-bound baseline. v2.2.6.0 adds an optional, non-blocking history scan
+  (`secret-history-advisory`) and an MR regression job that exercises the
+  scanner on synthetic fixtures. Both are `allow_failure`. The advisory job runs
+  only on a pipeline schedule, the project still has zero schedules, so no
+  history scan of the project has run; creating a schedule is a project-operator
+  action. Current-tree secret detection is unaffected.
   ([WI#1233](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1233),
   [WI#1238](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1238).)
 - **Kawarimi's pickle reader no longer rejects honest data.** Every
