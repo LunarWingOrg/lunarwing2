@@ -2112,6 +2112,7 @@ stop_tenant_for_upgrade() {
     fi
     scope_id="$(darkirc_scope_id "$name")"
     validate_darkirc_scope_id "$scope_id"
+    darkirc_restore_config_dir_mode "$name"
     run_darkirc_key_helper "$name" migration-ready \
       --tenant "$name" --scope-id "$scope_id" --json >/dev/null \
       || die "DarkIRC migration state is not settled; refusing upgrade"
@@ -2417,10 +2418,33 @@ darkirc_managed_state_exists() {
   [[ -e "$state_root" || -L "$state_root" ]]
 }
 
+# WI#1280: the key helper opens state/darkirc and requires exact mode 0700, so
+# a legacy mode left behind by a pre-hardening unit refuses the readiness check
+# before upgrade reaches patch-env's configuration regeneration. Restore the
+# mode only — never the owner, never a recursive walk, never through a link —
+# and name the recovery path when it cannot be restored.
+darkirc_restore_config_dir_mode() {  # <tenant>
+  local name="$1" config_dir mode
+  config_dir="$(tenant_state_dir "$name")/darkirc"
+  [[ -e "$config_dir" || -L "$config_dir" ]] || return 0
+  if ! darkirc_path_components_safe "$config_dir" \
+    || [[ ! -d "$config_dir" || -L "$config_dir" ]]; then
+    die "DarkIRC state path $config_dir is not a safe regular directory for tenant '$name'; \
+stop the tenant and inspect that exact path, then run: $0 patch-env $name"
+  fi
+  mode="$(stat -c '%a' "$config_dir" 2>/dev/null || true)"
+  [[ "$mode" == 700 ]] && return 0
+  sudo -u "$name" chmod 0700 -- "$config_dir" \
+    || die "could not restore mode 0700 on $config_dir for tenant '$name'; \
+stop the tenant, confirm the directory is tenant-owned and not a link, then run: $0 patch-env $name"
+  say "restored mode 0700 on $config_dir for tenant '$name'"
+}
+
 upgrade_tenant_darkirc_locked() {
   local name="$1" scope_id
   scope_id="$(darkirc_scope_id "$name")"
   validate_darkirc_scope_id "$scope_id"
+  darkirc_restore_config_dir_mode "$name"
   run_darkirc_key_helper "$name" migration-ready \
     --tenant "$name" --scope-id "$scope_id" --json >/dev/null \
     || die "DarkIRC managed state is not settled; upgrade refused"
