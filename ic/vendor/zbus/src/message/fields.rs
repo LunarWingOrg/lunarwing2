@@ -1,243 +1,263 @@
-use serde::{Deserialize, Serialize};
-use static_assertions::assert_impl_all;
-use std::num::NonZeroU32;
-use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{ObjectPath, Signature, Type};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error, IgnoredAny, SeqAccess, Unexpected, Visitor},
+    ser::{SerializeSeq, SerializeStruct},
+};
+use std::{borrow::Cow, num::NonZeroU32};
 
 use crate::{
-    message::{Field, FieldCode, Header, Message},
-    Result,
+    ObjectPath, Signature, Type, Variant,
+    message::FieldCode,
+    names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName},
+    wire::as_variant,
 };
-
-// It's actually 10 (and even not that) but let's round it to next 8-byte alignment
-const MAX_FIELDS_IN_MESSAGE: usize = 16;
 
 /// A collection of [`Field`] instances.
 ///
 /// [`Field`]: enum.Field.html
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
-pub(crate) struct Fields<'m>(#[serde(borrow)] Vec<Field<'m>>);
+#[derive(Debug, Default, Clone, Type)]
+#[zbus(signature = "a(yv)")]
+pub(crate) struct Fields<'f> {
+    pub path: Option<ObjectPath<'f>>,
+    pub interface: Option<InterfaceName<'f>>,
+    pub member: Option<MemberName<'f>>,
+    pub error_name: Option<ErrorName<'f>>,
+    pub reply_serial: Option<NonZeroU32>,
+    pub destination: Option<BusName<'f>>,
+    pub sender: Option<UniqueName<'f>>,
+    pub signature: Cow<'f, Signature>,
+    pub unix_fds: Option<u32>,
+}
 
-assert_impl_all!(Fields<'_>: Send, Sync, Unpin);
-
-impl<'m> Fields<'m> {
-    /// Creates an empty collection of fields.
+impl Fields<'_> {
+    /// Create an empty collection of fields.
     pub fn new() -> Self {
         Self::default()
     }
+}
 
-    /// Appends a [`Field`] to the collection of fields in the message.
-    ///
-    /// [`Field`]: enum.Field.html
-    pub fn add<'f: 'm>(&mut self, field: Field<'f>) {
-        self.0.push(field);
-    }
-
-    /// Replaces a [`Field`] from the collection of fields with one with the same code,
-    /// returning the old value if present.
-    ///
-    /// [`Field`]: enum.Field.html
-    pub fn replace<'f: 'm>(&mut self, field: Field<'f>) -> Option<Field<'m>> {
-        let code = field.code();
-        if let Some(found) = self.0.iter_mut().find(|f| f.code() == code) {
-            return Some(std::mem::replace(found, field));
+impl Serialize for Fields<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(None)?;
+        if let Some(path) = &self.path {
+            seq.serialize_element(&(FieldCode::Path, Variant::from(path)))?;
         }
-        self.add(field);
-        None
-    }
-
-    /// Returns a slice with all the [`Field`] in the message.
-    ///
-    /// [`Field`]: enum.Field.html
-    pub fn get(&self) -> &[Field<'m>] {
-        &self.0
-    }
-
-    /// Gets a reference to a specific [`Field`] by its code.
-    ///
-    /// Returns `None` if the message has no such field.
-    ///
-    /// [`Field`]: enum.Field.html
-    pub fn get_field(&self, code: FieldCode) -> Option<&Field<'m>> {
-        self.0.iter().find(|f| f.code() == code)
-    }
-
-    /// Remove the field matching the `code`.
-    ///
-    /// Returns `true` if a field was found and removed, `false` otherwise.
-    pub(crate) fn remove(&mut self, code: FieldCode) -> bool {
-        match self.0.iter().enumerate().find(|(_, f)| f.code() == code) {
-            Some((i, _)) => {
-                self.0.remove(i);
-
-                true
-            }
-            None => false,
+        if let Some(interface) = &self.interface {
+            seq.serialize_element(&(FieldCode::Interface, Variant::from(interface.as_str())))?;
         }
+        if let Some(member) = &self.member {
+            seq.serialize_element(&(FieldCode::Member, Variant::from(member.as_str())))?;
+        }
+        if let Some(error_name) = &self.error_name {
+            seq.serialize_element(&(FieldCode::ErrorName, Variant::from(error_name.as_str())))?;
+        }
+        if let Some(reply_serial) = self.reply_serial {
+            seq.serialize_element(&(FieldCode::ReplySerial, Variant::from(reply_serial.get())))?;
+        }
+        if let Some(destination) = &self.destination {
+            seq.serialize_element(&(FieldCode::Destination, Variant::from(destination.as_str())))?;
+        }
+        if let Some(sender) = &self.sender {
+            seq.serialize_element(&(FieldCode::Sender, Variant::from(sender.as_str())))?;
+        }
+        if !matches!(&*self.signature, Signature::Unit) {
+            seq.serialize_element(&(FieldCode::Signature, SignatureSerializer(&self.signature)))?;
+        }
+        if let Some(unix_fds) = self.unix_fds {
+            seq.serialize_element(&(FieldCode::UnixFDs, Variant::from(unix_fds)))?;
+        }
+        seq.end()
     }
 }
 
-/// A byte range of a field in a Message, used in [`QuickFields`].
+/// Our special serializer for [`Variant::Signature`].
 ///
-/// Some invalid encodings (end = 0) are used to indicate "not cached" and "not present".
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct FieldPos {
-    start: u32,
-    end: u32,
+/// Normally `Variant` would use the default serializer for `Signature`, which will include the `()`
+/// for strucutures but for body signature, that's what what the D-Bus expects so we do the same as
+/// `Variant` here, except we serialize signature value as string w/o the `()`.
+#[derive(Debug, Type)]
+#[zbus(signature = "v")]
+struct SignatureSerializer<'a>(&'a Signature);
+
+impl Serialize for SignatureSerializer<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut structure = serializer.serialize_struct("Variant", 2)?;
+
+        structure.serialize_field("signature", &Signature::Signature)?;
+
+        let signature_str = self.0.to_string_no_parens();
+        structure.serialize_field("value", &signature_str)?;
+
+        structure.end()
+    }
 }
 
-impl FieldPos {
-    pub fn new_not_present() -> Self {
-        Self { start: 1, end: 0 }
-    }
-
-    pub fn build(msg_buf: &[u8], field_buf: &str) -> Option<Self> {
-        let buf_start = msg_buf.as_ptr() as usize;
-        let field_start = field_buf.as_ptr() as usize;
-        let offset = field_start.checked_sub(buf_start)?;
-        if offset <= msg_buf.len() && offset + field_buf.len() <= msg_buf.len() {
-            Some(Self {
-                start: offset.try_into().ok()?,
-                end: (offset + field_buf.len()).try_into().ok()?,
-            })
-        } else {
-            None
-        }
-    }
-
-    pub fn new<T>(msg_buf: &[u8], field: Option<&T>) -> Self
+impl<'de: 'f, 'f> Deserialize<'de> for Fields<'f> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        T: std::ops::Deref<Target = str>,
+        D: Deserializer<'de>,
     {
-        field
-            .and_then(|f| Self::build(msg_buf, f.deref()))
-            .unwrap_or_else(Self::new_not_present)
+        deserializer.deserialize_seq(FieldsVisitor)
+    }
+}
+
+struct FieldsVisitor;
+
+impl<'de> Visitor<'de> for FieldsVisitor {
+    type Value = Fields<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("D-Bus message header fields")
     }
 
-    /// Reassemble a previously cached field.
-    ///
-    /// **NOTE**: The caller must ensure that the `msg_buff` is the same one `build` was called for.
-    /// Otherwise, you'll get a panic.
-    pub fn read<'m, T>(&self, msg_buf: &'m [u8]) -> Option<T>
+    fn visit_seq<V>(self, mut visitor: V) -> Result<Fields<'de>, V::Error>
     where
-        T: TryFrom<&'m str>,
-        T::Error: std::fmt::Debug,
+        V: SeqAccess<'de>,
     {
-        match self {
-            Self {
-                start: 0..=1,
-                end: 0,
-            } => None,
-            Self { start, end } => {
-                let s = std::str::from_utf8(&msg_buf[(*start as usize)..(*end as usize)])
-                    .expect("Invalid utf8 when reconstructing string");
-                // We already check the fields during the construction of `Self`.
-                T::try_from(s)
-                    .map(Some)
-                    .expect("Invalid field reconstruction")
+        let mut fields = Fields::new();
+        while let Some(field) = visitor.next_element::<Field<'de>>()? {
+            match field {
+                Field::Path(path) => fields.path = Some(path),
+                Field::Interface(interface) => fields.interface = Some(interface),
+                Field::Member(member) => fields.member = Some(member),
+                Field::ErrorName(error_name) => fields.error_name = Some(error_name),
+                Field::ReplySerial(reply_serial) => fields.reply_serial = Some(reply_serial),
+                Field::Destination(destination) => fields.destination = Some(destination),
+                Field::Sender(sender) => fields.sender = Some(sender),
+                Field::Signature(signature) => fields.signature = Cow::Owned(signature),
+                Field::UnixFds(unix_fds) => fields.unix_fds = Some(unix_fds),
+                Field::Unknown => (),
             }
         }
+
+        Ok(fields)
     }
 }
 
-/// A cache of the Message header fields.
-#[derive(Debug, Default, Copy, Clone)]
-pub(crate) struct QuickFields {
-    path: FieldPos,
-    interface: FieldPos,
-    member: FieldPos,
-    error_name: FieldPos,
-    reply_serial: Option<NonZeroU32>,
-    destination: FieldPos,
-    sender: FieldPos,
-    signature: FieldPos,
-    unix_fds: Option<u32>,
+/// A header field: a `(code, variant)` structure, whose code, if it's known, tells the one type
+/// that its variant can hold, and so the type of the value.
+///
+/// The value is deserialized as that type, in a variant whose signature has to be that type
+/// ([`as_variant::Deserialize`]), rather than as a [`Variant`](enum@Variant), as which it could
+/// take far more memory than its bytes, such as 64 bytes for each byte of an `ay` on 64-bit
+/// targets. In the D-Bus format, a variant of another type is so refused from its signature, before
+/// its value is read. The value of a field with an unknown code, which is ignored, is only skipped.
+enum Field<'f> {
+    Path(ObjectPath<'f>),
+    Interface(InterfaceName<'f>),
+    Member(MemberName<'f>),
+    ErrorName(ErrorName<'f>),
+    ReplySerial(NonZeroU32),
+    Destination(BusName<'f>),
+    Sender(UniqueName<'f>),
+    Signature(Signature),
+    UnixFds(u32),
+    Unknown,
 }
 
-impl QuickFields {
-    pub fn new(buf: &[u8], header: &Header<'_>) -> Result<Self> {
-        Ok(Self {
-            path: FieldPos::new(buf, header.path()),
-            interface: FieldPos::new(buf, header.interface()),
-            member: FieldPos::new(buf, header.member()),
-            error_name: FieldPos::new(buf, header.error_name()),
-            reply_serial: header.reply_serial(),
-            destination: FieldPos::new(buf, header.destination()),
-            sender: FieldPos::new(buf, header.sender()),
-            signature: FieldPos::new(buf, header.signature()),
-            unix_fds: header.unix_fds(),
-        })
-    }
-
-    pub fn path<'m>(&self, msg: &'m Message) -> Option<ObjectPath<'m>> {
-        self.path.read(msg.data())
-    }
-
-    pub fn interface<'m>(&self, msg: &'m Message) -> Option<InterfaceName<'m>> {
-        self.interface.read(msg.data())
-    }
-
-    pub fn member<'m>(&self, msg: &'m Message) -> Option<MemberName<'m>> {
-        self.member.read(msg.data())
-    }
-
-    pub fn error_name<'m>(&self, msg: &'m Message) -> Option<ErrorName<'m>> {
-        self.error_name.read(msg.data())
-    }
-
-    pub fn reply_serial(&self) -> Option<NonZeroU32> {
-        self.reply_serial
-    }
-
-    pub fn destination<'m>(&self, msg: &'m Message) -> Option<BusName<'m>> {
-        self.destination.read(msg.data())
-    }
-
-    pub fn sender<'m>(&self, msg: &'m Message) -> Option<UniqueName<'m>> {
-        self.sender.read(msg.data())
-    }
-
-    pub fn signature<'m>(&self, msg: &'m Message) -> Option<Signature<'m>> {
-        self.signature.read(msg.data())
-    }
-
-    pub fn unix_fds(&self) -> Option<u32> {
-        self.unix_fds
+impl<'de: 'f, 'f> Deserialize<'de> for Field<'f> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_tuple(2, FieldVisitor)
     }
 }
 
-impl<'m> Default for Fields<'m> {
-    fn default() -> Self {
-        Self(Vec::with_capacity(MAX_FIELDS_IN_MESSAGE))
+struct FieldVisitor;
+
+impl<'de> Visitor<'de> for FieldVisitor {
+    type Value = Field<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a D-Bus message header field")
+    }
+
+    fn visit_seq<V>(self, mut visitor: V) -> Result<Field<'de>, V::Error>
+    where
+        V: SeqAccess<'de>,
+    {
+        let code = visitor
+            .next_element::<FieldCode>()?
+            .ok_or_else(|| V::Error::invalid_length(0, &self))?;
+        let field = match code {
+            FieldCode::Invalid => {
+                return Err(V::Error::invalid_value(
+                    Unexpected::Unsigned(0),
+                    &"the code of a header field",
+                ));
+            }
+            FieldCode::Path => value(&mut visitor)?.map(Field::Path),
+            FieldCode::Interface => value(&mut visitor)?.map(Field::Interface),
+            FieldCode::Member => value(&mut visitor)?.map(Field::Member),
+            FieldCode::ErrorName => value(&mut visitor)?.map(Field::ErrorName),
+            FieldCode::ReplySerial => value(&mut visitor)?.map(Field::ReplySerial),
+            FieldCode::Destination => value(&mut visitor)?.map(Field::Destination),
+            FieldCode::Sender => value(&mut visitor)?.map(Field::Sender),
+            FieldCode::Signature => {
+                value(&mut visitor)?.map(|BodySignature(signature)| Field::Signature(signature))
+            }
+            FieldCode::UnixFDs => value(&mut visitor)?.map(Field::UnixFds),
+            FieldCode::Unknown => visitor
+                .next_element::<IgnoredAny>()?
+                .map(|_| Field::Unknown),
+        };
+
+        field.ok_or_else(|| V::Error::invalid_length(1, &self))
     }
 }
 
-impl<'m> std::ops::Deref for Fields<'m> {
-    type Target = [Field<'m>];
+/// The value of a field, of type `T`, out of the variant that holds it, which is next in
+/// `visitor`.
+fn value<'de, V, T>(visitor: &mut V) -> Result<Option<T>, V::Error>
+where
+    V: SeqAccess<'de>,
+    T: Type + Deserialize<'de> + 'de,
+{
+    let value = visitor.next_element::<as_variant::Deserialize<'de, T>>()?;
 
-    fn deref(&self) -> &Self::Target {
-        self.get()
+    Ok(value.map(|value| value.0))
+}
+
+/// The signature of a message body, as its signature field holds it: the signature of the body's
+/// values, parsed by [`Signature::from_message_body_bytes`], so that a body of one structure,
+/// `(su)`, keeps a signature apart from that of a body of its fields, `su`.
+struct BodySignature(Signature);
+
+impl Type for BodySignature {
+    const SIGNATURE: &'static Signature = &Signature::Signature;
+}
+
+impl<'de> Deserialize<'de> for BodySignature {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(BodySignatureVisitor)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Field, Fields};
+struct BodySignatureVisitor;
 
-    #[test]
-    fn test() {
-        let mut mf = Fields::new();
-        assert_eq!(mf.len(), 0);
-        mf.add(Field::ReplySerial(42.try_into().unwrap()));
-        assert_eq!(mf.len(), 1);
-        mf.add(Field::ReplySerial(43.try_into().unwrap()));
-        assert_eq!(mf.len(), 2);
+impl Visitor<'_> for BodySignatureVisitor {
+    type Value = BodySignature;
 
-        let mut mf = Fields::new();
-        assert_eq!(mf.len(), 0);
-        mf.replace(Field::ReplySerial(42.try_into().unwrap()));
-        assert_eq!(mf.len(), 1);
-        mf.replace(Field::ReplySerial(43.try_into().unwrap()));
-        assert_eq!(mf.len(), 1);
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the signature of a D-Bus message body")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<BodySignature, E>
+    where
+        E: Error,
+    {
+        Signature::from_message_body_bytes(value.as_bytes())
+            .map(BodySignature)
+            .map_err(Error::custom)
     }
 }

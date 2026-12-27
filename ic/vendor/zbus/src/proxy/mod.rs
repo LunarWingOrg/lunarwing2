@@ -1,33 +1,34 @@
 //! The client-side proxy API.
 
-use enumflags2::{bitflags, BitFlags};
-use event_listener::{Event, EventListener};
+use crate::{
+    AsyncDrop, Basic, Connection, Error, MatchRule, MessageStream, ObjectPath, OwnedMatchRule,
+    OwnedVariant, Result, Str, Variant, as_variant,
+    fdo::{self, IntrospectableProxy, NameOwnerChanged, PropertiesChangedStream, PropertiesProxy},
+    log::{Instrument, debug, info_span, trace, warn},
+    message::{Flags, Message, Sequence, Type},
+    names::{BusName, InterfaceName, MemberName, UniqueName},
+    runtime::{Runtime, Task},
+    utils::fmt_bitflags,
+};
 use futures_core::{ready, stream};
-use futures_util::{future::Either, stream::Map};
-use ordered_stream::{join as join_streams, FromFuture, Join, OrderedStream, PollResult};
-use static_assertions::assert_impl_all;
+use ordered_stream::{FromFuture, Join, Map, OrderedStream, PollResult, join as join_streams};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
+    num::NonZeroUsize,
     ops::Deref,
     pin::Pin,
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard},
     task::{Context, Poll},
 };
-use tracing::{debug, info_span, instrument, trace, Instrument};
-
-use zbus_names::{BusName, InterfaceName, MemberName, UniqueName};
-use zvariant::{ObjectPath, OwnedValue, Str, Value};
-
-use crate::{
-    fdo::{self, IntrospectableProxy, NameOwnerChanged, PropertiesChangedStream, PropertiesProxy},
-    message::{Flags, Message, Sequence, Type},
-    AsyncDrop, Connection, Error, Executor, MatchRule, MessageStream, OwnedMatchRule, Result, Task,
-};
+use zruntime::{Event, EventListener};
 
 mod builder;
-pub use builder::{Builder, CacheProperties, ProxyDefault};
+pub use builder::{Builder, CacheProperties};
+
+mod defaults;
+pub use defaults::Defaults;
 
 /// A client-side interface proxy.
 ///
@@ -61,17 +62,12 @@ pub use builder::{Builder, CacheProperties, ProxyDefault};
 ///
 /// # Note
 ///
-/// It is recommended to use the [`proxy`] macro, which provides a more convenient and
-/// type-safe *façade* `Proxy` derived from a Rust trait.
-///
-/// [`futures` crate]: https://crates.io/crates/futures
-/// [`proxy`]: attr.proxy.html
+/// It is recommended to use the [`macro@crate::proxy`] macro, which provides a more
+/// convenient and type-safe *façade* `Proxy` derived from a Rust trait.
 #[derive(Clone, Debug)]
 pub struct Proxy<'a> {
     pub(crate) inner: Arc<ProxyInner<'a>>,
 }
-
-assert_impl_all!(Proxy<'_>: Send, Sync, Unpin);
 
 /// This is required to avoid having the Drop impl extend the lifetime 'a, which breaks zbus_xmlgen
 /// (and possibly other crates).
@@ -123,25 +119,25 @@ pub struct PropertyChanged<'a, T> {
     phantom: std::marker::PhantomData<T>,
 }
 
-impl<'a, T> PropertyChanged<'a, T> {
-    // The name of the property that changed.
+impl<T> PropertyChanged<'_, T> {
+    /// The name of the property that changed.
     pub fn name(&self) -> &str {
         self.name
     }
 
-    // Get the raw value of the property that changed.
-    //
-    // If the notification signal contained the new value, it has been cached already and this call
-    // will return that value. Otherwise (i-e invalidated property), a D-Bus call is made to fetch
-    // and cache the new value.
-    pub async fn get_raw<'p>(&'p self) -> Result<impl Deref<Target = Value<'static>> + 'p> {
+    /// Get the raw value of the property that changed.
+    ///
+    /// If the notification signal contained the new value, it has been cached already and this call
+    /// will return that value. Otherwise (i.e. invalidated property), a D-Bus call is made to fetch
+    /// and cache the new value.
+    pub async fn get_raw(&self) -> Result<impl Deref<Target = Variant<'static>> + '_> {
         struct Wrapper<'w> {
             name: &'w str,
             values: RwLockReadGuard<'w, HashMap<String, PropertyValue>>,
         }
 
-        impl<'w> Deref for Wrapper<'w> {
-            type Target = Value<'static>;
+        impl Deref for Wrapper<'_> {
+            type Target = Variant<'static>;
 
             fn deref(&self) -> &Self::Target {
                 self.values
@@ -194,18 +190,17 @@ impl<'a, T> PropertyChanged<'a, T> {
 
 impl<T> PropertyChanged<'_, T>
 where
-    T: TryFrom<zvariant::OwnedValue>,
-    T::Error: Into<crate::Error>,
+    T: serde::de::DeserializeOwned + crate::Type,
 {
-    // Get the value of the property that changed.
-    //
-    // If the notification signal contained the new value, it has been cached already and this call
-    // will return that value. Otherwise (i-e invalidated property), a D-Bus call is made to fetch
-    // and cache the new value.
+    /// Get the value of the property that changed.
+    ///
+    /// If the notification signal contained the new value, it has been cached already and this call
+    /// will return that value. Otherwise (i.e. invalidated property), a D-Bus call is made to fetch
+    /// and cache the new value.
     pub async fn get(&self) -> Result<T> {
         self.get_raw()
             .await
-            .and_then(|v| T::try_from(OwnedValue::try_from(&*v)?).map_err(Into::into))
+            .and_then(|value| convert_property_value(&value))
     }
 }
 
@@ -266,12 +261,12 @@ enum CachingResult {
 }
 
 impl PropertiesCache {
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, level = "trace"))]
     fn new(
         proxy: PropertiesProxy<'static>,
         interface: InterfaceName<'static>,
-        executor: &Executor<'_>,
-        uncached_properties: HashSet<zvariant::Str<'static>>,
+        runtime: &Runtime,
+        uncached_properties: HashSet<crate::Str<'static>>,
     ) -> (Arc<Self>, Task<()>) {
         let cache = Arc::new(PropertiesCache {
             values: Default::default(),
@@ -302,6 +297,10 @@ impl PropertiesCache {
                         (prop_changes, interface, uncached_properties)
                     }
                     Err(e) => {
+                        warn!(
+                            "Failed to populate properties cache via GetAll: {e}. \
+                             Property change streams will not produce values."
+                        );
                         ready.notify(usize::MAX);
                         *caching_result = CachingResult::Cached { result: Err(e) };
 
@@ -318,21 +317,21 @@ impl PropertiesCache {
             }
         }
         .instrument(info_span!("{}", task_name));
-        let task = executor.spawn(proxy_caching, &task_name);
+        let task = runtime.spawn(task_name, proxy_caching);
 
         (cache, task)
     }
 
-    // new() runs this in a task it spawns for initialization of properties cache.
+    /// new() runs this in a task it spawns for initialization of properties cache.
     async fn init(
         &self,
         proxy: PropertiesProxy<'static>,
         interface: InterfaceName<'static>,
-        uncached_properties: HashSet<zvariant::Str<'static>>,
+        uncached_properties: HashSet<crate::Str<'static>>,
     ) -> Result<(
-        PropertiesChangedStream<'static>,
+        PropertiesChangedStream,
         InterfaceName<'static>,
-        HashSet<zvariant::Str<'static>>,
+        HashSet<crate::Str<'static>>,
     )> {
         use ordered_stream::OrderedStreamExt;
 
@@ -346,7 +345,7 @@ impl PropertiesCache {
                 proxy.inner().path(),
                 Some(proxy.inner().interface()),
                 "GetAll",
-                BitFlags::empty(),
+                Flags::empty(),
                 &interface,
             )
             .await
@@ -359,9 +358,15 @@ impl PropertiesCache {
                 Some(Either::Left(_update)) => {
                     // discard updates prior to the initial population
                 }
+                Some(Either::Right(Err(Error::FDO(e)))) => match &*e {
+                    // The service isn't on the bus (yet) but may appear later, so keep watching
+                    // for changes.
+                    fdo::Error::ServiceUnknown(_) => break,
+                    _ => return Err(Error::FDO(e)),
+                },
                 Some(Either::Right(populate)) => {
                     populate?.body().deserialize().map(|values| {
-                        self.update_cache(&uncached_properties, &values, Vec::new(), &interface);
+                        self.update_cache(&uncached_properties, &values, &[], &interface);
                     })?;
                     break;
                 }
@@ -371,15 +376,15 @@ impl PropertiesCache {
         if let Some((Either::Left(update), _)) = Pin::new(&mut join).take_buffered() {
             // if an update was buffered, then it happened after the get_all returned and needs to
             // be applied before we discard the join
-            if let Ok(args) = update.args() {
-                if args.interface_name == interface {
-                    self.update_cache(
-                        &uncached_properties,
-                        &args.changed_properties,
-                        args.invalidated_properties,
-                        &interface,
-                    );
-                }
+            if let Ok(args) = update.args()
+                && args.interface_name == interface
+            {
+                self.update_cache(
+                    &uncached_properties,
+                    &args.changed_properties,
+                    &args.invalidated_properties,
+                    &interface,
+                );
             }
         }
         // This is needed to avoid a "implementation of `OrderedStream` is not general enough"
@@ -390,27 +395,25 @@ impl PropertiesCache {
         Ok((prop_changes, interface, uncached_properties))
     }
 
-    // new() runs this in a task it spawns for keeping the cache in sync.
-    #[instrument(skip_all)]
+    /// new() runs this in a task it spawns for keeping the cache in sync.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, level = "trace"))]
     async fn keep_updated(
         &self,
-        mut prop_changes: PropertiesChangedStream<'static>,
+        mut prop_changes: PropertiesChangedStream,
         interface: InterfaceName<'static>,
-        uncached_properties: HashSet<zvariant::Str<'static>>,
+        uncached_properties: HashSet<crate::Str<'static>>,
     ) -> Result<()> {
-        use futures_util::StreamExt;
-
         trace!("Listening for property changes on {interface}...");
-        while let Some(update) = prop_changes.next().await {
-            if let Ok(args) = update.args() {
-                if args.interface_name == interface {
-                    self.update_cache(
-                        &uncached_properties,
-                        &args.changed_properties,
-                        args.invalidated_properties,
-                        &interface,
-                    );
-                }
+        while let Some(update) = crate::utils::next(&mut prop_changes).await {
+            if let Ok(args) = update.args()
+                && args.interface_name == interface
+            {
+                self.update_cache(
+                    &uncached_properties,
+                    &args.changed_properties,
+                    &args.invalidated_properties,
+                    &interface,
+                );
             }
         }
 
@@ -420,14 +423,14 @@ impl PropertiesCache {
     fn update_cache(
         &self,
         uncached_properties: &HashSet<Str<'_>>,
-        changed: &HashMap<&str, Value<'_>>,
-        invalidated: Vec<&str>,
+        changed: &HashMap<&str, Variant<'_>>,
+        invalidated: &[&str],
         interface: &InterfaceName<'_>,
     ) {
         let mut values = self.values.write().expect("lock poisoned");
 
         for inval in invalidated {
-            if uncached_properties.contains(&Str::from(inval)) {
+            if uncached_properties.contains(&Str::from(*inval)) {
                 debug!(
                     "Ignoring invalidation of uncached property `{}.{}`",
                     interface, inval
@@ -436,7 +439,7 @@ impl PropertiesCache {
             }
             trace!("Property `{interface}.{inval}` invalidated");
 
-            if let Some(entry) = values.get_mut(inval) {
+            if let Some(entry) = values.get_mut(*inval) {
                 entry.value = None;
                 entry.event.notify(usize::MAX);
             }
@@ -454,11 +457,12 @@ impl PropertiesCache {
 
             let entry = values.entry(property_name.to_string()).or_default();
 
-            let value = match OwnedValue::try_from(value) {
+            let value = match OwnedVariant::try_from(value) {
                 Ok(value) => value,
                 Err(e) => {
                     debug!(
-                        "Failed to convert property `{interface}.{property_name}` to OwnedValue: {e}"
+                        "Failed to convert property `{interface}.{property_name}` to \
+                         OwnedVariant: {e}"
                     );
                     continue;
                 }
@@ -468,7 +472,7 @@ impl PropertiesCache {
         }
     }
 
-    /// Wait for the cache to be populated and return any error encountered during population
+    /// Wait for the cache to be populated and return any error encountered during population.
     pub(crate) async fn ready(&self) -> Result<()> {
         let listener = match &*self.caching_result.read().expect("lock poisoned") {
             CachingResult::Caching { ready } => ready.listen(),
@@ -539,12 +543,12 @@ impl<'a> ProxyInner<'a> {
         let conn = &self.inner_without_borrows.conn;
         let signal_rule: OwnedMatchRule = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender("org.freedesktop.DBus")?
-            .path("/org/freedesktop/DBus")?
-            .interface("org.freedesktop.DBus")?
-            .member("NameOwnerChanged")?
-            .add_arg(well_known_name.as_str())?
-            .build()
+            .sender("org.freedesktop.DBus")
+            .path("/org/freedesktop/DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .add_arg(well_known_name.as_str())
+            .build()?
             .to_owned()
             .into();
 
@@ -568,7 +572,7 @@ impl<'a> ProxyInner<'a> {
     }
 }
 
-const MAX_NAME_OWNER_CHANGED_SIGNALS_QUEUED: usize = 8;
+const MAX_NAME_OWNER_CHANGED_SIGNALS_QUEUED: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 impl<'a> Proxy<'a> {
     /// Create a new `Proxy` for the given destination/path/interface.
@@ -587,9 +591,9 @@ impl<'a> Proxy<'a> {
         I::Error: Into<Error>,
     {
         Builder::new(conn)
-            .destination(destination)?
-            .path(path)?
-            .interface(interface)?
+            .destination(destination)
+            .path(path)
+            .interface(interface)
             .build()
             .await
     }
@@ -611,9 +615,9 @@ impl<'a> Proxy<'a> {
         I::Error: Into<Error>,
     {
         Builder::new(&conn)
-            .destination(destination)?
-            .path(path)?
-            .interface(interface)?
+            .destination(destination)
+            .path(path)
+            .interface(interface)
             .build()
             .await
     }
@@ -624,28 +628,28 @@ impl<'a> Proxy<'a> {
     }
 
     /// Get a reference to the destination service name.
-    pub fn destination(&self) -> &BusName<'_> {
+    pub fn destination(&self) -> &BusName<'a> {
         &self.inner.destination
     }
 
     /// Get a reference to the object path.
-    pub fn path(&self) -> &ObjectPath<'_> {
+    pub fn path(&self) -> &ObjectPath<'a> {
         &self.inner.path
     }
 
     /// Get a reference to the interface.
-    pub fn interface(&self) -> &InterfaceName<'_> {
+    pub fn interface(&self) -> &InterfaceName<'a> {
         &self.inner.interface
     }
 
     /// Introspect the associated object, and return the XML description.
     ///
-    /// See the [xml](xml/index.html) module for parsing the
+    /// See the [xml](https://docs.rs/zbus_xml) crate for parsing the
     /// result.
     pub async fn introspect(&self) -> fdo::Result<String> {
         let proxy = IntrospectableProxy::builder(&self.inner.inner_without_borrows.conn)
-            .destination(&self.inner.destination)?
-            .path(&self.inner.path)?
+            .destination(&self.inner.destination)
+            .path(&self.inner.path)
             .build()
             .await?;
 
@@ -654,31 +658,25 @@ impl<'a> Proxy<'a> {
 
     fn properties_proxy(&self) -> PropertiesProxy<'_> {
         PropertiesProxy::builder(&self.inner.inner_without_borrows.conn)
-            // Safe because already checked earlier
             .destination(self.inner.destination.as_ref())
-            .unwrap()
-            // Safe because already checked earlier
             .path(self.inner.path.as_ref())
-            .unwrap()
             // does not have properties
             .cache_properties(CacheProperties::No)
             .build_internal()
-            .unwrap()
+            // Safe because the destination and path were already checked.
+            .expect("invalid properties proxy")
             .into()
     }
 
     fn owned_properties_proxy(&self) -> PropertiesProxy<'static> {
         PropertiesProxy::builder(&self.inner.inner_without_borrows.conn)
-            // Safe because already checked earlier
             .destination(self.inner.destination.to_owned())
-            .unwrap()
-            // Safe because already checked earlier
             .path(self.inner.path.to_owned())
-            .unwrap()
             // does not have properties
             .cache_properties(CacheProperties::No)
             .build_internal()
-            .unwrap()
+            // Safe because the destination and path were already checked.
+            .expect("invalid properties proxy")
             .into()
     }
 
@@ -687,22 +685,19 @@ impl<'a> Proxy<'a> {
     /// Use PropertiesCache::ready() to wait for the cache to be populated and to get any errors
     /// encountered in the population.
     pub(crate) fn get_property_cache(&self) -> Option<&Arc<PropertiesCache>> {
-        let cache = match &self.inner.property_cache {
-            Some(cache) => cache,
-            None => return None,
-        };
+        let cache = self.inner.property_cache.as_ref()?;
         let (cache, _) = &cache.get_or_init(|| {
             let proxy = self.owned_properties_proxy();
             let interface = self.interface().to_owned();
-            let uncached_properties: HashSet<zvariant::Str<'static>> = self
+            let uncached_properties: HashSet<crate::Str<'static>> = self
                 .inner
                 .uncached_properties
                 .iter()
                 .map(|s| s.to_owned())
                 .collect();
-            let executor = self.connection().executor();
+            let runtime = self.connection().runtime();
 
-            PropertiesCache::new(proxy, interface, executor, uncached_properties)
+            PropertiesCache::new(proxy, interface, runtime, uncached_properties)
         });
 
         Some(cache)
@@ -716,12 +711,11 @@ impl<'a> Proxy<'a> {
     /// the peer.
     pub fn cached_property<T>(&self, property_name: &str) -> Result<Option<T>>
     where
-        T: TryFrom<OwnedValue>,
-        T::Error: Into<Error>,
+        T: serde::de::DeserializeOwned + crate::Type,
     {
         self.cached_property_raw(property_name)
             .as_deref()
-            .map(|v| T::try_from(OwnedValue::try_from(v)?).map_err(Into::into))
+            .map(convert_property_value)
             .transpose()
     }
 
@@ -732,7 +726,7 @@ impl<'a> Proxy<'a> {
     pub fn cached_property_raw<'p>(
         &'p self,
         property_name: &'p str,
-    ) -> Option<impl Deref<Target = Value<'static>> + 'p> {
+    ) -> Option<impl Deref<Target = Variant<'static>> + 'p> {
         if let Some(values) = self
             .inner
             .property_cache
@@ -752,7 +746,7 @@ impl<'a> Proxy<'a> {
             }
 
             impl Deref for Wrapper<'_> {
-                type Target = Value<'static>;
+                type Target = Variant<'static>;
 
                 fn deref(&self) -> &Self::Target {
                     self.values
@@ -772,7 +766,7 @@ impl<'a> Proxy<'a> {
         }
     }
 
-    async fn get_proxy_property(&self, property_name: &str) -> Result<OwnedValue> {
+    async fn get_proxy_property(&self, property_name: &str) -> Result<OwnedVariant> {
         Ok(self
             .properties_proxy()
             .get(self.inner.interface.as_ref(), property_name)
@@ -785,8 +779,7 @@ impl<'a> Proxy<'a> {
     /// `Get` method of the `org.freedesktop.DBus.Properties` interface.
     pub async fn get_property<T>(&self, property_name: &str) -> Result<T>
     where
-        T: TryFrom<OwnedValue>,
-        T::Error: Into<Error>,
+        T: serde::de::DeserializeOwned + crate::Type,
     {
         if let Some(cache) = self.get_property_cache() {
             cache.ready().await?;
@@ -796,19 +789,29 @@ impl<'a> Proxy<'a> {
         }
 
         let value = self.get_proxy_property(property_name).await?;
-        value.try_into().map_err(Into::into)
+        convert_property_value(&value)
     }
 
     /// Set the property `property_name`.
     ///
     /// Effectively, call the `Set` method of the `org.freedesktop.DBus.Properties` interface.
-    pub async fn set_property<'t, T>(&self, property_name: &str, value: T) -> fdo::Result<()>
+    pub async fn set_property<T>(&self, property_name: &str, value: T) -> fdo::Result<()>
     where
-        T: 't + Into<Value<'t>>,
+        T: serde::Serialize + crate::Type,
     {
         self.properties_proxy()
-            .set(self.inner.interface.as_ref(), property_name, &value.into())
-            .await
+            .inner()
+            .call::<_, _, ()>(
+                "Set",
+                &crate::DynamicTuple((
+                    self.inner.interface.as_ref(),
+                    property_name,
+                    as_variant::Serialize(&value),
+                )),
+            )
+            .await?;
+
+        Ok(())
     }
 
     /// Call a method and return the reply.
@@ -822,7 +825,7 @@ impl<'a> Proxy<'a> {
     where
         M: TryInto<MemberName<'m>>,
         M::Error: Into<Error>,
-        B: serde::ser::Serialize + zvariant::DynamicType,
+        B: serde::ser::Serialize + crate::DynamicType,
     {
         self.inner
             .inner_without_borrows
@@ -846,8 +849,8 @@ impl<'a> Proxy<'a> {
     where
         M: TryInto<MemberName<'m>>,
         M::Error: Into<Error>,
-        B: serde::ser::Serialize + zvariant::DynamicType,
-        R: for<'d> zvariant::DynamicDeserialize<'d>,
+        B: serde::ser::Serialize + crate::DynamicType,
+        R: for<'d> crate::wire::DynamicDeserialize<'d>,
     {
         let reply = self.call_method(method_name, body).await?;
 
@@ -858,24 +861,23 @@ impl<'a> Proxy<'a> {
     /// method flags to control the way the method call message is sent and handled.
     ///
     /// Use [`call`] instead if you do not need any special handling via additional flags.
-    /// If the `NoReplyExpected` flag is passed , this will return None immediately
-    /// after sending the message, similar to [`call_noreply`]
+    /// If the `NO_REPLY_EXPECTED` flag is passed, this will return None immediately
+    /// after sending the message, similar to [`call_noreply`].
     ///
     /// [`call`]: struct.Proxy.html#method.call
     /// [`call_noreply`]: struct.Proxy.html#method.call_noreply
     pub async fn call_with_flags<'m, M, B, R>(
         &self,
         method_name: M,
-        flags: BitFlags<MethodFlags>,
+        flags: MethodFlags,
         body: &B,
     ) -> Result<Option<R>>
     where
         M: TryInto<MemberName<'m>>,
         M::Error: Into<Error>,
-        B: serde::ser::Serialize + zvariant::DynamicType,
-        R: for<'d> zvariant::DynamicDeserialize<'d>,
+        B: serde::ser::Serialize + crate::DynamicType,
+        R: for<'d> crate::wire::DynamicDeserialize<'d>,
     {
-        let flags = flags.iter().map(Flags::from).collect::<BitFlags<_>>();
         match self
             .inner
             .inner_without_borrows
@@ -885,7 +887,7 @@ impl<'a> Proxy<'a> {
                 self.path(),
                 Some(self.interface()),
                 method_name,
-                flags,
+                flags.into(),
                 body,
             )
             .await?
@@ -895,21 +897,28 @@ impl<'a> Proxy<'a> {
         }
     }
 
-    /// Call a method without expecting a reply
+    /// Call a method without expecting a reply.
     ///
-    /// This sets the `NoReplyExpected` flag on the calling message and does not wait for a reply.
+    /// This sets the `NO_REPLY_EXPECTED` flag on the calling message and does not wait for a
+    /// reply.
     pub async fn call_noreply<'m, M, B>(&self, method_name: M, body: &B) -> Result<()>
     where
         M: TryInto<MemberName<'m>>,
         M::Error: Into<Error>,
-        B: serde::ser::Serialize + zvariant::DynamicType,
+        B: serde::ser::Serialize + crate::DynamicType,
     {
-        self.call_with_flags::<_, _, ()>(method_name, MethodFlags::NoReplyExpected.into(), body)
+        self.call_with_flags::<_, _, ()>(method_name, MethodFlags::NO_REPLY_EXPECTED, body)
             .await?;
         Ok(())
     }
 
-    /// Create a stream for signal named `signal_name`.
+    /// Create a stream for the signal named `signal_name`.
+    ///
+    /// # Errors
+    ///
+    /// Apart from general I/O errors that can result from socket communications, calling this
+    /// method will also result in an error if the destination service has not yet registered its
+    /// well-known name with the bus (assuming you're using the well-known name as destination).
     pub async fn receive_signal<'m, M>(&self, signal_name: M) -> Result<SignalStream<'m>>
     where
         M: TryInto<MemberName<'m>>,
@@ -925,7 +934,7 @@ impl<'a> Proxy<'a> {
     /// this method where possible. Note that this filtering is limited to arguments of string
     /// types.
     ///
-    /// The arguments are passed as a tuples of argument index and expected value.
+    /// The arguments are passed as tuples of argument index and expected value.
     pub async fn receive_signal_with_args<'m, M>(
         &self,
         signal_name: M,
@@ -959,7 +968,8 @@ impl<'a> Proxy<'a> {
     /// Note that zbus doesn't queue the updates. If the listener is slower than the receiver, it
     /// will only receive the last update.
     ///
-    /// If caching is not enabled on this proxy, the resulting stream will not return any events.
+    /// The stream will yield the current value first, then wait for the value changes. If caching
+    /// is not enabled on this proxy, the resulting stream will not return any events.
     pub async fn receive_property_changed<'name: 'a, T>(
         &self,
         name: &'name str,
@@ -970,7 +980,11 @@ impl<'a> Proxy<'a> {
             let entry = values
                 .entry(name.to_string())
                 .or_insert_with(PropertyValue::default);
-            entry.event.listen()
+            let listener = entry.event.listen();
+            if entry.value.is_some() {
+                entry.event.notify(1);
+            }
+            listener
         } else {
             Event::new().listen()
         };
@@ -994,8 +1008,8 @@ impl<'a> Proxy<'a> {
     ///
     /// Note that zbus doesn't queue the updates. If the listener is slower than the receiver, it
     /// will only receive the last update.
-    pub async fn receive_owner_changed(&self) -> Result<OwnerChangedStream<'_>> {
-        use futures_util::StreamExt;
+    pub async fn receive_owner_changed(&self) -> Result<OwnerChangedStream<'a>> {
+        use ordered_stream::OrderedStreamExt;
         let dbus_proxy = fdo::DBusProxy::builder(self.connection())
             .cache_properties(CacheProperties::No)
             .build()
@@ -1006,9 +1020,8 @@ impl<'a> Proxy<'a> {
                 .await?
                 .map(Box::new(move |signal| {
                     let args = signal.args().unwrap();
-                    let new_owner = args.new_owner().as_ref().map(|owner| owner.to_owned());
 
-                    new_owner
+                    args.new_owner().as_ref().map(|owner| owner.to_owned())
                 })),
             name: self.destination().clone(),
         })
@@ -1017,56 +1030,85 @@ impl<'a> Proxy<'a> {
 
 #[derive(Debug, Default)]
 struct PropertyValue {
-    value: Option<OwnedValue>,
+    value: Option<OwnedVariant>,
     event: Event,
 }
 
 /// Flags to use with [`Proxy::call_with_flags`].
-#[bitflags]
-#[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum MethodFlags {
-    /// No response is expected from this method call, regardless of whether the
-    /// signature for the interface method indicates a reply type. When passed,
-    /// `call_with_flags` will return `Ok(None)` immediately after successfully
-    /// sending the method call.
-    ///
-    /// Errors encountered while *making* the call will still be returned as
-    /// an `Err` variant, but any errors that are triggered by the receiver's
-    /// handling of the call will not be delivered.
-    NoReplyExpected = 0x1,
+///
+/// This is a [`bitflags`](https://docs.rs/bitflags) type: a set of zero or more of the flags
+/// below, combined with `|`. They are the subset of the message header [`Flags`] that a method
+/// call can set, with the same values.
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    crate::Type,
+    Variant,
+    OwnedVariant,
+)]
+pub struct MethodFlags(u8);
 
-    /// When set on a call whose destination is a message bus, this flag will instruct
-    /// the bus not to [launch][al] a service to handle the call if no application
-    /// on the bus owns the requested name.
-    ///
-    /// This flag is ignored when using a peer-to-peer connection.
-    ///
-    /// [al]: https://dbus.freedesktop.org/doc/dbus-specification.html#message-bus-starting-services
-    NoAutoStart = 0x2,
+bitflags::bitflags! {
+    impl MethodFlags: u8 {
+        /// No response is expected from this method call, regardless of whether the
+        /// signature for the interface method indicates a reply type. When passed,
+        /// `call_with_flags` will return `Ok(None)` immediately after successfully
+        /// sending the method call.
+        ///
+        /// Errors encountered while *making* the call will still be returned as
+        /// an `Err` variant, but any errors that are triggered by the receiver's
+        /// handling of the call will not be delivered.
+        const NO_REPLY_EXPECTED = 0x1;
 
-    /// Indicates to the receiver that this client is prepared to wait for interactive
-    /// authorization, which might take a considerable time to complete. For example, the receiver
-    /// may query the user for confirmation via [polkit] or a similar framework.
-    ///
-    /// [polkit]: https://gitlab.freedesktop.org/polkit/polkit/
-    AllowInteractiveAuth = 0x4,
-}
+        /// When set on a call whose destination is a message bus, this flag will instruct
+        /// the bus not to [launch][al] a service to handle the call if no application
+        /// on the bus owns the requested name.
+        ///
+        /// This flag is ignored when using a peer-to-peer connection.
+        ///
+        /// [al]:
+        /// https://dbus.freedesktop.org/doc/dbus-specification.html#message-bus-starting-services
+        const NO_AUTO_START = 0x2;
 
-assert_impl_all!(MethodFlags: Send, Sync, Unpin);
-
-impl From<MethodFlags> for Flags {
-    fn from(method_flag: MethodFlags) -> Self {
-        match method_flag {
-            MethodFlags::NoReplyExpected => Self::NoReplyExpected,
-            MethodFlags::NoAutoStart => Self::NoAutoStart,
-            MethodFlags::AllowInteractiveAuth => Self::AllowInteractiveAuth,
-        }
+        /// Indicates to the receiver that this client is prepared to wait for interactive
+        /// authorization, which might take a considerable time to complete. For example, the
+        /// receiver may query the user for confirmation via [polkit] or a similar framework.
+        ///
+        /// [polkit]: https://gitlab.freedesktop.org/polkit/polkit/
+        const ALLOW_INTERACTIVE_AUTH = 0x4;
     }
 }
 
-type OwnerChangedStreamMap<'a> = Map<
-    fdo::NameOwnerChangedStream<'a>,
+impl From<MethodFlags> for Flags {
+    fn from(method_flags: MethodFlags) -> Self {
+        // Each method flag has the bit of the header flag of the same name; the
+        // `method_flags_convert_to_header_flags` test checks this. Truncating keeps a bit outside
+        // the defined flags, as `MethodFlags::from_bits_retain` can produce, off the wire.
+        Self::from_bits_truncate(method_flags.bits())
+    }
+}
+
+impl fmt::Debug for MethodFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt_bitflags("MethodFlags", self, f)
+    }
+}
+
+impl Basic for MethodFlags {
+    const SIGNATURE_CHAR: char = u8::SIGNATURE_CHAR;
+    const SIGNATURE_STR: &'static str = u8::SIGNATURE_STR;
+}
+
+type OwnerChangedStreamMap = Map<
+    fdo::NameOwnerChangedStream,
     Box<dyn FnMut(fdo::NameOwnerChanged) -> Option<UniqueName<'static>> + Send + Sync + Unpin>,
 >;
 
@@ -1074,25 +1116,35 @@ type OwnerChangedStreamMap<'a> = Map<
 ///
 /// Use [`Proxy::receive_owner_changed`] to create an instance of this type.
 pub struct OwnerChangedStream<'a> {
-    stream: OwnerChangedStreamMap<'a>,
+    stream: OwnerChangedStreamMap,
     name: BusName<'a>,
 }
 
-assert_impl_all!(OwnerChangedStream<'_>: Send, Sync, Unpin);
-
-impl OwnerChangedStream<'_> {
+impl<'a> OwnerChangedStream<'a> {
     /// The bus name being tracked.
-    pub fn name(&self) -> &BusName<'_> {
+    pub fn name(&self) -> &BusName<'a> {
         &self.name
     }
 }
 
-impl<'a> stream::Stream for OwnerChangedStream<'a> {
+impl stream::Stream for OwnerChangedStream<'_> {
     type Item = Option<UniqueName<'static>>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        use futures_util::StreamExt;
-        self.get_mut().stream.poll_next_unpin(cx)
+        OrderedStream::poll_next_before(self, cx, None).map(|res| res.into_data())
+    }
+}
+
+impl OrderedStream for OwnerChangedStream<'_> {
+    type Data = Option<UniqueName<'static>>;
+    type Ordering = Sequence;
+
+    fn poll_next_before(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        before: Option<&Self::Ordering>,
+    ) -> Poll<PollResult<Self::Ordering, Self::Data>> {
+        Pin::new(&mut self.get_mut().stream).poll_next_before(cx, before)
     }
 }
 
@@ -1122,16 +1174,16 @@ impl<'a> SignalStream<'a> {
     ) -> Result<SignalStream<'a>> {
         let mut rule_builder = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(proxy.destination())?
-            .path(proxy.path())?
-            .interface(proxy.interface())?;
+            .sender(proxy.destination())
+            .path(proxy.path())
+            .interface(proxy.interface());
         if let Some(name) = &signal_name {
-            rule_builder = rule_builder.member(name)?;
+            rule_builder = rule_builder.member(name);
         }
         for (i, arg) in args {
-            rule_builder = rule_builder.arg(*i, *arg)?;
+            rule_builder = rule_builder.arg(*i, *arg);
         }
-        let signal_rule: OwnedMatchRule = rule_builder.build().to_owned().into();
+        let signal_rule: OwnedMatchRule = rule_builder.build()?.to_owned().into();
         let conn = proxy.connection();
 
         let (src_unique_name, stream) = match proxy.destination().to_owned() {
@@ -1147,12 +1199,12 @@ impl<'a> SignalStream<'a> {
 
                 let name_owner_changed_rule = MatchRule::builder()
                     .msg_type(Type::Signal)
-                    .sender("org.freedesktop.DBus")?
-                    .path("/org/freedesktop/DBus")?
-                    .interface("org.freedesktop.DBus")?
-                    .member("NameOwnerChanged")?
-                    .add_arg(name.as_str())?
-                    .build();
+                    .sender("org.freedesktop.DBus")
+                    .path("/org/freedesktop/DBus")
+                    .interface("org.freedesktop.DBus")
+                    .member("NameOwnerChanged")
+                    .add_arg(name.as_str())
+                    .build()?;
                 let name_owner_changed_stream = MessageStream::for_match_rule(
                     name_owner_changed_rule,
                     conn,
@@ -1167,7 +1219,7 @@ impl<'a> SignalStream<'a> {
                         "/org/freedesktop/DBus",
                         Some("org.freedesktop.DBus"),
                         "GetNameOwner",
-                        BitFlags::empty(),
+                        Flags::empty(),
                         &name,
                     )
                     .await
@@ -1193,7 +1245,9 @@ impl<'a> SignalStream<'a> {
                         }
                         Some(Either::Left(Err(_))) => (),
                         Some(Either::Right(Ok(response))) => {
-                            break Some(response.body().deserialize::<UniqueName<'_>>()?.to_owned())
+                            break Some(
+                                response.body().deserialize::<UniqueName<'_>>()?.to_owned(),
+                            );
                         }
                         Some(Either::Right(Err(e))) => {
                             // Probably the name is not owned. Not a problem but let's still log it.
@@ -1208,7 +1262,7 @@ impl<'a> SignalStream<'a> {
                                     "connection closed",
                                 )
                                 .into(),
-                            ))
+                            ));
                         }
                     }
                 };
@@ -1218,16 +1272,14 @@ impl<'a> SignalStream<'a> {
                 if let Some(msg) = queued.and_then(|e| match e.0 {
                     Either::Left(Ok(msg)) => Some(msg),
                     Either::Left(Err(_)) | Either::Right(_) => None,
-                }) {
-                    if let Some(signal) = NameOwnerChanged::from_message(msg) {
-                        if let Ok(args) = signal.args() {
-                            match (args.name(), args.new_owner().deref()) {
-                                (BusName::WellKnown(n), Some(new_owner)) if n == &name => {
-                                    src_unique_name = Some(new_owner.to_owned());
-                                }
-                                _ => (),
-                            }
+                }) && let Some(signal) = NameOwnerChanged::from_message(msg)
+                    && let Ok(args) = signal.args()
+                {
+                    match (args.name(), args.new_owner().deref()) {
+                        (BusName::WellKnown(n), Some(new_owner)) if n == &name => {
+                            src_unique_name = Some(new_owner.to_owned());
                         }
+                        _ => (),
                     }
                 }
                 let name_owner_changed_stream = stream.into_inner();
@@ -1265,9 +1317,7 @@ impl<'a> SignalStream<'a> {
     }
 }
 
-assert_impl_all!(SignalStream<'_>: Send, Sync, Unpin);
-
-impl<'a> stream::Stream for SignalStream<'a> {
+impl stream::Stream for SignalStream<'_> {
     type Item = Message;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1275,7 +1325,7 @@ impl<'a> stream::Stream for SignalStream<'a> {
     }
 }
 
-impl<'a> OrderedStream for SignalStream<'a> {
+impl OrderedStream for SignalStream<'_> {
     type Data = Message;
     type Ordering = Sequence;
 
@@ -1292,13 +1342,13 @@ impl<'a> OrderedStream for SignalStream<'a> {
                 before
             )) {
                 PollResult::Item { data, ordering } => {
-                    if let Ok(msg) = data {
-                        if let Ok(true) = this.filter(&msg) {
-                            return Poll::Ready(PollResult::Item {
-                                data: msg,
-                                ordering,
-                            });
-                        }
+                    if let Ok(msg) = data
+                        && let Ok(true) = this.filter(&msg)
+                    {
+                        return Poll::Ready(PollResult::Item {
+                            data: msg,
+                            ordering,
+                        });
                     }
                 }
                 PollResult::Terminated => return Poll::Ready(PollResult::Terminated),
@@ -1308,13 +1358,12 @@ impl<'a> OrderedStream for SignalStream<'a> {
     }
 }
 
-impl<'a> stream::FusedStream for SignalStream<'a> {
+impl stream::FusedStream for SignalStream<'_> {
     fn is_terminated(&self) -> bool {
         ordered_stream::FusedOrderedStream::is_terminated(&self.stream)
     }
 }
 
-#[async_trait::async_trait]
 impl AsyncDrop for SignalStream<'_> {
     async fn async_drop(self) {
         let (signals, names, _buffered) = self.stream.into_inner();
@@ -1325,32 +1374,95 @@ impl AsyncDrop for SignalStream<'_> {
     }
 }
 
-impl<'a> From<crate::blocking::Proxy<'a>> for Proxy<'a> {
-    fn from(proxy: crate::blocking::Proxy<'a>) -> Self {
-        proxy.into_inner()
-    }
-}
-
 /// This trait is implemented by all async proxies, which are generated with the
-/// [`dbus_proxy`](zbus::dbus_proxy) macro.
+/// [`proxy`](macro@zbus::proxy) macro.
 pub trait ProxyImpl<'c>
 where
     Self: Sized,
 {
-    /// Returns a customizable builder for this proxy.
+    /// Return a customizable builder for this proxy.
     fn builder(conn: &Connection) -> Builder<'c, Self>;
 
-    /// Consumes `self`, returning the underlying `zbus::Proxy`.
+    /// Consume `self`, returning the underlying `zbus::Proxy`.
     fn into_inner(self) -> Proxy<'c>;
 
     /// The reference to the underlying `zbus::Proxy`.
     fn inner(&self) -> &Proxy<'c>;
 }
 
+fn convert_property_value<T>(value: &Variant<'_>) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + crate::Type,
+{
+    as_variant::deserialize_for_property(value)
+}
+
+enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+// Unlike the ones in `tests` below, these tests need no bus.
 #[cfg(test)]
+mod method_flags_tests {
+    use super::{Flags, MethodFlags};
+    use crate::Type as _;
+
+    #[test]
+    fn method_flags_convert_to_header_flags() {
+        for (name, method_flag) in MethodFlags::all().iter_names() {
+            assert_eq!(
+                Flags::from(method_flag),
+                Flags::from_name(name).unwrap(),
+                "{name}"
+            );
+        }
+        assert_eq!(Flags::from(MethodFlags::empty()), Flags::empty());
+        // A bit that no method flag defines must not end up in the message header.
+        assert_eq!(
+            Flags::from(MethodFlags::from_bits_retain(0x81)),
+            Flags::NO_REPLY_EXPECTED
+        );
+    }
+
+    #[test]
+    fn method_flags_convert_from_borrowed_value() {
+        use crate::{
+            Variant,
+            wire::{LE, serialized::Context, to_bytes},
+        };
+
+        // A `Variant` that borrows from the buffer it was decoded from, as one taken out of a
+        // received message does.
+        let flags = MethodFlags::NO_AUTO_START | MethodFlags::ALLOW_INTERACTIVE_AUTH;
+        let encoded = to_bytes(Context::new(LE, 0), &Variant::from(flags)).unwrap();
+        let (value, _): (Variant<'_>, _) = encoded.deserialize().unwrap();
+        assert_eq!(MethodFlags::try_from(value).unwrap(), flags);
+    }
+
+    #[test]
+    fn method_flags_signature_and_debug() {
+        assert_eq!(MethodFlags::SIGNATURE, "y");
+        assert_eq!(format!("{:?}", MethodFlags::empty()), "MethodFlags(0x0)");
+        assert_eq!(
+            format!(
+                "{:?}",
+                MethodFlags::NO_AUTO_START | MethodFlags::ALLOW_INTERACTIVE_AUTH
+            ),
+            "MethodFlags(NO_AUTO_START | ALLOW_INTERACTIVE_AUTH)"
+        );
+    }
+}
+
+// Every test here talks to the session bus, which needs a backend to connect to.
+#[cfg(all(
+    test,
+    feature = "service",
+    any(feature = "default-rt", feature = "tokio")
+))]
 mod tests {
     use super::*;
-    use crate::{connection, interface, object_server::SignalContext, proxy, utils::block_on};
+    use crate::{connection, interface, object_server::SignalEmitter, proxy, utils::block_on};
     use futures_util::StreamExt;
     use ntest::timeout;
     use test_log::test;
@@ -1370,9 +1482,9 @@ mod tests {
 
         let well_known = "org.freedesktop.zbus.async.ProxySignalStreamTest";
         let proxy: Proxy<'_> = Builder::new(&conn)
-            .destination(well_known)?
-            .path("/does/not/matter")?
-            .interface("does.not.matter")?
+            .destination(well_known)
+            .path("/does/not/matter")
+            .interface("does.not.matter")
             .build()
             .await?;
         let mut owner_changed_stream = proxy.receive_owner_changed().await?;
@@ -1438,7 +1550,6 @@ mod tests {
     /// call to add the match rule never resolved and resulted in a deadlock.
     async fn test_signal_stream_deadlock() -> Result<()> {
         #[proxy(
-            gen_blocking = false,
             default_path = "/org/zbus/Test",
             default_service = "org.zbus.Test.MR501",
             interface = "org.zbus.Test"
@@ -1453,25 +1564,25 @@ mod tests {
         #[interface(name = "org.zbus.Test")]
         impl TestIface {
             #[zbus(signal)]
-            async fn my_signal(context: &SignalContext<'_>, msg: &'static str) -> Result<()>;
+            async fn my_signal(context: &SignalEmitter<'_>, msg: &'static str) -> Result<()>;
         }
 
         let test_iface = TestIface;
-        let server_conn = connection::Builder::session()?
-            .name("org.zbus.Test.MR501")?
-            .serve_at("/org/zbus/Test", test_iface)?
+        let server_conn = connection::Builder::session()
+            .name("org.zbus.Test.MR501")
+            .serve_at("/org/zbus/Test", test_iface)
             .build()
             .await?;
 
-        let client_conn = connection::Builder::session()?
-            .max_queued(1)
+        let client_conn = connection::Builder::session()
+            .max_queued(NonZeroUsize::new(1).unwrap())
             .build()
             .await?;
 
         let test_proxy = TestProxy::new(&client_conn).await?;
         let test_prop_proxy = PropertiesProxy::builder(&client_conn)
-            .destination("org.zbus.Test.MR501")?
-            .path("/org/zbus/Test")?
+            .destination("org.zbus.Test.MR501")
+            .path("/org/zbus/Test")
             .build()
             .await?;
 
@@ -1483,10 +1594,7 @@ mod tests {
             let server_fut = async move {
                 use std::time::Duration;
 
-                #[cfg(not(feature = "tokio"))]
-                use async_io::Timer;
-
-                #[cfg(feature = "tokio")]
+                #[cfg(all(feature = "tokio", not(feature = "default-rt")))]
                 use tokio::time::sleep;
 
                 let iface_ref = conn
@@ -1495,7 +1603,7 @@ mod tests {
                     .await
                     .unwrap();
 
-                let context = iface_ref.signal_context();
+                let context = iface_ref.signal_emitter();
                 while !tx.is_closed() {
                     for _ in 0..10 {
                         TestIface::my_signal(context, "This is a test")
@@ -1503,14 +1611,14 @@ mod tests {
                             .unwrap();
                     }
 
-                    #[cfg(not(feature = "tokio"))]
-                    Timer::after(Duration::from_millis(5)).await;
+                    #[cfg(feature = "default-rt")]
+                    conn.runtime().sleep(Duration::from_millis(5)).await;
 
-                    #[cfg(feature = "tokio")]
+                    #[cfg(all(feature = "tokio", not(feature = "default-rt")))]
                     sleep(Duration::from_millis(5)).await;
                 }
             };
-            server_conn.executor().spawn(server_fut, "server_task")
+            server_conn.runtime().spawn("server_task", server_fut)
         };
 
         let signal_fut = async {
@@ -1531,7 +1639,74 @@ mod tests {
 
         futures_util::future::select(signal_fut, prop_fut).await;
 
-        handle.await;
+        handle.await?;
+
+        Ok(())
+    }
+
+    #[test]
+    #[timeout(15000)]
+    fn property_stream_of_service_started_later() {
+        block_on(test_property_stream_of_service_started_later()).unwrap();
+    }
+
+    /// Tests that a property stream created while the service is not on the bus yields the
+    /// changes once the service has started.
+    ///
+    /// The properties cache must not give up when `GetAll` fails with `ServiceUnknown`, as that
+    /// leaves the stream without any update for good.
+    async fn test_property_stream_of_service_started_later() -> Result<()> {
+        struct TestIface {
+            some_prop: u32,
+        }
+
+        #[interface(name = "org.zbus.Test.PropertyStream")]
+        impl TestIface {
+            #[zbus(property)]
+            fn some_prop(&self) -> u32 {
+                self.some_prop
+            }
+        }
+
+        let well_known = "org.zbus.Test.PropertyStreamLater";
+        let path = "/org/zbus/Test/PropertyStreamLater";
+
+        // Nobody owns the name yet.
+        let client_conn = Connection::session().await?;
+        let proxy: Proxy<'_> = Builder::new(&client_conn)
+            .destination(well_known)
+            .path(path)
+            .interface("org.zbus.Test.PropertyStream")
+            .build()
+            .await?;
+        let mut stream = proxy.receive_property_changed::<u32>("SomeProp").await;
+
+        // Wait for the cache to finish its initial population. There is nothing to populate it
+        // from yet, but it must still go on to listen for property changes.
+        proxy
+            .get_property_cache()
+            .expect("proxy has no properties cache")
+            .ready()
+            .await?;
+
+        let service_conn = connection::Builder::session()
+            .name(well_known)
+            .serve_at(path, TestIface { some_prop: 0 })
+            .build()
+            .await?;
+
+        let iface_ref = service_conn
+            .object_server()
+            .interface::<_, TestIface>(path)
+            .await?;
+        {
+            let mut iface = iface_ref.get_mut().await;
+            iface.some_prop = 42;
+            iface.some_prop_changed(iface_ref.signal_emitter()).await?;
+        }
+
+        let change = stream.next().await.expect("property stream ended");
+        assert_eq!(change.get().await?, 42);
 
         Ok(())
     }

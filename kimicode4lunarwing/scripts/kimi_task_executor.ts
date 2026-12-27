@@ -33,7 +33,13 @@ import {
   type TaskResult,
   DEFAULT_TIMEOUT_MS,
 } from "./lunarwing_runtime.js"
-import { extractAssistantText, kimiErrorMessage, type KimiMessage } from "./kimi_result.js"
+import {
+  composeKimiFailure,
+  extractAssistantText,
+  kimiErrorMessage,
+  kimiModelCoordinates,
+  type KimiMessage,
+} from "./kimi_result.js"
 import { resolveWorkspacePath } from "./workspace_path.js"
 
 // Read env lazily: binding these at module load freezes the values at import
@@ -729,7 +735,11 @@ export async function executeTask(
     // of running it without the PreToolUse guard. Managed shapes (identity
     // drop or the delegated task runner) treat a missing config as fatal;
     // host-side dev runs have no managed config and skip the check.
-    ensureGuardHook(env.KIMI_CODE_HOME, request.task_id, Boolean(identity) || Boolean(options?.delegatedRunner))
+    // WI#1279: keep only this launch's diagnostic fields. A task can change
+    // config.toml while the CLI runs, so reading it at exit can name a different endpoint.
+    const coordinates = kimiModelCoordinates(
+      ensureGuardHook(env.KIMI_CODE_HOME, request.task_id, Boolean(identity) || Boolean(options?.delegatedRunner)),
+    )
 
     proc = spawn(spawnBin, spawnArgs, {
       cwd: workDir,
@@ -803,9 +813,7 @@ export async function executeTask(
           return
         }
         if (code !== null && code !== 0) {
-          // Non-zero exit without an explicit stop reason: treat as error.
-          const errMsg = stderrBuffer.trim() || `kimi exited with code ${code}`
-          rejectTask(new Error(errMsg))
+          rejectTask(new Error(composeKimiFailure(code, stderrBuffer, coordinates.model, coordinates.baseUrl)))
           return
         }
         resolveTask()

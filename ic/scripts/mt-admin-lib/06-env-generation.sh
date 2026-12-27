@@ -2230,10 +2230,17 @@ darkirc_scope_id() {
     "$PORTS_REGISTRY" 2>/dev/null
 }
 
-validate_darkirc_scope_id() {
+# WI#1283: the predicate behind validate_darkirc_scope_id, for callers that must
+# classify an unusable scope id instead of exiting (stop_tenant_for_upgrade has
+# to record a pre-stop refusal rather than die, so the wrapper can tell a refusal
+# from a stop that began).
+darkirc_scope_id_usable() {
   local scope_id="$1"
-  [[ "$scope_id" =~ ^[0-9a-f]{32}$ && "$scope_id" != "00000000000000000000000000000000" ]] \
-    || die "invalid DarkIRC scope ID"
+  [[ "$scope_id" =~ ^[0-9a-f]{32}$ && "$scope_id" != "00000000000000000000000000000000" ]]
+}
+
+validate_darkirc_scope_id() {
+  darkirc_scope_id_usable "$1" || die "invalid DarkIRC scope ID"
 }
 
 darkirc_writer_lock() {

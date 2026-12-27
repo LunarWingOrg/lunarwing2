@@ -1,44 +1,37 @@
 use std::{
     borrow::{Borrow, Cow},
     fmt::{self, Debug, Display, Formatter},
-    iter::repeat_with,
     ops::Deref,
     str::FromStr,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{de, Deserialize, Serialize};
-use static_assertions::assert_impl_all;
-use zvariant::{Str, Type};
+use crate::{Str, Type};
+use serde::{Deserialize, Serialize, de};
 
 /// A D-Bus server GUID.
 ///
 /// See the D-Bus specification [UUIDs chapter] for details.
 ///
-/// You can create a `Guid` from an existing string with [`Guid::try_from::<&str>`][TryFrom].
+/// You can create a `Guid` from an existing string with [`Guid::try_from::<&str>`].
 ///
 /// [UUIDs chapter]: https://dbus.freedesktop.org/doc/dbus-specification.html#uuids
-/// [TryFrom]: #impl-TryFrom%3C%26%27_%20str%3E
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Type, Serialize)]
+#[serde(transparent)]
 pub struct Guid<'g>(Str<'g>);
 
-assert_impl_all!(Guid<'_>: Send, Sync, Unpin);
-
 impl Guid<'_> {
-    /// Generate a D-Bus GUID that can be used with e.g.
-    /// [`connection::Builder::server`](crate::connection::Builder::server).
+    /// Generate a D-Bus GUID that can be used with e.g. `connection::Builder::server` (which
+    /// requires the `p2p` feature), or by a server that does its own I/O.
+    ///
+    /// This method is only available when the `core-p2p` or the `p2p` feature is enabled (both
+    /// disabled by default).
+    #[cfg(feature = "core-p2p")]
     pub fn generate() -> Guid<'static> {
-        let r: Vec<u32> = repeat_with(rand::random::<u32>).take(3).collect();
-        let r3 = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(n) => n.as_secs() as u32,
-            Err(_) => rand::random::<u32>(),
-        };
-
-        let s = format!("{:08x}{:08x}{:08x}{:08x}", r[0], r[1], r[2], r3);
+        let s = uuid::Uuid::new_v4().as_simple().to_string();
         Guid(s.into())
     }
 
-    /// Returns a string slice for the GUID.
+    /// Return a string slice for the GUID.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -65,7 +58,7 @@ impl fmt::Display for Guid<'_> {
 impl<'g> TryFrom<&'g str> for Guid<'g> {
     type Error = crate::Error;
 
-    /// Creates a GUID from a string with 32 hex digits.
+    /// Create a GUID from a string with 32 hex digits.
     ///
     /// Returns `Err(`[`Error::InvalidGUID`]`)` if the provided string is not a well-formed GUID.
     ///
@@ -80,7 +73,7 @@ impl<'g> TryFrom<&'g str> for Guid<'g> {
 impl<'g> TryFrom<Str<'g>> for Guid<'g> {
     type Error = crate::Error;
 
-    /// Creates a GUID from a string with 32 hex digits.
+    /// Create a GUID from a string with 32 hex digits.
     ///
     /// Returns `Err(`[`Error::InvalidGUID`]`)` if the provided string is not a well-formed GUID.
     ///
@@ -125,17 +118,15 @@ impl<'de> Deserialize<'de> for Guid<'de> {
     where
         D: serde::Deserializer<'de>,
     {
-        <Cow<'de, str>>::deserialize(deserializer)
-            .and_then(|s| s.try_into().map_err(serde::de::Error::custom))
+        Str::deserialize(deserializer).and_then(|s| s.try_into().map_err(serde::de::Error::custom))
     }
 }
 
-fn validate_guid(value: &str) -> crate::Result<()> {
-    if value.as_bytes().len() != 32 || value.chars().any(|c| !char::is_ascii_hexdigit(&c)) {
-        return Err(crate::Error::InvalidGUID);
+const fn validate_guid(value: &str) -> crate::Result<()> {
+    match uuid::Uuid::try_parse(value) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(crate::Error::InvalidGUID),
     }
-
-    Ok(())
 }
 
 impl From<Guid<'_>> for String {
@@ -149,6 +140,12 @@ impl Deref for Guid<'_> {
 
     fn deref(&self) -> &Self::Target {
         self.as_str()
+    }
+}
+
+impl<'a> Borrow<Guid<'a>> for OwnedGuid {
+    fn borrow(&self) -> &Guid<'a> {
+        &self.0
     }
 }
 
@@ -166,9 +163,8 @@ impl Borrow<str> for Guid<'_> {
 
 /// Owned version of [`Guid`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Type, Serialize)]
+#[serde(transparent)]
 pub struct OwnedGuid(#[serde(borrow)] Guid<'static>);
-
-assert_impl_all!(OwnedGuid: Send, Sync, Unpin);
 
 impl OwnedGuid {
     /// Get a reference to the inner [`Guid`].
@@ -203,6 +199,12 @@ impl<'unowned, 'owned: 'unowned> From<&'owned OwnedGuid> for Guid<'unowned> {
     }
 }
 
+impl<'g> From<&Guid<'g>> for Guid<'g> {
+    fn from(guid: &Guid<'g>) -> Self {
+        guid.clone()
+    }
+}
+
 impl From<Guid<'_>> for OwnedGuid {
     fn from(guid: Guid<'_>) -> Self {
         OwnedGuid(guid.to_owned())
@@ -211,7 +213,7 @@ impl From<Guid<'_>> for OwnedGuid {
 
 impl From<OwnedGuid> for Str<'_> {
     fn from(value: OwnedGuid) -> Self {
-        value.0 .0
+        value.0.0
     }
 }
 
@@ -220,9 +222,7 @@ impl<'de> Deserialize<'de> for OwnedGuid {
     where
         D: de::Deserializer<'de>,
     {
-        String::deserialize(deserializer)
-            .and_then(|n| Guid::try_from(n).map_err(|e| de::Error::custom(e.to_string())))
-            .map(Self)
+        Guid::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -250,6 +250,7 @@ mod tests {
     use test_log::test;
 
     #[test]
+    #[cfg(feature = "core-p2p")]
     fn generate() {
         let u1 = Guid::generate();
         let u2 = Guid::generate();
@@ -257,5 +258,71 @@ mod tests {
         assert_eq!(u2.as_str().len(), 32);
         assert_ne!(u1, u2);
         assert_ne!(u1.as_str(), u2.as_str());
+    }
+
+    #[test]
+    fn parse() {
+        let valid = "0123456789ABCDEF0123456789ABCDEF";
+        // Not 32 chars.
+        let invalid = "0123456789ABCDEF0123456789ABCD";
+
+        assert!(Guid::try_from(valid).is_ok());
+        assert!(Guid::try_from(invalid).is_err());
+    }
+
+    #[test]
+    fn deserialize_borrows_from_message() {
+        use crate::{
+            OwnedGuid,
+            wire::{LE, serialized::Context, to_bytes},
+        };
+
+        let ctxt = Context::new(LE, 0);
+        let valid = "0123456789ABCDEF0123456789ABCDEF";
+        let encoded = to_bytes(ctxt, &valid).unwrap();
+        let guid: Guid<'_> = encoded.deserialize().unwrap().0;
+        assert_eq!(guid.as_str(), valid);
+        assert!(encoded.bytes().as_ptr_range().contains(&guid.as_ptr()));
+
+        let encoded = to_bytes(ctxt, &"not a GUID").unwrap();
+        encoded.deserialize::<Guid<'_>>().unwrap_err();
+        encoded.deserialize::<OwnedGuid>().unwrap_err();
+    }
+
+    #[test]
+    fn deserialize_takes_owned_string() {
+        use crate::OwnedGuid;
+        use serde::Deserialize;
+        use serde_json::Value;
+
+        let valid = "0123456789ABCDEF0123456789ABCDEF";
+        assert_eq!(
+            Guid::deserialize(Value::from(valid)).unwrap().as_str(),
+            valid
+        );
+        assert_eq!(OwnedGuid::deserialize(Value::from(valid)).unwrap(), valid);
+        // A reader can't lend the string (#287).
+        let json = format!("{valid:?}");
+        let guid: OwnedGuid = serde_json::from_reader(json.as_bytes()).unwrap();
+        assert_eq!(guid, valid);
+
+        Guid::deserialize(Value::from("not a GUID")).unwrap_err();
+        OwnedGuid::deserialize(Value::from("not a GUID")).unwrap_err();
+    }
+
+    #[test]
+    fn ron_round_trip() {
+        use crate::OwnedGuid;
+
+        // RON tells a plain string from a newtype struct.
+        let valid = "0123456789ABCDEF0123456789ABCDEF";
+        let guid = Guid::try_from(valid).unwrap();
+        let ron = ron::to_string(&guid).unwrap();
+        assert_eq!(ron, format!("{valid:?}"));
+        assert_eq!(ron::from_str::<Guid<'_>>(&ron).unwrap(), guid);
+
+        let owned = OwnedGuid::from(guid);
+        assert_eq!(ron::to_string(&owned).unwrap(), ron);
+        assert_eq!(ron::from_str::<OwnedGuid>(&ron).unwrap(), owned);
     }
 }

@@ -2479,6 +2479,29 @@ stop, build only the daemon/bridge/WASM, and promote the candidates to
   commands — never as "restored". A missing, unreadable or unknown marker is
   treated as past-the-daemon (fail closed) on both paths (run-300 TO-7 closed
   the wrapper's missing-marker read as "none").
+- **WI#1283 — recovery after a failed `stop-tenant-for-upgrade`.** The
+  root-only `last-stop-phase <tenant>` command reads the latest phase from
+  `/run/lunarwing/mt-admin/locks/<tenant>-stop-phase`. The external wrapper
+  holds the lifecycle and applicable DarkIRC writer locks through recovery.
+  It supplies an attempt ID to both commands so an initialization failure
+  cannot reuse a previous run's marker.
+  - `start`: mt-admin began checking prerequisites (opencode2 builder floor,
+    LunarDepth preflight, DarkIRC scope ID and `migration-ready`).
+  - `refused`: a prerequisite rejected the upgrade. mt-admin records this
+    before releasing the writer lock and returning **20** (`EXIT_STOP_REFUSED`).
+    If the command exits early or gets interrupted during cleanup, the
+    wrapper also accepts this attempt's `start` or `refused` as evidence
+    that it never called `stop_tenant`. It discards the worker candidates,
+    restores the checkout and stash, and leaves services and promoted
+    images untouched. Check the tenant's current state with `status <tenant>`.
+  - `started`: mt-admin committed to the stop before the first service
+    action. A partial stop follows the usual build-stage recovery path.
+  - `unknown`: the marker is missing, unreadable, malformed or belongs to
+    another attempt. The wrapper keeps the same recovery path as `started`.
+    If the **build stage** is also unavailable, or is unknown after a partial
+    stop, the wrapper skips automatic restart and directs the operator to
+    `status <tenant>` before manual rollback. Neither the installed daemon
+    version nor the tenant's running state has been verified.
 - `promote-worker-images <tenant>` re-runs a promotion that failed after the
   daemon build: already-promoted lanes are skipped, the rollback file keeps the
   **first** pre-promotion `:latest` ID and the promoted candidate ID per lane

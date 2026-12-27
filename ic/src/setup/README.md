@@ -909,7 +909,8 @@ Must properly restore terminal state on all exit paths.
 
 ### Linux Secret Service
 
-- Uses GNOME Keyring or KWallet via `secret-service` crate
+- Uses GNOME Keyring or KWallet via `secret-service` crate (v6, which carries
+  `zbus` 6 — the RUSTSEC-2026-0724 patched line, WI#1282)
 - May need `gnome-keyring` daemon running
 - Collection unlock may prompt for password
 

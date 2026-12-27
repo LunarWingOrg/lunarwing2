@@ -1,8 +1,5 @@
-use std::collections::VecDeque;
-use tracing::{instrument, trace};
-
 use super::{AuthMechanism, BoxedSplit, Command};
-use crate::{Error, Result};
+use crate::{Error, Result, log::trace};
 
 // Common code for the client and server side of the handshake.
 #[derive(Debug)]
@@ -12,21 +9,20 @@ pub(super) struct Common {
     #[cfg(unix)]
     received_fds: Vec<std::os::fd::OwnedFd>,
     cap_unix_fd: bool,
-    // the current AUTH mechanism is front, ordered by priority
-    mechanisms: VecDeque<AuthMechanism>,
+    mechanism: AuthMechanism,
     first_command: bool,
 }
 
 impl Common {
     /// Start a handshake on this client socket
-    pub fn new(socket: BoxedSplit, mechanisms: VecDeque<AuthMechanism>) -> Self {
+    pub fn new(socket: BoxedSplit, mechanism: AuthMechanism) -> Self {
         Self {
             socket,
             recv_buffer: Vec::new(),
             #[cfg(unix)]
             received_fds: Vec::new(),
             cap_unix_fd: false,
-            mechanisms,
+            mechanism,
             first_command: true,
         }
     }
@@ -44,9 +40,8 @@ impl Common {
         self.cap_unix_fd = cap_unix_fd;
     }
 
-    #[cfg(feature = "p2p")]
-    pub fn mechanisms(&self) -> &VecDeque<AuthMechanism> {
-        &self.mechanisms
+    pub fn mechanism(&self) -> AuthMechanism {
+        self.mechanism
     }
 
     pub fn into_components(self) -> IntoComponentsReturn {
@@ -56,16 +51,18 @@ impl Common {
             #[cfg(unix)]
             self.received_fds,
             self.cap_unix_fd,
-            self.mechanisms,
+            self.mechanism,
         )
     }
 
-    #[instrument(skip(self))]
+    // Only the server writes a command on its own: the client sends all of its at once.
+    #[cfg(feature = "p2p")]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     pub async fn write_command(&mut self, command: Command) -> Result<()> {
         self.write_commands(&[command], None).await
     }
 
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     pub async fn write_commands(
         &mut self,
         commands: &[Command],
@@ -74,7 +71,7 @@ impl Common {
         let mut send_buffer =
             commands
                 .iter()
-                .map(Vec::<u8>::from)
+                .map(|c| c.to_string().into_bytes())
                 .fold(vec![], |mut acc, mut c| {
                     if self.first_command {
                         // The first command is sent by the client so we can assume it's the client.
@@ -102,24 +99,25 @@ impl Common {
                 .await?;
             send_buffer.drain(..written);
         }
+        self.socket.write_mut().flush().await?;
         trace!("Wrote all commands");
         Ok(())
     }
 
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     pub async fn read_command(&mut self) -> Result<Command> {
         self.read_commands(1)
             .await
             .map(|cmds| cmds.into_iter().next().unwrap())
     }
 
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     pub async fn read_commands(&mut self, n_commands: usize) -> Result<Vec<Command>> {
         let mut commands = Vec::with_capacity(n_commands);
         let mut n_received_commands = 0;
         'outer: loop {
             while let Some(lf_index) = self.recv_buffer.iter().position(|b| *b == b'\n') {
-                if self.recv_buffer[lf_index - 1] != b'\r' {
+                if lf_index == 0 || self.recv_buffer[lf_index - 1] != b'\r' {
                     return Err(Error::Handshake("Invalid line ending in handshake".into()));
                 }
 
@@ -175,12 +173,6 @@ impl Common {
 
         Ok(commands)
     }
-
-    pub fn next_mechanism(&mut self) -> Result<AuthMechanism> {
-        self.mechanisms
-            .pop_front()
-            .ok_or_else(|| Error::Handshake("Exhausted available AUTH mechanisms".into()))
-    }
 }
 
 #[cfg(unix)]
@@ -189,7 +181,7 @@ type IntoComponentsReturn = (
     Vec<u8>,
     Vec<std::os::fd::OwnedFd>,
     bool,
-    VecDeque<AuthMechanism>,
+    AuthMechanism,
 );
 #[cfg(not(unix))]
-type IntoComponentsReturn = (BoxedSplit, Vec<u8>, bool, VecDeque<AuthMechanism>);
+type IntoComponentsReturn = (BoxedSplit, Vec<u8>, bool, AuthMechanism);

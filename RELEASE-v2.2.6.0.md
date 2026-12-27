@@ -24,11 +24,16 @@ not a verified claim.
 
 ## What this draft is pinned to
 
-Checked against **`93c788f09aaaa9bca1acea68ef79f743e0b3ff32`** (2026-12-21,
+Checked against **`b1e7517ea98c782df963d34a1c500b476e12d12b`** (2026-12-27,
 `Merge branch 'master' into 'aragents/kimil00p/v2.2.6.0'`), the head of the
-release branch `aragents/kimil00p/v2.2.6.0` when this draft was written. The
-cycle covers changes reachable since the `v2.2.5.1` tag (`bee7c73b4`,
-2026-12-19): 293 commits.
+release branch `aragents/kimil00p/v2.2.6.0` when this draft was re-pinned. The
+release branch and `master` share tree `242f11010`; the two histories differ by
+one commit. The cycle covers changes reachable since the `v2.2.5.1` tag
+(`bee7c73b4`, 2026-12-19): 658 commits.
+
+This draft was first pinned to `93c788f09` (293 commits) and re-pinned once to
+`b9caf071d` (639 commits). Every count, attribution and behavioural claim
+below has been re-measured at the current head rather than carried forward.
 
 Nothing re-pins this automatically. The v2.2.4.0 draft went stale three times
 in one cycle because the tree moved under it. If the head has moved, re-run
@@ -97,19 +102,34 @@ every check in *Before tagging* against the new head and re-pin this section.
   [!3402](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3402);
   [WI#1242](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1242),
   [!3406](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3406).)
-- **DarkIRC Stage A has a settled terminal ledger state.** The Rust ledger
-  validator now accepts a verified `Installed` Stage A record as settled, so a
-  completed exchange no longer wedges upgrade, export, baseline rewrite or
-  adoption on the ledger alone. The export script still refuses any tenant with
-  a nonempty `key-exchange/pending` directory before it reaches that check, so
-  a Stage-A tenant that still has pending files cannot be exported yet; the
-  real export path is tracked in
-  [!3454](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3454).
-  Other pending states keep their existing recovery/refusal gates (the ledger
-  reports `InvalidLedger` for some, `RecoveryRequired` for others), and no
-  pending secret is exported. Live-host acceptance of Stage A is still open.
+- **DarkIRC Stage A has settled terminal ledger states, and export now asks
+  the manager instead of guessing.** The Rust ledger validator accepts a
+  verified `Installed` Stage A record as settled, so a completed exchange no
+  longer wedges upgrade, export, baseline rewrite or adoption on the ledger
+  alone. The blanket refusal of any tenant with a nonempty
+  `key-exchange/pending` directory is gone: a real export asks
+  `darkirc-contact migration-ready`, while a dry run defers that check and says
+  so. The five eligible states are `legacy-active`, `legacy-noncompliant`,
+  `Installed`, `LocallyActivated` and `PeerVerified`, owned by one production
+  constant that `validate_ledger` reads. A readable ledger can still block
+  migration: an open activation or verification intent must be resolved first,
+  so an `Installed` contact mid-activation or a `LocallyActivated` contact
+  mid-verification is refused even under an eligible name. Deferred states
+  (`RolledBack`, `VerificationOverdue`, `VerificationFailed`) carry an
+  unfinished decision and never travel in a bundle; `Expired`, `Cancelled` and
+  `Revoked` make a ledger unreadable. Pending exchange files and rollback
+  snapshots stay on the source. The export includes installed contacts' local
+  private keys (`my_dm_chacha_secret`) — protect it as an owner-only
+  credential archive. Stage B is implemented in the
+  library and reachable through mt-admin's `activate`,
+  `confirm-activation`, `resolve-activation` and `rollback-activation`; the
+  four Stage C verbs refuse without `--enable-stage-c` and live operation is
+  disabled, so the shipped key helper links no transport. Live-host acceptance
+  of Stage A is still open.
   ([WI#1148](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1148),
-  [!3399](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3399).)
+  [!3399](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3399),
+  [!3454](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3454),
+  [status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md).)
 
 ## Security and reliability
 
@@ -121,9 +141,19 @@ every check in *Before tagging* against the new head and re-pin this section.
   landed is gate G4 (under `hybrid-required`, a failed post-quantum negotiation
   is refused rather than silently reinterpreted as success) and the routing half
   of G3 (foreign-namespace encrypted payloads are refused on the receive path).
-  Capability discovery, the versioned namespace (G1), hybrid identity (G6),
-  migration (G5) and a real second implementation (G2/G7) are still open or
-  deferred.
+  Discovery now advertises the classical namespace on both sides and reads a
+  peer's advertised features, but the inbound reader is compiled only under
+  `cfg(test)`, so no production build can name it; G3 stays partial. G5's
+  conversation selection, isolation and restore run against a labelled test
+  double, and its preflight reports offline inventory only — exit 2 still means
+  the exchange is blocked, including when the bindings are unavailable. Offline
+  tests now also check OMEMO bundle XML, prekey and identity signatures, stored
+  device IDs across upgrades, and explicit conversation choices after restore;
+  the codec behind them is `#[cfg(test)]` and has no persistent peer identity
+  state or compatible session stack, and no independent client exchange has
+  run. Production remains classical. G1, G2,
+  G6 and G7 are still open, blocked or deferred maintainer decisions, and G4 is
+  the only discharged gate.
   ([WI#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240),
   [plan](docs/plans/OMEMO_PQ_EXTENSION_PLAN.md),
   [inventory](docs/security/crypto-inventory.md).)
@@ -134,15 +164,22 @@ every check in *Before tagging* against the new head and re-pin this section.
   acceptance; `ic/deny.toml` is byte-identical across the cycle delta
   `ae394c0f4..effa8d933`. Wasmtime and `wasmtime-wasi` stay at `48.0.12` with
   the matching `[bans]` floors. The audit's coverage point is `effa8d933`; the
-  pinned head of this draft is 160 commits later, over 27 non-vendor `.rs`
-  files, with no lockfile, manifest, vendor or `deny.toml` change in between.
+  pinned head of this draft is 525 commits later, over 71 changed non-vendor
+  `.rs` paths. `ic/Cargo.toml` is the only changed Cargo manifest in that
+  window: it adds the private-mount `darkirc_stage_c_helper` test executable
+  and five direct dev dependencies, and `ic/Cargo.lock` gains five references
+  to already-locked packages. All 941 locked package versions, every
+  `ic/vendor/` source and all 15 advisory acceptances are unchanged.
   ([WI#1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227),
   [audit](docs/ops/v2.2.6.0_CARGO_DENY_AUDIT.md).)
-- **The secret-history gate is gone, with no replacement.** The gate, its
-  baseline files and its refresh tooling were removed by operator decision in
-  v2.2.5.1 and forward-ported here. The v2.2.6.0 pre-tag refresh item was closed
-  as obsolete. No historical-scan control replaces it; current-tree secret
-  detection is unaffected.
+- **The blocking secret-history gate is retired; a non-blocking advisory scan
+  replaces it.** v2.2.5.1 retired the blocking history gate and its
+  commit-bound baseline. v2.2.6.0 adds an optional, non-blocking history scan
+  (`secret-history-advisory`) and an MR regression job that exercises the
+  scanner on synthetic fixtures. Both are `allow_failure`. The advisory job runs
+  only on a pipeline schedule, the project still has zero schedules, so no
+  history scan of the project has run; creating a schedule is a project-operator
+  action. Current-tree secret detection is unaffected.
   ([WI#1233](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1233),
   [WI#1238](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1238).)
 - **Kawarimi's pickle reader no longer rejects honest data.** Every
@@ -152,6 +189,29 @@ every check in *Before tagging* against the new head and re-pin this section.
   `UnsafePickleError`.
   ([WI#1247](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1247),
   [!3424](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3424).)
+- **Self-repair no longer calls a healthy tool broken.** An autonomous policy
+  refusal is raised before the tool runs, so those rows are excluded from the
+  broken-tool set — including historical refusal-only rows — while an execution
+  error that merely quotes another tool's refusal is still counted. Per-owner
+  isolation is preserved. A successful lightweight-routine tool execution now
+  clears that tool's failure count and repair attempts on a best-effort basis,
+  off the delivery path; a refusal, timeout, tool error or unexecuted call
+  leaves the incident visible to its owner. A repaired tool can trigger a new
+  incident after five fresh failures, with its own repair budget. Interactive
+  chat clearing unexecuted tool calls, and a DarkIRC Stage B cancellation
+  rewrite, were closed as unreproduced with no production change.
+  ([WI#1266](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1266),
+  [WI#1267](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1267),
+  [WI#1273](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1273),
+  [WI#1275](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1275),
+  [WI#1276](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1276).)
+- **Imported assistant prose is neutralized on replay.** Kawarimi imports keep
+  the original assistant text; on replay LunarWing escapes chat-template role
+  markers in that text before sending it back to the model, so a
+  `<||>`-style role injection at the assistant position cannot survive the
+  round trip. No re-import is needed.
+  ([WI#1272](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1272),
+  [!3483](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3483).)
 - **A worker candidate is not failed by a post-push socket loss.** A rootless
   buildkitd death after the image was fully built and pushed no longer fails a
   worker candidate that already carries its pushed digest.
@@ -179,8 +239,11 @@ every check in *Before tagging* against the new head and re-pin this section.
   Dockerfiles, the sandbox and CI. The refresh was verified against
   `snapshot.debian.org` and the config validator. The protected worker
   candidate builds and scans ran on master pipeline
-  [10429](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10429) on
-  the same tree: all five candidates built and pushed successfully. A host
+  [10429](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10429) at
+  `11389e5a7` using this snapshot: all five candidates built and pushed
+  successfully. That revision shares tree `f304a295c` with this draft's
+  original pin `93c788f09`; the five worker Dockerfiles and the snapshot pins
+  are unchanged at this head. A host
   sandbox build against the new snapshot was waived by the maintainer at
   closure and remains unverified.
   ([WI#1234](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1234),
@@ -217,6 +280,25 @@ every check in *Before tagging* against the new head and re-pin this section.
   as work items; two of them (WI#1259, WI#1260) are fixed in this cycle.
   ([WI#1253](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1253),
   [!3434](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3434).)
+- **DarkIRC multi-tenant operations and OMEMO interop gained runbook coverage.**
+  The multi-tenant guide documents the `lunarwing-darkirc-exec` startup
+  selector, unit regeneration on upgrade or rollback, and the restart needed
+  after an atomic configuration replacement; the local Stage B tests cover a
+  parser closing the file during startup. The OMEMO PQ interop runbook adds an
+  optional text inventory of the vendored session sources and the
+  `bindings.rs` interface gap, reporting text hints only — even a match for
+  every term leaves bundle production and consumption unverified, and missing
+  bindings leave the exit code unchanged. Per-conversation selection tests stay
+  separate from production support. The Stage C round-trip runbook records two
+  separate interpreter requirements: the caller needs `python3` with `tomllib`
+  on its own `PATH`, and the isolated operator path clears the caller's
+  environment and needs a `python3` that can import `tomllib` under
+  `PATH=/usr/bin:/bin`, checked before compilation — an interpreter available
+  only under `/usr/local/bin` suffices for the standalone Stage B tests but
+  fails the Stage C preflight.
+  ([multi-tenant guide](docs/ops/DARKIRC-MULTITENANT.md),
+  [interop runbook](docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md),
+  [Stage C runbook](docs/ops/DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md).)
 
 ## Compatibility
 
@@ -258,19 +340,44 @@ final publication gates.
    `client_turn_id`. Keep that response across view switches; chat history has
    no separate row for it. See
    [`docs/guides/GATEWAY_CHAT_API.md`](docs/guides/GATEWAY_CHAT_API.md).
-5. **Plan for the deferred job record.** A normal `/complete` persists the
-   terminal outcome, but a deferred `wait=true` Docker sandbox job at this
-   draft's head delivers its result without persisting a terminal status. A
-   container that exits without reporting completion, or status writes that
-   arrive out of order, can leave the row active; startup marks
-   `running`/`creating` sandbox rows `interrupted`, which loses the original
-   outcome. The deferred terminal write is tracked in
-   [WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262).
-6. **Re-check port reservations on an existing fleet.** The allocator now
+5. **A sandbox job now records a single terminal outcome.** A deferred
+   `wait=true` Docker sandbox job persists its terminal status: the callback, a
+   cancellation and both waiters are guarded so the **first successful terminal
+   write wins** in either order, and the first sandbox outcome survives chat
+   cancellation, deadlines and eviction. That guarantee covers competing writers
+   with working persistence; a storage error can still leave zero writes, which
+   is logged rather than retried. Reaching the observation deadline alone
+   leaves a running job active. Startup still marks leftover
+   `running`/`creating` sandbox rows `interrupted` on both backends as a
+   backstop. This is
+   separate from the live reply: persisting job status adds no chat-history row.
+   ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
+   [WI#1268](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1268),
+   [WI#1270](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1270).)
+6. **XMPP: back up the account store before upgrading.** Local OMEMO device IDs
+   must be in `1..=2147483647`. An older `v2` identity persisted outside that
+   range now fails validation before any profile or envelope rewrite and
+   prevents XMPP startup. Changing `XMPP_OMEMO_DEVICE_ID` to `0` or to another
+   valid number does **not** renumber the stored identity; preserve the
+   original account files if this occurs. A zero setting still permits
+   automatic selection for a new account. This affects existing classical OMEMO
+   accounts independently of any future protocol work.
+7. **DarkIRC: re-render tenant units on upgrade or rollback.** Both the
+   systemd-user and OpenRC units now start the daemon through
+   `lunarwing-darkirc-exec`, which opens the tenant configuration read-only on
+   descriptor 3 and replaces itself with the selected executable using
+   `--config /proc/self/fd/3`. mt-admin installs the matching helper and refuses
+   to start a tenant whose unit is stale, telling you to run
+   `render-units <tenant>`. Re-render the matching units when rolling the admin
+   scripts back as well. The running process keeps the startup inode until it
+   exits, so a restart is needed after an atomic configuration replacement to
+   pick up the new inode. OpenRC also preserves mode `0700` on
+   `state/darkirc` so the key helper can reopen it after a restart.
+8. **Re-check port reservations on an existing fleet.** The allocator now
    refuses duplicate and out-of-range worker reservations, but it does not
    renumber tenants that already collided; those need the documented manual
    recovery.
-7. **Review affected Kawarimi imports.** A replaced indexed document now
+9. **Review affected Kawarimi imports.** A replaced indexed document now
    retires its chunks and invalidates the index marker, and startup walks the
    repair backlog in 100-document pages. Follow the reconciliation guidance in
    [WI#1251](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1251)
@@ -279,42 +386,52 @@ final publication gates.
 ## Known limitations
 
 - **The OMEMO production protocol is still classical.** No negotiated
-  post-quantum option exists. G1, G2, G5, G6 and G7 are open or deferred, G3's
-  discovery half is not implemented, and no post-quantum session has been
-  established with any client.
-- **A deferred `wait=true` sandbox job can leave a stale `agent_jobs` row.**
-  Normal `/complete` persists the outcome, but an unreported exit or a
-  reordered write can leave the row active at this draft's head; startup marks
-  `running`/`creating` sandbox rows `interrupted`, so the original outcome is
-  lost ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
-  open).
+  post-quantum option exists. G1, G2, G6 and G7 are open, blocked or deferred
+  maintainer decisions, G3's discovery half advertises only the classical
+  namespace, and G5's migration work runs against a test double. The §4.3 bundle
+  codec is offline and `#[cfg(test)]`: it checks XML, prekey and identity
+  signatures against the pinned peer format but has no persistent peer identity
+  state, publishes nothing, and no post-quantum session has been established
+  with any client.
+- **A sandbox job that is swept at startup loses its original outcome.** The
+  first-successful-terminal-write fixes cover the callback, cancellation,
+  deadlines and eviction for competing writers with working persistence, but
+  startup still marks leftover `running`/`creating` sandbox rows `interrupted`
+  on both backends, which discards the original outcome, and a storage error
+  can leave no terminal write at all. That is
+  the residual backstop, not a live defect
+  ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
+  closed).
 - **The live worker reply has no durable history row.** A client that drops the
   live `response` for the originating thread has no history entry to recover it
-  from.
+  from. Persisting the job's terminal status does not add one.
 - **XMPP poll retention is in-memory.** A permanently stalled consumer can
   still delay delivery, and the retained page does not survive a process
   restart; durable recovery is separate.
 - **The crate audit's coverage point is behind this draft's head.** The audit
-  re-verified at `effa8d933`; 160 commits and 27 non-vendor `.rs` files landed
-  after it. No lockfile, manifest, vendor or `deny.toml` change is in that
-  window, but the next audit must cover it.
+  re-verified at `effa8d933`; 525 commits and 71 changed non-vendor `.rs` paths
+  landed after it. `ic/Cargo.toml` is the only changed Cargo manifest, adding
+  one private-mount test executable and five direct dev dependencies, and
+  `ic/Cargo.lock` gains five references to already-locked packages; no locked
+  package version, `ic/vendor/` source or `ic/deny.toml` entry changed, but the
+  next audit must cover that window.
 - **A host sandbox build against the new Debian snapshot was not recorded.**
   The maintainer waived that evidence at closure; the outcome remains
   unverified. The protected worker candidate builds and scans did run (master
-  pipeline 10429).
+  pipeline 10429 at `11389e5a7`).
 - **Worker exposure and Console-policy checks are not a containment boundary.**
   They are detection and configuration safeguards against a compromised agent.
-- **DarkIRC Stage A live-host acceptance is still open.** The source and local
-  validation are complete; the OpenRC and systemd-user H3 runs have not been
-  recorded ([status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md)). Stages B–D
-  ([WI#1111](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111))
-  are not claimed here.
+- **DarkIRC live-host acceptance is still open.** The source and local
+  validation are complete, but the OpenRC and systemd-user H3 runs have not been
+  recorded, and Stage D and delivery remain disabled
+  ([status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md),
+  [WI#1111](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111)).
 - **Kimi Code stays on 2.9.0** for this release; the Node 24 floor is a shared
   maintainer decision, not a lane-local bump.
-- **Wingtip is the desktop client, not a third worker lane.** The mobile
-  companion ([WI#465](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/465))
-  is a separate decision this draft does not settle; its release label is still
-  active.
+- **Wingtip is the desktop client, not a third worker lane.** The mobile and
+  desktop companion betas are tracked separately in
+  [WI#465](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/465)
+  and are outside this release.
 - **The v2.2.5.1 release notes still describe a baseline refresh that never
   happened.** That text defect is tracked in
   [WI#1236](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1236)
@@ -324,12 +441,26 @@ final publication gates.
 
 1. Re-pin this document to the head that is actually tagged and re-run every
    check above against it.
-2. Confirm the branch pipeline is green on that head. At the pinned head
-   `93c788f09`, pipeline
-   [10431](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10431)
-   passed 43/43, including `cargo-deny`, `satellite-advisory-sweep`,
+2. Confirm the branch pipeline is green on that head. At the previous pin
+   `b9caf071d`, pipeline
+   [10652](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10652)
+   finished **42 passed, 1 failed**: its `shell-harnesses` job
+   ([285421](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/285421))
+   failed the Stage B activation suite on a loader that could not find a
+   system `python3`. That repair has since landed with
+   [!3542](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3542);
+   its MR pipeline
+   ([285634](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/285634))
+   and its source pipeline
+   ([10655](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10655))
+   both passed all 121 shell suites, but **no release push containing it has
+   finished yet**. The last green release-branch
+   pipeline is still [10641](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10641)
+   at `d4691a185` (43/43, including `cargo-deny`, `satellite-advisory-sweep`,
    `lockfile-only-advisory-guard`, `default-graph-advisory-guard` and
-   `version-policy`.
+   `version-policy`); 38 commits and six non-vendor `.rs` files landed between
+   it and this pin. **Cite a fresh successful release push for the exact head
+   you tag, not this one.**
 3. Re-read the Compatibility table against the real manifests and locks, and
    re-count the `ic/deny.toml` `[advisories].ignore` IDs — do not carry the
    number forward from this draft.
@@ -343,9 +474,9 @@ final publication gates.
 
 ## Contributors
 
-The `v2.2.5.1..93c788f09` history records all 293 commits under the author
-names **Applejack (autonomous), SweetieBot (autonomous), Rarity (autonomous),
-lunarwingorg, Paseo Lunarwing, crucible,** and **LunarWing** — a Git
+The `v2.2.5.1..b1e7517ea` history records all 658 commits under nine author
+names: **Applejack (autonomous), SweetieBot (autonomous), Rarity (autonomous),
+lunarwingorg, Paseo Lunarwing, crucible, baud, volta** and **LunarWing** — a Git
 attribution, not an independent count of people or a claim that every account
 is human.
 

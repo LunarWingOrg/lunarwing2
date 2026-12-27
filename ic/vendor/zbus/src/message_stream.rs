@@ -1,20 +1,20 @@
 use std::{
+    future::Future,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
-use async_broadcast::Receiver as ActiveReceiver;
-use futures_core::stream;
-use futures_util::stream::FusedStream;
+use futures_core::stream::{self, FusedStream};
 use ordered_stream::{OrderedStream, PollResult};
-use static_assertions::assert_impl_all;
-use tracing::warn;
+use zruntime::{EventListener, broadcast::Receiver as ActiveReceiver};
 
 use crate::{
-    connection::ConnectionInner,
-    message::{Message, Sequence},
     AsyncDrop, Connection, MatchRule, OwnedMatchRule, Result,
+    connection::ConnectionInner,
+    log::warn,
+    message::{Message, Sequence},
 };
 
 /// A [`stream::Stream`] implementation that yields [`Message`] items.
@@ -24,57 +24,93 @@ use crate::{
 /// **NOTE**: You must ensure a `MessageStream` is continuously polled or you will experience hangs.
 /// If you don't need to continuously poll the `MessageStream` but need to keep it around for later
 /// use, keep the connection around and convert it into a `MessageStream` when needed. The
-/// conversion is not an expensive operation so you don't need to  worry about performance, unless
+/// conversion is not an expensive operation so you don't need to worry about performance, unless
 /// you do it very frequently. If you need to convert back and forth frequently, you may want to
 /// consider keeping both a connection and stream around.
-#[derive(Clone, Debug)]
+///
+/// The stream ends once the connection is closed and everything already queued for it has been
+/// yielded. That holds however the connection closed: a [`Connection::close`] of your own, the
+/// remote peer going away, an I/O error on the socket, or the runtime taking away the task that
+/// reads it.
+///
+/// With the `handover` feature, on Linux, the stream also ends once a hand-over of its connection
+/// (`Connection::hand_over`) stops the connection reading, after everything that the connection
+/// read before it stopped and queued for the stream. Its `None` then comes with no error before
+/// it.
+#[derive(Debug)]
 #[must_use = "streams do nothing unless polled"]
 pub struct MessageStream {
     inner: Inner,
+    // Armed on a poll that found the queue empty and dropped once it fires, so that the next
+    // such poll arms a fresh one.
+    closed_listener: Option<EventListener>,
+    // Whether this stream has already yielded its `None`. The channel below cannot be asked:
+    // a cancelled reader never gets to close it, so it stays open past the stream's end.
+    terminated: bool,
 }
 
-assert_impl_all!(MessageStream: Send, Sync, Unpin);
+impl Clone for MessageStream {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            // A listener and an end belong to the stream that reached them; a clone arms its own
+            // listener when it first needs one and runs to its own end.
+            closed_listener: None,
+            terminated: false,
+        }
+    }
+}
 
 impl MessageStream {
     /// Create a message stream for the given match rule.
     ///
     /// If `conn` is a bus connection and match rule is for a signal, the match rule will be
-    /// registered with the bus and queued for deregistration when the stream is dropped. If you'd
-    /// like immediate deregistration, use [`AsyncDrop::async_drop`]. The reason match rules are
-    /// only registered with the bus for signals is that D-Bus specification only allows signals to
-    /// be broadcasted and unicast messages are always sent to their destination (regardless of any
-    /// match rules registered by the destination) by the bus. Hence there is no need to register
-    /// match rules for non-signal messages with the bus.
+    /// registered with the bus and queued for deregistration when the stream and all its clones are
+    /// dropped. If you'd like immediate deregistration, use [`AsyncDrop::async_drop`] on the last
+    /// of them. The reason match rules are only registered with the bus for signals is that the
+    /// D-Bus specification only allows signals to be broadcasted and unicast messages are always
+    /// sent to their destination (regardless of any match rules registered by the destination) by
+    /// the bus. Hence there is no need to register match rules for non-signal messages with the
+    /// bus.
     ///
-    /// Having said that, stream created by this method can still very useful as it allows you to
-    /// avoid needless task wakeups and simplify your stream consuming code.
+    /// Having said that, streams created by this method can still be very useful as it allows you
+    /// to avoid needless task wakeups and simplify your stream consuming code.
     ///
     /// You can optionally also request the capacity of the underlying message queue through
     /// `max_queued`. If specified, the capacity is guaranteed to be at least `max_queued`. If not
-    /// specified, the default of 64 is assumed. The capacity can also be changed later through
-    /// [`MessageStream::set_max_queued`].
+    /// specified, a new queue gets the default capacity of 64, while a queue that the stream shares
+    /// with other streams for the rule keeps its capacity. The capacity can also be changed later
+    /// through [`MessageStream::set_max_queued`].
     ///
     /// # Example
     ///
     /// ```
-    /// use async_io::Timer;
+    /// # // The example decodes the signal with the `NameOwnerChanged` type of the `DBusProxy`.
+    /// # #[cfg(feature = "proxy")]
     /// use zbus::{AsyncDrop, Connection, MatchRule, MessageStream, fdo::NameOwnerChanged};
+    /// # #[cfg(feature = "proxy")]
+    /// use std::num::NonZeroUsize;
+    /// # #[cfg(feature = "proxy")]
     /// use futures_util::{TryStreamExt, future::select, future::Either::{Left, Right}, pin_mut};
     ///
-    /// # zbus::block_on(async {
+    /// # #[cfg(not(feature = "proxy"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "proxy")]
+    /// # #[tokio::main]
+    /// # async fn main() -> zbus::Result<()> {
     /// let conn = Connection::session().await?;
     /// let rule = MatchRule::builder()
     ///     .msg_type(zbus::message::Type::Signal)
-    ///     .sender("org.freedesktop.DBus")?
-    ///     .interface("org.freedesktop.DBus")?
-    ///     .member("NameOwnerChanged")?
-    ///     .add_arg("org.freedesktop.zbus.MatchRuleStreamTest42")?
-    ///     .build();
+    ///     .sender("org.freedesktop.DBus")
+    ///     .interface("org.freedesktop.DBus")
+    ///     .member("NameOwnerChanged")
+    ///     .add_arg("org.freedesktop.zbus.MatchRuleStreamTest42")
+    ///     .build()?;
     /// let mut stream = MessageStream::for_match_rule(
     ///     rule,
     ///     &conn,
     ///     // For such a specific match rule, we don't need a big queue.
-    ///     Some(1),
+    ///     Some(NonZeroUsize::new(1).unwrap()),
     /// ).await?;
     ///
     /// let rule_str = "type='signal',sender='org.freedesktop.DBus',\
@@ -86,10 +122,10 @@ impl MessageStream {
     /// );
     ///
     /// // We register 2 names, starting with the uninteresting one. If `stream` wasn't filtering
-    /// // messages based on the match rule, we'd receive method return call for each of these 2
+    /// // messages based on the match rule, we'd receive method return calls for each of these 2
     /// // calls first.
     /// //
-    /// // Note that the `NameOwnerChanged` signal will not be sent by the bus  for the first name
+    /// // Note that the `NameOwnerChanged` signal will not be sent by the bus for the first name
     /// // we register since we setup an arg filter.
     /// conn.request_name("org.freedesktop.zbus.MatchRuleStreamTest44")
     ///     .await?;
@@ -111,15 +147,15 @@ impl MessageStream {
     /// pin_mut!(stream);
     /// let next = stream.try_next();
     /// pin_mut!(next);
-    /// let timeout = Timer::after(std::time::Duration::from_millis(50));
+    /// let timeout = tokio::time::sleep(std::time::Duration::from_millis(50));
     /// pin_mut!(timeout);
     /// match select(next, timeout).await {
     ///    Left((msg, _)) => unreachable!("unexpected message: {:?}", msg),
     ///    Right((_, _)) => (),
     /// }
     ///
-    /// # Ok::<(), zbus::Error>(())
-    /// # }).unwrap();
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// # Caveats
@@ -128,7 +164,7 @@ impl MessageStream {
     pub async fn for_match_rule<R>(
         rule: R,
         conn: &Connection,
-        max_queued: Option<usize>,
+        max_queued: Option<NonZeroUsize>,
     ) -> Result<Self>
     where
         R: TryInto<OwnedMatchRule>,
@@ -146,18 +182,30 @@ impl MessageStream {
 
     /// The associated match rule, if any.
     pub fn match_rule(&self) -> Option<MatchRule<'_>> {
-        self.inner.match_rule.as_deref().cloned()
+        self.inner
+            .match_rule
+            .as_deref()
+            .map(|rule| rule.inner().clone())
     }
 
     /// The maximum number of messages to queue for this stream.
-    pub fn max_queued(&self) -> usize {
+    pub fn max_queued(&self) -> NonZeroUsize {
         self.inner.msg_receiver.capacity()
     }
 
-    /// Set maximum number of messages to queue for this stream.
+    /// Set the maximum number of messages to queue for this stream.
     ///
-    /// After this call, the capacity is guaranteed to be at least `max_queued`.
-    pub fn set_max_queued(&mut self, max_queued: usize) {
+    /// After this call, the capacity is guaranteed to be at least `max_queued`: if it is lower, it
+    /// is raised to `max_queued`, and if it is already `max_queued` or more, it is left as it is.
+    /// Unlike [`Connection::set_max_queued`], this never lowers the capacity and so never causes
+    /// queued messages to be dropped.
+    ///
+    /// The queue is shared with the other streams that receive the same messages, so the capacity
+    /// changes for all of them. For a stream created from a [`Connection`] without a match rule,
+    /// that is the main queue of the connection, which [`Connection::max_queued`] reports. For a
+    /// stream created by [`MessageStream::for_match_rule`], it is the queue of its match rule,
+    /// which the streams created for an equal match rule on the same connection share.
+    pub fn set_max_queued(&mut self, max_queued: NonZeroUsize) {
         if max_queued <= self.max_queued() {
             return;
         }
@@ -175,8 +223,10 @@ impl MessageStream {
             inner: Inner {
                 conn_inner,
                 msg_receiver,
-                match_rule: rule,
+                match_rule: rule.map(Arc::new),
             },
+            closed_listener: None,
+            terminated: false,
         }
     }
 }
@@ -187,7 +237,46 @@ impl stream::Stream for MessageStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        Pin::new(&mut this.inner.msg_receiver).poll_next(cx)
+        match Pin::new(&mut this.inner.msg_receiver).poll_next(cx) {
+            Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+            Poll::Ready(None) => {
+                this.terminated = true;
+
+                return Poll::Ready(None);
+            }
+            Poll::Pending => {}
+        }
+
+        // Nothing is queued, so whether anything can still arrive is a question for the
+        // connection. The socket reader closes this channel on its way out, but a runtime is
+        // free to drop or abort the task it runs in, and then nobody ever does; the connection's
+        // own closed flag is what says so in that case. Arming the listener before reading the
+        // flag is what makes the pair race-free.
+        if this.closed_listener.is_none() {
+            this.closed_listener = Some(this.inner.conn_inner.closed_listener());
+        }
+        if !this.inner.conn_inner.is_closed() {
+            let listener = this
+                .closed_listener
+                .as_mut()
+                .expect("a listener was armed just above");
+            if Pin::new(listener).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            // The listener has fired and is spent; the next poll that needs one arms it again.
+            this.closed_listener = None;
+        }
+
+        match Pin::new(&mut this.inner.msg_receiver).poll_next(cx) {
+            // A message can have landed while the connection was closing, so the queue has the
+            // last word on when this stream ends.
+            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+            Poll::Ready(None) | Poll::Pending => {
+                this.terminated = true;
+
+                Poll::Ready(None)
+            }
+        }
     }
 }
 
@@ -232,7 +321,7 @@ impl OrderedStream for MessageStream {
 
 impl FusedStream for MessageStream {
     fn is_terminated(&self) -> bool {
-        self.inner.msg_receiver.is_terminated()
+        self.terminated || self.inner.msg_receiver.is_terminated()
     }
 }
 
@@ -247,6 +336,8 @@ impl From<Connection> for MessageStream {
                 msg_receiver,
                 match_rule: None,
             },
+            closed_listener: None,
+            terminated: false,
         }
     }
 }
@@ -275,7 +366,9 @@ impl From<&MessageStream> for Connection {
 struct Inner {
     conn_inner: Arc<ConnectionInner>,
     msg_receiver: ActiveReceiver<Result<Message>>,
-    match_rule: Option<OwnedMatchRule>,
+    /// The match rule of the stream, which its clones share: the connection counts them as one
+    /// stream for the rule, which the last of them to go takes away.
+    match_rule: Option<Arc<OwnedMatchRule>>,
 }
 
 impl Drop for Inner {
@@ -284,23 +377,22 @@ impl Drop for Inner {
             inner: self.conn_inner.clone(),
         };
 
-        if let Some(rule) = self.match_rule.take() {
+        if let Some(rule) = self.match_rule.take().and_then(Arc::into_inner) {
             conn.queue_remove_match(rule);
         }
     }
 }
 
-#[async_trait::async_trait]
 impl AsyncDrop for MessageStream {
     async fn async_drop(mut self) {
         let conn = Connection {
             inner: self.inner.conn_inner.clone(),
         };
 
-        if let Some(rule) = self.inner.match_rule.take() {
-            if let Err(e) = conn.remove_match(rule).await {
-                warn!("Failed to remove match rule: {}", e);
-            }
+        if let Some(rule) = self.inner.match_rule.take().and_then(Arc::into_inner)
+            && let Err(e) = conn.remove_match(rule).await
+        {
+            warn!("Failed to remove match rule: {}", e);
         }
     }
 }

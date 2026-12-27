@@ -1,10 +1,3 @@
-//Copyright 2022 secret-service-rs Developers
-//
-// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
-// http://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
-// http://opensource.org/licenses/MIT>, at your option. This file may not be
-// copied, modified, or distributed except according to those terms.
-
 // key exchange and crypto for session:
 // 1. Before session negotiation (openSession), set private key and public key using DH method.
 // 2. In session negotiation, send public key.
@@ -17,26 +10,25 @@
 // 7. Format Secret: encode the secret value for the value field in secret struct.
 //      This encoding uses the aes_key from the associated Session.
 
-use crate::proxy::service::{OpenSessionResult, ServiceProxy, ServiceProxyBlocking};
-use crate::ss::{ALGORITHM_DH, ALGORITHM_PLAIN};
 use crate::Error;
+use crate::proxy::service::{OpenSessionResult, ServiceProxy};
+use crate::ss::{ALGORITHM_DH, ALGORITHM_PLAIN};
 
-use generic_array::{typenum::U16, GenericArray};
+use hybrid_array::{Array, typenum::U16};
 use num::{
+    FromPrimitive,
     bigint::BigUint,
     integer::Integer,
     traits::{One, Zero},
-    FromPrimitive,
 };
-use once_cell::sync::Lazy;
-use rand::{rngs::OsRng, Rng};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use std::ops::{Mul, Rem, Shr};
+use std::sync::LazyLock;
 
 // for key exchange
-static DH_GENERATOR: Lazy<BigUint> = Lazy::new(|| BigUint::from_u64(0x2).unwrap());
-static DH_PRIME: Lazy<BigUint> = Lazy::new(|| {
+static DH_GENERATOR: LazyLock<BigUint> = LazyLock::new(|| BigUint::from_u64(0x2).unwrap());
+static DH_PRIME: LazyLock<BigUint> = LazyLock::new(|| {
     BigUint::from_bytes_be(&[
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC9, 0x0F, 0xDA, 0xA2, 0x21, 0x68, 0xC2,
         0x34, 0xC4, 0xC6, 0x62, 0x8B, 0x80, 0xDC, 0x1C, 0xD1, 0x29, 0x02, 0x4E, 0x08, 0x8A, 0x67,
@@ -53,15 +45,23 @@ static DH_PRIME: Lazy<BigUint> = Lazy::new(|| {
 #[allow(unused_macros)]
 macro_rules! feature_needed {
     () => {
-        compile_error!("Please enable a feature to pick a runtime (such as rt-async-io-crypto-rust or rt-tokio-crypto-rust) for the secret-service crate")
+        compile_error!("Please enable a cryptography feature (crypto-rust or crypto-openssl) for the secret-service crate")
     }
 }
 
-type AesKey = GenericArray<u8, U16>;
+/// Size in bytes of a number modulo `DH_PRIME` (the 1024-bit Second Oakley Group).
+const DH_KEY_BYTES: usize = 128;
 
+type AesKey = Array<u8, U16>;
+/// AES-CBC initialization vector
+pub type AesIv = [u8; 16];
+
+/// The encryption of secrets within a session.
 #[derive(Debug, Eq, PartialEq)]
 pub enum EncryptionType {
+    /// Secrets are passed unencrypted.
     Plain,
+    /// Secrets are encrypted with a key from a Diffie-Hellman exchange.
     Dh,
 }
 
@@ -72,9 +72,8 @@ struct Keypair {
 
 impl Keypair {
     fn generate() -> Self {
-        let mut rng = OsRng {};
-        let mut private_key_bytes = [0; 128];
-        rng.fill(&mut private_key_bytes);
+        let mut private_key_bytes = [0; DH_KEY_BYTES];
+        getrandom::fill(&mut private_key_bytes).expect("platform RNG failed");
 
         let private_key = BigUint::from_bytes_be(&private_key_bytes);
         let public_key = powm(&DH_GENERATOR, &private_key, &DH_PRIME);
@@ -89,22 +88,36 @@ impl Keypair {
         // Derive the shared secret the server and us.
         let common_secret = powm(server_public_key, &self.private, &DH_PRIME);
 
-        let mut common_secret_bytes = common_secret.to_bytes_be();
-        let mut common_secret_padded = vec![0; 128 - common_secret_bytes.len()];
-        common_secret_padded.append(&mut common_secret_bytes);
-
         // hkdf
 
         // input keying material
-        let ikm = common_secret_padded;
+        let ikm = to_padded_bytes(&common_secret);
         let salt = None;
 
         // output keying material
         let mut okm = [0; 16];
         hkdf(ikm, salt, &mut okm);
 
-        GenericArray::clone_from_slice(&okm)
+        Array::from(okm)
     }
+
+    /// The public key as sent to the service: always `DH_KEY_BYTES` long.
+    fn public_bytes(&self) -> Vec<u8> {
+        to_padded_bytes(&self.public)
+    }
+}
+
+/// Big-endian encoding of a number modulo `DH_PRIME`, left-padded with zeros
+/// to `DH_KEY_BYTES`.
+///
+/// `BigUint::to_bytes_be` drops leading zero bytes, so about one key in 256
+/// would otherwise come out shorter, and services that check the length
+/// (KWallet) refuse it with "Client public key size is invalid".
+fn to_padded_bytes(n: &BigUint) -> Vec<u8> {
+    let bytes = n.to_bytes_be();
+    let mut padded = vec![0; DH_KEY_BYTES - bytes.len()];
+    padded.extend_from_slice(&bytes);
+    padded
 }
 
 #[cfg(feature = "crypto-openssl")]
@@ -163,31 +176,6 @@ impl Session {
         })
     }
 
-    pub fn new_blocking(
-        service_proxy: &ServiceProxyBlocking,
-        encryption: EncryptionType,
-    ) -> Result<Self, Error> {
-        match encryption {
-            EncryptionType::Plain => {
-                let session = service_proxy.open_session(ALGORITHM_PLAIN, "".into())?;
-                let session_path = session.result;
-
-                Ok(Session {
-                    object_path: session_path,
-                    aes_key: None,
-                })
-            }
-            EncryptionType::Dh => {
-                let keypair = Keypair::generate();
-
-                let session = service_proxy
-                    .open_session(ALGORITHM_DH, keypair.public.to_bytes_be().into())?;
-
-                Self::encrypted_session(&keypair, session)
-            }
-        }
-    }
-
     pub async fn new(
         service_proxy: &ServiceProxy<'_>,
         encryption: EncryptionType,
@@ -208,7 +196,7 @@ impl Session {
                 let keypair = Keypair::generate();
 
                 let session = service_proxy
-                    .open_session(ALGORITHM_DH, keypair.public.to_bytes_be().into())
+                    .open_session(ALGORITHM_DH, keypair.public_bytes().into())
                     .await?;
 
                 Self::encrypted_session(&keypair, session)
@@ -239,27 +227,24 @@ fn powm(base: &BigUint, exp: &BigUint, modulus: &BigUint) -> BigUint {
 }
 
 #[cfg(feature = "crypto-rust")]
-pub fn encrypt(data: &[u8], key: &AesKey, iv: &[u8]) -> Vec<u8> {
+pub fn encrypt(data: &[u8], key: &AesKey, iv: &AesIv) -> Vec<u8> {
     use aes::cipher::block_padding::Pkcs7;
-    use aes::cipher::{BlockEncryptMut, KeyIvInit};
+    use aes::cipher::{BlockModeEncrypt, KeyIvInit};
 
     type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
-    let iv = GenericArray::from_slice(iv);
-
-    Aes128CbcEnc::new(key, iv).encrypt_padded_vec_mut::<Pkcs7>(data)
+    Aes128CbcEnc::new(key, &Array::from(*iv)).encrypt_padded_vec::<Pkcs7>(data)
 }
 
 #[cfg(feature = "crypto-rust")]
-pub fn decrypt(encrypted_data: &[u8], key: &AesKey, iv: &[u8]) -> Result<Vec<u8>, Error> {
+pub fn decrypt(encrypted_data: &[u8], key: &AesKey, iv: &AesIv) -> Result<Vec<u8>, Error> {
     use aes::cipher::block_padding::Pkcs7;
-    use aes::cipher::{BlockDecryptMut, KeyIvInit};
+    use aes::cipher::{BlockModeDecrypt, KeyIvInit};
 
     type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
-    let iv = GenericArray::from_slice(iv);
-    Aes128CbcDec::new(key, iv)
-        .decrypt_padded_vec_mut::<Pkcs7>(encrypted_data)
+    Aes128CbcDec::new(key, &Array::from(*iv))
+        .decrypt_padded_vec::<Pkcs7>(encrypted_data)
         .map_err(|_| Error::Crypto("message decryption failed"))
 }
 
@@ -298,34 +283,52 @@ pub fn decrypt(encrypted_data: &[u8], key: &AesKey, iv: &[u8]) -> Result<Vec<u8>
 }
 
 #[cfg(all(not(feature = "crypto-rust"), not(feature = "crypto-openssl")))]
-pub fn encrypt(data: &[u8], key: &AesKey, iv: &[u8]) -> Vec<u8> {
+pub fn encrypt(data: &[u8], key: &AesKey, iv: &AesIv) -> Vec<u8> {
     feature_needed!()
 }
 
 #[cfg(all(not(feature = "crypto-rust"), not(feature = "crypto-openssl")))]
-pub fn decrypt(encrypted_data: &[u8], key: &AesKey, iv: &[u8]) -> Result<Vec<u8>, Error> {
+pub fn decrypt(encrypted_data: &[u8], key: &AesKey, iv: &AesIv) -> Result<Vec<u8>, Error> {
     feature_needed!()
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
 
-    // There is no async test because this tests that an encryption session can be made, nothing more.
-
     #[test]
-    fn should_create_plain_session() {
-        let conn = zbus::blocking::Connection::session().unwrap();
-        let service_proxy = ServiceProxyBlocking::new(&conn).unwrap();
-        let session = Session::new_blocking(&service_proxy, EncryptionType::Plain).unwrap();
-        assert!(session.get_aes_key().is_none());
+    fn public_key_with_leading_zero_bytes_is_padded() {
+        // A public key far below 2^1016 has leading zero bytes in a 128-byte encoding.
+        let keypair = Keypair {
+            private: BigUint::from_u64(9).unwrap(),
+            public: powm(&DH_GENERATOR, &BigUint::from_u64(9).unwrap(), &DH_PRIME),
+        };
+        assert_eq!(keypair.public.to_bytes_be(), vec![0x02, 0x00]);
+
+        let sent = keypair.public_bytes();
+        assert_eq!(sent.len(), DH_KEY_BYTES);
+        assert!(sent[..DH_KEY_BYTES - 2].iter().all(|&b| b == 0));
+        assert_eq!(&sent[DH_KEY_BYTES - 2..], &[0x02, 0x00]);
+        assert_eq!(BigUint::from_bytes_be(&sent), keypair.public);
     }
 
     #[test]
-    fn should_create_encrypted_session() {
-        let conn = zbus::blocking::Connection::session().unwrap();
-        let service_proxy = ServiceProxyBlocking::new(&conn).unwrap();
-        let session = Session::new_blocking(&service_proxy, EncryptionType::Dh).unwrap();
-        assert!(session.get_aes_key().is_some());
+    fn full_size_public_key_is_unchanged() {
+        let keypair = Keypair::generate();
+        let sent = keypair.public_bytes();
+        assert_eq!(sent.len(), DH_KEY_BYTES);
+        assert_eq!(BigUint::from_bytes_be(&sent), keypair.public);
+    }
+
+    #[test]
+    fn both_sides_derive_the_same_key() {
+        let client = Keypair::generate();
+        let server = Keypair::generate();
+        let server_public = BigUint::from_bytes_be(&server.public_bytes());
+        let client_public = BigUint::from_bytes_be(&client.public_bytes());
+        assert_eq!(
+            client.derive_shared(&server_public),
+            server.derive_shared(&client_public)
+        );
     }
 }

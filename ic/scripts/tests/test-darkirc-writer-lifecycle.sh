@@ -11,6 +11,9 @@ source "$ADMIN_SCRIPT"
 TENANT=fixture
 INIT_SYSTEM=systemd
 TEST_ROOT="$(mktemp -d)"
+# The stop boundary prepares the lifecycle directory even with a file override.
+export TENANT_LIFECYCLE_LOCK_DIR="$TEST_ROOT"
+export LUNARWING_MT_STOP_PHASE_FILE="$TEST_ROOT/fixture-stop-phase"
 SYSTEMD_CALLS="$TEST_ROOT/systemd.calls"
 OPENRC_CALLS="$TEST_ROOT/openrc.calls"
 boundary_pid=""

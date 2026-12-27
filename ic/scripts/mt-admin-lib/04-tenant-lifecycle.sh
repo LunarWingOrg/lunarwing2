@@ -2084,12 +2084,29 @@ stop_tenant() {
     || die "tenant '$name' stopped, but legacy Nanocode retirement failed"
 }
 
+# WI#1283: the boundary returns 20 when a prerequisite explicitly refuses
+# before stop_tenant. Record that decision before unlocking so an interruption
+# during cleanup cannot turn a refusal into a request to restart services.
+if [[ -z "${EXIT_STOP_REFUSED:-}" ]]; then
+  readonly EXIT_STOP_REFUSED=20
+fi
+
+# Report the prerequisite on stderr and return the marker write status.
+_refuse_stop_for_upgrade() {  # <name> <reason>
+  printf 'error: %s\n' "$2" >&2
+  _record_stop_phase "$1" refused
+}
+
 # External upgrade wrappers use this boundary so migration readiness cannot race
 # another DarkIRC writer between the check and the completed tenant stop.
 stop_tenant_for_upgrade() {
   local name="$1" scope_id result=0 writer_lock_owned=false
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  # Initialize this attempt before any prerequisite can exit early.
+  _ensure_marker_dir || die "could not prepare the stop-phase marker directory for tenant '$name'"
+  _reset_stop_phase_file "$name" \
+    || die "could not record the stop phase for tenant '$name'; refusing to stop"
 
   # WI#456 review SR-1: this is the stop boundary the external upgrade wrapper
   # (ic/scripts/upgrade-tenant.sh) uses — it runs upgrade-preflight.sh, then
@@ -2098,11 +2115,20 @@ stop_tenant_for_upgrade() {
   # here too, or a below-floor host strands the tenant on that path exactly as
   # before. Runs root-side and read-only; nothing has been stopped yet.
   if tenant_worker_enabled "$name" opencode2; then
-    opencode2_builder_supported \
-      || die "$OPENCODE2_BUILDER_FLOOR_PROBLEM; tenant '$name' was not stopped"
+    if ! opencode2_builder_supported; then
+      _refuse_stop_for_upgrade "$name" \
+        "$OPENCODE2_BUILDER_FLOOR_PROBLEM; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
+      return "$EXIT_STOP_REFUSED"
+    fi
   fi
   if tenant_worker_enabled "$name" lunardepth; then
-    lunardepth_preflight "$name" || die "LunarDepth preflight failed; tenant '$name' was not stopped"
+    if ! lunardepth_preflight "$name"; then
+      _refuse_stop_for_upgrade "$name" \
+        "LunarDepth preflight failed; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
+      return "$EXIT_STOP_REFUSED"
+    fi
   fi
 
   if tenant_darkirc_enabled "$name"; then
@@ -2111,17 +2137,39 @@ stop_tenant_for_upgrade() {
       writer_lock_owned=true
     fi
     scope_id="$(darkirc_scope_id "$name")"
-    validate_darkirc_scope_id "$scope_id"
-    run_darkirc_key_helper "$name" migration-ready \
-      --tenant "$name" --scope-id "$scope_id" --json >/dev/null \
-      || die "DarkIRC migration state is not settled; refusing upgrade"
+    if ! darkirc_scope_id_usable "$scope_id"; then
+      _refuse_stop_for_upgrade "$name" \
+        "invalid DarkIRC scope ID; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
+      _stop_for_upgrade_unlock "$writer_lock_owned"
+      return "$EXIT_STOP_REFUSED"
+    fi
+    if ! run_darkirc_key_helper "$name" migration-ready \
+      --tenant "$name" --scope-id "$scope_id" --json >/dev/null; then
+      _refuse_stop_for_upgrade "$name" \
+        "DarkIRC migration state is not settled; refusing upgrade; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
+      _stop_for_upgrade_unlock "$writer_lock_owned"
+      return "$EXIT_STOP_REFUSED"
+    fi
   fi
 
+  # WI#1283: from here the stop is committed. The record must land before the
+  # first stop action, so a stop that dies halfway can never be misread as a
+  # pre-stop refusal; a failure to record it keeps the stop from starting at all.
+  _record_stop_phase "$name" started \
+    || die "could not record that the stop of tenant '$name' started; refusing to stop"
   stop_tenant "$name" || result=$?
-  if [[ "$writer_lock_owned" == true ]]; then
+  _stop_for_upgrade_unlock "$writer_lock_owned"
+  return "$result"
+}
+
+# Release the DarkIRC writer lock only when this boundary took it itself, so an
+# inherited lock (upgrade_tenant_locked, migration-export) stays held.
+_stop_for_upgrade_unlock() {  # <owned>
+  if [[ "$1" == true ]]; then
     darkirc_writer_unlock
   fi
-  return "$result"
 }
 
 # Machine export runs as a child so its existing passphrase and archive handling

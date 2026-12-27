@@ -1,6 +1,12 @@
-use super::{Transport, Unix, UnixSocket};
-use crate::{process::run, Result};
 use std::collections::HashMap;
+#[cfg(feature = "comms")]
+use std::process::Command;
+
+#[cfg(feature = "comms")]
+use super::{Transport, Unix, UnixSocket};
+use crate::Result;
+#[cfg(feature = "comms")]
+use crate::runtime::{Runtime, process};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -22,21 +28,20 @@ impl Launchd {
         &self.env
     }
 
-    /// Determine the actual transport details behin a launchd address.
-    pub(super) async fn bus_address(&self) -> Result<Transport> {
-        let output = run("launchctl", ["getenv", self.env()])
+    /// Determine the actual transport details behind a launchd address.
+    ///
+    /// The `launchctl` command runs on `runtime`, which is also what waits for it to exit.
+    #[cfg(feature = "comms")]
+    pub(super) async fn bus_address(&self, runtime: &Runtime) -> Result<Transport> {
+        let mut command = Command::new("launchctl");
+        command.args(["getenv", self.env()]);
+
+        let printed = process::stdout(runtime, command)
             .await
-            .expect("failed to wait on launchctl output");
+            .map_err(|e| crate::Error::Address(format!("The launchctl command failed: {e}")))?;
 
-        if !output.status.success() {
-            return Err(crate::Error::Address(format!(
-                "launchctl terminated with code: {}",
-                output.status
-            )));
-        }
-
-        let addr = String::from_utf8(output.stdout).map_err(|e| {
-            crate::Error::Address(format!("Unable to parse launchctl output as UTF-8: {}", e))
+        let addr = String::from_utf8(printed).map_err(|e| {
+            crate::Error::Address(format!("Unable to parse launchctl output as UTF-8: {e}"))
         })?;
 
         Ok(Transport::Unix(Unix::new(UnixSocket::File(

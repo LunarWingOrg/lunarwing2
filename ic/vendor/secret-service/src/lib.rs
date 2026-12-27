@@ -1,11 +1,4 @@
-//Copyright 2022  secret-service-rs Developers
-//
-// Licensed under the Apache License, Version 2.0, <LICENSE-APACHE or
-// http://apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
-// http://opensource.org/licenses/MIT>, at your option. This file may not be
-// copied, modified, or distributed except according to those terms.
-
-//! # Secret Service libary
+//! # Secret Service library
 //!
 //! This library implements a rust interface to the Secret Service API which is implemented
 //! in Linux.
@@ -79,7 +72,7 @@
 //! # use secret_service::SecretService;
 //! # use secret_service::EncryptionType;
 //! # async fn call() {
-//! SecretService::connect(EncryptionType::Plain).await.unwrap();
+//! SecretService::connect(EncryptionType::Dh).await.unwrap();
 //! # }
 //! ```
 //!
@@ -117,10 +110,9 @@
 //! Specifics in SecretService API Draft Proposal:
 //! <https://standards.freedesktop.org/secret-service/>
 //!
-//! ### Async
+//! ### Blocking
 //!
-//! This crate, following `zbus`, is async by default. If you want a synchronous interface
-//! that blocks, see the [blocking] module instead.
+//! The [blocking] module provides synchronous wrappers for callers outside an async runtime.
 //
 // Util currently has interfaces (dbus method namespace) to make it easier to call methods.
 // Util contains function to execute prompts (used in many collection and item methods, like
@@ -149,7 +141,7 @@ use crate::ss::SS_COLLECTION_LABEL;
 use crate::util::exec_prompt;
 use futures_util::TryFutureExt;
 use std::collections::HashMap;
-use zbus::zvariant::{ObjectPath, Value};
+use zbus::{ObjectPath, OwnedObjectPath, Variant};
 
 /// Secret Service Struct.
 ///
@@ -168,25 +160,39 @@ pub struct SecretService<'a> {
 /// return value of [SecretService::search_items]
 /// and [blocking::SecretService::search_items].
 pub struct SearchItemsResult<T> {
+    /// Items that are unlocked.
     pub unlocked: Vec<T>,
+    /// Items that are locked.
     pub locked: Vec<T>,
 }
 
 impl<'a> SecretService<'a> {
-    /// Create a new `SecretService` instance.
+    /// Create a new [SecretService] instance.
+    ///
+    /// This will initialize its own connection to the session bus.
     pub async fn connect(encryption: EncryptionType) -> Result<SecretService<'a>, Error> {
         let conn = zbus::Connection::session()
             .await
             .map_err(util::handle_conn_error)?;
 
-        let service_proxy = ServiceProxy::new(&conn)
+        Self::connect_with_existing(encryption, conn).await
+    }
+
+    /// Creates a new [SecretService] instance, utilizing an existing connection handle.
+    ///
+    /// `session_conn` should be connected to the session/user message bus.
+    pub async fn connect_with_existing(
+        encryption: EncryptionType,
+        session_conn: zbus::Connection,
+    ) -> Result<SecretService<'a>, Error> {
+        let service_proxy = ServiceProxy::new(&session_conn)
             .await
             .map_err(util::handle_conn_error)?;
 
         let session = Session::new(&service_proxy, encryption).await?;
 
         Ok(SecretService {
-            conn,
+            conn: session_conn,
             session,
             service_proxy,
         })
@@ -201,7 +207,7 @@ impl<'a> SecretService<'a> {
                 self.conn.clone(),
                 &self.session,
                 &self.service_proxy,
-                object_path.into(),
+                object_path,
             )
         }))
         .await
@@ -231,7 +237,7 @@ impl<'a> SecretService<'a> {
     }
 
     /// Get default collection.
-    /// (The collection whos alias is `default`)
+    /// (The collection whose alias is `default`)
     pub async fn get_default_collection(&self) -> Result<Collection<'_>, Error> {
         self.get_collection_by_alias("default").await
     }
@@ -262,7 +268,7 @@ impl<'a> SecretService<'a> {
         label: &str,
         alias: &str,
     ) -> Result<Collection<'_>, Error> {
-        let mut properties: HashMap<&str, Value> = HashMap::new();
+        let mut properties: HashMap<&str, Variant> = HashMap::new();
         properties.insert(SS_COLLECTION_LABEL, label.into());
 
         let created_collection = self
@@ -338,36 +344,61 @@ impl<'a> SecretService<'a> {
 
         Ok(())
     }
+
+    /// Get an item by its dbus object path.
+    pub async fn get_item_by_path(&'a self, item_path: OwnedObjectPath) -> Result<Item<'a>, Error> {
+        Item::new(
+            self.conn.clone(),
+            &self.session,
+            &self.service_proxy,
+            item_path,
+        )
+        .await
+    }
+
+    /// Get a collection by its dbus object path.
+    pub async fn get_collection_by_path(
+        &'a self,
+        collection_path: OwnedObjectPath,
+    ) -> Result<Collection<'a>, Error> {
+        Collection::new(
+            self.conn.clone(),
+            &self.session,
+            &self.service_proxy,
+            collection_path,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
     use std::convert::TryFrom;
-    use zbus::zvariant::ObjectPath;
+    use zbus::ObjectPath;
 
     #[tokio::test]
     async fn should_create_secret_service() {
-        SecretService::connect(EncryptionType::Plain).await.unwrap();
+        SecretService::connect(EncryptionType::Dh).await.unwrap();
     }
 
     #[tokio::test]
     async fn should_get_all_collections() {
         // Assumes that there will always be a default collection
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collections = ss.get_all_collections().await.unwrap();
         assert!(!collections.is_empty(), "no collections found");
     }
 
     #[tokio::test]
     async fn should_get_collection_by_alias() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         ss.get_collection_by_alias("session").await.unwrap();
     }
 
     #[tokio::test]
     async fn should_return_error_if_collection_doesnt_exist() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
 
         match ss
             .get_collection_by_alias("definitely_defintely_does_not_exist")
@@ -380,31 +411,52 @@ mod test {
 
     #[tokio::test]
     async fn should_get_default_collection() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         ss.get_default_collection().await.unwrap();
     }
 
     #[tokio::test]
     async fn should_get_any_collection() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let _ = ss.get_any_collection().await.unwrap();
     }
 
     #[test_with::no_env(GITHUB_ACTIONS)]
     #[tokio::test]
-    async fn should_create_and_delete_collection() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
-        let test_collection = ss.create_collection("Test", "").await.unwrap();
+    async fn should_succeed_at_all_collection_operations() {
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
+        let test_collection = ss
+            .create_collection("AsyncTestCollection", "")
+            .await
+            .unwrap();
         assert_eq!(
             ObjectPath::from(test_collection.collection_path.clone()),
-            ObjectPath::try_from("/org/freedesktop/secrets/collection/Test").unwrap()
+            ObjectPath::try_from("/org/freedesktop/secrets/collection/AsyncTestCollection")
+                .unwrap()
         );
+        let mut label = test_collection.get_label().await.unwrap();
+        assert_eq!(label, "AsyncTestCollection");
+        test_collection
+            .set_label("AsyncTestCollection renamed")
+            .await
+            .unwrap();
+        label = test_collection.get_label().await.unwrap();
+        assert_eq!(label, "AsyncTestCollection renamed");
+        test_collection
+            .set_label("AsyncTestCollection")
+            .await
+            .unwrap();
+        assert!(!test_collection.is_locked().await.unwrap());
+        test_collection.lock().await.unwrap();
+        assert!(test_collection.is_locked().await.unwrap());
+        test_collection.unlock().await.unwrap();
+        assert!(!test_collection.is_locked().await.unwrap());
         test_collection.delete().await.unwrap();
     }
 
     #[tokio::test]
     async fn should_search_items() {
-        let ss = SecretService::connect(EncryptionType::Plain).await.unwrap();
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
         let collection = ss.get_default_collection().await.unwrap();
 
         // Create an item
@@ -439,5 +491,28 @@ mod test {
         assert_eq!(item.item_path, search_item.unlocked[0].item_path);
         assert_eq!(search_item.locked.len(), 0);
         item.delete().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore] // use this only have left over test collections to delete
+    async fn zz_delete_test_collections() {
+        let ss = SecretService::connect(EncryptionType::Dh).await.unwrap();
+        let collections = ss.get_all_collections().await.unwrap();
+        let mut count = 0;
+        for collection in collections {
+            let label = collection.get_label().await.unwrap();
+            if label.contains("Test") {
+                if collection.is_locked().await.unwrap() {
+                    collection.unlock().await.unwrap();
+                }
+                collection.delete().await.unwrap();
+                count += 1;
+            }
+        }
+        if count == 1 {
+            println!("Deleted 1 test collection");
+        } else {
+            println!("Deleted {} test collections", count);
+        }
     }
 }

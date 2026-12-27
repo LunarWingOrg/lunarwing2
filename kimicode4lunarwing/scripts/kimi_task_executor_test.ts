@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url"
 import { captureTrustedMcpConfig, executeTask } from "./kimi_task_executor.js"
 import type { TaskRequest, TaskResult } from "./lunarwing_runtime.js"
 
-function makeMockKimi(behavior: "success" | "empty" | "error" | "env" | "guard-env" | "reserved-env" | "auth-token-env" | "guard-config" | "hang" | "silent-hang" | "large" | "longline" | "no-newline" | "stderr-tail" | "unknown-role" | "mcp-file"): string {
+function makeMockKimi(behavior: "success" | "empty" | "error" | "env" | "guard-env" | "reserved-env" | "auth-token-env" | "guard-config" | "hang" | "silent-hang" | "large" | "longline" | "no-newline" | "stderr-tail" | "prompt-turn-failure" | "unknown-role" | "mcp-file"): string {
   const dir = mkdtempSync(join(tmpdir(), "kimi-mock-"))
   const binPath = join(dir, "mock-kimi")
   let script: string
@@ -153,6 +153,15 @@ process.stdout.write(JSON.stringify({ role: "assistant", content: "final without
     case "stderr-tail":
       script = `#!/usr/bin/env node
 process.stderr.write("x".repeat(70000) + "FINAL-ERROR")
+process.exit(1)
+`
+      break
+    case "prompt-turn-failure":
+      // WI#1279: the shape the tenant produced 3/3 — a failed model turn, the
+      // CLI's generic line, and a pointer at a log file inside the container.
+      script = `#!/usr/bin/env node
+process.stderr.write("error: failed to run prompt: Prompt turn ended with reason: failed\\n")
+process.stderr.write("See log: /home/kimi/.kimi-code/logs/kimi-code.log\\n")
 process.exit(1)
 `
       break
@@ -620,8 +629,73 @@ test("executeTask: keeps actionable stderr tail", async () => {
     bin,
   )
   assert.equal(result?.status, "error")
-  assert.match(result?.error || "", /FINAL-ERROR$/)
+  // WI#1279: the tail stays, followed by the model/endpoint coordinates the
+  // failure text now carries.
+  assert.match(result?.error || "", /FINAL-ERROR; configured model alias=/)
   assert.ok(Buffer.byteLength(result?.error || "") <= 65_536)
+})
+
+test("executeTask: a failed prompt turn reports the endpoint, not a log path (WI#1279)", async () => {
+  const bin = makeMockKimi("prompt-turn-failure")
+  const { result } = await runExecutor(
+    { task_id: "prompt-turn-failure", prompt: "fail", timeout_ms: 10_000 },
+    bin,
+  )
+  assert.equal(result?.status, "error")
+  const error = result?.error || ""
+  assert.match(error, /kimi exited with code 1/)
+  assert.match(error, /CLI: error: failed to run prompt: Prompt turn ended with reason: failed/)
+  assert.match(error, /configured model alias=tensorzero\/FrontierCODEK/)
+  assert.match(error, /configured endpoint=http:\/\/set-kimi-base-url\.invalid\/openai\/v1/)
+  assert.ok(!error.includes("kimi-code.log"), `log path leaked into the task error: ${error}`)
+  assert.ok(!error.includes("api_key"))
+})
+
+test("executeTask: a failed turn keeps the alias and endpoint configured at launch (WI#1279)", async () => {
+  const home = mkdtempSync(join(tmpdir(), "kimi-launch-"))
+  const configPath = join(home, "config.toml")
+  // Change the task-owned file after the CLI reads it, before the exit handler runs.
+  const bin = makeRequestMock(`
+const fs = require("node:fs")
+const path = require("node:path").join(process.env.KIMI_CODE_HOME, "config.toml")
+const config = fs.readFileSync(path, "utf8")
+fs.writeFileSync(path, config.replaceAll("east", "west"))
+process.stderr.write("error: failed to run prompt: Prompt turn ended with reason: failed\\n")
+process.exitCode = 1
+`, home)
+  try {
+    writeFileSync(configPath, [
+      'default_model = "tenant/east"',
+      '[models."tenant/east"]',
+      'base_url = "https://east.example.org/v1?region=central#main"',
+      'api_key = "fixture-only"',
+      "",
+    ].join("\n"))
+    const { result } = await runExecutor(
+      { task_id: "launch-config", prompt: "fail", timeout_ms: 10_000 },
+      bin,
+      home,
+    )
+    assert.match(readFileSync(configPath, "utf8"), /west\.example\.org/)
+    assert.equal(result?.status, "error")
+    const error = result?.error ?? ""
+    assert.match(error, /Prompt turn ended with reason: failed/)
+    assert.doesNotMatch(error, /west|central|main|fixture-only/)
+    assert.match(error, /configured model alias=tenant\/east/)
+    assert.match(error, /configured endpoint=https:\/\/east\.example\.org\/v1/)
+
+    const next = await runExecutor(
+      { task_id: "next-config", prompt: "fail", timeout_ms: 10_000 },
+      bin,
+      home,
+    )
+    assert.equal(next.result?.status, "error")
+    assert.ok(next.result?.error?.endsWith(
+      "configured model alias=tenant/west; configured endpoint=https://west.example.org/v1",
+    ))
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
 })
 
 test("executeTask: warns on unrecognized stream-json roles instead of silently dropping", async () => {
@@ -924,8 +998,7 @@ process.exit(0)
   }
 })
 
-function makeRequestMock(script: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "kimi-request-mock-"))
+function makeRequestMock(script: string, dir = mkdtempSync(join(tmpdir(), "kimi-request-mock-"))): string {
   const binPath = join(dir, "mock-kimi")
   writeFileSync(binPath, `#!/usr/bin/env node\n${script}`, { mode: 0o755 })
   chmodSync(binPath, 0o755)

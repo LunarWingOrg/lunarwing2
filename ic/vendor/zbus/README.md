@@ -10,7 +10,7 @@ kind of D-Bus messages (method calls, signals etc) for you.
 
 ## Getting Started
 
-The best way to get started with zbus is the [book](https://dbus2.github.io/zbus/), where we start
+The best way to get started with zbus is the [book](https://z-galaxy.github.io/zbus/), where we start
 with basic D-Bus concepts and explain with code samples, how zbus makes D-Bus easy.
 
 ## Example code
@@ -45,9 +45,9 @@ impl Greeter {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let greeter = Greeter { count: 0 };
-    let _conn = connection::Builder::session()?
-        .name("org.zbus.MyGreeter")?
-        .serve_at("/org/zbus/MyGreeter", greeter)?
+    let _conn = connection::Builder::session()
+        .name("org.zbus.MyGreeter")
+        .serve_at("/org/zbus/MyGreeter", greeter)
         .build()
         .await?;
 
@@ -86,7 +86,7 @@ trait MyGreeter {
 async fn main() -> Result<()> {
     let connection = Connection::session().await?;
 
-    // `proxy` macro creates `MyGreaterProxy` based on `Notifications` trait.
+    // `proxy` macro creates `MyGreeterProxy` based on `MyGreeter` trait.
     let proxy = MyGreeterProxy::new(&connection).await?;
     let reply = proxy.say_hello("Maria").await?;
     println!("{reply}");
@@ -95,45 +95,32 @@ async fn main() -> Result<()> {
 }
 ```
 
-## Blocking API
+## Synchronous programs
 
-While zbus is primarily asynchronous (since 2.0), [blocking wrappers][bw] are provided for
-convenience.
+zbus's API is async. A program with no async runtime of its own drives it with `zbus::block_on`,
+which runs a future to completion on the calling thread. See [the FAQ][bw] of the book.
 
 ## Compatibility with async runtimes
 
-zbus is runtime-agnostic and should work out of the box with different Rust async runtimes. However,
-in order to achieve that, zbus spawns a thread per connection to handle various internal tasks. If
-that is something you would like to avoid, you need to:
-
-* Use [`connection::Builder`] and disable the `internal_executor` flag.
-* Ensure the [internal executor keeps ticking continuously][iektc].
-
-Moreover, by default zbus makes use of [`async-io`] for all I/O, which also launches its own thread
-to run its own internal executor.
-
-### Special tokio support
-
-Since [`tokio`] is the most popular async runtime, zbus provides an easy way to enable tight
-integration with it without you having to worry about any of the above: Enabling the `tokio` feature:
+zbus is runtime-agnostic and works with any async runtime out of the box. On [`tokio`], enable the
+`tokio` feature so that connections run on your Tokio runtime:
 
 ```toml
-# Sample Cargo.toml snippet.
 [dependencies]
-# Also disable the default `async-io` feature to avoid unused dependencies.
-zbus = { version = "3", default-features = false, features = ["tokio"] }
+zbus = { version = "6", features = ["tokio"] }
 ```
 
-That's it! No threads launched behind your back by zbus (directly or indirectly) now and no need to
-tick any executors etc. 😼
+**Note**: On Windows, a connection on Tokio cannot use a Unix domain socket; see
+[the corresponding tokio issue on GitHub][tctiog].
 
-**Note**: On Windows, the `async-io` feature is currently required for UNIX domain socket support,
-see [the corresponding tokio issue on GitHub][tctiog].
+## WASI
 
-[zbus]: https://github.com/dbus2/zbus\#readme
-[bw]: https://docs.rs/zbus/latest/zbus/blocking/index.html
-[iektc]: https://docs.rs/zbus/latest/zbus/connection/struct.Connection.html#examples-1
+zbus builds for `wasm32-wasip1` and `wasm32-wasip2`. WASI has no Unix domain sockets, so a
+connection goes over TCP: either to a `tcp:` address (`wasm32-wasip2` only) or over a socket the
+host hands to the program, given to `connection::Builder::tcp_stream`. On Tokio, build with
+`RUSTFLAGS="--cfg tokio_unstable"`.
+
+[zbus]: https://github.com/z-galaxy/zbus\#readme
+[bw]: https://z-galaxy.github.io/zbus/faq.html#how-do-i-use-zbus-from-synchronous-code
 [tctiog]: https://github.com/tokio-rs/tokio/issues/2201
-[`connection::Builder`]: https://docs.rs/zbus/latest/zbus/connection/struct.ConnectionBuilder.html
 [`tokio`]: https://crates.io/crates/tokio
-[`async-io`]: https://crates.io/crates/async-io
