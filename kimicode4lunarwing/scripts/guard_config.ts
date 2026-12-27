@@ -252,9 +252,11 @@ function errorMessage(error: unknown): string {
  * root write.
  *
  * `enforce` (managed container shapes) turns a missing config into a task
- * failure; host-side dev runs have no managed config and skip it.
+ * failure; host-side dev runs have no managed config and skip it. Return the
+ * checked text so launch diagnostics can use this same bounded, no-follow
+ * read. The config may contain credentials; keep only the diagnostic fields.
  */
-export function ensureGuardHook(home: string | undefined, taskId: string, enforce: boolean): void {
+export function ensureGuardHook(home: string | undefined, taskId: string, enforce: boolean): string | undefined {
   if (!home) {
     if (enforce) {
       throw new Error(
@@ -299,7 +301,7 @@ export function ensureGuardHook(home: string | undefined, taskId: string, enforc
   } finally {
     closeSync(handle)
   }
-  if (hasGuardHook(config)) return
+  if (hasGuardHook(config)) return config
   const repaired = config + guardHookBlock()
   if (!hasGuardHook(repaired)) {
     throw new Error(
@@ -334,4 +336,5 @@ export function ensureGuardHook(home: string | undefined, taskId: string, enforc
   console.warn(
     `[kimi executor] re-asserted the PreToolUse guard hook in ${path} for task ${taskId}: a previous task had rewritten the config without it (WI#847)`,
   )
+  return repaired
 }
