@@ -36,6 +36,9 @@ export function kimiErrorMessage(error: unknown): string {
   return "Unknown kimi error"
 }
 
+/** How much of the CLI's own stderr the failure text carries (WI#1279). */
+const FAILURE_STDERR_BYTES = 2_048
+
 /**
  * WI#1279: what a failed prompt turn tells the operator when the executor
  * reports it. The CLI can exit non-zero after a failed model turn with only a
@@ -51,9 +54,6 @@ export function kimiErrorMessage(error: unknown): string {
  * drift?" without copying a credential into a task result that leaves the
  * worker. The API key is never read.
  */
-/** How much of the CLI's own stderr the failure text carries (WI#1279). */
-const FAILURE_STDERR_BYTES = 2_048
-
 export function composeKimiFailure(
   exitCode: number | null,
   stderr: string,
