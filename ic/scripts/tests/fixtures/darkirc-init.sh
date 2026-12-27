@@ -38,8 +38,8 @@ loader_report_exit() {  # <pid> <marker>
 }
 
 loader_wait() {  # <marker> [pid]
-  local marker="$1" pid="${2:-}" attempt
-  for attempt in {1..200}; do
+  local marker="$1" pid="${2:-}"
+  for _ in {1..200}; do
     [[ -f "$TEST_LOADER_DIR/$marker" ]] && return 0
     if [[ -n "$pid" ]] && loader_child_gone "$pid"; then
       loader_report_exit "$pid" "$marker"
