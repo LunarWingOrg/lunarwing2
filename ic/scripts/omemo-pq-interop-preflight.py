@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -35,6 +36,47 @@ TRANSCRIPT_VERIFIER = "verify-omemo-pq-transcripts.py"
 # Substrings can also occur in comments, examples and disabled code.
 SESSION_TERMS = ("pqxdh", "ml-kem", "mlkem", "kyber", "ml-dsa", "mldsa", "spqr")
 SERVER_TOOLS = ("prosodyctl", "ejabberdctl", "podman", "docker")
+
+# The FFI symbol family each capability of the peer's §4.3 bundle would need,
+# and the interface its absence denies LunarWing. Matching text in the C ABI
+# bindings shows only that a symbol family exists locally; it never shows that
+# LunarWing produces or consumes the pinned bundle.
+BUNDLE_INTERFACES = (
+    (
+        "pqxdh key agreement",
+        ("pqxdh",),
+        "a session-establishment entry point that runs X3DH with a KEM",
+    ),
+    (
+        "kem encapsulation",
+        ("kem",),
+        "a KEM public key on the bundle and its ciphertext on the handshake",
+    ),
+    (
+        "ml-kem key material",
+        ("ml_kem", "mlkem", "kyber"),
+        "ML-KEM key generation, encapsulation and decapsulation",
+    ),
+    (
+        "ml-dsa signatures",
+        ("ml_dsa", "mldsa", "dilithium"),
+        "the FIPS 204 signature over the §4.9.1 identity transcript",
+    ),
+    (
+        "post-quantum ratchet",
+        ("spqr",),
+        "a post-quantum ratchet step beside the Double Ratchet",
+    ),
+    (
+        "hybrid identity",
+        ("hybrid",),
+        "one identity that carries both a classical and a post-quantum key",
+    ),
+)
+
+# The bundle fields a peer must read, which the classical accessors below
+# cannot express.
+REQUIRED_BUNDLE_FIELDS = ("kem_pk", "pq_sig", "ik_sig")
 
 FAILED = "failed"
 
@@ -172,6 +214,50 @@ def check_session_stack(report: Report, source_root: pathlib.Path) -> None:
     )
 
 
+def check_bundle_interfaces(report: Report, source_root: pathlib.Path) -> None:
+    """Name the session interfaces the pinned bundle needs and the tree lacks.
+
+    Reads the vendored C ABI bindings only. An absent capability is reported
+    as the interface it denies; a present one is still unverified, because
+    text in a binding proves nothing about producing or consuming a bundle.
+    """
+    group = "4. Session interface gap"
+    bindings = (
+        source_root.parent / "vendor" / "libsignal-protocol-sys" / "bindings.rs"
+    )
+    try:
+        text = bindings.read_text(encoding="utf-8").lower()
+    except (OSError, UnicodeError) as error:
+        report.add(
+            group,
+            "ffi bindings",
+            "unverified",
+            f"interface gap not evaluated: {error}",
+        )
+        return
+
+    for name, terms, interface in BUNDLE_INTERFACES:
+        if any(term in text for term in terms):
+            report.add(group, name, "present", "symbol family found; behaviour unverified")
+        else:
+            report.add(group, name, "absent", f"cannot provide {interface}")
+
+    accessors = sorted(set(re.findall(r"session_pre_key_bundle_get_(\w+)", text)))
+    report.add(
+        group,
+        "bundle accessors",
+        "info",
+        ", ".join(accessors) if accessors else "none observed in the bindings",
+    )
+    denied = [field for field in REQUIRED_BUNDLE_FIELDS if field not in accessors]
+    report.add(
+        group,
+        "bundle fields",
+        "absent" if denied else "present",
+        f"no accessor for {', '.join(denied)}" if denied else "all fields exposed",
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -193,6 +279,7 @@ def main() -> int:
     check_fixtures(report, scripts_dir)
     check_peer(report, args.client_path)
     check_session_stack(report, args.source_root)
+    check_bundle_interfaces(report, args.source_root)
 
     print(f"OMEMO post-quantum interop preflight — {CLIENT_NAME} {CLIENT_VERSION}")
     print(report.render())
