@@ -164,6 +164,109 @@ fn assert_no_payload(pair: &Pair) -> DriverResult<()> {
 
 #[test]
 #[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
+fn operator_recovers_activation_across_parser_close_and_record_failure() -> DriverResult<()> {
+    for init in ["systemd", "openrc"] {
+        for mode in ["early", "late", "unavailable", "intended"] {
+            check_activation_recovery(init, mode)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_activation_recovery(init: &'static str, mode: &str) -> DriverResult<()> {
+    let slug = format!("op-b-{}-{}", &init[..1], &mode[..1]);
+    let pair = activated_pair(&slug)?;
+    let tenant = &pair.a;
+    let bob = tenant.ledger()?.contacts["bob"].clone();
+    let bob_key = installed_field(tenant, "bob", "dm_chacha_public")?;
+    let other = install_unrelated_stage_a(tenant, &slug)?;
+    let op = Operator { tenant, init };
+    let command = |verb| {
+        let mut cmd = op.command(verb);
+        cmd.args(["--exchange-id", other.plan.a_offer]);
+        cmd
+    };
+    let restarts = std::path::Path::new("/home/.stage-c")
+        .join(&tenant.name)
+        .join("restarts");
+    let mut activate = command("activate");
+    let response = if mode == "intended" {
+        let output = checked(activate.env("TEST_ACTIVATION_FAULT", "intended"))?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no service was restarted"));
+        assert!(stderr.contains("rollback-activation"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("services restarted"));
+        assert!(!restarts.exists());
+        output.stdout
+    } else {
+        let response = success(activate.env("TEST_LOADER_MODE", mode))?;
+        assert_eq!(fs::read_to_string(&restarts)?.lines().count(), 2);
+        response
+    };
+    let opened: Value = serde_json::from_str(
+        std::str::from_utf8(&response)?
+            .lines()
+            .next()
+            .ok_or("missing activation intent")?,
+    )?;
+    let before = tenant.ledger_bytes()?;
+    let intent = tenant.ledger()?.contacts["carol"].clone();
+    assert_eq!(intent.state, "Installed");
+    assert!(intent.activation_deadline > 0 && !intent.rollback_tx_id.is_empty());
+    assert_eq!(intent.activation_deadline, opened["activation_deadline"]);
+    assert_eq!(intent.rollback_tx_id, opened["transaction_id"]);
+    let snapshot = tenant
+        .dir
+        .join("key-exchange/rollback")
+        .join(format!("{}.toml", intent.rollback_tx_id));
+    assert!(snapshot.is_file());
+    json(&mut op.command("recover"))?;
+    assert_eq!(tenant.ledger_bytes()?, before);
+    if matches!(mode, "early" | "late") {
+        success(&mut command("confirm-activation"))?;
+        assert_eq!(tenant.contact_state("carol")?, "LocallyActivated");
+        assert_eq!(fs::read_to_string(&restarts)?.lines().count(), 2);
+    } else {
+        if mode == "unavailable" {
+            for _ in 0..2 {
+                refused(&mut command("confirm-activation"), "still recoverable")?;
+                assert_eq!(tenant.ledger_bytes()?, before);
+                assert_eq!(fs::read_to_string(&restarts)?.lines().count(), 2);
+            }
+        }
+        let close = if mode == "intended" { "late" } else { "early" };
+        success(command("rollback-activation").env("TEST_LOADER_MODE", close))?;
+        assert!(restarts.with_file_name("closed").is_file());
+        assert_eq!(tenant.contact_state("carol")?, "RolledBack");
+        assert!(installed_field(tenant, "carol", "dm_chacha_public").is_err());
+        let calls = if mode == "intended" { 2 } else { 4 };
+        assert_eq!(fs::read_to_string(&restarts)?.lines().count(), calls);
+    }
+    assert!(!snapshot.exists());
+    let settled = tenant.ledger()?;
+    let carol = &settled.contacts["carol"];
+    assert_eq!(carol.activation_deadline, 0);
+    assert!(carol.rollback_tx_id.is_empty());
+    json(&mut op.command("recover"))?;
+    let ledger = tenant.ledger()?;
+    if carol.state == "RolledBack" {
+        // The synthetic Stage A offers use the driver's fixed historical
+        // clock. Recovery on the helper's wall clock expires both reservations.
+        assert!(!ledger.contacts.contains_key("carol"));
+        for offer in [other.plan.a_offer, other.plan.b_offer] {
+            assert_eq!(ledger.consumed_exchange_ids[offer].state, "Expired");
+        }
+    } else {
+        assert_eq!(&ledger.contacts["carol"], carol);
+    }
+    assert_eq!(ledger.contacts["bob"], bob);
+    assert_eq!(installed_field(tenant, "bob", "dm_chacha_public")?, bob_key);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the disposable /home namespace from darkirc-stage-c-roundtrip.sh"]
 fn operator_shipped_helper_refuses_begin_without_reserving_the_tenant() -> DriverResult<()> {
     let pair = activated_pair("op-shipped")?;
     let op = Operator {

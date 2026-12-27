@@ -64,10 +64,13 @@ mkdir -p "$fixture/state/darkirc" "$fixture/env" "$fixture/run"
 : >"$fixture/env/lunarwing.env"
 
 DARKIRC_RELEASE_DAEMON="$fixture/releases/current/darkirc"
+DARKIRC_CONFIG_EXEC="$fixture/lunarwing-darkirc-exec"
+install -m 0755 "$SCRIPT_DIR/lunarwing-darkirc-exec.sh" "$DARKIRC_CONFIG_EXEC"
+darkirc_validate_root_executable() { [[ "$1" == "$DARKIRC_CONFIG_EXEC" && -x "$1" ]]; }
 systemd_unit="$fixture/.config/systemd/user/lunarwing-darkirc-fixture.service"
 mkdir -p "${systemd_unit%/*}"
-printf '[Service]\nExecStart=%s --config %s/state/darkirc/darkirc_config.toml\n' \
-  "$DARKIRC_RELEASE_DAEMON" "$fixture" >"$systemd_unit"
+printf '[Service]\nExecStart=%s %s --config %s/state/darkirc/darkirc_config.toml\n' \
+  "$DARKIRC_CONFIG_EXEC" "$DARKIRC_RELEASE_DAEMON" "$fixture" >"$systemd_unit"
 systemd_drop_ins=""
 _systemctl_user() {
   shift
@@ -84,6 +87,18 @@ _systemctl_user() {
 INIT_SYSTEM=systemd
 darkirc_service_uses_release_selector fixture \
   || fail "selector-backed systemd unit was rejected"
+printf '\n# stale launcher\n' >>"$DARKIRC_CONFIG_EXEC"
+if darkirc_service_uses_release_selector fixture; then
+  fail "unit using a stale configuration launcher was accepted"
+fi
+install -m 0755 "$SCRIPT_DIR/lunarwing-darkirc-exec.sh" "$DARKIRC_CONFIG_EXEC"
+cp "$systemd_unit" "$fixture/current-unit"
+printf 'ExecStart=%s --config %s/state/darkirc/darkirc_config.toml\n' \
+  "$DARKIRC_RELEASE_DAEMON" "$fixture" >"$systemd_unit"
+if darkirc_service_uses_release_selector fixture; then
+  fail "systemd unit bypassing the configuration launcher was accepted"
+fi
+mv "$fixture/current-unit" "$systemd_unit"
 systemd_drop_ins="$fixture/override.conf"
 if darkirc_service_uses_release_selector fixture; then
   fail "systemd unit with command drop-in was accepted"
@@ -96,13 +111,19 @@ fi
 
 OPENRC_INITD_DIR="$fixture/openrc"
 mkdir -p "$OPENRC_INITD_DIR"
-printf 'darkirc_command="%s"\n' "$DARKIRC_RELEASE_DAEMON" \
+printf 'darkirc_command="%s"\ncommand="%s"\ncommand_args="${darkirc_command} ${darkirc_args}"\n' \
+  "$DARKIRC_RELEASE_DAEMON" "$DARKIRC_CONFIG_EXEC" \
   >"$OPENRC_INITD_DIR/lunarwing-darkirc-fixture"
 # Consumed by sourced mt-admin service validator.
 # shellcheck disable=SC2034
 INIT_SYSTEM=openrc
 darkirc_service_uses_release_selector fixture \
   || fail "selector-backed OpenRC unit was rejected"
+printf 'command="${darkirc_command}"\n' >>"$OPENRC_INITD_DIR/lunarwing-darkirc-fixture"
+if darkirc_service_uses_release_selector fixture; then
+  fail "OpenRC unit overriding the configuration launcher was accepted"
+fi
+sed -i '$d' "$OPENRC_INITD_DIR/lunarwing-darkirc-fixture"
 printf 'darkirc_command="/usr/local/bin/darkirc"\n' \
   >>"$OPENRC_INITD_DIR/lunarwing-darkirc-fixture"
 if darkirc_service_uses_release_selector fixture; then

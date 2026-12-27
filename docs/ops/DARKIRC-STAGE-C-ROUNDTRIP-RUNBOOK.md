@@ -25,11 +25,13 @@ normal Stage A/B path. No daemon, adapter, IRC server or network listener is
 involved, so nothing here is evidence for live enablement.
 
 The driver seeds Stage B using the library's own intent-scoped digest.
-For the overlap cases the operator fixture simulates restart and health, and
-reads the configuration on disk. A live caller must pass independently
-measured loaded-configuration evidence; see
-[note 36984](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111#note_36984),
-which is tracked as a separate Stage B follow-up.
+Operator cases simulate the init endpoints, PID lookup and strict health.
+They run the installed launcher with a local TOML parser and use mt-admin's
+real generation records, confirmation and rollback checks. Both init paths
+cover parser closure before restart returns and after capture, loss of
+descriptor evidence, and refusal to write the intended record. Recovery checks
+the original transaction and deadline, snapshot cleanup and preservation of an
+unrelated contact. These simulations do not establish live host acceptance.
 
 ## Files
 
@@ -40,13 +42,15 @@ which is tracked as a separate Stage B follow-up.
 | `ic/src/bin/lunarwing-darkirc-key-helper/verification.rs` | challenge, reply, measurement and confirmation |
 | `ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh` | operator harness; runs the compiled tests with an empty `/home` in a private mount namespace |
 | `ic/scripts/live-tests/darkirc-stage-c-operator.sh` | disposable accounts, registry and pinned releases for the mt-admin dispatcher |
+| `ic/scripts/tests/fixtures/darkirc-init.sh` and `darkirc-loader.py` | simulated init calls and local parser used by both operator harnesses |
 
 ## Run
 
 Use an unprivileged Linux operator account with Bash, `cargo`, `rustc`,
-`taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock` and `awk`. The host
-must allow unprivileged user and mount namespaces, bind mounts and executable
-tmpfs. No tenant account or service restart is required.
+`taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock`, `awk` and Python 3.11+
+at `/usr/bin/python3`. The host must allow unprivileged user, PID and mount
+namespaces, private procfs, bind mounts and executable tmpfs. Exiting the
+driver tears down all parser processes in its PID namespace.
 
 ```bash
 ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh
@@ -227,6 +231,12 @@ fails. Use the same tenant and contact throughout.
 
 ## Recovery and migration checks
 
+- The Stage B cases compare the helper's original transaction ID and deadline
+  with the recovered ledger. If the intended record cannot be written, neither
+  service restarts. If the loader loses its input descriptor, two confirmations
+  leave the ledger unchanged. Explicit rollback restarts each service once and
+  verifies the reverted generation. The fixture's historical offers expire on
+  subsequent recovery; the unrelated contact stays installed throughout.
 - The driver directs each verb's stdout to `/dev/full` to lose the response.
   Fresh processes recover the original intent, the verified, failed or overdue
   decision, or the committed retirement. The test checks the recovery guidance
@@ -259,11 +269,22 @@ import staging still requires a protected absolute path outside `/tmp`.
 
 ## Verification performed
 
+### Stage B recovery (2026-12-27)
+
+The isolated operator test passed all eight combinations of simulated init
+system and activation outcome: early close, late close, missing descriptor
+and failed intended-record write on systemd-user and OpenRC. The run used
+the shipped helper and a private ledger. Both close timings also passed during
+rollback. The local key-manager and helper suites passed 148 and 34 tests
+respectively, and Clippy passed with warnings denied on the affected targets.
+
+### Earlier verification (2026-12-26)
+
 The isolated Linux checks use a minimal offline package pointing at the
 repository's key manager, helper and test sources. The namespace runner
 verifies that the prior synthetic tenant is hidden before starting the driver.
 
-| Check at this revision | Result |
+| Check before the Stage B recovery cases | Result |
 | --- | --- |
 | direct key-manager driver | 9/9 |
 | isolated mt-admin cases | 9/9 |

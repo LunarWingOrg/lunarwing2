@@ -23,7 +23,8 @@ fail() {
 TENANT=alice
 SCOPE=0123456789abcdef0123456789abcdef
 EXCHANGE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-DIGEST="sha256:$(printf 'b%.0s' {1..64})"
+TRANSACTION=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+INTENT="$TRANSACTION:1900000000"
 
 tenant_exists_in_registry() { [[ "$1" == "$TENANT" ]]; }
 tenant_darkirc_enabled() { [[ "$1" == "$TENANT" ]]; }
@@ -45,7 +46,8 @@ tenant_state_dir() { printf '%s/state\n' "$fixture"; }
 mkdir -p "$fixture/state/darkirc"
 config="$fixture/state/darkirc/darkirc_config.toml"
 printf 'irc_listen = "tcp://127.0.0.1:21001"\n' >"$config"
-darkirc_daemon_pid() { return 1; }
+DIGEST="sha256:$(sha256sum "$config" | cut -d' ' -f1)"
+darkirc_daemon_pid() { printf '%s\n' "$$"; }
 jq -n --arg name "$TENANT" --arg scope "$SCOPE" \
   '{tenants: {($name): {enable_darkirc: true, darkirc_scope_id: $scope}}}' \
   >"$PORTS_REGISTRY"
@@ -72,6 +74,8 @@ with_darkirc_writer_lock() { record_lock "$locks" _real_with_darkirc_writer_lock
 with_tenant_lifecycle_lock() { record_lock "$lifecycle" _real_with_tenant_lifecycle_lock "$@"; }
 
 restart_body="$(declare -f darkirc_restart_services)"
+verdict_body="$(declare -f darkirc_generation_verdict)"
+clear_body="$(declare -f darkirc_generation_record_clear)"
 darkirc_restart_services() {
   printf '%s\n' "$1" >>"$restarts"
   printf 'restart\n' >>"$order"
@@ -102,6 +106,15 @@ run_darkirc_key_helper() {
     resolve-activation) status="$HELPER_STATUS_RESOLVE" ;;
   esac
   [[ "$status" == 0 ]] || return "$status"
+  if [[ "$operation" == activate ]]; then
+    if [[ "${LEGACY_HELPER:-false}" == true ]]; then
+      printf '{"offer_id":"%s","transaction_id":"%s","activation_deadline":1900000000}\n' "$EXCHANGE" "$TRANSACTION"
+      return 0
+    fi
+    printf '{"offer_id":"%s","config_sha256":"%s","transaction_id":"%s","activation_deadline":1900000000}\n' \
+      "$EXCHANGE" "${ACTIVATE_DIGEST:-$DIGEST}" "$TRANSACTION"
+    return 0
+  fi
   # The digest the caller asked for, so a rollback's expected digest and the
   # configured one can differ.
   if [[ "$operation" == config-digest && -n "${DIGEST_STDOUT:-}" ]]; then
@@ -120,7 +133,7 @@ run_darkirc_key_helper() {
 # GENERATION_VERDICT is what `darkirc_generation_verdict` reports for the
 # running daemon:
 #
-#   match <digest>     the daemon's own descriptor holds the intended
+#   match <intent> <digest>  the daemon's own descriptor holds the intended
 #                      generation and the file did not move across the restart
 #                      window; only this may promote LocallyActivated
 #   mismatch <digest>  a proven difference; reaches the contact-only rollback
@@ -144,7 +157,7 @@ darkirc_health_strict() {
 }
 GENERATION_UNAVAILABLE=false
 darkirc_generation_verdict() {
-  local index
+  local index result="$GENERATION_VERDICT"
   printf 'verdict\n' >>"$generation_calls"
   [[ "$GENERATION_UNAVAILABLE" == true ]] && return 1
   if [[ "${#GENERATION_SEQUENCE[@]}" -gt 0 ]]; then
@@ -153,15 +166,17 @@ darkirc_generation_verdict() {
     printf '%s\n' "$index" >>"$generation_reads"
     if [[ "$index" -lt "${#GENERATION_SEQUENCE[@]}" ]]; then
       [[ -n "${GENERATION_SEQUENCE[$index]}" ]] || return 1
-      printf '%s\n' "${GENERATION_SEQUENCE[$index]}"
-      return 0
+      result="${GENERATION_SEQUENCE[$index]}"
+    else
+      result="${GENERATION_SEQUENCE[-1]}"
     fi
-    [[ -n "${GENERATION_SEQUENCE[-1]}" ]] || return 1
-    printf '%s\n' "${GENERATION_SEQUENCE[-1]}"
-    return 0
   fi
-  [[ -n "$GENERATION_VERDICT" ]] || return 1
-  printf '%s\n' "$GENERATION_VERDICT"
+  [[ -n "$result" ]] || return 1
+  if [[ "$result" == "match "* ]]; then
+    printf 'match %s %s\n' "${3:-$INTENT}" "${result#match }"
+  else
+    printf '%s\n' "$result"
+  fi
 }
 
 # The record is cleared on every settled path; the harness records the calls so
@@ -314,7 +329,7 @@ HELPER_STATUS_ACTIVATE=0
 # BKL-1: the helper has already committed. Exercise the actual restart dispatch
 # and both lock callbacks; only the init calls and the indicated fault are fake.
 for init in systemd openrc; do
-  for fault in intended missing symlink restart after loaded closed; do
+  for fault in intended missing symlink changed legacy restart after loaded closed; do
     (
       reset_records
       eval "$restart_body"
@@ -332,6 +347,8 @@ for init in systemd openrc; do
         intended) darkirc_generation_record_intended() { return 1; } ;;
         missing) rm "$config" ;;
         symlink) ln -s /dev/null "$config" ;;
+        changed) ACTIVATE_DIGEST="sha256:$(printf 'c%.0s' {1..64})" ;;
+        legacy) LEGACY_HELPER=true ;;
         after) darkirc_generation_record_after() { return 1; } ;;
         loaded|closed)
           darkirc_daemon_pid() { printf '%s\n' "$$"; }
@@ -361,7 +378,7 @@ for init in systemd openrc; do
         fail "$init: $fault failure printed success"
       fi
       case "$fault" in
-        intended|missing|symlink)
+        intended|missing|symlink|changed|legacy)
           assert_lock_count "$restarts" 0
           [[ ! -e "$record" ]] || fail "$init: partial restart record"
           grep -Fq 'no service was restarted' "$fixture/output" || fail "$init: no restart diagnostic"
@@ -438,6 +455,8 @@ assert_call_contains --health
 assert_call_contains healthy
 assert_call_contains --expect-config-digest
 assert_call_contains "$DIGEST"
+assert_call_contains --expect-activation
+assert_call_contains "$INTENT"
 assert_call_count 2
 assert_lock_count "$locks" 1
 assert_lock_count "$lifecycle" 1
@@ -505,7 +524,7 @@ assert_call_lacks --health
 assert_lock_count "$restarts" 0
 
 # Kumo 36984: the same outcome must hold when no record survives for the
-# exchange at all — a daemon that parsed the file and closed it, or a
+# exchange at all — a daemon with no observable input descriptor, or a
 # generation that moved across the restart window. Neither is a failed health
 # check, so neither may commit a verdict or reach a rollback restart.
 #
@@ -605,5 +624,63 @@ if ( darkirc_contact_command confirm-activation "$TENANT" \
 fi
 assert_clear_count 0
 GENERATION_UNAVAILABLE=false
+
+# Exercise both parser close timings with the real writer, verdict, locks and
+# dispatch. The helper is simulated here; the private Rust runner uses the
+# shipped helper against its ledger and these same init fixtures.
+(
+  eval "$restart_body"
+  eval "$verdict_body"
+  eval "$clear_body"
+  # shellcheck source=fixtures/darkirc-init.sh
+  source "$SCRIPT_DIR/tests/fixtures/darkirc-init.sh"
+  export TEST_TENANT="$TENANT"
+  TEST_LOADER_DIR="$fixture/loader"
+  mkdir "$TEST_LOADER_DIR"
+  trap loader_stop EXIT
+  export DARKIRC_CONFIG_EXEC="$SCRIPT_DIR/lunarwing-darkirc-exec.sh"
+  DARKIRC_RELEASE_DAEMON="$fixture/darkirc"
+  install -m 0755 "$SCRIPT_DIR/tests/fixtures/darkirc-loader.py" "$DARKIRC_RELEASE_DAEMON"
+  if "$DARKIRC_CONFIG_EXEC" /bin/true --config "$config" --config "$config"; then
+    fail "launcher accepted two configuration arguments"
+  fi
+  DIGEST="sha256:$(sha256sum "$config" | cut -d' ' -f1)"
+  HELPER_STDOUT="{\"config_sha256\":\"$DIGEST\"}"
+  record="$(DARKIRC_WRITER_SCOPE="$SCOPE" darkirc_generation_record_path "$EXCHANGE")"
+  for INIT_SYSTEM in systemd openrc; do
+    for TEST_LOADER_MODE in early late unavailable wrong; do
+      reset_records
+      : >"$TEST_LOADER_DIR/restarts"
+      run_activate >/dev/null
+      assert_lock_count "$TEST_LOADER_DIR/restarts" 2
+      if [[ "$TEST_LOADER_MODE" == unavailable || "$TEST_LOADER_MODE" == wrong ]]; then
+        grep -q '^loaded closed ' "$record" || fail "missing unavailable row"
+        for _ in 1 2; do
+          if darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" \
+              >"$fixture/output" 2>&1; then
+            fail "$INIT_SYSTEM: unavailable evidence committed"
+          fi
+          assert_call_lacks --health
+          assert_lock_count "$TEST_LOADER_DIR/restarts" 2
+        done
+        rollback_mode=early
+        if [[ "$TEST_LOADER_MODE" == wrong ]]; then rollback_mode=late; fi
+        TEST_LOADER_MODE="$rollback_mode" darkirc_contact_command rollback-activation "$TENANT" \
+          --exchange-id "$EXCHANGE" >/dev/null
+        [[ -f "$TEST_LOADER_DIR/closed" ]] || fail "rollback left the parser open"
+        assert_call_contains unhealthy
+        assert_lock_count "$TEST_LOADER_DIR/restarts" 4
+      else
+        grep -q '^loaded fd ' "$record" || fail "$INIT_SYSTEM: missing startup observation"
+        loader_close
+        darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" >/dev/null
+        assert_call_contains healthy
+        assert_call_lacks unhealthy
+        assert_lock_count "$TEST_LOADER_DIR/restarts" 2
+      fi
+      [[ ! -e "$record" ]] || fail "$INIT_SYSTEM: terminal record retained"
+    done
+  done
+)
 
 printf 'ALL TESTS PASSED\n'

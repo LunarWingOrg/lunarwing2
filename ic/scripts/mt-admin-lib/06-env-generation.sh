@@ -2466,13 +2466,13 @@ darkirc_activation_fail() {  # <message>
 # actually holds immediately after, in admin-owned state the tenant cannot
 # reach. A confirmation that reads only the path would certify bytes an
 # attacker placed there before the restart.
-darkirc_activation_restart_once() {  # <tenant> <what> [exchange-id]
+darkirc_activation_restart_once() {  # <tenant> <what> [exchange-id digest tx:deadline|rollback]
   local name="$1" what="$2" exchange_id="${3:-}"
   local config_path pid
   config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
   if [[ -n "$exchange_id" ]]; then
     if [[ ! -f "$config_path" || -L "$config_path" ]] ||
-        ! darkirc_generation_record_intended "$exchange_id" "$config_path"; then
+        ! darkirc_generation_record_intended "$exchange_id" "$config_path" "${4:-}" "${5:-}"; then
       darkirc_activation_fail \
         "$what: cannot record the intended DarkIRC configuration generation for '$name'; no service was restarted"
       return 1
@@ -2490,7 +2490,13 @@ darkirc_activation_restart_once() {  # <tenant> <what> [exchange-id]
   # can move the file: it is what bounds the restart window.
   darkirc_generation_record_after "$exchange_id" "$config_path" \
     || { darkirc_activation_fail "$what: cannot record post-restart configuration for '$name'"; return 1; }
-  pid="$(darkirc_daemon_pid "$name" 2>/dev/null || true)"
+  # A simple unit may report started before the tenant launcher has exec'd
+  # the pinned daemon. Bound PID discovery; never repeat the restart.
+  for _ in {1..20}; do
+    pid="$(darkirc_daemon_pid "$name" 2>/dev/null)" && break
+    pid=""
+    sleep 0.05 || return 1
+  done
   if [[ -z "$pid" ]]; then
     darkirc_generation_record_append "$exchange_id" loaded closed "-" 0
   else
@@ -2514,14 +2520,26 @@ darkirc_activation_config_digest() {  # <tenant> <scope> [exchange]
 }
 
 darkirc_activation_activate_locked() {
-  local name="$1" scope_id="$2" exchange_id="$3"
-  run_darkirc_key_helper "$name" activate \
-    --tenant "$name" --scope-id "$scope_id" --exchange-id "$exchange_id" --json \
+  local name="$1" scope_id="$2" exchange_id="$3" response evidence
+  response="$(run_darkirc_key_helper "$name" activate \
+    --tenant "$name" --scope-id "$scope_id" --exchange-id "$exchange_id" --json)" \
     || {
       darkirc_activation_fail "activation intent refused for '$name'; no service was restarted"
       return 1
     }
-  if ! darkirc_activation_restart_once "$name" "activation" "$exchange_id"; then
+  if ! printf '%s\n' "$response"; then
+    darkirc_activation_fail "activation intent recorded but output failed; no service was restarted. Run darkirc-contact rollback-activation $name --exchange-id $exchange_id"
+    return 1
+  fi
+  evidence="$(jq -er --arg id "$exchange_id" '
+    select(.offer_id == $id) | "\(.config_sha256) \(.transaction_id):\(.activation_deadline)"
+  ' <<<"$response" 2>/dev/null)" || evidence=""
+  if [[ ! "$evidence" =~ ^sha256:[0-9a-f]{64}\ [0-9a-f]{32}:[1-9][0-9]*$ ]]; then
+    darkirc_activation_fail "activation intent response incomplete; no service was restarted. Check the helper release and run darkirc-contact rollback-activation $name --exchange-id $exchange_id"
+    return 1
+  fi
+  if ! darkirc_activation_restart_once "$name" "activation" "$exchange_id" \
+      "${evidence%% *}" "${evidence#* }"; then
     say "The intent is still recoverable. Correct the failure, then run: lunarwing-mt-admin.sh darkirc-contact rollback-activation $name --exchange-id $exchange_id" >&2
     return 1
   fi
@@ -2530,15 +2548,16 @@ darkirc_activation_activate_locked() {
 
 # Resolve a recorded activation intent, then prove the running service matches.
 #
-# $4 is the verdict the helper is asked to commit; $5 the digest it must match.
-darkirc_activation_commit_locked() {  # <tenant> <scope> <exchange> <verdict> <digest>
+# A healthy verdict must match both the bytes and the original activation.
+darkirc_activation_commit_locked() {  # <tenant> <scope> <exchange> <verdict> <digest> [tx:deadline]
   local name="$1" scope_id="$2" exchange_id="$3" verdict="$4" digest="$5"
   local -a confirm_args=(
     confirm-activation --tenant "$name" --scope-id "$scope_id"
     --exchange-id "$exchange_id" --json --health "$verdict"
   )
   if [[ "$verdict" == healthy ]]; then
-    confirm_args+=(--expect-config-digest "$digest")
+    [[ "${6:-}" =~ ^[0-9a-f]{32}:[1-9][0-9]*$ ]] || return 1
+    confirm_args+=(--expect-config-digest "$digest" --expect-activation "$6")
   fi
   run_darkirc_key_helper "$name" "${confirm_args[@]}" \
     || darkirc_activation_fail "activation confirmation refused for '$name'"
@@ -2548,7 +2567,7 @@ darkirc_activation_commit_locked() {  # <tenant> <scope> <exchange> <verdict> <d
 # service and be proven there, not just written to disk.
 darkirc_activation_verify_rollback_locked() {  # <tenant> <exchange> <expected-digest>
   local name="$1" exchange_id="$2" expected="$3" verdict=""
-  darkirc_activation_restart_once "$name" "rollback" "$exchange_id" \
+  darkirc_activation_restart_once "$name" "rollback" "$exchange_id" "$expected" rollback \
     || { darkirc_activation_fail "rollback committed on disk; check the running services for '$name'"; return 1; }
   darkirc_health_strict "$name" 10 true \
     || {
@@ -2558,7 +2577,7 @@ darkirc_activation_verify_rollback_locked() {  # <tenant> <exchange> <expected-d
   # Kumo 36984: the reverted generation is proven through the same record the
   # confirmation uses, never by re-hashing the path. An unavailable descriptor
   # is reported, not treated as proof that the rollback took effect.
-  verdict="$(darkirc_generation_verdict "$name" "$exchange_id" 2>/dev/null || true)"
+  verdict="$(darkirc_generation_verdict "$name" "$exchange_id" rollback 2>/dev/null || true)"
   [[ -n "$verdict" ]] \
     || {
       darkirc_activation_fail "rollback applied but the running daemon's configuration is unverifiable for '$name'"
@@ -2600,7 +2619,7 @@ darkirc_activation_rollback_locked() {  # <tenant> <scope> <exchange>
 
 darkirc_activation_confirm_locked() {
   local name="$1" scope_id="$2" exchange_id="$3"
-  local expected="" generation="" verdict="unhealthy"
+  local expected="" generation="" verdict="unhealthy" intent=""
 
   # Health first: a failed health check reaches the contact-only rollback
   # through this same path, so nothing between the verdict and the confirmation
@@ -2621,7 +2640,8 @@ darkirc_activation_confirm_locked() {
     # own descriptor holds the intended generation and the file did not move
     # across the restart window; `mismatch` is a proven difference.
     generation="$(darkirc_generation_verdict "$name" "$exchange_id" 2>/dev/null || true)"
-    if [[ "${generation%% *}" == match ]]; then
+    if [[ "$generation" =~ ^match\ ([0-9a-f]{32}:[1-9][0-9]*)\ sha256:[0-9a-f]{64}$ ]]; then
+      intent="${BASH_REMATCH[1]}"
       if [[ "${generation##* }" == "$expected" ]]; then
         verdict="healthy"
       else
@@ -2639,7 +2659,7 @@ darkirc_activation_confirm_locked() {
   fi
 
   if [[ "$verdict" == healthy ]]; then
-    darkirc_activation_commit_locked "$name" "$scope_id" "$exchange_id" healthy "$expected" \
+    darkirc_activation_commit_locked "$name" "$scope_id" "$exchange_id" healthy "$expected" "$intent" \
       || return 1
     darkirc_generation_record_clear "$exchange_id" || true
     say "activation confirmed for $name"

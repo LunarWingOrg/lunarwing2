@@ -98,23 +98,24 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    |---|---|---|
    | `intended` | the file on disk, hashed by root | immediately before the restart |
    | `after` | the file on disk, hashed by root | immediately after the restart |
-   | `loaded` | the daemon's own descriptor on the configuration's inode | after the restart |
+   | `loaded` | the daemon's configuration input descriptor, opened before exec | hashed after the restart |
 
    Each record belongs to a validated writer scope and exchange ID. A new
    restart replaces earlier observations. Only one complete sequence of three
-   rows is accepted. It contains digests, device/inode/ctime, observation time
-   and the daemon's PID and raw start ticks. It contains no keys.
+   rows is accepted. It contains digests, device/inode/ctime, observation time,
+   the daemon's PID and raw start ticks, and either the original transaction ID
+   and deadline or a rollback marker. It contains no keys.
 
-   **This closes the pre-start forge (note 36984, measured).** A daemon that
-   parses its configuration and closes it leaves no descriptor, so the digest
-   leg used to degrade to hashing the path while the ordering leg only proved
-   "the file changed before the process started". An attacker with write access
-   to the tenant's own DarkIRC state directory could therefore forge the file
-   **before** the restart and have the forged bytes certified as the
-   configuration the daemon loaded. The path fallback is gone: with no
-   descriptor there is nothing observable that proves what the daemon read, so
-   that now yields **no** evidence at all. A parse-and-closed loader is normal,
-   so this is a documented limit rather than a refusal.
+   **Startup input (note 36984, BKL-2).** Both managed units use the same
+   root-installed launcher running as the tenant. It opens the configuration
+   read-only on fd 3 and execs the release selector with `--config
+   /proc/self/fd/3`. Every parser open resolves to that input inode. Closing
+   the parser's own handle leaves the inherited descriptor available, even
+   when the daemon finishes parsing before the init call returns. mt-admin
+   checks that specific descriptor against the tenant configuration and hashes
+   the daemon's input. Rollback uses a fresh launch and record for the reverted
+   generation. A legacy invocation with a direct path can only supply a digest
+   through an observed open descriptor. There is no path digest fallback.
 
    Both confirmation and rollback call `darkirc_generation_verdict`. It checks
    the configuration argument, the current init-managed PID and its raw start
@@ -146,11 +147,14 @@ as evidence for a later activation. Unavailable evidence deliberately does not
 clear it: the record is the only thing that could still prove the generation on
 a retry.
 
-The helper enforces the second leg independently: a healthy verdict must also
-carry `--expect-config-digest`, the digest is rechecked under the confirmation
-lock before anything commits, and a missing or mismatched digest is refused
-rather than silently downgraded to a rollback. An explicit unhealthy rollback
-carries no digest requirement. An operator rollback stays an explicit decision.
+The helper returns the digest of the bytes validated under the `activate`
+lock. A different first observation stops mt-admin before either restart.
+For healthy confirmation, mt-admin supplies `--expect-config-digest` and
+`--expect-activation <transaction-id>:<deadline>` from the restart evidence.
+The helper rechecks all three values under the confirmation lock. Replaying
+an older record for a retry of the same exchange fails even if the bytes are
+identical. A refused healthy decision leaves the intent open. Explicit rollback
+requires neither option and verifies the reverted digest after restart.
 
 The two refusal classes are deliberately different:
 

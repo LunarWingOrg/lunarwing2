@@ -13,6 +13,7 @@ export LUNARWING_MT_DARKIRC_RELEASE_ROOT="$root/${TEST_HELPER:-release}-helper"
 export LUNARWING_MT_OPENRC_INITD_DIR="$root/init.d"
 # shellcheck source=../lunarwing-mt-admin.sh
 source "$PWD/scripts/lunarwing-mt-admin.sh"
+export DARKIRC_CONFIG_EXEC="$root/lunarwing-darkirc-exec"
 
 install_fixture_release() {
   local binary="$1" daemon helper revision id dir
@@ -36,7 +37,8 @@ install_fixture_release() {
 
 if [[ $1 == setup ]]; then
   : >/home/.stage-c-sandbox
-  printf '#!/bin/sh\nexit 1\n' >"$root/darkirc"
+  install -m 0555 scripts/darkirc-loader.py "$root/darkirc"
+  install_darkirc_config_exec
   install_fixture_release isolated-helper
   install_fixture_release release-helper
   # All synthetic tenants map to the one unprivileged namespace user. Keep
@@ -64,41 +66,23 @@ id() {
 export INIT_SYSTEM="${TEST_INIT:-systemd}"
 PORTS_REGISTRY="$root/ports.json"
 ports_registry_init() { :; }
-# The overlap cases exercise Stage B dispatch without a host daemon or init.
-# Keep the actual intent digest and confirmation checks in the helper.
-darkirc_restart_services() { [[ $operation == activate ]]; }
-darkirc_health_strict() { [[ $operation == confirm-activation ]]; }
-# Kumo 36984: the confirm path reads the admin-owned generation record, not a
-# live path digest, and the record is written around the restart mt-admin
-# performs itself. There is no host daemon here, so the record is modelled
-# directly: an activation restart records the intended and post-restart
-# generations of the real configuration file, and the confirmation reports the
-# match the helper's own intent digest has to agree with.
-darkirc_generation_record_intended() {
-  [[ $operation == activate ]] || return 0
-  darkirc_config_generation "$2" >/dev/null
-}
-darkirc_generation_record_after() {
-  [[ $operation == activate ]] || return 0
-  darkirc_config_generation "$2" >/dev/null
-}
-darkirc_generation_record_loaded() {
-  [[ $operation == activate ]] || return 0
-  darkirc_generation_record_append "$1" loaded fd \
-    "$(darkirc_config_generation "$2")" "$3"
-}
-darkirc_generation_verdict() {
-  [[ $operation == confirm-activation ]] || return 1
-  printf 'match %s\n' \
-    "sha256:$(sha256sum "$(tenant_state_dir "$1")/darkirc/darkirc_config.toml" | cut -d' ' -f1)"
-}
-darkirc_generation_record_clear() { return 0; }
 [[ $1 == stage-c-op-* ]] || die "expected a synthetic tenant"
+export TEST_TENANT="$1"
+TEST_LOADER_DIR="$root/$TEST_TENANT"
+mkdir -p "$TEST_LOADER_DIR"
+# shellcheck source=../tests/fixtures/darkirc-init.sh
+source "$PWD/scripts/darkirc-init.sh"
+if [[ ${TEST_ACTIVATION_FAULT:-} == intended ]]; then
+  darkirc_generation_record_intended() { return 1; }
+fi
 jq -n --arg name "$1" --arg scope "$2" \
   '{tenants:{($name):{enable_darkirc:true,darkirc_scope_id:$scope}}}' >"$PORTS_REGISTRY"
 name="$1"
 operation="$3"
 shift 3
+if [[ "$operation" == confirm-activation && -f "$TEST_LOADER_DIR/ready" ]]; then
+  loader_close
+fi
 if [[ "$operation" == validate-migration ]]; then
   main darkirc-contact "$operation" "$@"
 else

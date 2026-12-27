@@ -79,6 +79,7 @@ run_driver() {
   cp "$IC_DIR/../ic-infrastructure-health-check/openrc-proxy-unit-contract.sh" \
     "$RUN_DIR/scripts/ic-infrastructure-health-check/" || die "could not stage OpenRC contract"
   cp -R "$IC_DIR/scripts/mt-admin-lib" "$IC_DIR/scripts/lunarwing-mt-admin.sh" \
+    "$IC_DIR/scripts/lunarwing-darkirc-exec.sh" "$IC_DIR/scripts/tests/fixtures"/darkirc-{init.sh,loader.py} \
     "$SCRIPT_DIR/darkirc-stage-c-operator.sh" "$RUN_DIR/scripts/" || die "could not stage mt-admin"
   cp -- "${STAGE_C_HELPER:?}" "$RUN_DIR/isolated-helper" || die "could not stage test helper"
   cp -- "${STAGE_C_RELEASE_HELPER:?}" "$RUN_DIR/release-helper" || die "could not stage shipped helper"
@@ -86,7 +87,9 @@ run_driver() {
     || die "could not seed the synthetic tenant"
 
   # shellcheck disable=SC2016  # expanded only inside the private namespace
-  unshare --user --map-root-user --mount --propagation private bash -euc '
+  # Loader processes span separate operator commands. A private PID namespace
+  # guarantees teardown with the driver, including on a failed assertion.
+  unshare --user --map-root-user --mount --propagation private --pid --fork --mount-proc bash -euc '
     run=$1
     home_root=$2
     binary=$(realpath -e -- "$3")
@@ -195,9 +198,10 @@ esac
 assert_no_stage_c_promotion
 assert_stage_c_gated
 
-for command in cargo rustc taskset unshare mount realpath jq flock sha256sum install; do
+for command in cargo rustc taskset unshare mount realpath jq flock sha256sum install python3; do
   command -v "$command" >/dev/null 2>&1 || die "missing required tool: $command"
 done
+/usr/bin/python3 -I -c 'import tomllib' || die "the test loader requires Python 3.11 or newer"
 
 cd "$IC_DIR" || die "cannot enter $IC_DIR"
 host="$(rustc -vV | awk '/^host:/ {print $2}')" || die "cannot determine Rust host"

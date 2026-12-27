@@ -222,13 +222,14 @@ both observations in admin-owned state the tenant cannot reach:
 |---|---|---|
 | `intended` | the file on disk, hashed by root | immediately before the restart |
 | `after` | the file on disk, hashed by root | immediately after the restart |
-| `loaded` | the daemon's own descriptor on the configuration's inode | after the restart |
+| `loaded` | the daemon's configuration input descriptor, opened before exec | hashed after the restart |
 
 The record lives under the DarkIRC writer lock root (`0700`, root-owned) beside
 the lock that already serializes every activation step, and holds no secret: a
-configuration digest, device, inode, nanosecond ctime, observation time and
-process identity (PID and start ticks). The file name includes both the locked
-tenant scope and the validated exchange ID. Each restart replaces earlier rows.
+configuration digest, device, inode, nanosecond ctime, observation time,
+process identity (PID and start ticks), and the original transaction ID and
+deadline or a rollback marker. The file name includes both the locked tenant
+scope and the validated exchange ID. Each restart replaces earlier rows.
 
 This is what makes the evidence an observation rather than a re-derivation. The
 pre-fix gate degraded to hashing the path whenever the daemon had parsed the
@@ -246,10 +247,20 @@ measured). Three outcomes are now kept apart:
   The intent stays recoverable and only an explicit `rollback-activation`
   resolves it.
 
-The path fallback is gone: a daemon that parsed the file and closed it leaves no
-descriptor, and with no descriptor nothing observable proves what it read, so
-that now yields no evidence at all. That is a documented limit rather than a
-refusal, because a parse-and-closed loader is normal.
+Upgrade the attested helper together with mt-admin and re-render the managed
+units before testing this change. `activate` now returns the digest validated
+when opening the intent. The first observation must match it, and the helper
+rechecks the original transaction, deadline and digest on healthy confirmation.
+Older helpers or generation records cannot complete this protocol. For an
+already-open intent without compatible evidence, use explicit rollback.
+
+The tenant launcher opens the configuration read-only on descriptor 3, then
+execs the selected daemon with `--config /proc/self/fd/3`. DarkIRC reads
+through that descriptor. Its parser can close its own handle before or after
+restart returns. The inherited input remains available for mt-admin to verify
+independently, including on rollback. An older unit with no remaining handle
+cannot supply this evidence. `loaded closed` records an unavailable observation;
+repeating confirmation cannot fill it in by reading the path.
 
 Both confirmation and rollback use `darkirc_generation_verdict`. It requires
 one complete record, the same daemon invocation (including its configuration
@@ -267,11 +278,12 @@ as evidence for a later activation. Unavailable evidence deliberately does not
 clear it: the record is the only thing that could still prove the generation on
 a retry.
 
-`ic/scripts/tests/test-darkirc-loaded-config.sh` drives all of these against
-real `/proc` entries and real processes, including the measured pre-start forge
-and its held-descriptor negative control; `test-darkirc-stage-b-activation.sh`
-covers the three verdict outcomes and the record-clearing contract. The
-backdated-replacement and pre-start-forge cases fail against the pre-fix gate.
+`ic/scripts/tests/test-darkirc-loaded-config.sh` checks real `/proc` entries,
+including the pre-start forge and its held-descriptor control.
+`test-darkirc-stage-b-activation.sh` uses a TOML reader to exercise both close
+timings, unavailable evidence and rollback through simulated systemd-user and
+OpenRC. The isolated Stage C driver repeats these cases with the shipped
+helper and real ledger, checking recovery and unrelated contacts.
 
 Neither init system has been exercised on a real host, and no secret-leak scan
 has been run against this path, so it must not be relied on for a live
@@ -435,6 +447,7 @@ used.
 - `ic/src/darkirc_key_manager.rs`
 - `ic/src/bin/lunarwing-darkirc-key-helper/unix.rs`
 - `ic/scripts/lunarwing-mt-admin.sh`
+- `ic/scripts/lunarwing-darkirc-exec.sh`
 - `ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh`
 - `ic/scripts/mt-admin-lib/06-env-generation.sh`
 - `ic/scripts/tests/test-darkirc-stage-b-activation.sh`

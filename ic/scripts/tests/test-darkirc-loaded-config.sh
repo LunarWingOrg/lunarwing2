@@ -46,8 +46,8 @@ write_config() {
   printf 'irc_listen = "tcp://127.0.0.1:21001"\n' >"$config_path"
 }
 
-# A stand-in daemon whose argv is exactly what the real unit passes, optionally
-# holding the configuration open for its lifetime.
+# A stand-in for a legacy direct-path daemon, optionally holding the
+# configuration open for its lifetime. The Stage B harness runs the launcher.
 #
 # The argv must survive into the long-lived process, so the shim is a shell
 # script that waits WITHOUT exec-ing: the kernel hands it argv
@@ -60,22 +60,23 @@ chmod 0755 "$shim"
 
 spawn_holder() {
   local argv_path="$1" hold_fd="$2" cmdline
-  python3 - "$shim" "$argv_path" "$hold_fd" <<'PYEOF' &
+  python3 - "$shim" "$argv_path" "$hold_fd" "${@:3}" <<'PYEOF' &
 import os
 import sys
 
-shim, path, hold = sys.argv[1], sys.argv[2], sys.argv[3]
-if hold == "true":
-    fd = os.open(path, os.O_RDONLY)
+shim, path, hold, *extra = sys.argv[1:]
+if hold != "false":
+    fd = os.open(path if hold == "true" else hold, os.O_RDONLY)
     os.set_inheritable(fd, True)
-os.execv(shim, ["darkirc", "--config", path])
+os.execv(shim, ["darkirc", *extra, "--config", path])
 PYEOF
   STUB_PID=$!
   holder_pids+=("$STUB_PID")
   # Wait for the real exec, not a fixed guess at Python's startup time.
   for _ in {1..100}; do
     cmdline="$(tr '\0' '\n' <"/proc/$STUB_PID/cmdline" 2>/dev/null || true)"
-    if grep -Fqx -- "--config" <<<"$cmdline" \
+    if [[ "$cmdline" == /bin/sh$'\n'"$shim"$'\n'* ]] \
+      && grep -Fqx -- "--config" <<<"$cmdline" \
       && grep -Fqx -- "$argv_path" <<<"$cmdline"; then
       return 0
     fi
@@ -200,9 +201,9 @@ fi
 # With the path fallback gone this must yield no evidence at all.
 write_config
 sleep 0.2
-spawn_holder "$config_path" false
 decoy="$fixture/decoy.toml"
 printf 'irc_listen = "tcp://127.0.0.1:29996"\n' >"$decoy"
+spawn_holder "$config_path" "$decoy"
 if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
   fail "a daemon with no descriptor on the configuration produced evidence"
 fi
@@ -232,12 +233,9 @@ if darkirc_loaded_config_digest "$TENANT" >/dev/null 2>&1; then
   fail "a missing configuration produced evidence"
 fi
 
-# ── The recorded generation is what carries the closed-file case ───────────
-# The digest reader alone can no longer prove a parse-and-closed daemon. The
-# operator path proves it through the record mt-admin writes around its own
-# restart: the daemon's own descriptor, captured before anything else can move
-# the file. These cases drive that record directly against the real /proc reads.
+# Exercise the operator's record and verdict directly against real /proc reads.
 RECORD_EXCHANGE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+RECORD_INTENT=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1900000000
 # shellcheck disable=SC2034 # supplied by the real writer lock in production
 DARKIRC_WRITER_SCOPE=0123456789abcdef0123456789abcdef
 darkirc_generation_record_dir() { printf '%s\n' "$fixture/records"; }
@@ -256,7 +254,7 @@ darkirc_generation_record_path "$RECORD_EXCHANGE" >/dev/null 2>&1 \
 
 record_start() {
   write_config
-  darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path"
+  darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path" "$(expected_digest)" "$RECORD_INTENT"
   sleep 0.06
 }
 record_finish() {
@@ -287,6 +285,10 @@ verdict="$(darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE")" \
   || fail "expected a match, got: $verdict"
 [[ "${verdict##* }" == "$(expected_digest)" ]] \
   || fail "match digest ${verdict##* } != $(expected_digest)"
+[[ "$verdict" == "match $RECORD_INTENT $(expected_digest)" ]] || fail "lost original intent"
+if darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE" rollback >/dev/null; then
+  fail "activation record reused for rollback"
+fi
 
 (
   export DARKIRC_WRITER_SCOPE=11111111111111111111111111111111
@@ -324,7 +326,7 @@ no_verdict "different generations across restart"
 
 record_start
 spawn_holder "$config_path" true
-darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path"
+darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path" "$(expected_digest)" "$RECORD_INTENT"
 record_finish
 no_verdict "a daemon predating the intended record"
 
@@ -332,6 +334,11 @@ record_start
 spawn_holder "$other_path" true
 record_finish
 no_verdict "wrong configuration argument"
+
+record_start
+spawn_holder "$config_path" true --config "$other_path"
+record_finish
+no_verdict "two competing configuration arguments"
 
 record_start
 spawn_holder "$config_path" true

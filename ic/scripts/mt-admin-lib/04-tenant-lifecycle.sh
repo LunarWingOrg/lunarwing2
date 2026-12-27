@@ -49,9 +49,11 @@ restart_weechat_adapter() {
 darkirc_service_uses_release_selector() {
   local name="$1" service_path expected command_prefix fragment drop_ins
   ensure_init_system
+  darkirc_validate_root_executable "$DARKIRC_CONFIG_EXEC" || return 1
+  cmp -s "$SCRIPT_DIR/lunarwing-darkirc-exec.sh" "$DARKIRC_CONFIG_EXEC" || return 1
   if [[ "$INIT_SYSTEM" == systemd ]]; then
     service_path="$(tenant_home "$name")/.config/systemd/user/lunarwing-darkirc-${name}.service"
-    expected="ExecStart=$DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
+    expected="ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
     command_prefix='ExecStart='
   else
     service_path="$OPENRC_INITD_DIR/lunarwing-darkirc-${name}"
@@ -61,6 +63,12 @@ darkirc_service_uses_release_selector() {
   [[ -f "$service_path" && ! -L "$service_path" ]] || return 1
   [[ "$(grep -Fxc -- "$expected" "$service_path")" -eq 1 \
     && "$(grep -Fc -- "$command_prefix" "$service_path")" -eq 1 ]] || return 1
+  if [[ "$INIT_SYSTEM" == openrc ]]; then
+    [[ "$(grep -Fxc "command=\"$DARKIRC_CONFIG_EXEC\"" "$service_path")" == 1 &&
+       "$(grep -c '^command=' "$service_path")" == 1 &&
+       "$(grep -Fxc 'command_args="${darkirc_command} ${darkirc_args}"' "$service_path")" == 1 &&
+       "$(grep -c '^command_args=' "$service_path")" == 1 ]] || return 1
+  fi
   if [[ "$INIT_SYSTEM" == systemd ]]; then
     _systemctl_user "$name" daemon-reload >/dev/null || return 1
     fragment="$(_systemctl_user "$name" show --value -p FragmentPath \
@@ -590,7 +598,7 @@ darkirc_config_identity() {  # <path>
 # trusting the path's current bytes.
 #
 # Only a complete sequence for this scope and exchange is evidence:
-#   intended file <dev:ino:ctime_ns> <digest> <observation_ns>
+#   intended file <dev:ino:ctime_ns> <digest> <observation_ns>:<tx:deadline|rollback>
 #   after    file <dev:ino:ctime_ns> <digest> 0
 #   loaded   fd   <dev:ino:ctime_ns> <digest> <pid>:<start_ticks>
 # `loaded closed - - <pid>` records unavailable evidence (0 for no PID).
@@ -637,25 +645,40 @@ darkirc_config_generation() {  # <path>
   printf '%s sha256:%s\n' "$identity" "${BASH_REMATCH[1]}"
 }
 
-# Both capture and confirmation must see this exact daemon invocation, started
-# strictly after the last configuration change. Split argv on NUL, not newline.
+# Both capture and confirmation must see this daemon invocation, started
+# strictly after the last configuration change. Print the descriptor to hash
+# for managed units, or "scan" for a legacy direct-path invocation.
 darkirc_config_process_matches() {  # <pid> <path> <identity> [earliest-ns]
   local pid="$1" path="$2" identity="$3" earliest="${4:-0}" started_at
+  local input=scan arg
   local -a argv=()
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   mapfile -d '' -t argv <"/proc/$pid/cmdline" || return 1
-  [[ ${#argv[@]} -ge 3 && "${argv[-2]}" == --config && "${argv[-1]}" == "$path" ]] || return 1
+  [[ ${#argv[@]} -ge 3 && "${argv[-2]}" == --config ]] || return 1
+  for arg in "${argv[@]:1:${#argv[@]}-3}"; do
+    case "$arg" in --|--config|--config=*|-c*) return 1 ;; esac
+  done
+  if [[ "${argv[-1]}" == /proc/self/fd/3 ]]; then
+    # The launcher made this descriptor the parser's actual input. An
+    # unrelated open descriptor cannot substitute for a different --config.
+    [[ "$(stat -Lc '%d:%i' "/proc/$pid/fd/3" 2>/dev/null)" == "${identity%:*}" ]] || return 1
+    input=3
+  else
+    # Older units can only supply evidence while the parser still has it open.
+    [[ "${argv[-1]}" == "$path" ]] || return 1
+  fi
   started_at="$(darkirc_process_start_time_ns "$pid")" || return 1
   [[ "$started_at" =~ ^[0-9]+$ && "$earliest" =~ ^([1-9][0-9]{18}|0)$ ]] || return 1
   (( started_at > ${identity##*:} && started_at > earliest )) || return 1
-  [[ "$(darkirc_config_identity "$path")" == "$identity" ]]
+  [[ "$(darkirc_config_identity "$path")" == "$identity" ]] || return 1
+  printf '%s\n' "$input"
 }
 
 darkirc_daemon_config_generation() {  # <pid> <path>
-  local pid="$1" path="$2" identity digest
+  local pid="$1" path="$2" identity digest input
   identity="$(darkirc_config_identity "$path")" || return 1
-  darkirc_config_process_matches "$pid" "$path" "$identity" || return 1
-  digest="$(darkirc_daemon_config_fd_digest "$pid" "${identity%:*}")" || return 1
+  input="$(darkirc_config_process_matches "$pid" "$path" "$identity")" || return 1
+  digest="$(darkirc_daemon_config_fd_digest "$pid" "${identity%:*}" "$input")" || return 1
   [[ "$(darkirc_config_identity "$path")" == "$identity" ]] || return 1
   [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
   printf '%s sha256:%s\n' "$identity" "${BASH_REMATCH[1]}"
@@ -671,7 +694,7 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <s
   local path identity digest tmp
   path="$(darkirc_generation_record_path "$exchange_id")" || return 1
   case "$kind:$subject" in
-    intended:file) [[ "$stamp" =~ ^[1-9][0-9]{18}$ ]] || return 1 ;;
+    intended:file) [[ "$stamp" =~ ^[1-9][0-9]{18}:([0-9a-f]{32}:[1-9][0-9]*|rollback)$ ]] || return 1 ;;
     after:file) [[ "$stamp" == 0 ]] || return 1 ;;
     loaded:fd) [[ "$stamp" =~ ^[1-9][0-9]*:[0-9]+$ ]] || return 1 ;;
     loaded:closed) [[ "$stamp" =~ ^[0-9]+$ ]] || return 1 ;;
@@ -710,10 +733,13 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <s
 # Record the generation mt-admin intends the restart it is about to perform to
 # load. The caller holds the DarkIRC writer lock and has already verified the
 # tenant and scope, so the record is scoped to that exchange.
-darkirc_generation_record_intended() {  # <exchange-id> <config-path>
-  local exchange_id="$1" config_path="$2" pair
+darkirc_generation_record_intended() {  # <exchange-id> <config-path> <digest> <tx:deadline|rollback>
+  local exchange_id="$1" config_path="$2" expected="$3" intent="$4" pair
   pair="$(darkirc_config_generation "$config_path")" || return 1
-  darkirc_generation_record_append "$exchange_id" intended file "$pair" "$(date +%s%N)"
+  # A change between the journal commit and the operator's first observation
+  # cannot redefine what the helper actually asked the daemon to load.
+  [[ "${pair##* }" == "$expected" ]] || return 1
+  darkirc_generation_record_append "$exchange_id" intended file "$pair" "$(date +%s%N):$intent"
 }
 
 # Record the generation on disk immediately after the restart mt-admin performed.
@@ -732,9 +758,8 @@ darkirc_generation_record_after() {  # <exchange-id> <config-path>
 
 # Record the generation the daemon's own descriptor holds after the restart.
 #
-# A daemon that parsed the file and closed it holds no descriptor. That is
-# normal, not a failure, so it records `loaded closed - - <pid>` and the
-# confirmation treats it as no evidence rather than as a failed health check.
+# With the managed launcher the input descriptor survives parser closure.
+# A missing observation (including a closed legacy loader) remains unavailable.
 # Only the restart writer calls this; confirmation never re-samples the digest.
 darkirc_generation_record_loaded() {  # <exchange-id> <config-path> <pid>
   local exchange_id="$1" config_path="$2" pid="$3" pair ticks
@@ -760,22 +785,28 @@ darkirc_generation_record_loaded() {  # <exchange-id> <config-path> <pid>
 #   * the daemon's own descriptor holds that same generation, which is the only
 #     independent evidence of what the process loaded.
 #
-# Prints `match <digest>`, `mismatch <digest>` or nothing at all. Nothing is the
+# Prints `match <intent> <digest>`, `mismatch <digest>` or nothing. Nothing is the
 # BJR-4 outcome — evidence is unavailable, which is not a failed health check —
 # and the caller keeps the intent recoverable. `mismatch` is a proven
 # difference, and only that reaches the contact-only rollback.
-darkirc_generation_verdict() {  # <tenant> <exchange-id>
+darkirc_generation_verdict() {  # <tenant> <exchange-id> [rollback]
   local name="$1" exchange_id="$2" path config_path identity intended_digest observed
-  local loaded_digest pid ticks
+  local loaded_digest pid ticks intent
   local -a rows=()
   path="$(darkirc_generation_record_path "$exchange_id")" || return 1
   [[ -f "$path" && ! -L "$path" ]] || return 1
   mapfile -t rows <"$path" || return 1
   [[ ${#rows[@]} == 3 ]] || return 1
-  [[ "${rows[0]}" =~ ^intended\ file\ ([0-9]+:[0-9]+:[0-9]+)\ (sha256:[0-9a-f]{64})\ ([1-9][0-9]{18})$ ]] || return 1
+  [[ "${rows[0]}" =~ ^intended\ file\ ([0-9]+:[0-9]+:[0-9]+)\ (sha256:[0-9a-f]{64})\ ([1-9][0-9]{18}):([0-9a-f]{32}:[1-9][0-9]*|rollback)$ ]] || return 1
   identity="${BASH_REMATCH[1]}"
   intended_digest="${BASH_REMATCH[2]}"
   observed="${BASH_REMATCH[3]}"
+  intent="${BASH_REMATCH[4]}"
+  if [[ "${3:-}" == rollback ]]; then
+    [[ "$intent" == rollback ]] || return 1
+  else
+    [[ "$intent" != rollback ]] || return 1
+  fi
   [[ "${rows[1]}" == "after file $identity $intended_digest 0" ]] || return 1
   [[ "${rows[2]}" =~ ^loaded\ fd\ ([0-9]+:[0-9]+:[0-9]+)\ (sha256:[0-9a-f]{64})\ ([1-9][0-9]*):([0-9]+)$ ]] || return 1
   [[ "${BASH_REMATCH[1]}" == "$identity" ]] || return 1
@@ -784,10 +815,10 @@ darkirc_generation_verdict() {  # <tenant> <exchange-id>
   ticks="${BASH_REMATCH[4]}"
   config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
   [[ "$pid" == "$(darkirc_daemon_pid "$name")" ]] || return 1
-  darkirc_config_process_matches "$pid" "$config_path" "$identity" "$observed" || return 1
+  darkirc_config_process_matches "$pid" "$config_path" "$identity" "$observed" >/dev/null || return 1
   [[ "$(darkirc_process_start_ticks "$pid")" == "$ticks" ]] || return 1
   if [[ "$loaded_digest" == "$intended_digest" ]]; then
-    printf 'match %s\n' "$intended_digest"
+    printf 'match %s %s\n' "$intent" "$intended_digest"
     return 0
   fi
   printf 'mismatch %s\n' "$loaded_digest"
@@ -821,11 +852,12 @@ darkirc_loaded_config_digest() {
 # /proc/<pid>/fd/<n> still resolves to the unlinked inode, so identity is the
 # only sound discriminator. Descriptors that cannot be stat'd (sockets, pipes,
 # anonymous inodes) simply do not match.
-darkirc_daemon_config_fd_digest() {  # <pid> <device:inode>
-  local pid="$1" wanted="$2" link candidate digest
+darkirc_daemon_config_fd_digest() {  # <pid> <device:inode> <3|scan>
+  local pid="$1" wanted="$2" input="$3" link candidate digest
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   [[ "$wanted" =~ ^[0-9]+:[0-9]+$ ]] || return 1
   for link in "/proc/$pid/fd/"*; do
+    [[ "$input" == scan || "${link##*/}" == "$input" ]] || continue
     candidate="$(stat -Lc '%d:%i' -- "$link" 2>/dev/null || true)"
     [[ "$candidate" == "$wanted" ]] || continue
     digest="$(sha256sum -- "$link" 2>/dev/null)" || return 1
