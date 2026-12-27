@@ -167,8 +167,8 @@ pub(super) fn kem_manifest(kem_prekeys: &[(u32, Vec<u8>)]) -> Vec<u8> {
 /// §4.9.1 `KEM-BINDING`: binds the signed KEM pre-key directly and every
 /// one-time KEM pre-key through the manifest hash.
 ///
-/// `kem_spk` is the raw key bytes exactly as base64-encoded in the bundle,
-/// and the `pub` values are the raw key bytes of each `<kem-pk>`.
+/// Both key kinds use the complete base64-decoded serialization, including
+/// the 0x0A tag. The manifest preserves the order of the XML entries.
 pub(super) fn kem_binding(
     kem_spk_id: u32,
     kem_spk: &[u8],
@@ -216,7 +216,7 @@ pub(super) fn identity_transcript(
     transcript
 }
 
-/// One parsed `<kem-pk>` entry: its id, its raw public key and its `sig`.
+/// One `<kem-pk>` entry: its id, its tagged public key and its `sig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KemPreKey {
     pub(super) id: u32,
@@ -341,12 +341,6 @@ impl PqIdentity {
     }
 }
 
-/// Sign one raw ML-KEM public key with the classical identity key, as
-/// `<kem-spks>` and each `<kem-pk>` `sig` require.
-fn sign_kem_key(identity: &PqIdentity, raw_key: &[u8]) -> Result<Vec<u8>, PqBundleError> {
-    identity.sign_classical(raw_key)
-}
-
 /// Produce a §4.3 bundle document.
 ///
 /// The seven new child elements are all present: `<kem-spk>`, `<kem-spks>`,
@@ -365,23 +359,23 @@ pub(super) fn produce_bundle(
     let spks = identity.sign_classical(&spk)?;
     let pq_ik = identity.pq_ik_bytes();
 
-    let kem_spk_raw = kem_raw_public(&identity.kem_signed_prekey);
-    let kem_spks = sign_kem_key(identity, &kem_spk_raw)?;
+    let kem_spk = serialize_kem_public(&identity.kem_signed_prekey);
+    let kem_spks = identity.sign_classical(&kem_spk)?;
 
     let mut kem_prekey_rows = Vec::new();
     for (id, key) in kem_one_time {
-        let raw = kem_raw_public(key);
-        let signature = sign_kem_key(identity, &raw)?;
+        let public_key = serialize_kem_public(key);
+        let signature = identity.sign_classical(&public_key)?;
         kem_prekey_rows.push(KemPreKey {
             id: *id,
-            public_key: raw,
+            public_key,
             signature,
         });
     }
 
     let binding = kem_binding(
         kem_spk_id,
-        &kem_spk_raw,
+        &kem_spk,
         &kem_prekey_rows
             .iter()
             .map(|row| (row.id, row.public_key.clone()))
@@ -421,7 +415,7 @@ pub(super) fn produce_bundle(
     append_text_element(
         &mut bundle,
         "kem-spk",
-        &B64.encode(kem_wire_form(&kem_spk_raw)),
+        &B64.encode(&kem_spk),
         Some(("id", &kem_spk_id.to_string())),
     )?;
     append_text_element(&mut bundle, "kem-spks", &B64.encode(&kem_spks), None)?;
@@ -432,7 +426,7 @@ pub(super) fn produce_bundle(
             Element::builder("kem-pk", NAMESPACE)
                 .attr(attribute_name("id")?, row.id.to_string())
                 .attr(attribute_name("sig")?, B64.encode(&row.signature))
-                .append(Node::Text(B64.encode(kem_wire_form(&row.public_key))))
+                .append(Node::Text(B64.encode(&row.public_key)))
                 .build(),
         );
     }
@@ -454,18 +448,20 @@ pub(super) fn produce_bundle(
     String::from_utf8(serialized).map_err(|_| PqBundleError::Malformed)
 }
 
-/// The raw ML-KEM-1024 public key bytes, as §4.9.1's `KEM-SPK` and `pub`
-/// define them: exactly what the bundle base64-encodes.
-fn kem_raw_public(key: &DecapsulationKey1024) -> Vec<u8> {
-    key.encapsulation_key().to_bytes().as_slice().to_vec()
+/// Serialize once for the XML, the per-key signature and §4.9.1 KEM-BINDING.
+fn serialize_kem_public(key: &DecapsulationKey1024) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + ML_KEM_1024_PUBLIC_LEN);
+    out.push(KEM_KEY_TAG);
+    out.extend_from_slice(key.encapsulation_key().to_bytes().as_slice());
+    out
 }
 
-/// §5.1.1 wire form: the `0x0A` algorithm tag ahead of the raw key.
-pub(super) fn kem_wire_form(raw_key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + raw_key.len());
-    out.push(KEM_KEY_TAG);
-    out.extend_from_slice(raw_key);
-    out
+/// Only the ML-KEM constructor takes the untagged 1568-byte payload.
+fn encapsulation_key(serialized: &[u8]) -> Result<EncapsulationKey1024, PqBundleError> {
+    let payload = serialized
+        .strip_prefix(&[KEM_KEY_TAG])
+        .ok_or(PqBundleError::InvalidKemKey)?;
+    EncapsulationKey1024::new_from_slice(payload).map_err(|_| PqBundleError::InvalidKemKey)
 }
 
 /// An attribute name in the no-colon form the DOM requires.
@@ -594,7 +590,7 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
         }
         kem_prekeys.push(KemPreKey {
             id: parse_id(child, "id")?,
-            public_key: wire[1..].to_vec(),
+            public_key: wire,
             signature: decode_attribute(child, "sig", KEM_SIG_LEN)?,
         });
     }
@@ -606,7 +602,7 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
         ik: decode_ec_key(ik_element, "ik")?,
         ec_prekeys,
         kem_spk_id: parse_id(kem_spk_element, "id")?,
-        kem_spk: kem_spk_wire[1..].to_vec(),
+        kem_spk: kem_spk_wire,
         kem_spks: decode_element(
             required_child(&bundle, "kem-spks")?,
             "kem-spks",
@@ -655,16 +651,16 @@ pub(super) fn verify_bundle(parsed: &ParsedBundle) -> Result<(Vec<u8>, Vec<u8>),
 
     // §4.3.1: `<kem-spks>` and each `<kem-pk>` `sig` are validated first, so
     // an invalid one aborts before any session material is considered.
-    let kem_spk_key = PublicKey::decode_point(&context, &parsed.ik)
+    let identity_key = PublicKey::decode_point(&context, &parsed.ik)
         .map_err(|error| PqBundleError::Signal(error.to_string()))?;
-    kem_spk_key
+    identity_key
         .verify_signature(&parsed.spk, &parsed.spks)
         .map_err(|_| PqBundleError::SignatureInvalid("spks"))?;
-    kem_spk_key
+    identity_key
         .verify_signature(&parsed.kem_spk, &parsed.kem_spks)
         .map_err(|_| PqBundleError::SignatureInvalid("kem-spks"))?;
     for row in &parsed.kem_prekeys {
-        kem_spk_key
+        identity_key
             .verify_signature(&row.public_key, &row.signature)
             .map_err(|_| PqBundleError::SignatureInvalid("kem-pk sig"))?;
     }
@@ -672,11 +668,9 @@ pub(super) fn verify_bundle(parsed: &ParsedBundle) -> Result<(Vec<u8>, Vec<u8>),
     // §4.3.2: a bundle under this namespace that lacks KEM material is
     // malformed, not a classical peer, and MUST NOT fall back. `parse_bundle`
     // already refused a missing `<kem-spk>`; this refuses an unusable key.
-    EncapsulationKey1024::new_from_slice(&parsed.kem_spk)
-        .map_err(|_| PqBundleError::InvalidKemKey)?;
+    encapsulation_key(&parsed.kem_spk)?;
     for row in &parsed.kem_prekeys {
-        EncapsulationKey1024::new_from_slice(&row.public_key)
-            .map_err(|_| PqBundleError::InvalidKemKey)?;
+        encapsulation_key(&row.public_key)?;
     }
 
     let binding = kem_binding(
@@ -705,7 +699,7 @@ pub(super) fn verify_bundle(parsed: &ParsedBundle) -> Result<(Vec<u8>, Vec<u8>),
         .verify_with_context(&transcript, PQ_SIGNING_CONTEXT, &parsed.pq_sig)
         .map_err(|_| PqBundleError::SignatureInvalid("pq-sig"))?;
 
-    kem_spk_key
+    identity_key
         .verify_signature(&transcript, &parsed.ik_sig)
         .map_err(|_| PqBundleError::SignatureInvalid("ik-sig"))?;
 
@@ -785,6 +779,70 @@ mod tests {
              fac892689509fa655a04fb8a6d6c0beff91f757ab714b6cb8c8cd3303c8c98f2",
             "the §4.9.1 KEM-BINDING must reproduce the peer's vector"
         );
+    }
+
+    /// Read the inputs as IqGenerator publishes them, independently of
+    /// parse_bundle. Nonmonotonic IDs distinguish document order from ID order.
+    #[test]
+    fn kem_signatures_and_binding_cover_the_tagged_xml_bytes() {
+        let identity = PqIdentity::generate().unwrap();
+        let first = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
+        let second =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
+        let document = test_bundle(&identity, &[(9, first), (2, second)]);
+        let xml: Element = document.parse().unwrap();
+        let ik = identity.identity_key_pair.public();
+        let spk = xml.get_child("kem-spk", NAMESPACE).unwrap();
+        let signed = B64.decode(spk.text()).unwrap();
+        let signature = B64
+            .decode(xml.get_child("kem-spks", NAMESPACE).unwrap().text())
+            .unwrap();
+        assert_eq!(spk.attr("id"), Some("1"));
+        assert_eq!(signed.len(), 1569);
+        assert_eq!(signed[0], 0x0A);
+        ik.verify_signature(&signed, &signature).unwrap();
+
+        let mut keys = Vec::new();
+        for child in xml.get_child("kem-prekeys", NAMESPACE).unwrap().children() {
+            assert!(child.is("kem-pk", NAMESPACE));
+            let id = child.attr("id").unwrap().parse::<u32>().unwrap();
+            let bytes = B64.decode(child.text()).unwrap();
+            let signature = B64.decode(child.attr("sig").unwrap()).unwrap();
+            assert_eq!(bytes.len(), 1569);
+            assert_eq!(bytes[0], 0x0A);
+            ik.verify_signature(&bytes, &signature).unwrap();
+            keys.push((id, bytes));
+        }
+        assert_eq!(keys.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [9, 2]);
+
+        // Frame the decoded fields directly per §4.9.1, without using either
+        // the codec's manifest or its binding helper for the expected digest.
+        let manifest = sha3_512(&[
+            &9u32.to_be_bytes(),
+            &1569u32.to_be_bytes(),
+            &keys[0].1,
+            &2u32.to_be_bytes(),
+            &1569u32.to_be_bytes(),
+            &keys[1].1,
+        ]);
+        let expected = sha3_512(&[
+            b"monocles:omemo2:kem-binding:v2",
+            &11u32.to_be_bytes(),
+            b"ML-KEM-1024",
+            &1u32.to_be_bytes(),
+            &1569u32.to_be_bytes(),
+            &signed,
+            &64u32.to_be_bytes(),
+            &manifest,
+        ]);
+        let parsed = parse_bundle(&document).unwrap();
+        assert_eq!(parsed.kem_spk, signed);
+        assert_eq!(parsed.kem_prekeys.len(), keys.len());
+        for (row, (id, bytes)) in parsed.kem_prekeys.iter().zip(keys) {
+            assert_eq!(row.id, id);
+            assert_eq!(row.public_key, bytes);
+        }
+        assert_eq!(verify_bundle(&parsed).unwrap().0, expected);
     }
 
     /// §4.9.1: an absent `<kem-pk>` set makes `KEM-MANIFEST` 64 zero bytes
@@ -899,14 +957,14 @@ mod tests {
         assert_eq!(parsed.kem_spks.len(), KEM_SIG_LEN);
         assert_eq!(
             parsed.kem_spk.len(),
-            ML_KEM_1024_PUBLIC_LEN,
-            "§4.3.1: 1568 raw bytes behind the 0x0A tag"
+            1 + ML_KEM_1024_PUBLIC_LEN,
+            "§4.3.1: 0x0A tag and 1568 bytes of key material"
         );
         assert_eq!(parsed.kem_prekeys.len(), 1);
         assert_eq!(parsed.kem_prekeys[0].id, 200);
         assert_eq!(
             parsed.kem_prekeys[0].public_key.len(),
-            ML_KEM_1024_PUBLIC_LEN
+            1 + ML_KEM_1024_PUBLIC_LEN
         );
 
         // §4.3.2: unknown additional children are ignored, so a document that
@@ -969,7 +1027,7 @@ mod tests {
 
         // Substitute the last-resort key, keeping its own signature valid.
         let mut substituted = parsed.clone();
-        substituted.kem_spk = kem_raw_public(&replacement);
+        substituted.kem_spk = serialize_kem_public(&replacement);
         substituted.kem_spks = identity
             .sign_classical(&substituted.kem_spk)
             .expect("the substituted key's own signature is well-formed");
@@ -981,7 +1039,7 @@ mod tests {
 
         // Substitute one one-time key, keeping its own signature valid.
         let mut substituted = parsed.clone();
-        substituted.kem_prekeys[1].public_key = kem_raw_public(&replacement);
+        substituted.kem_prekeys[1].public_key = serialize_kem_public(&replacement);
         substituted.kem_prekeys[1].signature = identity
             .sign_classical(&substituted.kem_prekeys[1].public_key)
             .expect("the substituted key's own signature is well-formed");
@@ -1193,7 +1251,7 @@ mod tests {
         // randomness are drawn, so the randomness is drawn here from the
         // operating system's CSPRNG and the encapsulation is deterministic
         // from it. This is a test of the round trip, not a session handshake.
-        let published = EncapsulationKey1024::new_from_slice(&parsed.kem_spk)
+        let published = encapsulation_key(&parsed.kem_spk)
             .expect("the published KEM key must be a usable encapsulation key");
         let (ciphertext, encapsulated) = published.encapsulate_deterministic(&fresh_randomness());
         let decapsulated = identity.kem_signed_prekey.decapsulate(&ciphertext);
@@ -1204,8 +1262,7 @@ mod tests {
         );
 
         // A one-time key behaves the same way through the bundle's own entry.
-        let one_time_published =
-            EncapsulationKey1024::new_from_slice(&parsed.kem_prekeys[0].public_key).unwrap();
+        let one_time_published = encapsulation_key(&parsed.kem_prekeys[0].public_key).unwrap();
         let (ciphertext, encapsulated) =
             one_time_published.encapsulate_deterministic(&fresh_randomness());
         assert_eq!(
