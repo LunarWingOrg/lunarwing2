@@ -86,16 +86,45 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    authenticated adapter `/health` with `status == "ok"` and
    `irc_connected == true`.
 2. The running daemon is independently shown to have loaded the intended
-   configuration: its own argv names this tenant's configuration path, the
-   process started **strictly after** that file's last inode change, the
-   configuration does not change while it is read, and the digest of what it
-   holds equals the key manager's digest for that recorded intent. Process start
-   is ordered through a subsecond boot-relative clock (not `/proc/stat`'s
-   whole-second `btime`) against the nanosecond inode **ctime**. A descriptor
-   the process still holds open is preferred, but it is selected by **inode
-   identity** and read under the same ordering proof: an atomic replacement
-   leaves the held descriptor rendering as `<path> (deleted)`, so a path-string
-   match would miss it and the gate would hash the replacement's bytes instead.
+   configuration, through the **generation record** mt-admin writes around the
+   restart it performs itself — never by hashing the configuration path.
+
+   Because mt-admin owns the restart, it can observe the generation on both
+   sides of it and keep both observations in admin-owned state the tenant cannot
+   reach (the DarkIRC writer lock root, `0700`, root-owned, beside the lock that
+   already serializes every activation step):
+
+   | Observation | Subject | Taken |
+   |---|---|---|
+   | `intended` | the file on disk, hashed by root | immediately before the restart |
+   | `after` | the file on disk, hashed by root | immediately after the restart |
+   | `loaded` | the daemon's own descriptor on the configuration's inode | after the restart |
+
+   A record holds no secret — a configuration digest, an inode identity and a
+   process ID — and is scoped to one exchange ID whose shape is validated before
+   it is used to build a path. This makes the evidence an observation rather
+   than a re-derivation: a confirmation that re-hashed the path would certify
+   whatever bytes are there now.
+
+   **This closes the pre-start forge (note 36984, measured).** A daemon that
+   parses its configuration and closes it leaves no descriptor, so the digest
+   leg used to degrade to hashing the path while the ordering leg only proved
+   "the file changed before the process started". An attacker with write access
+   to the tenant's own DarkIRC state directory could therefore forge the file
+   **before** the restart and have the forged bytes certified as the
+   configuration the daemon loaded. The path fallback is gone: with no
+   descriptor there is nothing observable that proves what the daemon read, so
+   that now yields **no** evidence at all. A parse-and-closed loader is normal,
+   so this is a documented limit rather than a refusal.
+
+   Within a held descriptor the ordering proof is unchanged: the daemon's argv
+   must name this tenant's configuration path, the process must have started
+   **strictly after** that file's last inode change, and the configuration must
+   not change while it is read. Process start is ordered through a subsecond
+   boot-relative clock (not `/proc/stat`'s whole-second `btime`) against the
+   nanosecond inode **ctime**, and the descriptor is selected by **inode
+   identity**: an atomic replacement leaves the held descriptor rendering as
+   `<path> (deleted)`, so a path-string match would miss it.
 
    Neither evidence source is host-writable. `ctime` is maintained by the
    kernel and cannot be backdated with `touch -d`, unlike `mtime`; every content
@@ -107,11 +136,27 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    the ordering and by the inode mismatch. Unverifiable evidence yields **no**
    digest, never a path digest.
 
-The evidence is a verified restart tied to an unchanged configuration
-generation, never a path digest on its own. A reader that parsed one version and
-closed it, followed by a same-second atomic replacement, returned the new digest
-in every trial while the process still held the old contents. A start within
-the clock/tick resolution is inconclusive and yields **no** evidence.
+   A start within the clock/tick resolution is inconclusive and yields **no**
+   evidence. So does a generation that moved across the restart window — the
+   before and after observations describe different files, so no claim about
+   what the daemon loaded can be made — and so does a record whose PID is no
+   longer the running daemon.
+
+Three verdict outcomes are kept deliberately distinct:
+
+- **`match`** — the daemon's own descriptor holds the intended generation and
+  the file did not move across the restart window. Only this promotes
+  `LocallyActivated`.
+- **`mismatch`** — a proven difference. This reaches the contact-only rollback.
+- **nothing** — evidence unavailable, which is **not** a failed health check.
+  The intent stays recoverable and only an explicit `rollback-activation`
+  resolves it. A missing record behaves the same way.
+
+Every terminal path clears the record — a healthy confirmation, a rolled-back
+activation, a cancelled resolution and a retry — so no stale claim can be read
+as evidence for a later activation. Unavailable evidence deliberately does not
+clear it: the record is the only thing that could still prove the generation on
+a retry.
 
 The helper enforces the second leg independently: a healthy verdict must also
 carry `--expect-config-digest`, the digest is rechecked under the confirmation
