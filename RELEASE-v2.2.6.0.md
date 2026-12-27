@@ -24,11 +24,16 @@ not a verified claim.
 
 ## What this draft is pinned to
 
-Checked against **`93c788f09aaaa9bca1acea68ef79f743e0b3ff32`** (2026-12-21,
+Checked against **`b9caf071d7e73d5dd2af4ad0879edd5a9e350432`** (2026-12-27,
 `Merge branch 'master' into 'aragents/kimil00p/v2.2.6.0'`), the head of the
-release branch `aragents/kimil00p/v2.2.6.0` when this draft was written. The
-cycle covers changes reachable since the `v2.2.5.1` tag (`bee7c73b4`,
-2026-12-19): 293 commits.
+release branch `aragents/kimil00p/v2.2.6.0` when this draft was re-pinned. The
+release branch and `master` share tree `00121365e`; the two histories differ by
+one commit. The cycle covers changes reachable since the `v2.2.5.1` tag
+(`bee7c73b4`, 2026-12-19): 639 commits.
+
+This draft was first pinned to `93c788f09` (293 commits). Every count,
+attribution and behavioural claim below has been re-measured at the current
+head rather than carried forward.
 
 Nothing re-pins this automatically. The v2.2.4.0 draft went stale three times
 in one cycle because the tree moved under it. If the head has moved, re-run
