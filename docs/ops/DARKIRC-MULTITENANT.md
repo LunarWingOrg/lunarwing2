@@ -250,8 +250,16 @@ the daemon through `lunarwing-darkirc-exec`. It opens the tenant configuration
 read-only on descriptor 3, then replaces itself with the selected executable
 using `--config /proc/self/fd/3`. The running process retains the startup inode
 until it exits. After an atomic configuration replacement, a restart is needed
-to pick up the new inode. OpenRC also preserves mode `0700` on `state/darkirc`
-so that the key helper can reopen it after restart.
+to pick up the new inode. Both init systems re-assert mode `0700` on
+`state/darkirc` before the daemon starts — OpenRC in `start_pre`, systemd
+through `ExecStartPre=` — so that the key helper can reopen it after restart.
+`UMask=0077` alone is not enough: it governs what the daemon creates and
+leaves an existing directory's mode untouched. The systemd pre-start refuses a
+symlinked `state/darkirc` and changes neither owner nor any managed file.
+Both upgrade boundaries (`upgrade-tenant` and `stop-tenant-for-upgrade`) also
+restore `0700` on `state/darkirc` before the key helper's readiness check, so
+a legacy mode is repaired in place instead of refusing the upgrade; that
+repair never changes ownership, never recurses, and never follows a link.
 Re-render the matching units when rolling back the
 admin scripts too. Live key exchange still requires separate acceptance.
 
@@ -522,6 +530,14 @@ normalize an attacker-controlled link or obscure a partial transaction. Stop
 the tenant and inspect the exact failing inode. If no managed transaction state
 exists, `patch-env <TENANT>` can safely regenerate the baseline through the
 typed helper.
+
+A mode failure on `state/darkirc` itself is the one case mt-admin repairs on
+its own: both rendered units re-assert `0700` before the daemon starts, and
+both upgrade boundaries restore it before the key helper's readiness check. If
+that repair is refused — the path is not a safe regular directory, or the mode
+cannot be set as the tenant — the refusal names the exact path and stops
+before anything is stopped or rebuilt. Inspect that path, then run
+`patch-env <TENANT>`; do not widen the directory by hand.
 
 ### Adapter `/health` returns `{"error": "unauthorized"}`
 
