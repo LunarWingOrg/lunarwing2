@@ -33,7 +33,14 @@ import {
   type TaskResult,
   DEFAULT_TIMEOUT_MS,
 } from "./lunarwing_runtime.js"
-import { extractAssistantText, kimiErrorMessage, type KimiMessage } from "./kimi_result.js"
+import {
+  composeKimiFailure,
+  extractAssistantText,
+  kimiErrorMessage,
+  kimiModelCoordinates,
+  stripLogPathLines,
+  type KimiMessage,
+} from "./kimi_result.js"
 import { resolveWorkspacePath } from "./workspace_path.js"
 
 // Read env lazily: binding these at module load freezes the values at import
@@ -804,8 +811,13 @@ export async function executeTask(
         }
         if (code !== null && code !== 0) {
           // Non-zero exit without an explicit stop reason: treat as error.
-          const errMsg = stderrBuffer.trim() || `kimi exited with code ${code}`
-          rejectTask(new Error(errMsg))
+          // WI#1279: the CLI can exit here after a failed model turn with only
+          // a generic line and a pointer at its own log file, so the error
+          // names the exit code, the CLI's own words and the endpoint the lane
+          // is pointed at instead of a path nobody outside the container can
+          // open.
+          const coordinates = kimiModelCoordinates(kimiCodeHome())
+          rejectTask(new Error(composeKimiFailure(code, stderrBuffer, coordinates.model, coordinates.baseUrl)))
           return
         }
         resolveTask()
