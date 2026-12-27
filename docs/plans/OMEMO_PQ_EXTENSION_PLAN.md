@@ -333,6 +333,55 @@ G2 and G7 remain blocked on a compatible session stack and a real client
 exchange. No PQ wire code was written, `OFFERS_POST_QUANTUM` is unchanged, and
 the shipped path remains classical at every layer.
 
+**Status as of 2026-12-27, twenty-first #1240 pass:** this pass did the three
+items the work item's next batch asks for, and gave G2/G7 a *compatible
+implementation of the bundle half* in an isolated test build. **No gate moved.**
+
+- **A compatible §4.3 implementation now produces and consumes the pinned
+  bundle (G2, task 1).** `ic/src/channels/xmpp/omemo/pq_bundle.rs` is a
+  test-only module that writes all seven §4.3 child elements with real
+  ML-KEM-1024 and ML-DSA-87 key material and verifies them under the peer's own
+  §4.9.2 receiver rules. Production and consumption are shown **separately**:
+  the consumer parses the document and recomputes `KEM-BINDING` and the §4.9.1
+  transcript from the fetched fields, never from the producer's state. Both of
+  the peer's §4.9.1 known-answer vectors and the §4.9.3 hybrid-fingerprint
+  vector are reproduced by this module's own encoder, so the encoding is checked
+  against the peer's bytes rather than against a restatement of them. See
+  [the G2/G7 harness](#independent-client-harness-g2g7).
+- **The refusals are exercised, not assumed.** Substituting the last-resort KEM
+  key or any one-time KEM key fails the transcript checks even when the
+  substituted key carries its own valid signature; a planted `<pq-ik>` next to a
+  device's genuine classical material is refused by `<ik-sig>`; a `<pq-sig>`
+  under another FIPS 204 context is refused; each tampered signature is refused
+  by its own check; and a bundle missing KEM material or a hybrid identity is
+  refused rather than treated as a classical peer (§4.3.2, §4.9.4).
+- **The 18-case upgrade matrix is rerun at this revision (G5, task 5).** Six
+  prior-release stores — persisted IDs `1`, `42`, `2147483647`, `2147483648`,
+  `2147483649` and `4294967295` — are each reopened with requested IDs `0`, `42`
+  and `7`. Every in-range ID is preserved whatever is requested, every
+  out-of-range ID is refused naming that ID, and all 18 combinations leave the
+  store's files unchanged. This is the current revision's result; the earlier
+  matrix at
+  [note 37111](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240#note_37111)
+  covers !3528 only.
+- **Dave's selection is persisted explicitly (BKM-3).** The restore test now
+  writes a `Legacy` record for the second conversation instead of relying on the
+  missing-key default, and checks the saved record byte for byte on each of the
+  two reopens, so a restore that silently lost the entry cannot pass as a
+  persisted choice.
+
+**What this does not discharge.** `pq_bundle.rs` is the bundle half only. It
+performs no PQXDH key agreement, no post-quantum ratchet step and no session
+establishment, because the vendored `libsignal-protocol` 0.1.0 store cannot
+carry KEM material in a `PreKeyBundle` — the gap
+[the interface table](#independent-client-harness-g2g7) names. It contacts no
+peer, and a LunarWing-to-LunarWing round trip is explicitly not evidence. **G2
+and G7 remain blocked**, G1 and G6 remain deferred maintainer decisions, G3 and
+G5 stay partial, and G4 remains the only discharged gate. `OFFERS_POST_QUANTUM`
+is unchanged, production advertises and routes only
+`eu.siacs.conversations.axolotl`, and every item in `pq_bundle.rs` is behind
+`#[cfg(test)]` so a production build cannot name it.
+
 **Status as of 2026-12-25, sixteenth #1240 pass:** this pass closed the
 fifteenth pass's review and made **no code change at all**. Two documentation
 defects were fixed: the crypto inventory's inbound discovery bullet had been
@@ -662,6 +711,51 @@ The bindings expose exactly eight bundle accessors — `registration_id`,
 the vendored `PreKeyBundle` type has no field for post-quantum material, so
 neither production nor consumption of a §4.3 bundle is expressible, and
 `SessionBuilder::process_pre_key_bundle` takes a bundle that cannot carry one.
+
+**A compatible bundle implementation, test-only (2026-12-27, twenty-first
+pass).** `ic/src/channels/xmpp/omemo/pq_bundle.rs` is the bundle half of the
+compatible session implementation G2 asks for, pinned to revision 0.0.16 and
+compiled only under `#[cfg(test)]`. It is the answer to "produce and consume the
+pinned client's §4.3 bundle"; it is **not** an answer to "complete a session".
+
+What it does:
+
+- **Produces** all seven §4.3 child elements — `<kem-spk>`, `<kem-spks>`,
+  `<kem-prekeys>` with a signed `<kem-pk>`, `<pq-ik>`, `<pq-sig>` and
+  `<ik-sig>` — alongside the existing OMEMO2 elements, in
+  `urn:monocles:omemo-pq:1`, with real ML-KEM-1024 encapsulation keys and a real
+  ML-DSA-87 hybrid identity. `<pq-sig>` is produced under the FIPS 204 context
+  `monocles:omemo2:pqid:v1`; `<ik-sig>` is an XEdDSA signature over the same
+  transcript.
+- **Consumes** a document by parsing it and recomputing `KEM-BINDING` and the
+  §4.9.1 transcript from the fetched fields, then verifying **both** signatures
+  under §4.9.2. Every refusal is a separate check and none is skipped on
+  another's success.
+- **Reproduces the peer's own vectors.** The §4.9.1 identity-transcript vector,
+  the §4.9.1 `KEM-BINDING` vector and the §4.9.3 hybrid-fingerprint vector are
+  asserted against the digests the peer's document publishes, so this module's
+  encoder is checked against the peer's bytes.
+- **Refuses what §4.9.2 and §4.9.4 require it to refuse**, each as its own
+  tested case: a substituted last-resort or one-time KEM key carrying its own
+  valid signature, a planted `<pq-ik>` beside genuine classical material, a
+  `<pq-sig>` under another FIPS 204 context, a tampered signature of each kind,
+  a `<pq-ik>` `type` naming another algorithm, a wrong-length element, and a
+  bundle missing KEM material or a hybrid identity — which is malformed under
+  this namespace, never a classical peer.
+- **Proves the KEM material is real.** An encapsulation against the key read out
+  of the document decapsulates to the same shared secret only for the holder of
+  that key's private half.
+
+What it does **not** do, and why that matters for the gate: it runs no PQXDH key
+agreement, no post-quantum ratchet step and no session establishment, and it
+contacts no peer. The vendored `PreKeyBundle` still has no field for
+post-quantum material, so `SessionBuilder::process_pre_key_bundle` cannot be
+handed a §4.3 bundle by any code in this tree. Adopting a stack that can would
+mean a second session store, device list and PEP node set — G5's design, not a
+library bump. Fixtures, test doubles and a LunarWing-to-LunarWing round trip
+cannot satisfy G2 or G7, and this module is none of those things either: it
+removes one named blocker (the bundle format) and leaves the handshake and the
+independent peer exactly where they were.
 
 **What ran.** `ic/scripts/verify-omemo-pq-transcripts.py` recomputes the three
 known-answer vectors and reports all three matching. That exercises no LunarWing

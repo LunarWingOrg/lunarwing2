@@ -257,6 +257,17 @@ zbus = "4"
 serde_json = "1"
 
 [dev-dependencies]
+# Test-only §4.3 bundle producer/consumer for the pinned OMEMO-PQXDH peer
+# (WI#1240, gate G2). All four are already in the committed lockfile through
+# other dependencies; none of them is compiled into the shipped binary, and
+# `pq_bundle.rs` is `#[cfg(test)]` so a production build cannot name it.
+# `aws-lc-rs` needs `default-features = false` because the workspace resolves
+# it without `untrusted` 0.7.1, which `ring-sig-verify` would require.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["unstable"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+minidom = "0.19"
+ml-kem = "0.3"
+sha3 = "0.12"
 # Test-only `LogScrubber::remove_secret` (WI#633): tests that register a
 # fixture secret with the process-wide daemon scrubber must be able to
 # unregister it again. Dev-dependencies are not built into the shipped

@@ -19,6 +19,12 @@
 pub mod pq;
 pub mod store;
 
+// Test-only: the §4.3 bundle half of the compatible session implementation
+// gate G2 asks for. `#[cfg(test)]` on the module itself means a production
+// build cannot name any of it.
+#[cfg(test)]
+mod pq_bundle;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};

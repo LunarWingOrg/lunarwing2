@@ -243,6 +243,32 @@ downgrade is still visible:
   fields for post-quantum material, so LunarWing cannot produce or consume
   the pinned bundle. G2 and G7 remain blocked. See
   [`../ops/OMEMO_PQ_INTEROP_RUNBOOK.md`](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md).
+- **A test-only implementation produces and consumes the pinned §4.3 bundle.**
+  `ic/src/channels/xmpp/omemo/pq_bundle.rs` writes all seven §4.3 child
+  elements — `<kem-spk>`, `<kem-spks>`, `<kem-prekeys>` with a signed
+  `<kem-pk>`, `<pq-ik>`, `<pq-sig>` and `<ik-sig>` — in
+  `urn:monocles:omemo-pq:1`, with real ML-KEM-1024 encapsulation keys and a real
+  ML-DSA-87 hybrid identity, and `<pq-sig>` under the FIPS 204 context
+  `monocles:omemo2:pqid:v1`. The consumer parses the document and recomputes
+  `KEM-BINDING` and the §4.9.1 transcript from the fetched fields, then verifies
+  both signatures under §4.9.2. The module reproduces the peer's §4.9.1
+  identity-transcript vector, §4.9.1 `KEM-BINDING` vector and §4.9.3
+  hybrid-fingerprint vector, so its encoding is checked against the peer's own
+  bytes. Each refusal is a separate tested check: a substituted last-resort or
+  one-time KEM key carrying its own valid signature, a planted `<pq-ik>` beside
+  genuine classical material, a `<pq-sig>` under another FIPS 204 context, a
+  tampered signature of each kind, a `<pq-ik>` `type` naming another algorithm,
+  a wrong-length element, and a bundle missing KEM material or a hybrid
+  identity — which §4.3.2 and §4.9.4 make malformed under this namespace rather
+  than a classical peer. It performs **no** PQXDH key agreement, **no**
+  post-quantum ratchet step and **no** session establishment, and contacts no
+  peer: the vendored `PreKeyBundle` still cannot carry KEM material, so no code
+  in this tree can hand a §4.3 bundle to `SessionBuilder::process_pre_key_bundle`.
+  Everything in this module is behind `#[cfg(test)]`, `OFFERS_POST_QUANTUM`
+  stays `false`, and production advertises and routes only
+  `eu.siacs.conversations.axolotl`. G2 and G7 remain blocked on a compatible
+  session stack and an authorized independent client. See
+  [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **Local OMEMO device IDs must be in `1..=2^31−1`.** If
   `XMPP_OMEMO_DEVICE_ID` exceeds that range, the open fails before recovery.
   Otherwise, recovery may clean up staging before the store reads the ID

@@ -75,6 +75,17 @@ python3 -B -m unittest discover -s ic/scripts/tests -p 'test_omemo_pq_interop_pr
    evidence that the test build's session implementation produces and
    consumes that bundle with its own store, PEP nodes and device list.
 
+   **Bundle half: done, test-only.** `ic/src/channels/xmpp/omemo/pq_bundle.rs`
+   produces and consumes the §4.3 bundle in an isolated test build, with real
+   ML-KEM-1024 and ML-DSA-87 material, and reproduces the peer's §4.9.1 and
+   §4.9.3 vectors. **Handshake half: still absent.** That module performs no
+   PQXDH key agreement, no post-quantum ratchet step and no session
+   establishment, and the vendored `PreKeyBundle` still cannot carry KEM
+   material, so `SessionBuilder::process_pre_key_bundle` cannot be handed a
+   §4.3 bundle by any code in this tree. A compatible *session* stack — not a
+   bundle encoder — is what this prerequisite still needs. Verify it directly
+   rather than by scanning text: §4 of the preflight cannot establish it.
+
    On this tree the fourth section reports no text hints for any of the six
    interfaces. It lists eight classical accessor names and no match for the
    three tracked names. Verify the implementation directly: the vendored
@@ -157,4 +168,9 @@ fields in a live exchange.
 - The in-process selection, isolation and recovery harness in
   `ic/src/channels/xmpp/omemo/store.rs` (`mod stack_selection`), which uses a
   clearly labelled test double for the second stack.
+- The test-only §4.3 producer/consumer in
+  `ic/src/channels/xmpp/omemo/pq_bundle.rs`. It matches the peer's published
+  vectors and enforces the peer's refusal rules, which makes it evidence about
+  the *format*, not about interoperability: it runs no handshake, establishes
+  no session and contacts no peer.
 - A LunarWing-to-LunarWing loopback.
