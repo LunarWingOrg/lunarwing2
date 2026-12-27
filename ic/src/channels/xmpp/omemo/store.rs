@@ -2934,8 +2934,16 @@ mod stack_selection {
             let mut selections = None;
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
-                    "version" => version = Some(map.next_value::<u32>()?),
+                    "version" => {
+                        if version.is_some() {
+                            return Err(serde::de::Error::duplicate_field("version"));
+                        }
+                        version = Some(map.next_value::<u32>()?);
+                    }
                     "selections" => {
+                        if selections.is_some() {
+                            return Err(serde::de::Error::duplicate_field("selections"));
+                        }
                         selections = Some(map.next_value::<RawSelections>()?.0);
                     }
                     other => {
@@ -3576,7 +3584,7 @@ mod stack_selection {
             &br#"{"version":1,"selections":{"dave@example.com":"legacy-omemo-0.3.0","carol@example.com":"test-second-omemo-profile","carol@example.com":"test-second-omemo-profile"}}"#[..],
         ] {
             legacy.write_raw_selection(bytes).unwrap();
-            let before = store_files(account_path_of(legacy));
+            let before = store_files(&account_path_of(legacy));
             let legacy_before = store_files(legacy.v2_dir());
             let second_before = store_files(second.v2_dir());
 
@@ -3616,7 +3624,7 @@ mod stack_selection {
             );
             assert!(store_files(legacy.v2_dir()) == legacy_before);
             assert!(store_files(second.v2_dir()) == second_before);
-            assert!(store_files(account_path_of(legacy)) == before);
+            assert!(store_files(&account_path_of(legacy)) == before);
         }
 
         // A unique-key record still reads and updates.
@@ -4147,6 +4155,11 @@ mod stack_selection {
             br#"{"version":1,"selections":{},"selection":{}}"#,
             br#"{"version":1,"selections":null}"#,
             br#"[1,{}]"#,
+            // A repeated top-level field is as ambiguous as a repeated
+            // conversation key, so it is refused rather than resolved by
+            // whichever occurrence a derived struct happened to keep.
+            br#"{"version":1,"version":1,"selections":{}}"#,
+            br#"{"version":1,"selections":{},"selections":{}}"#,
         ] {
             legacy.write_raw_selection(bytes).unwrap();
             for conversation in [CONVERSATION_A, CONVERSATION_B] {

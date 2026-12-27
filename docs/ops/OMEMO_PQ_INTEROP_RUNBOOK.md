@@ -44,6 +44,12 @@ records the candidate file as missing. The report has three sections:
 3. **Vendored session sources** — case-insensitive text matches in the Rust
    files under `ic/vendor/libsignal-protocol`. Comments count. Even a match
    for every term leaves bundle production and consumption unverified.
+4. **Session interface gap** — the capabilities the pinned bundle needs, read
+   from the vendored C ABI bindings at
+   `ic/vendor/libsignal-protocol-sys/bindings.rs`. Each capability is reported
+   `absent` with the interface its absence denies, or `present` and still
+   unverified. The bindings' own bundle accessors are listed, and any field the
+   peer's §4.3 bundle requires that none of them reaches is reported.
 
 | Exit | Meaning | Action |
 |---|---|---|
@@ -66,6 +72,17 @@ python3 -B -m unittest discover -s ic/scripts/tests -p 'test_omemo_pq_interop_pr
    produce the §4.3 bundle nor consume one. Before proceeding, require
    evidence that the test build's session implementation produces and
    consumes that bundle with its own store, PEP nodes and device list.
+
+   §2's fourth section names that gap per interface rather than in prose. On
+   this tree it reports six absent capabilities — PQXDH key agreement, KEM
+   encapsulation, ML-KEM key material, ML-DSA signatures, a post-quantum
+   ratchet and a hybrid identity — and eight bundle accessors, none of which
+   reaches `kem_pk`, `pq_sig` or `ik_sig`. The consequence is concrete: the
+   vendored `PreKeyBundle` type has no field for post-quantum material, and
+   `SessionBuilder::process_pre_key_bundle` takes a bundle that cannot carry
+   one, so neither producing nor consuming a §4.3 bundle is expressible. A
+   capability reported `present` there is still unverified and does not
+   unblock this prerequisite.
 2. **An authorized device or emulator** running the exact pinned build, or
    an authorized desktop running a build of the same commit. Verify the
    installed version and build provenance against §1. The client
