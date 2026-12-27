@@ -633,7 +633,8 @@ darkirc_generation_record_path() {  # <exchange-id>
 # and refuses an existing directory another account could write to, so a tenant
 # can neither pre-create the directory nor plant a record inside it.
 darkirc_generation_record_dir_ready() {
-  _lw_lock_dir_prepare "$(darkirc_generation_record_dir)" 700
+  # Contain its fatal refusal so the activation caller can report recovery.
+  ( _lw_lock_dir_prepare "$(darkirc_generation_record_dir)" 700 )
 }
 
 # Print "<identity> <digest>" for the file at <path>, or fail.
@@ -695,9 +696,11 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <p
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   fi
   darkirc_generation_record_dir_ready || return 1
-  [[ ! -L "$path" ]] || return 1
+  [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || return 1
   tmp="$(mktemp "$path.tmp.XXXXXX")" || return 1
-  if [[ -f "$path" ]] && ! cat -- "$path" >"$tmp" 2>/dev/null; then
+  # A new activation or rollback starts a fresh observation. Never complete
+  # a partial record with rows left over from an earlier restart.
+  if [[ "$kind" != intended && -f "$path" ]] && ! cat -- "$path" >"$tmp" 2>/dev/null; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -706,8 +709,7 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <p
     rm -f -- "$tmp"
     return 1
   fi
-  chmod 0600 -- "$tmp" 2>/dev/null || true
-  if ! mv -f -- "$tmp" "$path"; then
+  if ! chmod 0600 -- "$tmp" || ! mv -fT -- "$tmp" "$path"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -751,9 +753,9 @@ darkirc_generation_record_loaded() {  # <exchange-id> <config-path> <pid>
   fi
   if pair="$(darkirc_daemon_config_generation "$pid" "$config_path" 2>/dev/null)"; then
     darkirc_generation_record_append "$exchange_id" loaded fd "$pair" "$pid"
-    return 0
+  else
+    darkirc_generation_record_append "$exchange_id" loaded closed "-" "$pid"
   fi
-  darkirc_generation_record_append "$exchange_id" loaded closed "-" "$pid"
 }
 
 # Succeed when the record already holds a `loaded` line for <pid>.
@@ -1016,15 +1018,11 @@ darkirc_restart_services() {
   tenant_darkirc_enabled "$name" || die "DarkIRC is disabled for tenant '$name'"
   ensure_init_system
   if [[ "$INIT_SYSTEM" == systemd ]]; then
-    _systemctl_user "$name" restart "lunarwing-darkirc-${name}.service" \
-      || die "DarkIRC daemon restart failed for '$name'"
-    _systemctl_user "$name" restart "lunarwing-darkirc-adapter-${name}.service" \
-      || die "DarkIRC adapter restart failed for '$name'"
+    _systemctl_user "$name" restart "lunarwing-darkirc-${name}.service" || return 1
+    _systemctl_user "$name" restart "lunarwing-darkirc-adapter-${name}.service"
   else
-    _openrc_service "lunarwing-darkirc-${name}" restart \
-      || die "DarkIRC daemon restart failed for '$name'"
-    _openrc_service "lunarwing-darkirc-adapter-${name}" restart \
-      || die "DarkIRC adapter restart failed for '$name'"
+    _openrc_service "lunarwing-darkirc-${name}" restart || return 1
+    _openrc_service "lunarwing-darkirc-adapter-${name}" restart
   fi
 }
 

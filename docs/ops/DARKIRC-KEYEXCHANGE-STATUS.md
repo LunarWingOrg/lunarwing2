@@ -185,6 +185,12 @@ What each command does, and what a refusal means:
   the daemon and adapter once. A refused intent fails the command, restarts
   nothing and prints no success message. Only one activation intent may be in
   flight per tenant; a second contact is refused until the first resolves.
+  If mt-admin cannot record the intended generation, it stops **before either
+  restart**. The helper has already committed the intent. Correct the reported
+  error, then run `darkirc-contact rollback-activation <tenant> --exchange-id <id>`.
+  A restart or observation write failure also fails the command; services may
+  already have restarted. If rollback itself reports an on-disk commit, inspect
+  service state before intervening: repeating the decision cannot verify it.
 - `confirm-activation` runs strict health, then compares the generation the
   running daemon holds against the digest the key manager reads for that
   recorded intent. Only both gates succeeding inside the activation window

@@ -2470,24 +2470,29 @@ darkirc_activation_restart_once() {  # <tenant> <what> [exchange-id]
   local name="$1" what="$2" exchange_id="${3:-}"
   local config_path pid
   config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
-  local recorded=false
-  if [[ -n "$exchange_id" && -f "$config_path" && ! -L "$config_path" ]]; then
-    darkirc_generation_record_intended "$exchange_id" "$config_path" \
-      || darkirc_activation_fail \
+  if [[ -n "$exchange_id" ]]; then
+    if [[ ! -f "$config_path" || -L "$config_path" ]] ||
+        ! darkirc_generation_record_intended "$exchange_id" "$config_path"; then
+      darkirc_activation_fail \
         "$what: cannot record the intended DarkIRC configuration generation for '$name'; no service was restarted"
-    recorded=true
+      return 1
+    fi
   fi
-  darkirc_restart_services "$name" \
-    || darkirc_activation_fail "$what: DarkIRC service restart failed for '$name'"
-  [[ "$recorded" == true ]] || return 0
+  if ! darkirc_restart_services "$name"; then
+    darkirc_activation_fail "$what: DarkIRC service restart failed for '$name'"
+    return 1
+  fi
+  [[ -n "$exchange_id" ]] || return 0
   # The post-restart observation must be root's own, taken before anything else
   # can move the file: it is what bounds the restart window.
-  darkirc_generation_record_after "$exchange_id" "$config_path" || return 1
+  darkirc_generation_record_after "$exchange_id" "$config_path" \
+    || { darkirc_activation_fail "$what: cannot record post-restart configuration for '$name'"; return 1; }
   pid="$(darkirc_daemon_pid "$name" 2>/dev/null || true)"
-  [[ -n "$pid" ]] || return 0
-  # A missing descriptor is recorded as such; it is a documented limit, not a
-  # failed restart. Confirmation reads the record and decides.
-  darkirc_generation_record_loaded "$exchange_id" "$config_path" "$pid" || true
+  if [[ -z "$pid" ]]; then
+    darkirc_generation_record_append "$exchange_id" loaded closed "-" 0
+  else
+    darkirc_generation_record_loaded "$exchange_id" "$config_path" "$pid"
+  fi || darkirc_activation_fail "$what: cannot record loaded configuration for '$name'"
 }
 
 # Print the active configuration digest the key manager reads, or fail.
@@ -2513,7 +2518,10 @@ darkirc_activation_activate_locked() {
       darkirc_activation_fail "activation intent refused for '$name'; no service was restarted"
       return 1
     }
-  darkirc_activation_restart_once "$name" "activation" "$exchange_id" || return 1
+  if ! darkirc_activation_restart_once "$name" "activation" "$exchange_id"; then
+    say "The intent is still recoverable. Correct the failure, then run: lunarwing-mt-admin.sh darkirc-contact rollback-activation $name --exchange-id $exchange_id" >&2
+    return 1
+  fi
   say "activation intent recorded for $name; services restarted; now run confirm-activation"
 }
 
@@ -2537,7 +2545,8 @@ darkirc_activation_commit_locked() {  # <tenant> <scope> <exchange> <verdict> <d
 # service and be proven there, not just written to disk.
 darkirc_activation_verify_rollback_locked() {  # <tenant> <exchange> <expected-digest>
   local name="$1" exchange_id="$2" expected="$3" verdict=""
-  darkirc_activation_restart_once "$name" "rollback" "$exchange_id" || return 1
+  darkirc_activation_restart_once "$name" "rollback" "$exchange_id" \
+    || { darkirc_activation_fail "rollback committed on disk; check the running services for '$name'"; return 1; }
   darkirc_health_strict "$name" 10 true \
     || {
       darkirc_activation_fail "rollback applied but strict DarkIRC health failed for '$name'"

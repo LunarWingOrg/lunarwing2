@@ -41,6 +41,11 @@ TENANT_LIFECYCLE_LOCK_DIR="$LUNARWING_MT_LOCK_ROOT/locks"
 DARKIRC_WRITER_LOCK_DIR="$LUNARWING_MT_LOCK_ROOT/darkirc"
 mkdir -p "$TENANT_LIFECYCLE_LOCK_DIR" "$DARKIRC_WRITER_LOCK_DIR"
 chmod 700 "$TENANT_LIFECYCLE_LOCK_DIR" "$DARKIRC_WRITER_LOCK_DIR"
+tenant_state_dir() { printf '%s/state\n' "$fixture"; }
+mkdir -p "$fixture/state/darkirc"
+config="$fixture/state/darkirc/darkirc_config.toml"
+printf 'irc_listen = "tcp://127.0.0.1:21001"\n' >"$config"
+darkirc_daemon_pid() { return 1; }
 jq -n --arg name "$TENANT" --arg scope "$SCOPE" \
   '{tenants: {($name): {enable_darkirc: true, darkirc_scope_id: $scope}}}' \
   >"$PORTS_REGISTRY"
@@ -66,6 +71,7 @@ record_lock_callback() {  # <record-file> <tenant> <callback> [args...]
 with_darkirc_writer_lock() { record_lock "$locks" _real_with_darkirc_writer_lock "$@"; }
 with_tenant_lifecycle_lock() { record_lock "$lifecycle" _real_with_tenant_lifecycle_lock "$@"; }
 
+restart_body="$(declare -f darkirc_restart_services)"
 darkirc_restart_services() {
   printf '%s\n' "$1" >>"$restarts"
   printf 'restart\n' >>"$order"
@@ -304,6 +310,72 @@ fi
 assert_call_count 1
 assert_lock_count "$restarts" 0
 HELPER_STATUS_ACTIVATE=0
+
+# BKL-1: the helper has already committed. Exercise the actual restart dispatch
+# and both lock callbacks; only the init calls and the indicated fault are fake.
+for init in systemd openrc; do
+  for fault in intended missing symlink restart after loaded closed; do
+    (
+      reset_records
+      eval "$restart_body"
+      export INIT_SYSTEM="$init"
+      ensure_init_system() { :; }
+      simulated_restart() {
+        printf '%s\n' "$1" >>"$restarts"
+        [[ "$fault" != restart ]]
+      }
+      _systemctl_user() { [[ "$init:$1:$2" == systemd:alice:restart ]] && simulated_restart "$3"; }
+      _openrc_service() { [[ "$init:$2" == openrc:restart ]] && simulated_restart "$1"; }
+      record="$(darkirc_generation_record_path "$EXCHANGE")"
+      rm -f "$record"
+      case "$fault" in
+        intended) darkirc_generation_record_intended() { return 1; } ;;
+        missing) rm "$config" ;;
+        symlink) ln -s /dev/null "$config" ;;
+        after) darkirc_generation_record_after() { return 1; } ;;
+        loaded|closed)
+          darkirc_daemon_pid() { printf '%s\n' "$$"; }
+          darkirc_daemon_config_generation() {
+            [[ "$fault" == loaded ]] || return 1
+            darkirc_config_generation "$config"
+          }
+          append_body="$(declare -f darkirc_generation_record_append)"
+          eval "${append_body/darkirc_generation_record_append/real_append}"
+          darkirc_generation_record_append() {
+            [[ "$2" != loaded ]] || return 1
+            real_append "$@"
+          }
+          ;;
+      esac
+      if run_activate >"$fixture/output" 2>&1; then
+        fail "$init: $fault failure returned success"
+      fi
+      assert_lock_count "$lifecycle" 1
+      assert_lock_count "$locks" 1
+      assert_call_count 1
+      assert_call_contains activate
+      assert_call_lacks --health
+      grep -Fq "rollback-activation $TENANT --exchange-id $EXCHANGE" "$fixture/output" \
+        || fail "$init: $fault failure left no recovery instructions"
+      if grep -Fq "services restarted; now run" "$fixture/output"; then
+        fail "$init: $fault failure printed success"
+      fi
+      case "$fault" in
+        intended|missing|symlink)
+          assert_lock_count "$restarts" 0
+          [[ ! -e "$record" ]] || fail "$init: partial restart record"
+          grep -Fq 'no service was restarted' "$fixture/output" || fail "$init: no restart diagnostic"
+          ;;
+        restart) assert_lock_count "$restarts" 1 ;;
+        *) assert_lock_count "$restarts" 2 ;;
+      esac
+    )
+    if [[ "$fault" == symlink ]]; then
+      rm "$config"
+      printf 'irc_listen = "tcp://127.0.0.1:21001"\n' >"$config"
+    fi
+  done
+done
 
 # A premature retry, and a premature cancellation.
 for resolution in retried cancelled; do
