@@ -681,7 +681,7 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <p
   local exchange_id="$1" kind="$2" subject="$3" pair="$4" pid="$5"
   local path identity digest tmp
   path="$(darkirc_generation_record_path "$exchange_id")" || return 1
-  [[ "$kind" == intended || "$kind" == loaded ]] || return 1
+  [[ "$kind" == intended || "$kind" == after || "$kind" == loaded ]] || return 1
   [[ "$subject" == file || "$subject" == fd || "$subject" == closed ]] || return 1
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   identity="${pair%% *}"
@@ -714,6 +714,20 @@ darkirc_generation_record_intended() {  # <exchange-id> <config-path>
   local exchange_id="$1" config_path="$2" pair
   pair="$(darkirc_config_generation "$config_path")" || return 1
   darkirc_generation_record_append "$exchange_id" intended file "$pair" 0
+}
+
+# Record the generation on disk immediately after the restart mt-admin performed.
+#
+# Kumo 36984: this is what makes the record an observation rather than a
+# re-derivation. A confirmation that re-hashes the path would certify whatever
+# bytes are there now; a confirmation that compares root's own before/after
+# observations certifies only a generation that did not change across the
+# restart window. When the two differ, the file moved while the service was
+# being restarted and no claim about what the daemon loaded can be made.
+darkirc_generation_record_after() {  # <exchange-id> <config-path>
+  local exchange_id="$1" config_path="$2" pair
+  pair="$(darkirc_config_generation "$config_path")" || return 1
+  darkirc_generation_record_append "$exchange_id" after file "$pair" 0
 }
 
 # Record the generation the daemon's own descriptor holds after the restart.
@@ -752,7 +766,7 @@ darkirc_generation_record_has_loaded() {  # <exchange-id> <pid>
 # was truncated or hand-edited yields no claim at all rather than a partial one.
 darkirc_generation_record_last() {  # <exchange-id> <kind>
   local exchange_id="$1" kind="$2" path line kind_field subject identity digest pid
-  [[ "$kind" == intended || "$kind" == loaded ]] || return 1
+  [[ "$kind" == intended || "$kind" == after || "$kind" == loaded ]] || return 1
   path="$(darkirc_generation_record_path "$exchange_id")" || return 1
   [[ -f "$path" && ! -L "$path" ]] || return 1
   line="$(awk -v want="$kind" \
@@ -766,6 +780,47 @@ darkirc_generation_record_last() {  # <exchange-id> <kind>
   [[ "$digest" =~ ^(sha256:[0-9a-f]{64}|-)$ ]] || return 1
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   printf '%s %s %s %s\n' "$kind" "$identity" "$digest" "$pid"
+}
+
+# Decide whether the running daemon provably holds the intended generation.
+#
+# Kumo 36984: the confirmation may only promote `LocallyActivated` on evidence
+# that does not depend on the path's current bytes. That means all of:
+#
+#   * a record survives for this exchange, written by mt-admin around the
+#     restart it performed itself;
+#   * the generation observed before that restart and the one observed after it
+#     are the same generation, so nothing moved while the service was coming up;
+#   * the daemon's own descriptor holds that same generation, which is the only
+#     independent evidence of what the process loaded.
+#
+# Prints `match <digest>`, `mismatch <digest>` or nothing at all. Nothing is the
+# BJR-4 outcome — evidence is unavailable, which is not a failed health check —
+# and the caller keeps the intent recoverable. `mismatch` is a proven
+# difference, and only that reaches the contact-only rollback.
+darkirc_generation_verdict() {  # <tenant> <exchange-id>
+  local name="$1" exchange_id="$2" intended after loaded pid
+  intended="$(darkirc_generation_record_last "$exchange_id" intended 2>/dev/null)" || return 1
+  after="$(darkirc_generation_record_last "$exchange_id" after 2>/dev/null)" || return 1
+  loaded="$(darkirc_generation_record_last "$exchange_id" loaded 2>/dev/null)" || return 1
+  local intended_digest after_digest loaded_digest
+  intended_digest="$(awk '{ print $4 }' <<<"$intended")"
+  after_digest="$(awk '{ print $4 }' <<<"$after")"
+  loaded_digest="$(awk '{ print $4 }' <<<"$loaded")"
+  pid="$(awk '{ print $5 }' <<<"$loaded")"
+  # Nothing changed across the restart window is a precondition for any claim.
+  [[ "$intended_digest" == "$after_digest" ]] || return 1
+  # A daemon that parsed and closed the file holds no descriptor: no evidence.
+  [[ "$loaded_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  # The recorded PID must still be the daemon that is running now, or the
+  # record describes a process that has since been replaced.
+  [[ "$pid" == "$(darkirc_daemon_pid "$name" 2>/dev/null || true)" ]] || return 1
+  if [[ "$loaded_digest" == "$intended_digest" ]]; then
+    printf 'match %s\n' "$intended_digest"
+    return 0
+  fi
+  printf 'mismatch %s\n' "$loaded_digest"
+  return 0
 }
 
 # Remove one exchange's record. A missing record is not an error.

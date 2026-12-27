@@ -2459,10 +2459,35 @@ darkirc_activation_fail() {  # <message>
 #
 # BJR-3: bounded on purpose. A failed restart is surfaced, never retried in a
 # loop, so a broken unit cannot turn one activation into a restart storm.
-darkirc_activation_restart_once() {  # <tenant> <what>
-  local name="$1" what="$2"
+#
+# Kumo 36984: mt-admin performs this restart itself, so it can observe the
+# configuration generation on both sides of it. The intended generation is
+# recorded immediately before the restart and what the daemon's own descriptor
+# actually holds immediately after, in admin-owned state the tenant cannot
+# reach. A confirmation that reads only the path would certify bytes an
+# attacker placed there before the restart.
+darkirc_activation_restart_once() {  # <tenant> <what> [exchange-id]
+  local name="$1" what="$2" exchange_id="${3:-}"
+  local config_path pid
+  config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
+  local recorded=false
+  if [[ -n "$exchange_id" && -f "$config_path" && ! -L "$config_path" ]]; then
+    darkirc_generation_record_intended "$exchange_id" "$config_path" \
+      || darkirc_activation_fail \
+        "$what: cannot record the intended DarkIRC configuration generation for '$name'; no service was restarted"
+    recorded=true
+  fi
   darkirc_restart_services "$name" \
     || darkirc_activation_fail "$what: DarkIRC service restart failed for '$name'"
+  [[ "$recorded" == true ]] || return 0
+  # The post-restart observation must be root's own, taken before anything else
+  # can move the file: it is what bounds the restart window.
+  darkirc_generation_record_after "$exchange_id" "$config_path" || return 1
+  pid="$(darkirc_daemon_pid "$name" 2>/dev/null || true)"
+  [[ -n "$pid" ]] || return 0
+  # A missing descriptor is recorded as such; it is a documented limit, not a
+  # failed restart. Confirmation reads the record and decides.
+  darkirc_generation_record_loaded "$exchange_id" "$config_path" "$pid" || true
 }
 
 # Print the active configuration digest the key manager reads, or fail.
@@ -2488,7 +2513,7 @@ darkirc_activation_activate_locked() {
       darkirc_activation_fail "activation intent refused for '$name'; no service was restarted"
       return 1
     }
-  darkirc_activation_restart_once "$name" "activation" || return 1
+  darkirc_activation_restart_once "$name" "activation" "$exchange_id" || return 1
   say "activation intent recorded for $name; services restarted; now run confirm-activation"
 }
 
@@ -2510,21 +2535,24 @@ darkirc_activation_commit_locked() {  # <tenant> <scope> <exchange> <verdict> <d
 
 # BJR-3: after a rollback the reverted configuration must reach the running
 # service and be proven there, not just written to disk.
-darkirc_activation_verify_rollback_locked() {  # <tenant> <expected-digest>
-  local name="$1" expected="$2" loaded=""
-  darkirc_activation_restart_once "$name" "rollback" || return 1
+darkirc_activation_verify_rollback_locked() {  # <tenant> <exchange> <expected-digest>
+  local name="$1" exchange_id="$2" expected="$3" verdict=""
+  darkirc_activation_restart_once "$name" "rollback" "$exchange_id" || return 1
   darkirc_health_strict "$name" 10 true \
     || {
       darkirc_activation_fail "rollback applied but strict DarkIRC health failed for '$name'"
       return 1
     }
-  loaded="$(darkirc_loaded_config_digest "$name" 2>/dev/null || true)"
-  [[ -n "$loaded" ]] \
+  # Kumo 36984: the reverted generation is proven through the same record the
+  # confirmation uses, never by re-hashing the path. An unavailable descriptor
+  # is reported, not treated as proof that the rollback took effect.
+  verdict="$(darkirc_generation_verdict "$name" "$exchange_id" 2>/dev/null || true)"
+  [[ -n "$verdict" ]] \
     || {
       darkirc_activation_fail "rollback applied but the running daemon's configuration is unverifiable for '$name'"
       return 1
     }
-  [[ "$loaded" == "$expected" ]] \
+  [[ "${verdict%% *}" == match && "${verdict##* }" == "$expected" ]] \
     || {
       darkirc_activation_fail "rollback applied but the running daemon does not hold the reverted configuration for '$name'"
       return 1
@@ -2545,7 +2573,10 @@ darkirc_activation_rollback_and_verify_locked() {  # <tenant> <scope> <exchange>
       darkirc_activation_fail "unexpected reverted configuration digest shape for '$name'"
       return 1
     }
-  darkirc_activation_verify_rollback_locked "$name" "$reverted" || return 1
+  darkirc_activation_verify_rollback_locked "$name" "$exchange_id" "$reverted" || return 1
+  # The exchange is settled; no record may outlive it and be read as evidence
+  # for a later activation.
+  darkirc_generation_record_clear "$exchange_id" || true
   say "activation rolled back and verified in the running service for $name"
 }
 
@@ -2557,7 +2588,7 @@ darkirc_activation_rollback_locked() {  # <tenant> <scope> <exchange>
 
 darkirc_activation_confirm_locked() {
   local name="$1" scope_id="$2" exchange_id="$3"
-  local expected="" loaded="" verdict="unhealthy"
+  local expected="" generation="" verdict="unhealthy"
 
   # Health first: a failed health check reaches the contact-only rollback
   # through this same path, so nothing between the verdict and the confirmation
@@ -2573,23 +2604,32 @@ darkirc_activation_confirm_locked() {
         darkirc_activation_fail "unexpected DarkIRC configuration digest shape for '$name'"
         return 1
       }
-    loaded="$(darkirc_loaded_config_digest "$name" 2>/dev/null || true)"
-    if [[ "$loaded" == "$expected" ]]; then
-      verdict="healthy"
-    elif [[ -z "$loaded" ]]; then
+    # Kumo 36984: the evidence is the generation mt-admin recorded around its
+    # own restart, never the path's current bytes. `match` means the daemon's
+    # own descriptor holds the intended generation and the file did not move
+    # across the restart window; `mismatch` is a proven difference.
+    generation="$(darkirc_generation_verdict "$name" "$exchange_id" 2>/dev/null || true)"
+    if [[ "${generation%% *}" == match ]]; then
+      if [[ "${generation##* }" == "$expected" ]]; then
+        verdict="healthy"
+      else
+        say "DarkIRC daemon holds a different configuration than the key manager for $name" >&2
+      fi
+    elif [[ "${generation%% *}" == mismatch ]]; then
+      say "DarkIRC daemon holds a different configuration than the key manager for $name" >&2
+    else
       # BJR-4: nothing observable proves what the daemon loaded, and that is not
       # a failed health check. Commit nothing and keep the intent recoverable.
       say "DarkIRC loaded-configuration evidence is unavailable for $name; the intent is unchanged and still recoverable" >&2
       say "run: lunarwing-mt-admin.sh darkirc-contact rollback-activation $name --exchange-id $exchange_id" >&2
       return 1
-    else
-      say "DarkIRC daemon holds a different configuration than the key manager for $name" >&2
     fi
   fi
 
   if [[ "$verdict" == healthy ]]; then
     darkirc_activation_commit_locked "$name" "$scope_id" "$exchange_id" healthy "$expected" \
       || return 1
+    darkirc_generation_record_clear "$exchange_id" || true
     say "activation confirmed for $name"
     return 0
   fi
@@ -2609,7 +2649,13 @@ darkirc_activation_resolve_locked() {
   # A retry reinstalls the contact, so the daemon must reload before a later
   # activation can prove what it loaded.
   if [[ "$resolution" == retried ]]; then
+    # A retry reinstalls the contact, so the record for this exchange describes
+    # a generation that is no longer the one being loaded. Drop it rather than
+    # let a later confirmation read a stale claim.
+    darkirc_generation_record_clear "$exchange_id" || true
     darkirc_activation_restart_once "$name" "retry" || return 1
+  else
+    darkirc_generation_record_clear "$exchange_id" || true
   fi
 }
 
