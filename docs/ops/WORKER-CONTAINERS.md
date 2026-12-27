@@ -2479,6 +2479,30 @@ stop, build only the daemon/bridge/WASM, and promote the candidates to
   commands — never as "restored". A missing, unreadable or unknown marker is
   treated as past-the-daemon (fail closed) on both paths (run-300 TO-7 closed
   the wrapper's missing-marker read as "none").
+- **WI#1283 — a pre-stop refusal is not a stop.** `stop-tenant-for-upgrade`
+  used to return one nonzero shape for every failure, so the external wrapper
+  treated a refused prerequisite exactly like a stop that may already have
+  happened: it restored promoted worker images, started a tenant mt-admin never
+  stopped, and — when that start failed — told the operator the tenant
+  "remains stopped" without establishing it. The boundary now records how far it
+  got in a root-owned marker
+  (`/run/lunarwing/mt-admin/locks/<tenant>-stop-phase`, same hardened directory
+  as the build-stage file), append-only so a partly failed stop stays visible:
+  `start` while every prerequisite refuses (opencode2 builder floor, LunarDepth
+  preflight, DarkIRC scope id and `migration-ready`), `started` once the stop is
+  committed — recorded *before* the first stop action, so a stop that dies
+  halfway can never be misread as a refusal. Each refusal also exits **20**
+  (`EXIT_STOP_REFUSED`), and the wrapper reads the marker back through the
+  read-only `last-stop-phase <tenant>` verb. A missing, unreadable or
+  unrecognized phase reads `unknown` and is **fail-closed**: it keeps the full
+  recovery path rather than claiming a refusal. On a confirmed refusal the
+  wrapper discards only this run's candidate bookkeeping
+  (`cleanup-worker-candidates`) and returns the checkout and pre-upgrade stash;
+  it leaves services and promoted images alone, starts nothing, and reports the
+  failed prerequisite without asserting a running or stopped state it never
+  established (a failed automatic restore says the same instead of "remains
+  stopped"). Partial stops, failed builds and unknown outcomes keep the
+  existing recovery, including the fail-closed handling of unknown build stages.
 - `promote-worker-images <tenant>` re-runs a promotion that failed after the
   daemon build: already-promoted lanes are skipped, the rollback file keeps the
   **first** pre-promotion `:latest` ID and the promoted candidate ID per lane
