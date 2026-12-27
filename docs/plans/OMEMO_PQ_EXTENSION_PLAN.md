@@ -333,28 +333,21 @@ G2 and G7 remain blocked on a compatible session stack and a real client
 exchange. No PQ wire code was written, `OFFERS_POST_QUANTUM` is unchanged, and
 the shipped path remains classical at every layer.
 
-**Status as of 2026-12-27, twenty-first #1240 pass:** this pass did the three
-items the work item's next batch asks for, and gave G2/G7 a *compatible
-implementation of the bundle half* in an isolated test build. **No gate moved.**
+**Status as of 2026-12-27, twenty-first #1240 pass:** this pass added offline
+bundle tests and expanded G5 upgrade and restore coverage. **No gate moved.**
 
-- **A compatible §4.3 implementation now produces and consumes the pinned
-  bundle (G2, task 1).** `ic/src/channels/xmpp/omemo/pq_bundle.rs` is a
-  test-only module that writes all seven §4.3 child elements with real
-  ML-KEM-1024 and ML-DSA-87 key material and verifies them under the peer's own
-  §4.9.2 receiver rules. Production and consumption are shown **separately**:
-  the consumer parses the document and recomputes `KEM-BINDING` and the §4.9.1
-  transcript from the fetched fields, never from the producer's state. Both of
-  the peer's §4.9.1 known-answer vectors and the §4.9.3 hybrid-fingerprint
-  vector are reproduced by this module's own encoder, so the encoding is checked
-  against the peer's bytes rather than against a restatement of them. See
-  [the G2/G7 harness](#independent-client-harness-g2g7).
-- **The refusals are exercised, not assumed.** Substituting the last-resort KEM
-  key or any one-time KEM key fails the transcript checks even when the
-  substituted key carries its own valid signature; a planted `<pq-ik>` next to a
-  device's genuine classical material is refused by `<ik-sig>`; a `<pq-sig>`
-  under another FIPS 204 context is refused; each tampered signature is refused
-  by its own check; and a bundle missing KEM material or a hybrid identity is
-  refused rather than treated as a classical peer (§4.3.2, §4.9.4).
+- **§4.3 XML and signatures (offline portion of G2 task 1).** The codec in
+  `ic/src/channels/xmpp/omemo/pq_bundle.rs` writes and parses local bundles
+  with generated EC, ML-KEM-1024 and ML-DSA-87 keys. It recomputes `KEM-BINDING`
+  and the §4.9.1 transcript from the parsed fields and checks both identity
+  signatures (§4.9.2 step 1). Steps 2–3 still need persistent identity pins
+  and identity-change handling. See the
+  [G2/G7 harness](#independent-client-harness-g2g7).
+- **Wire format checks.** Tests compare decoded EC fields with generated
+  public keys, verify KEM signatures and independently recompute the binding
+  from decoded XML. A bundle signed with an empty one-time KEM pool verifies
+  without `<kem-prekeys>`. Removing a previously signed pool invalidates the
+  transcript.
 - **The 18-case upgrade matrix is rerun at this revision (G5, task 5).** Six
   prior-release stores — persisted IDs `1`, `42`, `2147483647`, `2147483648`,
   `2147483649` and `4294967295` — are each reopened with requested IDs `0`, `42`
@@ -370,17 +363,14 @@ implementation of the bundle half* in an isolated test build. **No gate moved.**
   two reopens, so a restore that silently lost the entry cannot pass as a
   persisted choice.
 
-**What this does not discharge.** `pq_bundle.rs` is the bundle half only. It
-performs no PQXDH key agreement, no post-quantum ratchet step and no session
-establishment, because the vendored `libsignal-protocol` 0.1.0 store cannot
-carry KEM material in a `PreKeyBundle` — the gap
-[the interface table](#independent-client-harness-g2g7) names. It contacts no
-peer, and a LunarWing-to-LunarWing round trip is explicitly not evidence. **G2
-and G7 remain blocked**, G1 and G6 remain deferred maintainer decisions, G3 and
-G5 stay partial, and G4 remains the only discharged gate. `OFFERS_POST_QUANTUM`
-is unchanged, production advertises and routes only
-`eu.siacs.conversations.axolotl`, and every item in `pq_bundle.rs` is behind
-`#[cfg(test)]` so a production build cannot name it.
+**Remaining work.** The codec performs no PQXDH key agreement, post-quantum
+ratchet step or session establishment. **G2 and G7 remain blocked** on two
+prerequisites: a compatible stack with its own store, device list and PEP
+nodes, and an authorized exchange with an independent client. No peer was
+contacted. G1 and G6 remain deferred maintainer decisions, G3 and G5 stay
+partial, and G4 remains the only discharged gate. `pq_bundle.rs` is behind
+`#[cfg(test)]`. `OFFERS_POST_QUANTUM` stays `false` and production advertises
+and routes only `eu.siacs.conversations.axolotl`.
 
 **Status as of 2026-12-25, sixteenth #1240 pass:** this pass closed the
 fifteenth pass's review and made **no code change at all**. Two documentation
@@ -664,15 +654,12 @@ per-device bundle on `urn:monocles:omemo-pq:1:bundles` (item id = device ID).
 nodes, different device-id lists and different session stores — which is G5's
 "separate everything" rule, restated by the peer rather than inferred by us.
 
-**The bundle fields both sides must agree on.** §4.3 of the pinned revision
-extends the OMEMO2 bundle with **seven** new child elements, not six:
-`<kem-spk>`, `<kem-spks>`, `<kem-prekeys>`, `<pq-ik>`, `<pq-sig>`, `<ik-sig>`
-and — inside `<kem-prekeys>` — `<kem-pk>` entries carrying a per-key `sig`
-attribute. An earlier draft of [G2](#g2-bundle-format-what-a-peer-would-have-to-parse)
-counted six direct children and treated `<kem-pk>` as nested only; the count
-that matters for a parser is the one the pinned revision states. Every one of
-the three transcript labels this plan's [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on)
-section records was re-read against that revision and is unchanged:
+**The bundle fields both sides must agree on.** [G2](#g2-bundle-format-what-a-peer-would-have-to-parse)
+tracks seven §4.3 element names: `<kem-spk>`, `<kem-spks>`, `<kem-prekeys>`,
+`<pq-ik>`, `<pq-sig>`, `<ik-sig>` and the nested `<kem-pk>` entries with a
+per-key `sig`. The publisher omits `<kem-prekeys>` when its pool is empty.
+The three [G7](#g7-test-plan--the-transcript-both-sides-must-agree-on)
+transcript labels match the pinned revision:
 `monocles:omemo2:pq-bundle:v4`, `monocles:omemo2:kem-binding:v2` and
 `monocles:omemo2:kex-auth:v1`, with the FIPS 204 signing context
 `monocles:omemo2:pqid:v1`.
@@ -709,53 +696,36 @@ The bindings expose exactly eight bundle accessors — `registration_id`,
 `signed_pre_key_signature` and `identity_key` — and **none** of them reaches
 `<kem-pk>`, `<pq-sig>` or `<ik-sig>`. That is the precise shape of the gap:
 the vendored `PreKeyBundle` type has no field for post-quantum material, so
-neither production nor consumption of a §4.3 bundle is expressible, and
-`SessionBuilder::process_pre_key_bundle` takes a bundle that cannot carry one.
+`SessionBuilder::process_pre_key_bundle` cannot process the §4.3 extension.
 
-**A compatible bundle implementation, test-only (2026-12-27, twenty-first
-pass).** `ic/src/channels/xmpp/omemo/pq_bundle.rs` is the bundle half of the
-compatible session implementation G2 asks for, pinned to revision 0.0.16 and
-compiled only under `#[cfg(test)]`. It is the answer to "produce and consume the
-pinned client's §4.3 bundle"; it is **not** an answer to "complete a session".
+**Offline bundle tests (2026-12-27, twenty-first pass).** The `#[cfg(test)]`
+codec in `ic/src/channels/xmpp/omemo/pq_bundle.rs` exercises local XML and
+signatures against the format in monocles chat v2.3.2 (revision 0.0.16).
 
-What it does:
+- **Encoding.** The tests compare the decoded `<spk>`, `<ik>` and `<pk>`
+  fields with the original 32-byte public keys. They check the 33-byte
+  signed EC inputs separately. For both KEM key kinds, tests verify the
+  individual signatures over all 1569 decoded bytes and independently
+  compute `KEM-BINDING` from XML with two one-time keys in document order.
+  Both kinds also pass an encapsulation and decapsulation round trip.
+- **Signatures.** `verify_bundle` checks the signed EC and KEM prekeys and
+  recomputes the §4.9.1 transcript from the parsed fields. It verifies
+  `<pq-sig>` (ML-DSA-87, FIPS 204 context `monocles:omemo2:pqid:v1`) and
+  `<ik-sig>` (XEdDSA) over that transcript (§4.9.2 step 1).
+- **Fixtures and rejection cases.** The Rust tests reproduce the published
+  identity-transcript, `KEM-BINDING` and hybrid-fingerprint digests. The
+  short inputs in the binding vector check framing alone. Separate tests
+  reject substituted or removed KEM keys, a planted `<pq-ik>`, a wrong
+  signing context, tampered signatures, mismatched algorithms, malformed
+  keys and missing required fields. A signed last-resort bundle remains
+  valid when the one-time pool is exhausted.
 
-- **Produces** all seven §4.3 child elements — `<kem-spk>`, `<kem-spks>`,
-  `<kem-prekeys>` with a signed `<kem-pk>`, `<pq-ik>`, `<pq-sig>` and
-  `<ik-sig>` — alongside the existing OMEMO2 elements, in
-  `urn:monocles:omemo-pq:1`, with real ML-KEM-1024 encapsulation keys and a real
-  ML-DSA-87 hybrid identity. `<pq-sig>` is produced under the FIPS 204 context
-  `monocles:omemo2:pqid:v1`; `<ik-sig>` is an XEdDSA signature over the same
-  transcript.
-- **Consumes** a document by parsing it and recomputing `KEM-BINDING` and the
-  §4.9.1 transcript from the fetched fields, then verifying **both** signatures
-  under §4.9.2. Every refusal is a separate check and none is skipped on
-  another's success.
-- **Reproduces the peer's own vectors.** The §4.9.1 identity-transcript vector,
-  the §4.9.1 `KEM-BINDING` vector and the §4.9.3 hybrid-fingerprint vector are
-  asserted against the digests the peer's document publishes, so this module's
-  encoder is checked against the peer's bytes.
-- **Refuses what §4.9.2 and §4.9.4 require it to refuse**, each as its own
-  tested case: a substituted last-resort or one-time KEM key carrying its own
-  valid signature, a planted `<pq-ik>` beside genuine classical material, a
-  `<pq-sig>` under another FIPS 204 context, a tampered signature of each kind,
-  a `<pq-ik>` `type` naming another algorithm, a wrong-length element, and a
-  bundle missing KEM material or a hybrid identity — which is malformed under
-  this namespace, never a classical peer.
-- **Proves the KEM material is real.** An encapsulation against the key read out
-  of the document decapsulates to the same shared secret only for the holder of
-  that key's private half.
-
-What it does **not** do, and why that matters for the gate: it runs no PQXDH key
-agreement, no post-quantum ratchet step and no session establishment, and it
-contacts no peer. The vendored `PreKeyBundle` still has no field for
-post-quantum material, so `SessionBuilder::process_pre_key_bundle` cannot be
-handed a §4.3 bundle by any code in this tree. Adopting a stack that can would
-mean a second session store, device list and PEP node set — G5's design, not a
-library bump. Fixtures, test doubles and a LunarWing-to-LunarWing round trip
-cannot satisfy G2 or G7, and this module is none of those things either: it
-removes one named blocker (the bundle format) and leaves the handshake and the
-independent peer exactly where they were.
+**Receiver state is still missing.** Section 4.9.2 steps 2–3 require pinning
+`<pq-ik>` on first contact by **both** peer bare JID and classical identity
+fingerprint. A changed key requires refusal until the new hybrid fingerprint
+is verified out of band. The codec has no such state. It runs no PQXDH
+handshake or post-quantum ratchet, establishes no session and contacts no
+independent client. G2 and G7 remain blocked.
 
 **What ran.** `ic/scripts/verify-omemo-pq-transcripts.py` recomputes the three
 known-answer vectors and reports all three matching. That exercises no LunarWing
@@ -767,8 +737,8 @@ operator-side gap rather than a missing client:
 
 1. **The session library.** `libsignal-protocol` 0.1.0 over
    `libsignal-protocol-c` has no PQXDH, no KEM, no post-quantum ratchet and no
-   hybrid identity, so LunarWing cannot produce the bundle in §4.3 nor consume
-   one. Adopting `monocles/pq-omemo-2` would mean a second session stack
+   hybrid identity, so the shipped session stack cannot process a §4.3
+   bundle. Adopting `monocles/pq-omemo-2` would mean a second session stack
    alongside the legacy one, with its own store, PEP nodes and device-id list —
    which is G5's design, not a library bump.
 2. **No headless peer.** The pinned build is an Android APK. A local live
@@ -894,6 +864,11 @@ Versions below come from `ic/Cargo.lock`; source paths are relative to
 Linux, including build dependencies. Recheck from `ic/` with
 `taskset -c 0-11 cargo tree --locked --offline -p lunarwing -e normal,build -f '{p} {f}'`.
 
+The test codec adds five direct dev-dependencies to `lunarwing`: `aws-lc-rs`,
+`getrandom`, `minidom`, `ml-kem` and `sha3`. All 941 locked packages retain
+their versions. Only the new direct edges are test-only; the table below
+describes the default build, including existing transitive dependencies.
+
 | Profile requirement | Needed for | Vendored source | Default build and OMEMO integration |
 |---|---|---|---|
 | ML-KEM-1024 (FIPS 203) | PQXDH KEM prekeys, tag `0x0A` | `ml-kem` 0.3.8, `ml-kem/src/lib.rs:82` | Transitive via `russh` 0.65.4. The OMEMO session builder has no KEM support. |
@@ -954,20 +929,26 @@ peer ships at that time. No extension namespace has been selected.
 
 ### G2: bundle format (what a peer would have to parse)
 
-Not discharged — this section records what the format *is*, so the gate's
-requirement is concrete rather than abstract. A `<bundle xmlns='urn:monocles:omemo-pq:1' rev='4'>`
+G2 remains open. A `<bundle xmlns='urn:monocles:omemo-pq:1' rev='4'>`
 carries the existing OMEMO2 elements (`<spk id>`, `<spks>`, `<ik>`, `<prekeys>`)
-plus six new direct children: `<kem-spk>`, `<kem-spks>`, `<kem-prekeys>`,
-`<pq-ik>`, `<pq-sig>` and `<ik-sig>`. The `<kem-pk>` entries are nested
-inside `<kem-prekeys>` (§4.3).
+and the §4.3 extension below. The pinned publisher encodes `<spk>`, `<ik>`
+and each `<pk>` as 32-byte EC keys. The parser also accepts the legacy
+33-byte form prefixed with `0x05`. `<spks>` covers the prefixed `<spk>`.
+The identity transcript includes the prefixed `<spk>` and `<ik>`.
 
 | Element | Content | Signed by |
 |---|---|---|
-| `<kem-spk id>` | `0x0A` tag ‖ ML-KEM-1024 public key, 1569 bytes | `<kem-spks>`: Ed25519 over the raw key bytes, by IK |
-| `<kem-prekeys>` / `<kem-pk id sig>` | one-time ML-KEM-1024 keys, same encoding, `sig` attribute per key | Ed25519, by IK |
+| `<kem-spk id>` | Last-resort ML-KEM-1024 key: `0x0A` tag ‖ 1568-byte public key | `<kem-spks>`: classical IK signature over all 1569 bytes |
+| `<kem-prekeys>` / `<kem-pk id sig>` | One-time ML-KEM-1024 keys, same encoding | Each `sig` covers all 1569 bytes under the classical IK |
 | `<pq-ik type='ML-DSA-87'>` | ML-DSA-87 public key, 2592 bytes | — (bound by the two signatures below) |
 | `<pq-sig>` | ML-DSA-87 signature, 4627 bytes, over the identity transcript | `pq-ik`, FIPS 204 context `monocles:omemo2:pqid:v1` |
 | `<ik-sig>` | XEdDSA signature, 64 bytes, over the **same** transcript | classical IK |
+
+When the one-time KEM pool is exhausted, the publisher omits `<kem-prekeys>`
+and computes the binding with a manifest of 64 zero bytes (§4.5.3, §4.9.1).
+`<kem-spk>` and `<kem-spks>` remain mandatory. If present, `type` must be
+`ML-KEM-1024` on `<kem-spk>` and `<kem-pk>` or `ML-DSA-87` on `<pq-ik>`
+(§4.9.1.1).
 
 The `rev` attribute is diagnostic only — not covered by any signature and
 explicitly not allowed to select behaviour; it exists so a receiver whose
@@ -1607,7 +1588,9 @@ KEM-BINDING = SHA3-512(
    || u32_be(len(KEM-MANIFEST)) || KEM-MANIFEST )
 ```
 
-Peer test vector: with `kemSpkId = 1`, `KEM-SPK = 0xAA×4`, and two `<kem-pk>`
+In a bundle, `KEM-SPK` and each `pub` are the full 1569 bytes decoded from
+XML, including the `0x0A` tag. The peer's framing example uses shorter inputs:
+with `kemSpkId = 1`, `KEM-SPK = 0xAA×4`, and two `<kem-pk>`
 `(id=2, pub=0xBB×3)`, `(id=3, pub=0xCC×5)`, `KEM-BINDING` is
 `7f93e76279a9e5c4dffe34e20c809fb2d1ef8dafaebf26742725aa4a1eba4d0ffac892689509fa655a04fb8a6d6c0beff91f757ab714b6cb8c8cd3303c8c98f2`.
 
@@ -1794,7 +1777,7 @@ G3 and G5 stay partial, G1/G6 remain deferred, and G2/G7 stay blocked.
 [`no_recipients_plaintext_dm`]: ../../ic/src/channels/xmpp/mod.rs
 [`OmemoKexVerdict`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`classify_omemo_kex`]: ../../ic/src/channels/xmpp/omemo/pq.rs
-[`OmemoManager::enforce_kex_policy`]: ../../ic/src/channels/xmpp/omemo/mod.rs#L244
+[`OmemoManager::enforce_kex_policy`]: ../../ic/src/channels/xmpp/omemo/mod.rs#L248
 [`OmemoKexStartup`]: ../../ic/src/channels/xmpp/omemo/pq.rs
 [`OmemoManager::new`]: ../../ic/src/channels/xmpp/omemo/mod.rs
 

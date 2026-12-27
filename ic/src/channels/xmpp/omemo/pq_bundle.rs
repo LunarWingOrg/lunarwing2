@@ -1,35 +1,17 @@
-//! Test-only §4.3 bundle producer and consumer for the pinned peer profile.
+//! Test-only §4.3 bundle codec for monocles chat v2.3.2 (proto-XEP 0.0.16,
+//! `f2bfba88d`).
 //!
-//! ## Why this module exists
+//! The tests generate EC, ML-KEM-1024 and ML-DSA-87 keys, encode and parse
+//! local XML, and check prekey signatures and both identity signatures
+//! (§4.9.2 step 1). Steps 2–3 require a store to pin the post-quantum identity
+//! and handle changes. This module has no peer identity state.
 //!
-//! Gate G2 of `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` asks for a *compatible
-//! session implementation* in an isolated test build, with its own store,
-//! device list and PEP nodes, showing bundle production and consumption
-//! separately. This module is that implementation's bundle half, pinned to
-//! proto-XEP revision 0.0.16 (`f2bfba88d`).
+//! Tests check the published §4.9.1 and §4.9.3 vectors and independently
+//! inspect decoded XML. The short keys in the published `KEM-BINDING` vector
+//! exercise the framing alone.
 //!
-//! It is **not** a session stack and it is **not** production code:
-//!
-//! - there is no PQXDH key agreement here, no post-quantum ratchet step and
-//!   no hybrid identity in the session state — the handshake half of §4.4 is
-//!   out of reach for a `libsignal-protocol` 0.1.0 store, which is exactly the
-//!   gap [`pq::OFFERS_POST_QUANTUM`] records;
-//! - every item is behind `#[cfg(test)]`, so a production build cannot name
-//!   any of it and cannot publish or route a bundle in this namespace.
-//!
-//! What it does establish is the part G2 called "show bundle production and
-//! consumption separately": the seven §4.3 child elements are produced with
-//! real ML-KEM-1024 and ML-DSA-87 key material, serialised to the peer's XML
-//! shape, parsed back, and verified under the peer's own §4.9.2 rules — with
-//! each refusal path exercised rather than assumed.
-//!
-//! ## The peer's transcript, reproduced from source
-//!
-//! §4.9.1 defines the bytes both `<pq-sig>` and `<ik-sig>` cover, and
-//! §4.9.1's `KEM-BINDING` binds every ML-KEM pre-key in the bundle. The two
-//! known-answer vectors the peer's own reference implementation asserts are
-//! embedded below and checked, so this module's encoding is verified against
-//! the peer's bytes rather than against a restatement of them.
+//! G2/G7 in `docs/plans/OMEMO_PQ_EXTENSION_PLAN.md` remain open. The codec
+//! publishes nothing, establishes no session and contacts no peer.
 
 #![cfg(test)]
 
@@ -646,14 +628,11 @@ fn decode_attribute(
 /// 1569 with the algorithm tag.
 pub(super) const ML_KEM_1024_PUBLIC_LEN: usize = 1568;
 
-/// Verify a parsed bundle under §4.9.2, and return the `KEM-BINDING` and
-/// transcript it recomputed.
+/// Check the prekey signatures and both identity signatures (§4.9.2 step 1).
+/// Return the `KEM-BINDING` and transcript recomputed from the parsed fields.
 ///
-/// Every check is separate and none is skipped on another's success: a
-/// missing `<ik-sig>`, a wrong length, a bad `<kem-spks>`, a bad per-key
-/// `sig`, a bad `<pq-sig>` and a bad `<ik-sig>` are each their own refusal.
-/// §4.9.4: a bundle that fails any of them is refused, never downgraded to
-/// classical-only.
+/// Steps 2–3 require pinning `<pq-ik>` by peer bare JID and classical identity
+/// fingerprint and refusing unverified changes. This check is stateless.
 pub(super) fn verify_bundle(parsed: &ParsedBundle) -> Result<(Vec<u8>, Vec<u8>), PqBundleError> {
     let context =
         Context::new(DefaultCrypto).map_err(|error| PqBundleError::Signal(error.to_string()))?;
@@ -941,8 +920,8 @@ mod tests {
         );
     }
 
-    /// A produced bundle carries every §4.3 element, in the peer's namespace,
-    /// and the peer's stated lengths.
+    /// With one-time KEM keys available, the bundle uses all seven §4.3
+    /// extension elements.
     #[test]
     fn a_produced_bundle_carries_all_seven_pq_elements_at_the_peers_lengths() {
         let identity = PqIdentity::generate().unwrap();
@@ -989,11 +968,9 @@ mod tests {
         );
     }
 
-    /// Production and consumption, shown separately: what this module writes
-    /// verifies under the peer's §4.9.2 rules, recomputing the same
-    /// `KEM-BINDING` and transcript.
+    /// §4.9.2 step 1 recomputes the signed transcript from the parsed fields.
     #[test]
-    fn a_produced_bundle_verifies_under_the_peers_receiver_rules() {
+    fn a_produced_bundle_passes_the_signature_checks() {
         let identity = PqIdentity::generate().unwrap();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
@@ -1002,7 +979,7 @@ mod tests {
         let parsed = parse_bundle(&document).unwrap();
 
         let (binding, transcript) =
-            verify_bundle(&parsed).expect("a produced bundle must verify under §4.9.2");
+            verify_bundle(&parsed).expect("the bundle signatures must verify");
 
         assert_eq!(binding.len(), 64, "§4.9.1: KEM-BINDING is a 64-byte digest");
         assert_eq!(
@@ -1018,11 +995,10 @@ mod tests {
         );
     }
 
-    /// §4.9.1: one signature commits to the whole published KEM set, so
-    /// substituting the last-resort key or any one-time key fails both
-    /// signature checks.
+    /// §4.9.1 binds the whole KEM set. Verification stops at the first
+    /// invalid transcript signature even if the replacement key is signed.
     #[test]
-    fn substituting_any_kem_key_fails_both_signature_checks() {
+    fn substituting_a_signed_kem_key_invalidates_the_transcript() {
         let identity = PqIdentity::generate().unwrap();
         let first = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let second =
@@ -1315,16 +1291,13 @@ mod tests {
         );
     }
 
-    /// The KEM material is real ML-KEM-1024: an encapsulation against a
-    /// bundle's key decapsulates to the same shared secret only for the holder
-    /// of that key's private half.
+    /// Check the shared secret with each matching private key.
     #[test]
     fn the_published_kem_key_encapsulates_to_the_holders_shared_secret() {
         let identity = PqIdentity::generate().unwrap();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
-        // The producer takes the key by value; the round trip below still
-        // needs the private half to decapsulate against.
+        // Keep the private half for the decapsulation check below.
         let document = test_bundle(&identity, &[(2, one_time.clone())]);
         let parsed = parse_bundle(&document).unwrap();
 
@@ -1344,7 +1317,7 @@ mod tests {
         assert_eq!(
             encapsulated.as_slice(),
             decapsulated.as_slice(),
-            "only the holder of the KEM private key recovers the shared secret"
+            "the holder of the KEM private key must recover the shared secret"
         );
 
         // A one-time key behaves the same way through the bundle's own entry.
@@ -1360,7 +1333,7 @@ mod tests {
     /// The whole module is unreachable from a production build, and the
     /// classical profile is unchanged by its presence.
     #[test]
-    fn the_bundle_half_is_test_only_and_leaves_the_classical_profile_alone() {
+    fn the_classical_profile_neither_advertises_nor_routes_the_test_namespace() {
         // Read the constant through a `let` so the assertion is not a
         // constant expression: the point is to check the value the shipped
         // build carries, not to restate a literal.

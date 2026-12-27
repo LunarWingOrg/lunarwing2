@@ -19,9 +19,7 @@
 pub mod pq;
 pub mod store;
 
-// Test-only: the §4.3 bundle half of the compatible session implementation
-// gate G2 asks for. `#[cfg(test)]` on the module itself means a production
-// build cannot name any of it.
+// Offline §4.3 bundle encoding and signature checks. G2 still needs a session stack.
 #[cfg(test)]
 mod pq_bundle;
 
