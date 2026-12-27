@@ -2430,7 +2430,7 @@ darkirc_restore_config_dir_mode() {  # <tenant>
   if ! darkirc_path_components_safe "$config_dir" \
     || [[ ! -d "$config_dir" || -L "$config_dir" ]]; then
     die "DarkIRC state path $config_dir is not a safe regular directory for tenant '$name'; \
-stop the tenant and inspect that exact path, then run: $0 patch-env $name"
+stop the tenant, check that exact path, then run: $0 patch-env $name"
   fi
   mode="$(stat -c '%a' "$config_dir" 2>/dev/null || true)"
   [[ "$mode" == 700 ]] && return 0

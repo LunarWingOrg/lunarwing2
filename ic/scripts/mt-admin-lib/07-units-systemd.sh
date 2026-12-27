@@ -1536,7 +1536,14 @@ start_tenant_systemd() {
   fi
   _systemctl_user "$name" enable "${enable_list[@]}"
   if tenant_darkirc_enabled "$name"; then
-    _systemctl_user "$name" start "lunarwing-darkirc-${name}.service"
+    # WI#1280: the unit's pre-start re-asserts 0700 on state/darkirc and refuses
+    # a symlinked path, so a refusal must name that path instead of leaving a
+    # bare job failure behind the following sleep.
+    if ! _systemctl_user "$name" start "lunarwing-darkirc-${name}.service"; then
+      _systemctl_user "$name" status "lunarwing-darkirc-${name}.service" --no-pager >&2 || true
+      die "lunarwing-darkirc-${name}.service failed to start; if the unit refused $(tenant_state_dir "$name")/darkirc, \
+stop the tenant, confirm it is a tenant-owned directory and not a link, then run: $0 patch-env $name"
+    fi
     sleep 2
   fi
   _systemctl_user "$name" start "lunarwing-${name}.service"
