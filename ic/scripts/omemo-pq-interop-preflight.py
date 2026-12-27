@@ -6,9 +6,10 @@ PATH and search the vendored Rust sources for text. No device or server is
 contacted. An operator must verify the build, device, server and session
 compatibility separately (docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md).
 
-An evaluated inventory exits 2 (exchange blocked, live prerequisites
-unverified). A failed fixture or unevaluable check exits 1. The offline
-inventory cannot certify readiness or report an exchange.
+The inventory exits 1 if a required check fails or cannot run. Otherwise
+it exits 2 (exchange blocked). Section 4 is optional: missing or unreadable
+bindings leave it unverified without changing the exit code.
+The offline inventory cannot certify readiness or report an exchange.
 """
 
 from __future__ import annotations
@@ -37,10 +38,8 @@ TRANSCRIPT_VERIFIER = "verify-omemo-pq-transcripts.py"
 SESSION_TERMS = ("pqxdh", "ml-kem", "mlkem", "kyber", "ml-dsa", "mldsa", "spqr")
 SERVER_TOOLS = ("prosodyctl", "ejabberdctl", "podman", "docker")
 
-# The FFI symbol family each capability of the peer's §4.3 bundle would need,
-# and the interface its absence denies LunarWing. Matching text in the C ABI
-# bindings shows only that a symbol family exists locally; it never shows that
-# LunarWing produces or consumes the pinned bundle.
+# Substrings guide manual review of each required interface. For example,
+# "kem" also matches an accessor name without any encapsulation operation.
 BUNDLE_INTERFACES = (
     (
         "pqxdh key agreement",
@@ -74,9 +73,8 @@ BUNDLE_INTERFACES = (
     ),
 )
 
-# The bundle fields a peer must read, which the classical accessors below
-# cannot express.
-REQUIRED_BUNDLE_FIELDS = ("kem_pk", "pq_sig", "ik_sig")
+# Three accessor suffixes of interest among the seven §4.3 elements.
+TRACKED_ACCESSOR_SUFFIXES = ("kem_pk", "pq_sig", "ik_sig")
 
 FAILED = "failed"
 
@@ -215,13 +213,8 @@ def check_session_stack(report: Report, source_root: pathlib.Path) -> None:
 
 
 def check_bundle_interfaces(report: Report, source_root: pathlib.Path) -> None:
-    """Name the session interfaces the pinned bundle needs and the tree lacks.
-
-    Reads the vendored C ABI bindings only. An absent capability is reported
-    as the interface it denies; a present one is still unverified, because
-    text in a binding proves nothing about producing or consuming a bundle.
-    """
-    group = "4. Session interface gap"
+    """List text hints in the optional bindings alongside the required interfaces."""
+    group = "4. Session interface gap (optional)"
     bindings = (
         source_root.parent / "vendor" / "libsignal-protocol-sys" / "bindings.rs"
     )
@@ -236,25 +229,30 @@ def check_bundle_interfaces(report: Report, source_root: pathlib.Path) -> None:
         )
         return
 
-    for name, terms, interface in BUNDLE_INTERFACES:
-        if any(term in text for term in terms):
-            report.add(group, name, "present", "symbol family found; behaviour unverified")
-        else:
-            report.add(group, name, "absent", f"cannot provide {interface}")
-
-    accessors = sorted(set(re.findall(r"session_pre_key_bundle_get_(\w+)", text)))
     report.add(
         group,
-        "bundle accessors",
+        "scope",
         "info",
-        ", ".join(accessors) if accessors else "none observed in the bindings",
+        "text matches include comments; operations and bundle coverage unverified",
     )
-    denied = [field for field in REQUIRED_BUNDLE_FIELDS if field not in accessors]
+    for name, terms, interface in BUNDLE_INTERFACES:
+        hints = ", ".join(term for term in terms if term in text) or "none"
+        report.add(
+            group, name, "unverified", f"text hints: {hints}; requires {interface}"
+        )
+
+    suffixes = set(re.findall(r"\bsession_pre_key_bundle_get_(\w+)", text))
+    report.add(
+        group, "accessor name matches", "info", ", ".join(sorted(suffixes)) or "none"
+    )
     report.add(
         group,
-        "bundle fields",
-        "absent" if denied else "present",
-        f"no accessor for {', '.join(denied)}" if denied else "all fields exposed",
+        "tracked names",
+        "info",
+        ", ".join(
+            f"{name}: {'match' if name in suffixes else 'no match'}"
+            for name in TRACKED_ACCESSOR_SUFFIXES
+        ),
     )
 
 

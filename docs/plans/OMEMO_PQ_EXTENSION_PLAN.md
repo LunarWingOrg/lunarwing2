@@ -634,16 +634,19 @@ nonempty regular client file, lists server tools on `PATH` and reports text
 matches in the vendored session sources. No device or server is contacted.
 Even if all inputs are present, the build identity, device authorization,
 server availability and session compatibility remain unverified. The script
-exits `2` after an evaluated inventory (exchange blocked) and `1` on a local
-check failure. The [runbook](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md) describes
+exits `2` when required checks complete (exchange blocked) and `1` if a
+required check fails. The [runbook](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md) describes
 how to verify prerequisites independently and report the exchange separately.
 
 **The interface gap, named (2026-12-27, twentieth pass).** The preflight's
-fourth section reads the vendored C ABI bindings
-(`ic/vendor/libsignal-protocol-sys/bindings.rs`) and names, per capability the
-peer's §4.3 bundle requires, the interface its absence denies LunarWing:
+optional fourth section searches `ic/vendor/libsignal-protocol-sys/bindings.rs`
+for text hints alongside the interfaces below. Missing or unreadable bindings
+leave this section unevaluated without changing the exit code. Comments and
+partial names count, so every operation remains unverified. The scan tracks
+only three accessor suffixes (`kem_pk`, `pq_sig`, `ik_sig`) individually;
+matching them cannot establish support for all seven §4.3 elements.
 
-| Capability | Interface it denies |
+| Capability | Required interface |
 |---|---|
 | PQXDH key agreement | a session-establishment entry point that runs X3DH with a KEM |
 | KEM encapsulation | a KEM public key on the bundle and its ciphertext on the handshake |
@@ -659,8 +662,6 @@ The bindings expose exactly eight bundle accessors — `registration_id`,
 the vendored `PreKeyBundle` type has no field for post-quantum material, so
 neither production nor consumption of a §4.3 bundle is expressible, and
 `SessionBuilder::process_pre_key_bundle` takes a bundle that cannot carry one.
-A capability that *is* found in the bindings is reported as present but still
-unverified, so this section can never turn the inventory into a ready result.
 
 **What ran.** `ic/scripts/verify-omemo-pq-transcripts.py` recomputes the three
 known-answer vectors and reports all three matching. That exercises no LunarWing

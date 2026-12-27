@@ -230,18 +230,18 @@ downgrade is still visible:
   body of the test harness. Production PQ publishing stays disabled. See G5 in
   [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **The OMEMO post-quantum interop gap is named per interface.** The offline
-  preflight (`ic/scripts/omemo-pq-interop-preflight.py`) reads the vendored C
-  ABI bindings and reports, per capability the pinned client's §4.3 bundle
-  requires, the interface its absence denies LunarWing: PQXDH key agreement, KEM
+  preflight (`ic/scripts/omemo-pq-interop-preflight.py`) optionally scans the
+  vendored C ABI bindings for text hints about PQXDH key agreement, KEM
   encapsulation, ML-KEM key material, ML-DSA signatures, a post-quantum ratchet
-  and a hybrid identity. The bindings expose eight classical bundle accessors
+  and a hybrid identity. Comments count. The three tracked accessor names
+  cover only part of the seven-element §4.3 extension. All operations and
+  bundle coverage remain unverified by this scan.
+  The current bindings expose eight classical bundle accessors
   (`registration_id`, `device_id`, `pre_key_id`, `pre_key`, `signed_pre_key_id`,
   `signed_pre_key`, `signed_pre_key_signature`, `identity_key`) and none for
-  `kem_pk`, `pq_sig` or `ik_sig`, so the vendored `PreKeyBundle` cannot carry
-  post-quantum material and neither producing nor consuming that bundle is
-  expressible. A capability found in the bindings is reported present but still
-  unverified, so the inventory cannot become a ready result and still exits `2`.
-  This records a gap; it does not move G2 or G7. See
+  `kem_pk`, `pq_sig` or `ik_sig`. The vendored `PreKeyBundle` type lacks
+  fields for post-quantum material, so LunarWing cannot produce or consume
+  the pinned bundle. G2 and G7 remain blocked. See
   [`../ops/OMEMO_PQ_INTEROP_RUNBOOK.md`](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md).
 - **Local OMEMO device IDs must be in `1..=2^31−1`.** If
   `XMPP_OMEMO_DEVICE_ID` exceeds that range, the open fails before recovery.

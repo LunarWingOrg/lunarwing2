@@ -20,8 +20,12 @@ pub fn session_pre_key_bundle_get_signed_pre_key_signature(bundle: *const T) -> 
 pub fn session_pre_key_bundle_get_identity_key(bundle: *const T) -> *mut T;
 """
 
-# Every term the interface gap looks for, plus a bundle accessor for each field
-# the peer's §4.3 bundle requires.
+TRACKED_ACCESSORS = """\
+pub fn session_pre_key_bundle_get_kem_pk(bundle: *const T) -> *mut T;
+pub fn session_pre_key_bundle_get_pq_sig(bundle: *const T) -> *const T;
+pub fn session_pre_key_bundle_get_ik_sig(bundle: *const T) -> *const T;
+"""
+
 POST_QUANTUM_BINDINGS = """\
 pub fn signal_pqxdh_process_pre_key_bundle(bundle: *const T);
 pub fn signal_kem_encapsulate(public: *const T) -> *mut T;
@@ -30,10 +34,16 @@ pub fn signal_ml_dsa_65_sign(message: *const T) -> *mut T;
 pub fn signal_spqr_ratchet_step(state: *mut T) -> i32;
 pub fn signal_hybrid_identity_create(a: *const T, b: *const T) -> *mut T;
 pub fn session_pre_key_bundle_get_registration_id(bundle: *const T) -> u32;
-pub fn session_pre_key_bundle_get_kem_pk(bundle: *const T) -> *mut T;
-pub fn session_pre_key_bundle_get_pq_sig(bundle: *const T) -> *const T;
-pub fn session_pre_key_bundle_get_ik_sig(bundle: *const T) -> *const T;
-"""
+""" + TRACKED_ACCESSORS
+
+INTERFACE_HINTS = {
+    "pqxdh key agreement": "pqxdh",
+    "kem encapsulation": "kem",
+    "ml-kem key material": "ml_kem",
+    "ml-dsa signatures": "ml_dsa",
+    "post-quantum ratchet": "spqr",
+    "hybrid identity": "hybrid",
+}
 
 
 class PreflightTests(unittest.TestCase):
@@ -123,52 +133,95 @@ class PreflightTests(unittest.TestCase):
         self.vendor.rmdir()
         self.assertIn("failed vendor scan", self.run_preflight(expected=1))
 
-    def test_the_interface_gap_names_each_absent_capability(self):
+    def test_classical_bindings_report_no_hints_and_list_accessor_names(self):
         output = self.run_preflight()
 
-        for name in (
-            "pqxdh key agreement",
-            "kem encapsulation",
-            "ml-kem key material",
-            "ml-dsa signatures",
-            "post-quantum ratchet",
-            "hybrid identity",
-        ):
-            self.assertIn(f"absent {name}", output)
+        for name in INTERFACE_HINTS:
+            self.assertIn(f"unverified {name} text hints: none; requires", output)
         self.assertIn(
-            "bundle accessors device_id, identity_key, pre_key, pre_key_id, "
+            "accessor name matches device_id, identity_key, pre_key, pre_key_id, "
             "registration_id, signed_pre_key, signed_pre_key_id, "
             "signed_pre_key_signature",
             output,
         )
-        self.assertIn("absent bundle fields no accessor for kem_pk, pq_sig, ik_sig", output)
+        self.assertIn(
+            "tracked names kem_pk: no match, pq_sig: no match, ik_sig: no match", output
+        )
+        self.assertNotIn("cannot provide", output)
 
-    def test_present_symbols_stay_unverified_and_never_unblock(self):
-        self.write_bindings(POST_QUANTUM_BINDINGS)
+    def test_declarations_and_comments_are_only_text_hints(self):
+        comments = "".join(
+            f"// {line}\n" for line in POST_QUANTUM_BINDINGS.splitlines()
+        )
+        for bindings in (POST_QUANTUM_BINDINGS, comments):
+            with self.subTest(comments_only=bindings == comments):
+                self.write_bindings(bindings)
+                output = self.run_preflight()
 
+                self.assertIn("text matches include comments", output)
+                for name, term in INTERFACE_HINTS.items():
+                    self.assertIn(
+                        f"unverified {name} text hints: {term}; requires", output
+                    )
+                self.assertIn(
+                    "tracked names kem_pk: match, pq_sig: match, ik_sig: match", output
+                )
+                self.assertNotIn("symbol family found", output)
+                self.assertNotIn("all fields exposed", output)
+                self.assertIn("unverified monocles/pq-omemo-2 compatibility", output)
+
+    def test_three_accessor_names_do_not_establish_bundle_or_kem_support(self):
+        self.write_bindings(TRACKED_ACCESSORS)
         output = self.run_preflight()
 
-        for name in (
-            "pqxdh key agreement",
-            "kem encapsulation",
-            "ml-kem key material",
-            "ml-dsa signatures",
-            "post-quantum ratchet",
-            "hybrid identity",
-        ):
-            self.assertIn(f"present {name} symbol family found; behaviour unverified", output)
-        self.assertIn("present bundle fields all fields exposed", output)
-        self.assertIn("unverified monocles/pq-omemo-2 compatibility", output)
-        self.assertNotIn("absent ", output)
+        self.assertIn(
+            "tracked names kem_pk: match, pq_sig: match, ik_sig: match", output
+        )
+        self.assertIn("unverified kem encapsulation text hints: kem;", output)
+        self.assertNotIn("present kem encapsulation", output)
+        self.assertNotIn("all fields exposed", output)
 
-    def test_an_unreadable_bindings_file_leaves_the_gap_unevaluated(self):
+    def test_tracked_names_match_individually_as_whole_identifiers(self):
+        self.write_bindings(
+            "// other_session_pre_key_bundle_get_kem_pk\n"
+            "// session_pre_key_bundle_get_pq_sig\n"
+            "// session_pre_key_bundle_get_ik_sig_extra\n"
+        )
+        self.assertIn(
+            "tracked names kem_pk: no match, pq_sig: match, ik_sig: no match",
+            self.run_preflight(),
+        )
+
+    def test_help_describes_optional_bindings_and_exit_codes(self):
+        result = subprocess.run(
+            [sys.executable, PREFLIGHT, "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        help_text = " ".join(result.stdout.split())
+        self.assertIn("exits 1 if a required check fails", help_text)
+        self.assertIn("exits 2 (exchange blocked)", help_text)
+        self.assertIn("Section 4 is optional", help_text)
+        self.assertIn("unreadable bindings", help_text)
+
+    def test_unreadable_or_missing_bindings_leave_the_gap_unevaluated(self):
         self.bindings.write_bytes(b"\xff")
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    self.bindings.unlink()
+                output = self.run_preflight()
 
-        output = self.run_preflight()
+                self.assertIn(
+                    "unverified ffi bindings interface gap not evaluated", output
+                )
+                self.assertNotIn("text hints:", output)
+                self.assertNotIn("tracked names", output)
+                self.assertIn("unverified monocles/pq-omemo-2 compatibility", output)
 
-        self.assertIn("unverified ffi bindings interface gap not evaluated", output)
-        self.assertNotIn("absent pqxdh key agreement", output)
-        self.assertIn("unverified monocles/pq-omemo-2 compatibility", output)
+        self.library.write_bytes(b"\xff")
+        self.assertIn("failed vendor scan", self.run_preflight(expected=1))
 
     def test_missing_or_failing_vector_verifier_takes_precedence(self):
         script = self.root / PREFLIGHT.name
