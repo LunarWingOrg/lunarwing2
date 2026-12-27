@@ -388,8 +388,11 @@ final publication gates.
 - **The OMEMO production protocol is still classical.** No negotiated
   post-quantum option exists. G1, G2, G6 and G7 are open, blocked or deferred
   maintainer decisions, G3's discovery half advertises only the classical
-  namespace, G5's migration work runs against a test double, and no
-  post-quantum session has been established with any client.
+  namespace, and G5's migration work runs against a test double. The §4.3 bundle
+  codec is offline and `#[cfg(test)]`: it checks XML, prekey and identity
+  signatures against the pinned peer format but has no persistent peer identity
+  state, publishes nothing, and no post-quantum session has been established
+  with any client.
 - **A sandbox job that is swept at startup loses its original outcome.** The
   first-successful-terminal-write fixes cover the callback, cancellation,
   deadlines and eviction for competing writers with working persistence, but
