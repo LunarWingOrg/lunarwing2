@@ -282,19 +282,42 @@ final publication gates.
    `client_turn_id`. Keep that response across view switches; chat history has
    no separate row for it. See
    [`docs/guides/GATEWAY_CHAT_API.md`](docs/guides/GATEWAY_CHAT_API.md).
-5. **Plan for the deferred job record.** A normal `/complete` persists the
-   terminal outcome, but a deferred `wait=true` Docker sandbox job at this
-   draft's head delivers its result without persisting a terminal status. A
-   container that exits without reporting completion, or status writes that
-   arrive out of order, can leave the row active; startup marks
-   `running`/`creating` sandbox rows `interrupted`, which loses the original
-   outcome. The deferred terminal write is tracked in
-   [WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262).
-6. **Re-check port reservations on an existing fleet.** The allocator now
+5. **A sandbox job now records exactly one terminal outcome.** A deferred
+   `wait=true` Docker sandbox job persists its terminal status: the callback, a
+   cancellation and both waiters are guarded so exactly one terminal write
+   occurs in either order, and the first sandbox outcome survives chat
+   cancellation, deadlines and eviction. Reaching the observation deadline alone
+   leaves a running job active. Startup still marks leftover
+   `running`/`creating` sandbox rows `interrupted` on both backends as a
+   backstop, which is the only case that loses the original outcome. This is
+   separate from the live reply: persisting job status adds no chat-history row.
+   ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
+   [WI#1268](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1268),
+   [WI#1270](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1270).)
+6. **XMPP: back up the account store before upgrading.** Local OMEMO device IDs
+   must be in `1..=2147483647`. An older `v2` identity persisted outside that
+   range now fails validation before any profile or envelope rewrite and
+   prevents XMPP startup. Changing `XMPP_OMEMO_DEVICE_ID` to `0` or to another
+   valid number does **not** renumber the stored identity; preserve the
+   original account files if this occurs. A zero setting still permits
+   automatic selection for a new account. This affects existing classical OMEMO
+   accounts independently of any future protocol work.
+7. **DarkIRC: re-render tenant units on upgrade or rollback.** Both the
+   systemd-user and OpenRC units now start the daemon through
+   `lunarwing-darkirc-exec`, which opens the tenant configuration read-only on
+   descriptor 3 and replaces itself with the selected executable using
+   `--config /proc/self/fd/3`. mt-admin installs the matching helper and refuses
+   to start a tenant whose unit is stale, telling you to run
+   `render-units <tenant>`. Re-render the matching units when rolling the admin
+   scripts back as well. The running process keeps the startup inode until it
+   exits, so a restart is needed after an atomic configuration replacement to
+   pick up the new inode. OpenRC also preserves mode `0700` on
+   `state/darkirc` so the key helper can reopen it after a restart.
+8. **Re-check port reservations on an existing fleet.** The allocator now
    refuses duplicate and out-of-range worker reservations, but it does not
    renumber tenants that already collided; those need the documented manual
    recovery.
-7. **Review affected Kawarimi imports.** A replaced indexed document now
+9. **Review affected Kawarimi imports.** A replaced indexed document now
    retires its chunks and invalidates the index marker, and startup walks the
    repair backlog in 100-document pages. Follow the reconciliation guidance in
    [WI#1251](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1251)
