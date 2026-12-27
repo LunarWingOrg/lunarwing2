@@ -74,7 +74,7 @@ downgrade is still visible:
   Under `hybrid-required` the provider's `kx_groups` list drops every classical
   group, so a classical-only server produces a handshake failure rather than a
   silent classical session.
-- **OMEMO:** [`OmemoManager::enforce_kex_policy`](../../ic/src/channels/xmpp/omemo/mod.rs#L244)
+- **OMEMO:** [`OmemoManager::enforce_kex_policy`](../../ic/src/channels/xmpp/omemo/mod.rs#L248)
   classifies each OMEMO encryption attempt against `LUNARWING_OMEMO_KEX_POLICY`
   before producing ciphertext. The shipped path is classical, so
   `hybrid-required` rejects encryption with `OmemoError::KexPolicyViolation`;
@@ -240,9 +240,27 @@ downgrade is still visible:
   (`registration_id`, `device_id`, `pre_key_id`, `pre_key`, `signed_pre_key_id`,
   `signed_pre_key`, `signed_pre_key_signature`, `identity_key`) and none for
   `kem_pk`, `pq_sig` or `ik_sig`. The vendored `PreKeyBundle` type lacks
-  fields for post-quantum material, so LunarWing cannot produce or consume
-  the pinned bundle. G2 and G7 remain blocked. See
+  fields for post-quantum material, so the shipped session stack cannot
+  process the pinned bundle. G2 and G7 remain blocked. See
   [`../ops/OMEMO_PQ_INTEROP_RUNBOOK.md`](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md).
+- **Offline §4.3 bundle and signature tests.** Under `#[cfg(test)]`,
+  `ic/src/channels/xmpp/omemo/pq_bundle.rs` encodes and parses local XML in
+  `urn:monocles:omemo-pq:1`. EC keys use 32 bytes in XML and 33 in the
+  identity transcript. KEM signatures and `KEM-BINDING` cover all 1569
+  bytes of each ML-KEM-1024 key, including `0x0A`. The signed last-resort
+  key remains mandatory when the one-time pool is exhausted.
+  `verify_bundle` checks the prekeys and both signatures over the recomputed
+  transcript (§4.9.2 step 1): ML-DSA-87 with the FIPS 204 context
+  `monocles:omemo2:pqid:v1` and XEdDSA with the classical identity key.
+  Steps 2–3 require state to pin `<pq-ik>` by peer bare JID and classical
+  identity fingerprint and handle identity changes. The codec has no such
+  state, performs no PQXDH handshake or ratchet step and contacts no peer.
+  The five new direct dependencies are test-only; some crates also enter
+  the default build transitively. `OFFERS_POST_QUANTUM` stays `false`,
+  and production advertises and routes only
+  `eu.siacs.conversations.axolotl`. G2 and G7 remain blocked on a compatible
+  session stack and an authorized independent client. See
+  [`../plans/OMEMO_PQ_EXTENSION_PLAN.md`](../plans/OMEMO_PQ_EXTENSION_PLAN.md).
 - **Local OMEMO device IDs must be in `1..=2^31−1`.** If
   `XMPP_OMEMO_DEVICE_ID` exceeds that range, the open fails before recovery.
   Otherwise, recovery may clean up staging before the store reads the ID
