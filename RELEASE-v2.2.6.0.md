@@ -375,11 +375,15 @@ final publication gates.
 1. Re-pin this document to the head that is actually tagged and re-run every
    check above against it.
 2. Confirm the branch pipeline is green on that head. At the pinned head
-   `93c788f09`, pipeline
-   [10431](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10431)
-   passed 43/43, including `cargo-deny`, `satellite-advisory-sweep`,
+   `b9caf071d`, pipeline
+   [10652](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10652)
+   had not finished when this draft was re-pinned. The last green release-branch
+   pipeline was [10641](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10641)
+   at `d4691a185` (43/43, including `cargo-deny`, `satellite-advisory-sweep`,
    `lockfile-only-advisory-guard`, `default-graph-advisory-guard` and
-   `version-policy`.
+   `version-policy`); 19 commits and four non-vendor `.rs` files landed between
+   it and this pin. **Record the pipeline for the exact head you tag, not this
+   one.**
 3. Re-read the Compatibility table against the real manifests and locks, and
    re-count the `ic/deny.toml` `[advisories].ignore` IDs — do not carry the
    number forward from this draft.
@@ -393,9 +397,9 @@ final publication gates.
 
 ## Contributors
 
-The `v2.2.5.1..93c788f09` history records all 293 commits under the author
-names **Applejack (autonomous), SweetieBot (autonomous), Rarity (autonomous),
-lunarwingorg, Paseo Lunarwing, crucible,** and **LunarWing** — a Git
+The `v2.2.5.1..b9caf071d` history records all 639 commits under nine author
+names: **Applejack (autonomous), SweetieBot (autonomous), Rarity (autonomous),
+lunarwingorg, Paseo Lunarwing, crucible, baud, volta** and **LunarWing** — a Git
 attribution, not an independent count of people or a claim that every account
 is human.
 
