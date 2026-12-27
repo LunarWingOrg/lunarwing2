@@ -109,12 +109,18 @@ every check in *Before tagging* against the new head and re-pin this section.
   alone. The blanket refusal of any tenant with a nonempty
   `key-exchange/pending` directory is gone: a real export asks
   `darkirc-contact migration-ready`, while a dry run defers that check and says
-  so. Five states permit migration — `legacy-active`, `legacy-noncompliant`,
-  `Installed`, `LocallyActivated` and `PeerVerified` — owned by one production
-  constant that `validate_ledger` reads. Deferred states (`RolledBack`,
-  `VerificationOverdue`, `VerificationFailed`) carry an unfinished decision and
-  never travel in a bundle; `Expired`, `Cancelled` and `Revoked` make a ledger
-  unreadable. No pending secret is exported. Stage B is implemented in the
+  so. The five eligible states are `legacy-active`, `legacy-noncompliant`,
+  `Installed`, `LocallyActivated` and `PeerVerified`, owned by one production
+  constant that `validate_ledger` reads. A readable ledger can still block
+  migration: an open activation or verification intent must be resolved first,
+  so an `Installed` contact mid-activation or a `LocallyActivated` contact
+  mid-verification is refused even under an eligible name. Deferred states
+  (`RolledBack`, `VerificationOverdue`, `VerificationFailed`) carry an
+  unfinished decision and never travel in a bundle; `Expired`, `Cancelled` and
+  `Revoked` make a ledger unreadable. Pending exchange files and rollback
+  snapshots stay on the source. The export includes installed contacts' local
+  private keys (`my_dm_chacha_secret`) — protect it as an owner-only
+  credential archive. Stage B is implemented in the
   library and reachable through mt-admin's `activate`,
   `confirm-activation`, `resolve-activation` and `rollback-activation`; the
   four Stage C verbs refuse without `--enable-stage-c` and live operation is
