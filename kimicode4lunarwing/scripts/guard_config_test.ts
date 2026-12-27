@@ -106,7 +106,8 @@ test("ensureGuardHook: repairs a task-stripped config in place and keeps mode", 
   const originalWarn = console.warn
   console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")) }
   try {
-    ensureGuardHook(home, "task-strip", false)
+    const checked = ensureGuardHook(home, "task-strip", false)
+    assert.equal(checked, readFileSync(path, "utf8"))
   } finally {
     console.warn = originalWarn
   }
@@ -122,13 +123,13 @@ test("ensureGuardHook: repairs a task-stripped config in place and keeps mode", 
 test("ensureGuardHook: an intact config is left byte-identical", () => {
   const { home, path } = tempHome(bakedConfig)
   const before = readFileSync(path, "utf8")
-  ensureGuardHook(home, "task-intact", false)
+  assert.equal(ensureGuardHook(home, "task-intact", false), before)
   assert.equal(readFileSync(path, "utf8"), before)
 })
 
 test("ensureGuardHook: a missing config fails closed only when enforced", () => {
   const { home } = tempHome(undefined)
-  ensureGuardHook(home, "task-dev", false)
+  assert.equal(ensureGuardHook(home, "task-dev", false), undefined)
   assert.throws(() => ensureGuardHook(home, "task-managed", true), /unavailable.*WI#847/)
   assert.throws(() => ensureGuardHook(undefined, "task-managed", true), /KIMI_CODE_HOME is unset/)
 })

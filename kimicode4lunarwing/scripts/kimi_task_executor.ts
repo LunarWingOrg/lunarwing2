@@ -38,7 +38,6 @@ import {
   extractAssistantText,
   kimiErrorMessage,
   kimiModelCoordinates,
-  stripLogPathLines,
   type KimiMessage,
 } from "./kimi_result.js"
 import { resolveWorkspacePath } from "./workspace_path.js"
@@ -736,7 +735,11 @@ export async function executeTask(
     // of running it without the PreToolUse guard. Managed shapes (identity
     // drop or the delegated task runner) treat a missing config as fatal;
     // host-side dev runs have no managed config and skip the check.
-    ensureGuardHook(env.KIMI_CODE_HOME, request.task_id, Boolean(identity) || Boolean(options?.delegatedRunner))
+    // WI#1279: keep only this launch's diagnostic fields. A task can change
+    // config.toml while the CLI runs, so reading it at exit can name a different endpoint.
+    const coordinates = kimiModelCoordinates(
+      ensureGuardHook(env.KIMI_CODE_HOME, request.task_id, Boolean(identity) || Boolean(options?.delegatedRunner)),
+    )
 
     proc = spawn(spawnBin, spawnArgs, {
       cwd: workDir,
@@ -810,13 +813,6 @@ export async function executeTask(
           return
         }
         if (code !== null && code !== 0) {
-          // Non-zero exit without an explicit stop reason: treat as error.
-          // WI#1279: the CLI can exit here after a failed model turn with only
-          // a generic line and a pointer at its own log file, so the error
-          // names the exit code, the CLI's own words and the endpoint the lane
-          // is pointed at instead of a path nobody outside the container can
-          // open.
-          const coordinates = kimiModelCoordinates(kimiCodeHome())
           rejectTask(new Error(composeKimiFailure(code, stderrBuffer, coordinates.model, coordinates.baseUrl)))
           return
         }

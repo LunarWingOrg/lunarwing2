@@ -3,10 +3,7 @@
  * from Kimi Code CLI stream-json output.
  */
 
-import { readFileSync } from "node:fs"
-import { join } from "node:path"
-
-import { truncateUtf8Tail } from "./lunarwing_runtime.js"
+import { truncateUtf8Tail, utf8ByteLength } from "./lunarwing_runtime.js"
 
 export function extractAssistantText(messages: readonly KimiMessage[]): string {
   if (!Array.isArray(messages)) return ""
@@ -36,23 +33,16 @@ export function kimiErrorMessage(error: unknown): string {
   return "Unknown kimi error"
 }
 
-/** How much of the CLI's own stderr the failure text carries (WI#1279). */
+// Bound each field independently so a task-owned setting cannot crowd out the CLI error.
 const FAILURE_STDERR_BYTES = 2_048
+const MODEL_ALIAS_BYTES = 256
+const ENDPOINT_BYTES = 1_024
 
 /**
- * WI#1279: what a failed prompt turn tells the operator when the executor
- * reports it. The CLI can exit non-zero after a failed model turn with only a
- * generic line (`failed to run prompt: Prompt turn ended with reason: failed`)
- * plus a log path on its stderr, while the reason itself stays in the CLI's
- * own log file — unreachable from the daemon and from the tenant sandbox. So
- * the task error carries the exit code, the CLI's own stderr tail and the
- * effective model/provider coordinates, and never the log path (a container
- * path an operator cannot open).
- *
- * The provider coordinate is the config's `base_url` host and path only, with
- * any userinfo (`user:password@`) removed: it answers "did the model endpoint
- * drift?" without copying a credential into a task result that leaves the
- * worker. The API key is never read.
+ * WI#1279: a failed prompt turn may leave only a generic error and a path to
+ * a container-local log on stderr. The configured alias and endpoint help
+ * operators check for configuration drift. They cannot establish whether a
+ * request reached the provider or why the turn failed.
  */
 export function composeKimiFailure(
   exitCode: number | null,
@@ -63,9 +53,9 @@ export function composeKimiFailure(
   const parts = [`kimi exited with code ${exitCode ?? "unknown"}`]
   const tail = lastNonEmptyLine(truncateUtf8Tail(stripLogPathLines(stderr), FAILURE_STDERR_BYTES))
   if (tail) parts.push(`CLI: ${tail}`)
-  parts.push(`model=${model?.trim() || "unknown"}`)
+  parts.push(`configured model alias=${modelAlias(model) ?? "unknown"}`)
   const endpoint = sanitizedEndpoint(baseUrl)
-  if (endpoint) parts.push(`endpoint=${endpoint}`)
+  if (endpoint) parts.push(`configured endpoint=${endpoint}`)
   return parts.join("; ")
 }
 
@@ -94,73 +84,47 @@ export function stripLogPathLines(stderr: string): string {
     .trim()
 }
 
-function sanitizedEndpoint(baseUrl: string | undefined): string {
-  const value = baseUrl?.trim()
-  if (!value) return ""
-  try {
-    const url = new URL(value)
-    // Only an http(s) endpoint is reported in full. Anything else — including
-    // a value whose leading `word:` the parser reads as its own scheme, so
-    // `user:secret@host/v1` parses with the credential as a path — is
-    // reported by host alone.
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      return `unparseable base_url (host=${hostOf(value)})`
-    }
-    url.username = ""
-    url.password = ""
-    url.search = ""
-    url.hash = ""
-    return url.toString()
-  } catch {
-    // A value the parser rejects may carry anything; report only its host.
-    return `unparseable base_url (host=${hostOf(value)})`
-  }
+function modelAlias(model: string | undefined): string | undefined {
+  const alias = model?.trim()
+  return alias && utf8ByteLength(alias) <= MODEL_ALIAS_BYTES ? alias : undefined
 }
 
-function hostOf(value: string): string {
-  const withoutScheme = value.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "")
-  const authority = withoutScheme.split("/")[0] ?? ""
-  return authority.slice(authority.lastIndexOf("@") + 1)
+function sanitizedEndpoint(baseUrl: string | undefined): string | undefined {
+  const value = baseUrl?.trim()
+  if (!value) return undefined
+  try {
+    const url = new URL(value)
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined
+    const endpoint = url.origin + url.pathname
+    return utf8ByteLength(endpoint) <= ENDPOINT_BYTES ? endpoint : undefined
+  } catch {
+    // Guessing a host from unparsed text can include userinfo, query or fragment.
+    return undefined
+  }
 }
 
 /**
- * The model and endpoint the CLI would actually call, read from the config
- * file the task runs against. WI#1279: a prompt turn that fails 3/3 while the
- * worker reports ready is either the model/API turn or a drifted provider
- * wiring, and the config file is the only place that says which endpoint the
- * lane is pointed at — so it is read here, for the error text only.
- *
- * It is read from `KIMI_CODE_HOME`, the directory the executor hands the child,
- * never from the task's own environment. When a `providers` table names the
- * model's provider, that provider's `base_url` is reported; the model's own
- * `base_url`, when it has one, wins. The api_key is never read. A file that is
- * missing, unreadable or shaped differently yields no coordinates rather than
- * failing the task: the coordinates are diagnostics, not a gate.
+ * Extract a per-task snapshot from the config checked by ensureGuardHook.
+ * The model's base_url takes precedence over its provider's. The snapshot
+ * omits the api_key setting, URL userinfo, query and fragment. Missing
+ * diagnostic fields do not prevent a launch.
  */
-export function kimiModelCoordinates(home: string | undefined): { model?: string; baseUrl?: string } {
-  if (!home) return {}
-  let text: string
-  try {
-    text = readFileSync(join(home, "config.toml"), "utf8")
-  } catch {
-    return {}
-  }
-  const tables = parseTomlTables(text)
-  const model = stringValue(tables.get(""), "default_model")
+export function kimiModelCoordinates(config: string | undefined): { model?: string; baseUrl?: string } {
+  if (!config) return {}
+  const tables = parseTomlTables(config)
+  const model = modelAlias(stringValue(tables.get(""), "default_model"))
   if (!model) return {}
   const modelTable = tables.get(`models."${model}"`)
   const provider = stringValue(modelTable, "provider")
   const modelBaseUrl = stringValue(modelTable, "base_url")
   const providerBaseUrl = provider ? stringValue(tables.get(`providers.${provider}`), "base_url") : undefined
-  const baseUrl = modelBaseUrl ?? providerBaseUrl
+  const baseUrl = sanitizedEndpoint(modelBaseUrl ?? providerBaseUrl)
   return baseUrl ? { model, baseUrl } : { model }
 }
 
 /**
  * The TOML subset the lane's config uses: `[table]` / `[[array]]` headers and
- * `key = "string"` lines, with `#` comments and blank lines ignored. A line
- * the subset does not cover (an inline table, a multi-line array) is skipped
- * rather than guessed at, so a coordinate is either read correctly or absent.
+ * single-line string settings. Collect only the three keys used for diagnostics.
  */
 function parseTomlTables(text: string): Map<string, Map<string, string>> {
   const tables = new Map<string, Map<string, string>>()
@@ -173,7 +137,7 @@ function parseTomlTables(text: string): Map<string, Map<string, string>> {
       current = tableOf(tables, header[1].trim())
       continue
     }
-    const setting = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line)
+    const setting = /^(default_model|provider|base_url)\s*=\s*(.+)$/.exec(line)
     const value = setting?.[2] ? stringLiteral(setting[2].trim()) : undefined
     if (setting?.[1] && value !== undefined) current.set(setting[1], value)
   }
