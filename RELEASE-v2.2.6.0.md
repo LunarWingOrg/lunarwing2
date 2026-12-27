@@ -326,42 +326,45 @@ final publication gates.
 ## Known limitations
 
 - **The OMEMO production protocol is still classical.** No negotiated
-  post-quantum option exists. G1, G2, G5, G6 and G7 are open or deferred, G3's
-  discovery half is not implemented, and no post-quantum session has been
-  established with any client.
-- **A deferred `wait=true` sandbox job can leave a stale `agent_jobs` row.**
-  Normal `/complete` persists the outcome, but an unreported exit or a
-  reordered write can leave the row active at this draft's head; startup marks
-  `running`/`creating` sandbox rows `interrupted`, so the original outcome is
-  lost ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
-  open).
+  post-quantum option exists. G1, G2, G6 and G7 are open, blocked or deferred
+  maintainer decisions, G3's discovery half advertises only the classical
+  namespace, G5's migration work runs against a test double, and no
+  post-quantum session has been established with any client.
+- **A sandbox job that is swept at startup loses its original outcome.** The
+  single-terminal-write fixes cover the callback, cancellation, deadlines and
+  eviction, but startup still marks leftover `running`/`creating` sandbox rows
+  `interrupted` on both backends, which discards the original outcome. That is
+  the residual backstop, not a live defect
+  ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
+  closed).
 - **The live worker reply has no durable history row.** A client that drops the
   live `response` for the originating thread has no history entry to recover it
-  from.
+  from. Persisting the job's terminal status does not add one.
 - **XMPP poll retention is in-memory.** A permanently stalled consumer can
   still delay delivery, and the retained page does not survive a process
   restart; durable recovery is separate.
 - **The crate audit's coverage point is behind this draft's head.** The audit
-  re-verified at `effa8d933`; 160 commits and 27 non-vendor `.rs` files landed
-  after it. No lockfile, manifest, vendor or `deny.toml` change is in that
-  window, but the next audit must cover it.
+  re-verified at `effa8d933`; 506 commits and 70 non-vendor `.rs` files landed
+  after it. No lockfile, vendor or `deny.toml` change is in that window, and
+  the only manifest change adds a private-mount test executable, but the next
+  audit must cover it.
 - **A host sandbox build against the new Debian snapshot was not recorded.**
   The maintainer waived that evidence at closure; the outcome remains
   unverified. The protected worker candidate builds and scans did run (master
   pipeline 10429).
 - **Worker exposure and Console-policy checks are not a containment boundary.**
   They are detection and configuration safeguards against a compromised agent.
-- **DarkIRC Stage A live-host acceptance is still open.** The source and local
-  validation are complete; the OpenRC and systemd-user H3 runs have not been
-  recorded ([status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md)). Stages B–D
-  ([WI#1111](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111))
-  are not claimed here.
+- **DarkIRC live-host acceptance is still open.** The source and local
+  validation are complete, but the OpenRC and systemd-user H3 runs have not been
+  recorded, and Stage D and delivery remain disabled
+  ([status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md),
+  [WI#1111](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111)).
 - **Kimi Code stays on 2.9.0** for this release; the Node 24 floor is a shared
   maintainer decision, not a lane-local bump.
-- **Wingtip is the desktop client, not a third worker lane.** The mobile
-  companion ([WI#465](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/465))
-  is a separate decision this draft does not settle; its release label is still
-  active.
+- **Wingtip is the desktop client, not a third worker lane.** The mobile and
+  desktop companion betas are tracked separately in
+  [WI#465](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/465)
+  and are outside this release.
 - **The v2.2.5.1 release notes still describe a baseline refresh that never
   happened.** That text defect is tracked in
   [WI#1236](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1236)
