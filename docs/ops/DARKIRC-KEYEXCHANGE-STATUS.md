@@ -24,9 +24,9 @@ evidence only. Final release CI must run after both current live-host H3 runs.
 | OpenRC H3 | Pending | Run release-v2 harness on a disposable real OpenRC host and retain secret-free summary. |
 | systemd-user H3 | Pending | Run same release-v2 harness with a real systemd user manager and retain journal evidence. |
 | Final release CI | Pending | Run release pipeline on committed tree after both live H3 runs. |
-| Stages B-D and delivery | Stage B library and operator path implemented; Stage C library and gated operator path implemented, disabled by default; D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration, and now peer verification with a bounded deadline, an overdue state and explicit retirement. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence, plus four Stage C verbs that refuse without `--enable-stage-c`. Real-host parity and secret-leak scans remain open for both. |
+| Stages B-D and delivery | Stage B library and operator path implemented; Stage C library and gated operator path implemented, disabled by default; D and delivery still disabled | The key manager covers healthy activation, rollback, recovery and migration, and now peer verification with a bounded deadline, an overdue state and explicit retirement. mt-admin exposes `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation`, gating `LocallyActivated` on strict health **and** independent loaded-configuration evidence drawn from an admin-owned generation record rather than the configuration path, plus four Stage C verbs that refuse without `--enable-stage-c`. Real-host parity and secret-leak scans remain open for both. |
 | Stage B-D migration contract | Pinned | Every ledger state is classified settled, deferred, unwritable, or in-flight by one exhaustive production classifier, checked from both layers in both directions. The vocabulary tests' coverage list is a compile-time contract too, so a new state cannot land classified but untested. |
-| Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests. BJR-1 through BJR-5 from the closed !3505 review are addressed in the operator path: the digest read is scoped to the recorded intent, helper refusals fail the command, the rollback is applied and verified in the running service, and ambiguous loaded-configuration evidence is inconclusive rather than a failed health check. From !3508, only a healthy confirmation requires the config digest, the loaded-config ordering uses subsecond boot-relative time, and a second activation intent is refused while one is in flight. `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation` are reachable through mt-admin. |
+| Stage B review findings | Closed in source | BJC-1 through BJC-4 and the BJG-1 display nit are fixed and covered by committed tests. BJR-1 through BJR-5 from the closed !3505 review are addressed in the operator path: the digest read is scoped to the recorded intent, helper refusals fail the command, the rollback is applied and verified in the running service, and ambiguous loaded-configuration evidence is inconclusive rather than a failed health check. From !3508, only a healthy confirmation requires the config digest, the loaded-config ordering uses subsecond boot-relative time, and a second activation intent is refused while one is in flight. Note 36984 then replaced the path-derived digest with a recorded generation, so a configuration forged before the restart is no longer certified. `activate`, `confirm-activation`, `resolve-activation` and `rollback-activation` are reachable through mt-admin. |
 | Cancelled-activation recovery window | Covered; reported wedge does not reproduce | An interrupted cancellation swept at or after offer expiry converges and settles for migration, on both exchange sides. Two committed tests drive it; see "Rolled-Back Activations". |
 
 ## Which Transitions Permit Migration
@@ -185,11 +185,19 @@ What each command does, and what a refusal means:
   the daemon and adapter once. A refused intent fails the command, restarts
   nothing and prints no success message. Only one activation intent may be in
   flight per tenant; a second contact is refused until the first resolves.
-- `confirm-activation` runs strict health, then compares the digest of the
-  configuration the running daemon holds against the digest the key manager
-  reads for that recorded intent. Only both gates succeeding inside the
-  activation window commits `LocallyActivated`. The digest is rechecked under
-  the confirmation lock, so evidence that no longer matches commits nothing.
+  If mt-admin cannot record the intended generation, it stops **before either
+  restart**. The helper has already committed the intent. Correct the reported
+  error, then run `darkirc-contact rollback-activation <tenant> --exchange-id <id>`.
+  A restart or observation write failure also fails the command; services may
+  already have restarted. If rollback itself reports an on-disk commit, inspect
+  service state before intervening: repeating the decision cannot verify it.
+- `confirm-activation` runs strict health, then compares the generation the
+  running daemon holds against the digest the key manager reads for that
+  recorded intent. Only both gates succeeding inside the activation window
+  commits `LocallyActivated`. The digest is rechecked under the confirmation
+  lock, so evidence that no longer matches commits nothing. The evidence comes
+  from the generation record described below, never from hashing the
+  configuration path.
 - A **failed health check** rolls this contact alone back, then applies the
   reverted configuration to the running service once through the same lifecycle
   path and verifies strict health and the reverted configuration there. A failed
@@ -205,32 +213,77 @@ What each command does, and what a refusal means:
   cancellation retires the exchange and restarts nothing. A refusal fails the
   command before any service action.
 
-Loaded-configuration evidence is a verified restart tied to an unchanged
-configuration generation: the daemon's argv must name this tenant's
-configuration path, the process must have started strictly after the
-configuration's last inode change, and the configuration must not change while
-it is read. Ordering uses subsecond boot-relative process start time against the
-nanosecond inode **ctime**, not `/proc/stat`'s whole-second `btime` and not a
-host-writable mtime. A descriptor the daemon still holds is preferred and is
-selected by `stat -Lc '%d:%i'` **inode identity**, never by `readlink`'s path
-string. A path digest on its own can report bytes the process never read — a
-reader that parsed one version and closed it, followed by a same-second atomic
-replacement, returned the new digest in every trial — and a start within the
-clock/tick resolution is still inconclusive and yields no evidence at all.
+**Loaded-configuration evidence comes from a generation record, not from the
+configuration path.** mt-admin performs the activation restart itself, so it
+observes the configuration generation on both sides of that restart and keeps
+both observations in admin-owned state the tenant cannot reach:
 
-Neither evidence source is host-writable, which is what keeps the gate from
-certifying a configuration the daemon never loaded. `ctime` is kernel-maintained
-and cannot be backdated with `touch -d`; every content write, replacement,
-rename and chmod moves it forward, while reading the file through the path or
-through `/proc/<pid>/fd` does not, so a legitimate confirmation is unaffected.
-After an atomic replacement the daemon's surviving descriptor renders as
-`<path> (deleted)`, which a path-string match silently misses — identity still
-resolves for the unlinked inode. Both legs are required: an in-place overwrite
-keeps the inode and is caught only by the `ctime` ordering, while a backdated
-atomic replacement is caught by the ordering and by the inode mismatch.
-`ic/scripts/tests/test-darkirc-loaded-config.sh` drives all of these against
-real `/proc` entries and real processes; the backdated-replacement case fails
-against the pre-fix gate.
+| Observation | Subject | Taken |
+|---|---|---|
+| `intended` | the file on disk, hashed by root | immediately before the restart |
+| `after` | the file on disk, hashed by root | immediately after the restart |
+| `loaded` | the daemon's configuration input descriptor, opened before exec | hashed after the restart |
+
+The record lives under the DarkIRC writer lock root (`0700`, root-owned) beside
+the lock that already serializes every activation step, and holds no secret: a
+configuration digest, device, inode, nanosecond ctime, observation time,
+process identity (PID and start ticks), and the original transaction ID and
+deadline or a rollback marker. The file name includes both the locked tenant
+scope and the validated exchange ID. Each restart replaces earlier rows.
+
+This is what makes the evidence an observation rather than a re-derivation. The
+pre-fix gate degraded to hashing the path whenever the daemon had parsed the
+file and closed it, and the ordering leg only proved "the file changed before
+the process started" — so an attacker with write access to the tenant's own
+DarkIRC state directory could forge the file **before** the restart and have the
+forged bytes certified as the configuration the daemon loaded (note 36984,
+measured). Three outcomes are now kept apart:
+
+- **`match`** — the daemon's own descriptor holds the intended generation and
+  the file did not move across the restart window. Only this promotes
+  `LocallyActivated`.
+- **`mismatch`** — a proven difference. This reaches the contact-only rollback.
+- **nothing** — evidence unavailable, which is **not** a failed health check.
+  The intent stays recoverable and only an explicit `rollback-activation`
+  resolves it.
+
+Upgrade the attested helper together with mt-admin and re-render the managed
+units before testing this change. `activate` now returns the digest validated
+when opening the intent. The first observation must match it, and the helper
+rechecks the original transaction, deadline and digest on healthy confirmation.
+Older helpers or generation records cannot complete this protocol. For an
+already-open intent without compatible evidence, use explicit rollback.
+
+The tenant launcher opens the configuration read-only on descriptor 3, then
+execs the selected daemon with `--config /proc/self/fd/3`. DarkIRC reads
+through that descriptor. Its parser can close its own handle before or after
+restart returns. The inherited input remains available for mt-admin to verify
+independently, including on rollback. An older unit with no remaining handle
+cannot supply this evidence. `loaded closed` records an unavailable observation;
+repeating confirmation cannot fill it in by reading the path.
+
+Both confirmation and rollback use `darkirc_generation_verdict`. It requires
+one complete record, the same daemon invocation (including its configuration
+argument), and the same device, inode and **ctime** at capture and decision.
+The process must have started strictly after both the intended observation and
+the last inode change. mt-admin derives a conservative lower bound from process
+start ticks, realtime and `/proc/uptime`, allowing for centisecond truncation.
+An ambiguous start, reused PID, same-byte rewrite, replacement or older record
+format leaves the running configuration unverifiable. Backdating `mtime`
+cannot restore the kernel-maintained `ctime`.
+
+Every terminal path clears the record — a healthy confirmation, a rolled-back
+activation, a cancelled resolution and a retry — so no stale claim can be read
+as evidence for a later activation. Unavailable evidence deliberately does not
+clear it: the record is the only thing that could still prove the generation on
+a retry.
+
+`ic/scripts/tests/test-darkirc-loaded-config.sh` checks real `/proc` entries,
+including the pre-start forge and its held-descriptor control.
+`test-darkirc-stage-b-activation.sh` uses a TOML reader to exercise both close
+timings, unavailable evidence and rollback through simulated systemd-user and
+OpenRC. The isolated Stage C driver repeats these cases with the shipped
+helper and real ledger, checking recovery and unrelated contacts.
 
 Neither init system has been exercised on a real host, and no secret-leak scan
 has been run against this path, so it must not be relied on for a live
@@ -316,6 +369,7 @@ These later surfaces remain separately disabled and gated:
 | M3 | Medium | Fixed; locally verified 2026-08-05 | Legacy WeeChat cleanup and adapter restart now route through mt-admin with systemd-user/OpenRC parity before upgrade starts. |
 | M4 | Medium | Fixed; verified 2026-08-03 | Generator runtime and combined output are bounded; timeout or overflow kills and reaps the isolated process group. |
 | M5 | Medium | Fixed; locally verified 2026-12-25 | Security-hunter note 36931: the loaded-config gate could certify a digest of bytes the running daemon never loaded. The descriptor leg matched `readlink`'s path string, which misses after an atomic replacement (`<path> (deleted)`) and fell back to hashing the replacement's bytes; the ordering leg used a host-writable `mtime` that root can backdate. The gate now selects the descriptor by `stat -Lc '%d:%i'` inode identity and orders against the kernel-maintained `ctime`. Regression coverage drives backdated atomic replacement, backdated in-place overwrite, honest replacement and a decoy descriptor against real processes; the backdated replacement case fails against the pre-fix gate. |
+| M6 | Medium | Fixed in source; locally verified, host acceptance open | Kumo note 36984: the remaining hole after M5. A daemon that parses its configuration and closes it leaves no descriptor, so the digest leg degraded to hashing the path and the ordering leg only proved the file changed before the process started. An attacker with write access to the tenant's own DarkIRC state directory could forge the file **before** the restart and have the forged bytes certified (measured: `CERTIFIED-FORGED-BYTES`); the restore-after-start variant was already refused. The path fallback is removed, and mt-admin now records the intended generation around the restart it performs itself and compares confirmation against that admin-owned record. The pre-start forge is reproduced as a committed regression alongside its held-descriptor negative control. |
 | L1 | Low | Fixed; locally verified 2026-08-05 | `doctor` uses capability-relative, no-follow transaction-directory inspection and fails closed on unsafe paths or I/O errors. |
 | L2 | Low | Fixed; locally verified 2026-08-05 | Active docs distinguish implemented Stage A source from pending live acceptance and later lifecycle stages. |
 
@@ -393,6 +447,7 @@ used.
 - `ic/src/darkirc_key_manager.rs`
 - `ic/src/bin/lunarwing-darkirc-key-helper/unix.rs`
 - `ic/scripts/lunarwing-mt-admin.sh`
+- `ic/scripts/lunarwing-darkirc-exec.sh`
 - `ic/scripts/mt-admin-lib/04-tenant-lifecycle.sh`
 - `ic/scripts/mt-admin-lib/06-env-generation.sh`
 - `ic/scripts/tests/test-darkirc-stage-b-activation.sh`

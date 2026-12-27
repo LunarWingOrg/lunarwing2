@@ -25,11 +25,12 @@ use cap_std::fs::{Dir, OpenOptions};
 use lunarwing::darkirc_key_manager::{
     ActivationHealth, CompatibilityAttestation, CompleteExchange, ContactSummary,
     DEFAULT_OFFER_TTL_SECONDS, ExchangeStatus, GeneratedExchangeMaterial, KeyManagerError,
-    MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES, PrepareExchangeOperation,
-    PublicFingerprint, RespondExchangeOperation, Result, RolledBackResolution, TenantPaths,
-    VerificationIntent, VerificationOutcome, activation_config_digest, active_config_digest,
-    adopt_contacts, begin_activation, begin_verification, cancel_exchange, complete_exchange,
-    confirm_activation_verified, doctor_contacts, export_migration, import_migration,
+    LoadedActivation, MAX_BASELINE_BYTES, MAX_MIGRATION_BYTES, MAX_PENDING_BYTES,
+    PrepareExchangeOperation, PublicFingerprint, RespondExchangeOperation, Result,
+    RolledBackResolution, TenantPaths, VerificationIntent, VerificationOutcome,
+    activation_config_digest, active_config_digest, adopt_contacts, begin_activation,
+    begin_verification, cancel_exchange, complete_exchange, confirm_activation_verified,
+    confirm_restarted_activation, doctor_contacts, export_migration, import_migration,
     inspect_contacts, inspect_exchanges, migration_ready, prepare_exchange_with_generator,
     read_ledger, read_verification_intent, recover, resolve_rolled_back_activation,
     respond_exchange_with_generator, retire_verification, stage_migration, update_baseline,
@@ -79,6 +80,7 @@ struct Options {
     health: Option<String>,
     resolution: Option<String>,
     expect_config_digest: Option<String>,
+    expect_activation: Option<String>,
     enable_verification: bool,
 }
 
@@ -445,14 +447,24 @@ fn run(caller: Option<&dyn verification::EncryptedDm>) -> Result<()> {
             // BJR-1: the verdict travels into the key manager with its
             // evidence, so the digest is rechecked under the confirmation lock
             // before anything commits. Rollback carries no digest.
-            let (_outcome, status) = confirm_activation_verified(
-                &paths,
-                scope,
-                exchange_id,
-                health,
-                expected_config_digest,
-                unix_now()?,
-            )?;
+            let now = unix_now()?;
+            let (_outcome, status) = match health {
+                ActivationHealth::Healthy => confirm_restarted_activation(
+                    &paths,
+                    scope,
+                    exchange_id,
+                    loaded_activation(&options, expected_config_digest)?,
+                    now,
+                )?,
+                ActivationHealth::Unhealthy => confirm_activation_verified(
+                    &paths,
+                    scope,
+                    exchange_id,
+                    health,
+                    expected_config_digest,
+                    now,
+                )?,
+            };
             print_json(&status)
         }
         "resolve-activation" => {
@@ -611,6 +623,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<(String, Options)
             "--health" => options.health = Some(next_value(&mut args)?),
             "--resolution" => options.resolution = Some(next_value(&mut args)?),
             "--expect-config-digest" => options.expect_config_digest = Some(next_value(&mut args)?),
+            "--expect-activation" => options.expect_activation = Some(next_value(&mut args)?),
             "--enable-verification" => options.enable_verification = true,
             _ => return Err(KeyManagerError::InvalidTenant),
         }
@@ -636,6 +649,7 @@ struct ActivationIntentOutput {
     transaction_id: String,
     peer_fingerprint: String,
     activation_deadline: i64,
+    config_sha256: String,
 }
 
 impl From<&lunarwing::darkirc_key_manager::ActivationIntent> for ActivationIntentOutput {
@@ -647,6 +661,7 @@ impl From<&lunarwing::darkirc_key_manager::ActivationIntent> for ActivationInten
             transaction_id: intent.transaction_id.clone(),
             peer_fingerprint: intent.peer_fingerprint.clone(),
             activation_deadline: intent.activation_deadline,
+            config_sha256: intent.config_sha256.clone(),
         }
     }
 }
@@ -675,7 +690,7 @@ fn rolled_back_resolution(options: &Options) -> Result<RolledBackResolution> {
 /// the digest of the configuration the running daemon actually holds, and a
 /// healthy verdict with no evidence at all is refused before any tenant state is
 /// read. The comparison itself happens under the confirmation lock, in
-/// `confirm_activation_verified`, so a mismatch is refused rather than
+/// `confirm_restarted_activation`, so a mismatch is refused rather than
 /// downgraded to a rollback — an operator rollback stays an explicit decision
 /// instead of a side effect of an unreadable descriptor.
 fn confirm_verdict(options: &Options) -> Result<ActivationHealth> {
@@ -700,6 +715,25 @@ fn confirm_request(options: &Options) -> Result<(ActivationHealth, &str)> {
         ActivationHealth::Unhealthy => options.expect_config_digest.as_deref().unwrap_or_default(),
     };
     Ok((health, expected))
+}
+
+fn loaded_activation<'a>(
+    options: &'a Options,
+    config_sha256: &'a str,
+) -> Result<LoadedActivation<'a>> {
+    let (transaction_id, deadline) = options
+        .expect_activation
+        .as_deref()
+        .and_then(|value| value.split_once(':'))
+        .ok_or(KeyManagerError::InvalidExchangeState)?;
+    let activation_deadline = deadline
+        .parse()
+        .map_err(|_| KeyManagerError::InvalidExchangeState)?;
+    Ok(LoadedActivation {
+        config_sha256,
+        transaction_id,
+        activation_deadline,
+    })
 }
 
 #[derive(Debug)]
@@ -2096,6 +2130,25 @@ mod tests {
             confirm_request(&healthy).expect("healthy evidence"),
             (ActivationHealth::Healthy, "sha256:aaaa")
         );
+        assert!(loaded_activation(&healthy, "sha256:aaaa").is_err());
+        let (_, options) = parse_cli(
+            [
+                "confirm-activation",
+                "--health",
+                "healthy",
+                "--expect-config-digest",
+                "sha256:aaaa",
+                "--expect-activation",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1900000000",
+            ]
+            .map(str::to_owned),
+        )
+        .expect("bound restart arguments");
+        let (_, digest) = confirm_request(&options).expect("healthy request");
+        let loaded = loaded_activation(&options, digest).expect("restart evidence");
+        assert_eq!(loaded.transaction_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(loaded.activation_deadline, 1_900_000_000);
+        assert_eq!(loaded.config_sha256, "sha256:aaaa");
     }
 
     #[test]
@@ -2131,6 +2184,7 @@ mod tests {
             transaction_id: "transaction".to_owned(),
             peer_fingerprint: "sha256:fingerprint".to_owned(),
             activation_deadline: 1,
+            config_sha256: "sha256:config".to_owned(),
         })
         .expect("serialize activation intent");
 

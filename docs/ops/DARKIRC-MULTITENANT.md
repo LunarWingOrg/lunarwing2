@@ -236,6 +236,7 @@ For tenant `<TENANT>`, the admin script manages:
 | `/home/<TENANT>/lunarwing/state/channels/darkirc.capabilities.json` | WASM channel capabilities installed by `install-wasm` |
 | `/usr/local/lib/lunarwing/darkirc/releases/<release-id>/` | Immutable root-owned daemon, typed helper, and compatibility attestation generation |
 | `/usr/local/lib/lunarwing/darkirc/current` | Atomically replaced root-owned selector for the complete active generation |
+| `/usr/local/libexec/lunarwing-darkirc-exec` | Root-installed launcher; runs as the tenant and passes the opened configuration to the selected daemon |
 | `/home/<TENANT>/lunarwing/logs/` | Tenant daemon, adapter, and service logs; private/public raw exchange values are not logged |
 
 The template placeholders use `__UPPERCASE__` form, not shell `${VAR}` form. Secrets are generated at runtime and are not stored in templates.
@@ -243,6 +244,16 @@ The template placeholders use `__UPPERCASE__` form, not shell `${VAR}` form. Sec
 ## Service Lifecycle
 
 `start-tenant`, `stop-tenant`, `restart-tenant`, and `status` include DarkIRC services.
+
+Re-render existing systemd-user and OpenRC units on upgrade. Both now start
+the daemon through `lunarwing-darkirc-exec`. It opens the tenant configuration
+read-only on descriptor 3, then replaces itself with the selected executable
+using `--config /proc/self/fd/3`. The running process retains the startup inode
+until it exits. After an atomic configuration replacement, a restart is needed
+to pick up the new inode. OpenRC also preserves mode `0700` on `state/darkirc`
+so that the key helper can reopen it after restart.
+Re-render the matching units when rolling back the
+admin scripts too. Live key exchange still requires separate acceptance.
 
 ```bash
 sudo ic/scripts/lunarwing-mt-admin.sh start-tenant <TENANT>

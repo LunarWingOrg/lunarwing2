@@ -6,9 +6,10 @@ PATH and search the vendored Rust sources for text. No device or server is
 contacted. An operator must verify the build, device, server and session
 compatibility separately (docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md).
 
-An evaluated inventory exits 2 (exchange blocked, live prerequisites
-unverified). A failed fixture or unevaluable check exits 1. The offline
-inventory cannot certify readiness or report an exchange.
+The inventory exits 1 if a required check fails or cannot run. Otherwise
+it exits 2 (exchange blocked). Section 4 is optional: missing or unreadable
+bindings leave it unverified without changing the exit code.
+The offline inventory cannot certify readiness or report an exchange.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -35,6 +37,44 @@ TRANSCRIPT_VERIFIER = "verify-omemo-pq-transcripts.py"
 # Substrings can also occur in comments, examples and disabled code.
 SESSION_TERMS = ("pqxdh", "ml-kem", "mlkem", "kyber", "ml-dsa", "mldsa", "spqr")
 SERVER_TOOLS = ("prosodyctl", "ejabberdctl", "podman", "docker")
+
+# Substrings guide manual review of each required interface. For example,
+# "kem" also matches an accessor name without any encapsulation operation.
+BUNDLE_INTERFACES = (
+    (
+        "pqxdh key agreement",
+        ("pqxdh",),
+        "a session-establishment entry point that runs X3DH with a KEM",
+    ),
+    (
+        "kem encapsulation",
+        ("kem",),
+        "a KEM public key on the bundle and its ciphertext on the handshake",
+    ),
+    (
+        "ml-kem key material",
+        ("ml_kem", "mlkem", "kyber"),
+        "ML-KEM key generation, encapsulation and decapsulation",
+    ),
+    (
+        "ml-dsa signatures",
+        ("ml_dsa", "mldsa", "dilithium"),
+        "the FIPS 204 signature over the §4.9.1 identity transcript",
+    ),
+    (
+        "post-quantum ratchet",
+        ("spqr",),
+        "a post-quantum ratchet step beside the Double Ratchet",
+    ),
+    (
+        "hybrid identity",
+        ("hybrid",),
+        "one identity that carries both a classical and a post-quantum key",
+    ),
+)
+
+# Three accessor suffixes of interest among the seven §4.3 elements.
+TRACKED_ACCESSOR_SUFFIXES = ("kem_pk", "pq_sig", "ik_sig")
 
 FAILED = "failed"
 
@@ -172,6 +212,50 @@ def check_session_stack(report: Report, source_root: pathlib.Path) -> None:
     )
 
 
+def check_bundle_interfaces(report: Report, source_root: pathlib.Path) -> None:
+    """List text hints in the optional bindings alongside the required interfaces."""
+    group = "4. Session interface gap (optional)"
+    bindings = (
+        source_root.parent / "vendor" / "libsignal-protocol-sys" / "bindings.rs"
+    )
+    try:
+        text = bindings.read_text(encoding="utf-8").lower()
+    except (OSError, UnicodeError) as error:
+        report.add(
+            group,
+            "ffi bindings",
+            "unverified",
+            f"interface gap not evaluated: {error}",
+        )
+        return
+
+    report.add(
+        group,
+        "scope",
+        "info",
+        "text matches include comments; operations and bundle coverage unverified",
+    )
+    for name, terms, interface in BUNDLE_INTERFACES:
+        hints = ", ".join(term for term in terms if term in text) or "none"
+        report.add(
+            group, name, "unverified", f"text hints: {hints}; requires {interface}"
+        )
+
+    suffixes = set(re.findall(r"\bsession_pre_key_bundle_get_(\w+)", text))
+    report.add(
+        group, "accessor name matches", "info", ", ".join(sorted(suffixes)) or "none"
+    )
+    report.add(
+        group,
+        "tracked names",
+        "info",
+        ", ".join(
+            f"{name}: {'match' if name in suffixes else 'no match'}"
+            for name in TRACKED_ACCESSOR_SUFFIXES
+        ),
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -193,6 +277,7 @@ def main() -> int:
     check_fixtures(report, scripts_dir)
     check_peer(report, args.client_path)
     check_session_stack(report, args.source_root)
+    check_bundle_interfaces(report, args.source_root)
 
     print(f"OMEMO post-quantum interop preflight — {CLIENT_NAME} {CLIENT_VERSION}")
     print(report.render())

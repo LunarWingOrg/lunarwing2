@@ -5163,6 +5163,8 @@ pub struct ActivationIntent {
     /// POSIX deadline for the health verdict. Past it the intent may only be
     /// rolled back, never activated.
     pub activation_deadline: i64,
+    /// Digest of the bytes validated under the lock that created this intent.
+    pub config_sha256: String,
 }
 
 impl ActivationIntent {
@@ -5446,6 +5448,7 @@ fn begin_activation_with_crash(
         transaction_id,
         peer_fingerprint: peer.public_fingerprint.as_str().to_owned(),
         activation_deadline: deadline,
+        config_sha256: sha256(&old_config),
     })
 }
 
@@ -5523,7 +5526,7 @@ pub fn confirm_activation(
 /// Resolve an activation intent against a verdict and its loaded-config
 /// evidence.
 ///
-/// This is the entry point the operator path uses. A healthy verdict must carry
+/// A healthy verdict must carry
 /// the digest of the configuration the running daemon actually loaded, and the
 /// digest is rechecked under the confirmation lock before anything commits, so
 /// a verdict compared against bytes that have since moved is refused with
@@ -5542,7 +5545,53 @@ pub fn confirm_activation_verified(
         scope_id,
         exchange_id,
         health,
-        Some(expected_config_digest),
+        Some(ActivationCheck::Digest(expected_config_digest)),
+        now,
+        None,
+    )
+}
+
+/// The operator's observation belongs to one restart of one activation intent.
+/// A retry can reinstall the same bytes for the same offer with a new deadline.
+pub struct LoadedActivation<'a> {
+    pub config_sha256: &'a str,
+    pub transaction_id: &'a str,
+    pub activation_deadline: i64,
+}
+
+enum ActivationCheck<'a> {
+    Digest(&'a str),
+    Restart(LoadedActivation<'a>),
+}
+
+impl ActivationCheck<'_> {
+    fn matches(&self, contact: &LedgerContact, digest: &str) -> bool {
+        match self {
+            Self::Digest(expected) => *expected == digest,
+            Self::Restart(loaded) => {
+                loaded.config_sha256 == digest
+                    && loaded.transaction_id == contact.rollback_tx_id
+                    && loaded.activation_deadline == contact.activation_deadline
+            }
+        }
+    }
+}
+
+/// Commit a healthy operator verdict only for the original transaction, under
+/// the same lock as the digest and deadline checks.
+pub fn confirm_restarted_activation(
+    paths: &TenantPaths,
+    scope_id: &str,
+    exchange_id: &str,
+    loaded: LoadedActivation<'_>,
+    now: i64,
+) -> Result<(ActivationOutcome, ExchangeStatus)> {
+    confirm_activation_with_crash(
+        paths,
+        scope_id,
+        exchange_id,
+        ActivationHealth::Healthy,
+        Some(ActivationCheck::Restart(loaded)),
         now,
         None,
     )
@@ -5554,7 +5603,7 @@ fn confirm_activation_with_crash(
     scope_id: &str,
     exchange_id: &str,
     health: ActivationHealth,
-    expected_config_digest: Option<&str>,
+    check: Option<ActivationCheck<'_>>,
     now: i64,
     crash_point: Option<CrashPoint>,
 ) -> Result<(ActivationOutcome, ExchangeStatus)> {
@@ -5585,8 +5634,11 @@ fn confirm_activation_with_crash(
     // nothing at all. Only the verified entry point supplies evidence, so the
     // plain library call keeps its caller-owns-the-verdict contract.
     if health == ActivationHealth::Healthy
-        && let Some(expected) = expected_config_digest
-        && expected != confirm_expected_digest(&workspace, scope_id, exchange_id)?
+        && let Some(expected) = check
+        && !expected.matches(
+            &contact,
+            &confirm_expected_digest(&workspace, scope_id, exchange_id)?,
+        )
     {
         return Err(KeyManagerError::ActivationFailed);
     }
@@ -5661,6 +5713,7 @@ fn confirm_activation_with_crash(
             transaction_id: String::new(),
             peer_fingerprint,
             activation_deadline: deadline,
+            config_sha256: String::new(),
         }
         .status(resolved_state, &secret),
     ))
@@ -5769,6 +5822,7 @@ pub fn resolve_rolled_back_activation(
         transaction_id: String::new(),
         peer_fingerprint,
         activation_deadline: 0,
+        config_sha256: String::new(),
     }
     .status(state, &secret))
 }
@@ -12644,7 +12698,43 @@ my_dm_chacha_secret = "{bob_private}"
             active_config_digest(&pair.initiator, SCOPE).expect("settled again"),
             sha256(&active)
         );
-        let _ = intent;
+        assert_eq!(intent.config_sha256, settled);
+    }
+
+    #[test]
+    fn restart_evidence_cannot_cross_intents_or_extend_the_activation_window() {
+        const EXCHANGE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (pair, _) = installed_pair();
+        let paths = &pair.initiator;
+        let intent = begin_activation(paths, SCOPE, EXCHANGE, EXCHANGE_NOW + 10).expect("intent");
+        let loaded = || LoadedActivation {
+            transaction_id: &intent.transaction_id,
+            activation_deadline: intent.activation_deadline,
+            config_sha256: &intent.config_sha256,
+        };
+        for stale in [
+            LoadedActivation {
+                transaction_id: "wrong transaction",
+                ..loaded()
+            },
+            LoadedActivation {
+                activation_deadline: intent.activation_deadline + 1,
+                ..loaded()
+            },
+            LoadedActivation {
+                config_sha256: "wrong digest",
+                ..loaded()
+            },
+        ] {
+            assert!(matches!(
+                confirm_restarted_activation(paths, SCOPE, EXCHANGE, stale, EXCHANGE_NOW + 20),
+                Err(KeyManagerError::ActivationFailed)
+            ));
+        }
+        let (outcome, _) =
+            confirm_restarted_activation(paths, SCOPE, EXCHANGE, loaded(), EXCHANGE_NOW + 20)
+                .expect("original intent still confirmable");
+        assert_eq!(outcome, ActivationOutcome::Activated);
     }
 
     #[test]

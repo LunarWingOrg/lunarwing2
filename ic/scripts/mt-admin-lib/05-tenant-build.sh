@@ -1826,6 +1826,26 @@ darkirc_current_helper_source_revision() {
   printf '%s' "$revision"
 }
 
+# Publish the common tenant-side launcher atomically, outside the immutable
+# three-file release. The launcher always execs the selector from the unit.
+install_darkirc_config_exec() {
+  local src="$SCRIPT_DIR/lunarwing-darkirc-exec.sh" dir tmp
+  dir="$(dirname "$DARKIRC_CONFIG_EXEC")" || return 1
+  [[ -f "$src" && ! -L "$src" ]] || return 1
+  darkirc_validate_root_owned_directory "$(dirname "$dir")" || return 1
+  if [[ ! -d "$dir" ]]; then
+    mkdir -m 0755 -- "$dir" || return 1
+  fi
+  darkirc_validate_root_owned_directory "$dir" || return 1
+  tmp="$(mktemp "$dir/.darkirc-exec.XXXXXX")" || return 1
+  if ! install -o root -g root -m 0755 "$src" "$tmp" ||
+      ! darkirc_validate_root_executable "$tmp" ||
+      ! mv -fT -- "$tmp" "$DARKIRC_CONFIG_EXEC"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
 install_darkirc_key_helper() {
   local archive_root cargo_home artifact source_revision
   require_cmd cargo

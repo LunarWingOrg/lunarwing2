@@ -86,38 +86,75 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    authenticated adapter `/health` with `status == "ok"` and
    `irc_connected == true`.
 2. The running daemon is independently shown to have loaded the intended
-   configuration: its own argv names this tenant's configuration path, the
-   process started **strictly after** that file's last inode change, the
-   configuration does not change while it is read, and the digest of what it
-   holds equals the key manager's digest for that recorded intent. Process start
-   is ordered through a subsecond boot-relative clock (not `/proc/stat`'s
-   whole-second `btime`) against the nanosecond inode **ctime**. A descriptor
-   the process still holds open is preferred, but it is selected by **inode
-   identity** and read under the same ordering proof: an atomic replacement
-   leaves the held descriptor rendering as `<path> (deleted)`, so a path-string
-   match would miss it and the gate would hash the replacement's bytes instead.
+   configuration, through the **generation record** mt-admin writes around the
+   restart it performs itself — never by hashing the configuration path.
 
-   Neither evidence source is host-writable. `ctime` is maintained by the
-   kernel and cannot be backdated with `touch -d`, unlike `mtime`; every content
-   write, replacement, rename and chmod moves it forward, while reading the file
-   — through the path or through `/proc/<pid>/fd` — does not. Identity selection
-   uses `stat -Lc '%d:%i'`, which still resolves for an unlinked inode. Both
-   legs are required: an in-place overwrite keeps the inode and is caught only
-   by the `ctime` ordering, while a backdated atomic replacement is caught by
-   the ordering and by the inode mismatch. Unverifiable evidence yields **no**
-   digest, never a path digest.
+   Because mt-admin owns the restart, it can observe the generation on both
+   sides of it and keep both observations in admin-owned state the tenant cannot
+   reach (the DarkIRC writer lock root, `0700`, root-owned, beside the lock that
+   already serializes every activation step):
 
-The evidence is a verified restart tied to an unchanged configuration
-generation, never a path digest on its own. A reader that parsed one version and
-closed it, followed by a same-second atomic replacement, returned the new digest
-in every trial while the process still held the old contents. A start within
-the clock/tick resolution is inconclusive and yields **no** evidence.
+   | Observation | Subject | Taken |
+   |---|---|---|
+   | `intended` | the file on disk, hashed by root | immediately before the restart |
+   | `after` | the file on disk, hashed by root | immediately after the restart |
+   | `loaded` | the daemon's configuration input descriptor, opened before exec | hashed after the restart |
 
-The helper enforces the second leg independently: a healthy verdict must also
-carry `--expect-config-digest`, the digest is rechecked under the confirmation
-lock before anything commits, and a missing or mismatched digest is refused
-rather than silently downgraded to a rollback. An explicit unhealthy rollback
-carries no digest requirement. An operator rollback stays an explicit decision.
+   Each record belongs to a validated writer scope and exchange ID. A new
+   restart replaces earlier observations. Only one complete sequence of three
+   rows is accepted. It contains digests, device/inode/ctime, observation time,
+   the daemon's PID and raw start ticks, and either the original transaction ID
+   and deadline or a rollback marker. It contains no keys.
+
+   **Startup input (note 36984, BKL-2).** Both managed units use the same
+   root-installed launcher running as the tenant. It opens the configuration
+   read-only on fd 3 and execs the release selector with `--config
+   /proc/self/fd/3`. Every parser open resolves to that input inode. Closing
+   the parser's own handle leaves the inherited descriptor available, even
+   when the daemon finishes parsing before the init call returns. mt-admin
+   checks that specific descriptor against the tenant configuration and hashes
+   the daemon's input. Rollback uses a fresh launch and record for the reverted
+   generation. A legacy invocation with a direct path can only supply a digest
+   through an observed open descriptor. There is no path digest fallback.
+
+   Both confirmation and rollback call `darkirc_generation_verdict`. It checks
+   the configuration argument, the current init-managed PID and its raw start
+   ticks, then requires process start **strictly after** the intended observation
+   and the file's last inode change. Realtime sampled before `/proc/uptime`,
+   less a centisecond for uptime truncation, gives a conservative boot epoch;
+   add the start ticks from `/proc/<pid>/stat`. A start within the resolution
+   stays inconclusive.
+
+   Device, inode and nanosecond **ctime** must agree across both file reads,
+   the descriptor observation and the final verdict. Inode identity catches
+   atomic replacement even for equal bytes. Kernel-maintained ctime catches
+   in-place rewrites even after `touch -d` backdates mtime. A changed generation,
+   a reused PID or an incomplete or older record yields no evidence.
+
+Three verdict outcomes are kept deliberately distinct:
+
+- **`match`** — the daemon's own descriptor holds the intended generation and
+  the file did not move across the restart window. Only this promotes
+  `LocallyActivated`.
+- **`mismatch`** — a proven difference. This reaches the contact-only rollback.
+- **nothing** — evidence unavailable, which is **not** a failed health check.
+  The intent stays recoverable and only an explicit `rollback-activation`
+  resolves it. A missing record behaves the same way.
+
+Every terminal path clears the record — a healthy confirmation, a rolled-back
+activation, a cancelled resolution and a retry — so no stale claim can be read
+as evidence for a later activation. Unavailable evidence deliberately does not
+clear it: the record is the only thing that could still prove the generation on
+a retry.
+
+The helper returns the digest of the bytes validated under the `activate`
+lock. A different first observation stops mt-admin before either restart.
+For healthy confirmation, mt-admin supplies `--expect-config-digest` and
+`--expect-activation <transaction-id>:<deadline>` from the restart evidence.
+The helper rechecks all three values under the confirmation lock. Replaying
+an older record for a retry of the same exchange fails even if the bytes are
+identical. A refused healthy decision leaves the intent open. Explicit rollback
+requires neither option and verifies the reverted digest after restart.
 
 The two refusal classes are deliberately different:
 
