@@ -102,19 +102,28 @@ every check in *Before tagging* against the new head and re-pin this section.
   [!3402](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3402);
   [WI#1242](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1242),
   [!3406](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3406).)
-- **DarkIRC Stage A has a settled terminal ledger state.** The Rust ledger
-  validator now accepts a verified `Installed` Stage A record as settled, so a
-  completed exchange no longer wedges upgrade, export, baseline rewrite or
-  adoption on the ledger alone. The export script still refuses any tenant with
-  a nonempty `key-exchange/pending` directory before it reaches that check, so
-  a Stage-A tenant that still has pending files cannot be exported yet; the
-  real export path is tracked in
-  [!3454](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3454).
-  Other pending states keep their existing recovery/refusal gates (the ledger
-  reports `InvalidLedger` for some, `RecoveryRequired` for others), and no
-  pending secret is exported. Live-host acceptance of Stage A is still open.
+- **DarkIRC Stage A has settled terminal ledger states, and export now asks
+  the manager instead of guessing.** The Rust ledger validator accepts a
+  verified `Installed` Stage A record as settled, so a completed exchange no
+  longer wedges upgrade, export, baseline rewrite or adoption on the ledger
+  alone. The blanket refusal of any tenant with a nonempty
+  `key-exchange/pending` directory is gone: a real export asks
+  `darkirc-contact migration-ready`, while a dry run defers that check and says
+  so. Five states permit migration — `legacy-active`, `legacy-noncompliant`,
+  `Installed`, `LocallyActivated` and `PeerVerified` — owned by one production
+  constant that `validate_ledger` reads. Deferred states (`RolledBack`,
+  `VerificationOverdue`, `VerificationFailed`) carry an unfinished decision and
+  never travel in a bundle; `Expired`, `Cancelled` and `Revoked` make a ledger
+  unreadable. No pending secret is exported. Stage B is implemented in the
+  library and reachable through mt-admin's `activate`,
+  `confirm-activation`, `resolve-activation` and `rollback-activation`; the
+  four Stage C verbs refuse without `--enable-stage-c` and live operation is
+  disabled, so the shipped key helper links no transport. Live-host acceptance
+  of Stage A is still open.
   ([WI#1148](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1148),
-  [!3399](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3399).)
+  [!3399](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3399),
+  [!3454](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3454),
+  [status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md).)
 
 ## Security and reliability
 
