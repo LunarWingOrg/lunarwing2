@@ -168,10 +168,12 @@ require_body "$systemd_start_body" 'darkirc_service_uses_release_selector "$name
 
 systemd_body="$(declare -f render_tenant_systemd_units)"
 openrc_body="$(declare -f render_tenant_openrc_units)"
-require_body "$systemd_body" 'ExecStart=$DARKIRC_RELEASE_DAEMON' \
+require_body "$systemd_body" 'ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config' \
   "systemd DarkIRC command does not use release selector"
 require_body "$openrc_body" 'darkirc_command="$DARKIRC_RELEASE_DAEMON"' \
   "OpenRC DarkIRC command is not hard-bound to the release selector"
+require_body "$openrc_body" 'command="$DARKIRC_CONFIG_EXEC"' \
+  "OpenRC DarkIRC command skips the configuration launcher"
 
 require_body "$executable_body" '[[ -f "$path" && ! -L "$path" && -x "$path" ]]' \
   "trusted executable validation does not reject links and non-files"

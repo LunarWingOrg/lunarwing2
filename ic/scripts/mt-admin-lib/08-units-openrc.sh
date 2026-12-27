@@ -1336,6 +1336,7 @@ INITEOF
 
   # ── DarkIRC daemon init script (only when enabled) ──
   if tenant_darkirc_enabled "$name"; then
+  install_darkirc_config_exec || return 1
   cat >"$OPENRC_INITD_DIR/lunarwing-darkirc-${name}" <<INITEOF
 #!/sbin/openrc-run
 
@@ -1358,8 +1359,8 @@ darkirc_command="$DARKIRC_RELEASE_DAEMON"
 : "\${darkirc_respawn_period:=60}"
 : "\${darkirc_retry:=SIGTERM/30/KILL/5}"
 
-command="\${darkirc_command}"
-command_args="\${darkirc_args}"
+command="$DARKIRC_CONFIG_EXEC"
+command_args="\${darkirc_command} \${darkirc_args}"
 command_user="\${darkirc_user}:\${darkirc_group}"
 directory="\${darkirc_workdir}"
 pidfile="\${darkirc_pidfile}"
@@ -1370,7 +1371,7 @@ respawn_max="\${darkirc_respawn_max}"
 respawn_period="\${darkirc_respawn_period}"
 output_log="\${darkirc_output_log}"
 error_log="\${darkirc_error_log}"
-required_files="\${command}"
+required_files="\${command} \${darkirc_command}"
 
 depend() {
     need net localmount
@@ -1380,7 +1381,8 @@ depend() {
 }
 
 start_pre() {
-    checkpath -d -m 0750 -o "\${darkirc_user}:\${darkirc_group}" "\${darkirc_state_dir}/darkirc"
+    # The key helper requires this directory to stay private across a restart.
+    checkpath -d -m 0700 -o "\${darkirc_user}:\${darkirc_group}" "\${darkirc_state_dir}/darkirc"
     checkpath -d -m 0750 -o "\${darkirc_user}:\${darkirc_group}" "\${darkirc_log_dir}"
     checkpath -d -m 0750 -o "\${darkirc_user}:\${darkirc_group}" "\${darkirc_runtime_dir}"
     checkpath -f -m 0640 -o "\${darkirc_user}:\${darkirc_group}" "\${output_log}"

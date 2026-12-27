@@ -35,6 +35,7 @@ tenant_proxy_enabled() { return 0; }
 tenant_weechat_enabled() { return 0; }
 tenant_darkirc_enabled() { return 0; }
 install_openrc_env_exec() { :; }
+install_darkirc_config_exec() { :; }
 ensure_container_runtime() { :; }
 prepare_relay_start_barrier() { :; }
 render_container_babysitter_unit() { :; }

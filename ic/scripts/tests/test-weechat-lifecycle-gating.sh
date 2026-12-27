@@ -88,6 +88,7 @@ tenant_proxy_enabled() { return 1; }
 tenant_darkirc_enabled() { return 1; }
 podman_supports_quadlet() { return 1; }
 install_openrc_env_exec() { :; }
+install_darkirc_config_exec() { :; }
 prepare_relay_start_barrier() { :; }
 render_container_babysitter_unit() { :; }
 ensure_container_runtime() {
@@ -309,7 +310,16 @@ fi
 
 # The darkirc adapter default takes the same canonical spelling.
 tenant_darkirc_enabled() { return 0; }
+render_tenant_systemd_units "$TENANT" >/dev/null
+assert_contains "systemd DarkIRC uses the startup configuration launcher" \
+  "$SYSTEMD_DIR/lunarwing-darkirc-${TENANT}.service" \
+  "ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$TENANT")/darkirc/darkirc_config.toml"
 render_tenant_openrc_units "$TENANT" >/dev/null
+DARKIRC_DAEMON="$OPENRC_INITD_DIR/lunarwing-darkirc-${TENANT}"
+assert_contains "OpenRC DarkIRC uses the startup configuration launcher" \
+  "$DARKIRC_DAEMON" "command=\"$DARKIRC_CONFIG_EXEC\""
+assert_contains "OpenRC restart preserves the key helper's directory mode" \
+  "$DARKIRC_DAEMON" 'checkpath -d -m 0700 -o "${darkirc_user}:${darkirc_group}" "${darkirc_state_dir}/darkirc"'
 DARKIRC_ADAPTER="$OPENRC_INITD_DIR/lunarwing-darkirc-adapter-${TENANT}"
 assert_file "darkirc adapter rendered" "$DARKIRC_ADAPTER"
 assert_contains "OpenRC darkirc adapter bakes the canonical python3" \

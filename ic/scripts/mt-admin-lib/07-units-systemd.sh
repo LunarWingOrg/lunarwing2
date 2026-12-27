@@ -1023,6 +1023,7 @@ WantedBy=default.target
 EOF
 
     # DarkIRC daemon unit
+    install_darkirc_config_exec || return 1
     _write_systemd_unit "$name" "$user_unit_dir/lunarwing-darkirc-${name}.service" 644 <<EOF \
       || return 1
 [Unit]
@@ -1031,7 +1032,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=$DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$name")/darkirc/darkirc_config.toml
+ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$name")/darkirc/darkirc_config.toml
 Restart=always
 RestartSec=10
 NoNewPrivileges=true
