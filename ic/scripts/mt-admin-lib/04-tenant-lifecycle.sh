@@ -560,16 +560,18 @@ darkirc_daemon_pid() {
   printf '%s\n' "$pid"
 }
 
-# Print "<device>:<inode> <ctime>" for a path, or fail.
+# Print "<device>:<inode>:<ctime-ns>" for one regular file, or fail.
 #
 # Both fields come from a single stat buffer, so they describe one observed
 # generation. ctime is the unforgeable half: unlike mtime it cannot be set
 # backwards by an unprivileged or root caller with `touch -d`.
 darkirc_config_identity() {  # <path>
-  local path="$1" identity
-  identity="$(stat -c '%d:%i %.9Z' -- "$path" 2>/dev/null)" || return 1
+  local path="$1" identity ns
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  identity="$(LC_ALL=C stat -c '%d:%i %.9Z' -- "$path" 2>/dev/null)" || return 1
   [[ "$identity" =~ ^[0-9]+:[0-9]+[[:space:]][0-9]+(\.[0-9]{1,9})?$ ]] || return 1
-  printf '%s\n' "$identity"
+  ns="$(darkirc_timestamp_ns "${identity##* }")" || return 1
+  printf '%s:%s\n' "${identity%% *}" "$ns"
 }
 
 # ── The intended configuration generation, recorded across the restart ─────
@@ -587,29 +589,11 @@ darkirc_config_identity() {  # <path>
 # confirmation then compares the running daemon against that record instead of
 # trusting the path's current bytes.
 #
-# Two observations are recorded, each taken from a different subject:
-#
-#   intended  the configuration file on disk, hashed by mt-admin immediately
-#             before the restart it is about to perform. This is the
-#             generation the daemon is being asked to load.
-#   loaded    the daemon's own descriptor on the configuration's inode, hashed
-#             immediately after that restart. This is the generation the
-#             process actually holds, so it is the only independent evidence
-#             that survives the daemon closing the file.
-#
-# A record deliberately holds no secret: a configuration digest, an inode
-# identity and a process ID. It lives under the DarkIRC writer lock root
-# (0700, root-owned) beside the lock that already serializes every activation
-# step, so it survives a tenant restart, cannot be written by the tenant, and
-# cannot be swapped for another tenant's record.
-#
-# Every line has the same shape, so a field can never shift into another
-# position and a malformed line is refused rather than read as a different
-# claim:
-#
-#   <kind> <subject> <identity|-> <digest|-> <pid>
-#
-# where kind is `intended` or `loaded`, and subject names what was observed.
+# Only a complete sequence for this scope and exchange is evidence:
+#   intended file <dev:ino:ctime_ns> <digest> <observation_ns>
+#   after    file <dev:ino:ctime_ns> <digest> 0
+#   loaded   fd   <dev:ino:ctime_ns> <digest> <pid>:<start_ticks>
+# `loaded closed - - <pid>` records unavailable evidence (0 for no PID).
 
 # Print the directory holding the admin-owned activation generation records.
 darkirc_generation_record_dir() {
@@ -624,7 +608,9 @@ darkirc_generation_record_path() {  # <exchange-id>
   local exchange_id="$1"
   [[ "$exchange_id" =~ ^[0-9a-f]{32}$ ]] || return 1
   [[ "$exchange_id" != "00000000000000000000000000000000" ]] || return 1
-  printf '%s/activation-%s.generation\n' "$(darkirc_generation_record_dir)" "$exchange_id"
+  [[ "$DARKIRC_WRITER_SCOPE" =~ ^[0-9a-f]{32}$ ]] || return 1
+  printf '%s/activation-%s-%s.generation\n' "$(darkirc_generation_record_dir)" \
+    "$DARKIRC_WRITER_SCOPE" "$exchange_id"
 }
 
 # Fail unless the record directory exists and is safe for root-owned state.
@@ -646,31 +632,33 @@ darkirc_config_generation() {  # <path>
   local path="$1" identity digest
   identity="$(darkirc_config_identity "$path")" || return 1
   digest="$(sha256sum -- "$path" 2>/dev/null)" || return 1
+  [[ "$(darkirc_config_identity "$path")" == "$identity" ]] || return 1
   [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
-  printf '%s sha256:%s\n' "${identity%% *}" "${BASH_REMATCH[1]}"
+  printf '%s sha256:%s\n' "$identity" "${BASH_REMATCH[1]}"
 }
 
-# Print "<identity> <digest>" for the descriptor <pid> holds on <path>'s
-# inode, or fail when the daemon holds none.
-#
-# Selection is by inode identity, never by readlink's path string: after an
-# atomic replacement the surviving descriptor renders as "<path> (deleted)",
-# which a path-string match would miss and the caller would then hash the
-# replacement's bytes as if the daemon had loaded them.
-darkirc_daemon_config_generation() {  # <pid> <path>
-  local pid="$1" path="$2" wanted link candidate digest
+# Both capture and confirmation must see this exact daemon invocation, started
+# strictly after the last configuration change. Split argv on NUL, not newline.
+darkirc_config_process_matches() {  # <pid> <path> <identity> [earliest-ns]
+  local pid="$1" path="$2" identity="$3" earliest="${4:-0}" started_at
+  local -a argv=()
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  wanted="$(stat -c '%d:%i' -- "$path" 2>/dev/null)" || return 1
-  [[ "$wanted" =~ ^[0-9]+:[0-9]+$ ]] || return 1
-  for link in "/proc/$pid/fd/"*; do
-    candidate="$(stat -Lc '%d:%i' -- "$link" 2>/dev/null || true)"
-    [[ "$candidate" == "$wanted" ]] || continue
-    digest="$(sha256sum -- "$link" 2>/dev/null)" || return 1
-    [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
-    printf '%s sha256:%s\n' "$wanted" "${BASH_REMATCH[1]}"
-    return 0
-  done
-  return 1
+  mapfile -d '' -t argv <"/proc/$pid/cmdline" || return 1
+  [[ ${#argv[@]} -ge 3 && "${argv[-2]}" == --config && "${argv[-1]}" == "$path" ]] || return 1
+  started_at="$(darkirc_process_start_time_ns "$pid")" || return 1
+  [[ "$started_at" =~ ^[0-9]+$ && "$earliest" =~ ^([1-9][0-9]{18}|0)$ ]] || return 1
+  (( started_at > ${identity##*:} && started_at > earliest )) || return 1
+  [[ "$(darkirc_config_identity "$path")" == "$identity" ]]
+}
+
+darkirc_daemon_config_generation() {  # <pid> <path>
+  local pid="$1" path="$2" identity digest
+  identity="$(darkirc_config_identity "$path")" || return 1
+  darkirc_config_process_matches "$pid" "$path" "$identity" || return 1
+  digest="$(darkirc_daemon_config_fd_digest "$pid" "${identity%:*}")" || return 1
+  [[ "$(darkirc_config_identity "$path")" == "$identity" ]] || return 1
+  [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
+  printf '%s sha256:%s\n' "$identity" "${BASH_REMATCH[1]}"
 }
 
 # Append one fixed-shape line to an exchange's record, or fail.
@@ -678,13 +666,17 @@ darkirc_daemon_config_generation() {  # <pid> <path>
 # The write goes through a temporary file in the same directory and is renamed
 # into place, so a crash leaves either the previous record or the new one and
 # never a half-written line the confirmation would have to guess about.
-darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <pid>
-  local exchange_id="$1" kind="$2" subject="$3" pair="$4" pid="$5"
+darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <stamp>
+  local exchange_id="$1" kind="$2" subject="$3" pair="$4" stamp="$5"
   local path identity digest tmp
   path="$(darkirc_generation_record_path "$exchange_id")" || return 1
-  [[ "$kind" == intended || "$kind" == after || "$kind" == loaded ]] || return 1
-  [[ "$subject" == file || "$subject" == fd || "$subject" == closed ]] || return 1
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  case "$kind:$subject" in
+    intended:file) [[ "$stamp" =~ ^[1-9][0-9]{18}$ ]] || return 1 ;;
+    after:file) [[ "$stamp" == 0 ]] || return 1 ;;
+    loaded:fd) [[ "$stamp" =~ ^[1-9][0-9]*:[0-9]+$ ]] || return 1 ;;
+    loaded:closed) [[ "$stamp" =~ ^[0-9]+$ ]] || return 1 ;;
+    *) return 1 ;;
+  esac
   identity="${pair%% *}"
   digest="${pair##* }"
   # A `closed` subject carries no observation at all, so its two halves are
@@ -692,7 +684,7 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <p
   if [[ "$subject" == closed ]]; then
     [[ "$identity" == - && "$digest" == - ]] || return 1
   else
-    [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    [[ "$identity" =~ ^[0-9]+:[0-9]+:[0-9]+$ ]] || return 1
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   fi
   darkirc_generation_record_dir_ready || return 1
@@ -705,7 +697,7 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <p
     return 1
   fi
   if ! printf '%s %s %s %s %s\n' \
-    "$kind" "$subject" "$identity" "$digest" "$pid" >>"$tmp"; then
+    "$kind" "$subject" "$identity" "$digest" "$stamp" >>"$tmp"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -721,7 +713,7 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <p
 darkirc_generation_record_intended() {  # <exchange-id> <config-path>
   local exchange_id="$1" config_path="$2" pair
   pair="$(darkirc_config_generation "$config_path")" || return 1
-  darkirc_generation_record_append "$exchange_id" intended file "$pair" 0
+  darkirc_generation_record_append "$exchange_id" intended file "$pair" "$(date +%s%N)"
 }
 
 # Record the generation on disk immediately after the restart mt-admin performed.
@@ -743,54 +735,17 @@ darkirc_generation_record_after() {  # <exchange-id> <config-path>
 # A daemon that parsed the file and closed it holds no descriptor. That is
 # normal, not a failure, so it records `loaded closed - - <pid>` and the
 # confirmation treats it as no evidence rather than as a failed health check.
-# The record is only appended for a PID that has no `loaded` line yet, so a
-# later verification read never re-captures the generation it is checking.
+# Only the restart writer calls this; confirmation never re-samples the digest.
 darkirc_generation_record_loaded() {  # <exchange-id> <config-path> <pid>
-  local exchange_id="$1" config_path="$2" pid="$3" pair
+  local exchange_id="$1" config_path="$2" pid="$3" pair ticks
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  if darkirc_generation_record_has_loaded "$exchange_id" "$pid"; then
-    return 0
-  fi
-  if pair="$(darkirc_daemon_config_generation "$pid" "$config_path" 2>/dev/null)"; then
-    darkirc_generation_record_append "$exchange_id" loaded fd "$pair" "$pid"
+  if ticks="$(darkirc_process_start_ticks "$pid" 2>/dev/null)" &&
+      pair="$(darkirc_daemon_config_generation "$pid" "$config_path" 2>/dev/null)" &&
+      [[ "$(darkirc_process_start_ticks "$pid" 2>/dev/null)" == "$ticks" ]]; then
+    darkirc_generation_record_append "$exchange_id" loaded fd "$pair" "$pid:$ticks"
   else
     darkirc_generation_record_append "$exchange_id" loaded closed "-" "$pid"
   fi
-}
-
-# Succeed when the record already holds a `loaded` line for <pid>.
-darkirc_generation_record_has_loaded() {  # <exchange-id> <pid>
-  local exchange_id="$1" pid="$2" path
-  path="$(darkirc_generation_record_path "$exchange_id")" || return 1
-  [[ -f "$path" && ! -L "$path" ]] || return 1
-  awk -v want="$pid" \
-    '$1 == "loaded" && $5 == want { found = 1 } END { exit(found ? 0 : 1) }' \
-    "$path" 2>/dev/null
-}
-
-# Print "<kind> <subject> <identity> <digest> <pid>" for the LAST line of
-# <kind>, or fail.
-#
-# Only a well-formed line of the requested kind is returned, so a record that
-# was truncated or hand-edited yields no claim at all rather than a partial one.
-darkirc_generation_record_last() {  # <exchange-id> <kind>
-  local exchange_id="$1" kind="$2" path line kind_field subject identity digest pid
-  [[ "$kind" == intended || "$kind" == after || "$kind" == loaded ]] || return 1
-  path="$(darkirc_generation_record_path "$exchange_id")" || return 1
-  [[ -f "$path" && ! -L "$path" ]] || return 1
-  # The path is built only from a validated exchange ID and a root-owned
-  # directory, so it never begins with '-' and needs no option separator.
-  line="$(awk -v want="$kind" \
-    '$1 == want { last = $0 } END { if (last != "") print last }' \
-    "$path" 2>/dev/null)" || return 1
-  [[ -n "$line" ]] || return 1
-  read -r kind_field subject identity digest pid <<<"$line"
-  [[ "$kind_field" == "$kind" ]] || return 1
-  [[ "$subject" == file || "$subject" == fd || "$subject" == closed ]] || return 1
-  [[ "$identity" =~ ^([0-9]+:[0-9]+|-)$ ]] || return 1
-  [[ "$digest" =~ ^(sha256:[0-9a-f]{64}|-)$ ]] || return 1
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  printf '%s %s %s %s %s\n' "$kind" "$subject" "$identity" "$digest" "$pid"
 }
 
 # Decide whether the running daemon provably holds the intended generation.
@@ -810,22 +765,27 @@ darkirc_generation_record_last() {  # <exchange-id> <kind>
 # and the caller keeps the intent recoverable. `mismatch` is a proven
 # difference, and only that reaches the contact-only rollback.
 darkirc_generation_verdict() {  # <tenant> <exchange-id>
-  local name="$1" exchange_id="$2" intended after loaded pid
-  intended="$(darkirc_generation_record_last "$exchange_id" intended 2>/dev/null)" || return 1
-  after="$(darkirc_generation_record_last "$exchange_id" after 2>/dev/null)" || return 1
-  loaded="$(darkirc_generation_record_last "$exchange_id" loaded 2>/dev/null)" || return 1
-  local intended_digest after_digest loaded_digest
-  intended_digest="$(awk '{ print $4 }' <<<"$intended")"
-  after_digest="$(awk '{ print $4 }' <<<"$after")"
-  loaded_digest="$(awk '{ print $4 }' <<<"$loaded")"
-  pid="$(awk '{ print $5 }' <<<"$loaded")"
-  # Nothing changed across the restart window is a precondition for any claim.
-  [[ "$intended_digest" == "$after_digest" ]] || return 1
-  # A daemon that parsed and closed the file holds no descriptor: no evidence.
-  [[ "$loaded_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-  # The recorded PID must still be the daemon that is running now, or the
-  # record describes a process that has since been replaced.
-  [[ "$pid" == "$(darkirc_daemon_pid "$name" 2>/dev/null || true)" ]] || return 1
+  local name="$1" exchange_id="$2" path config_path identity intended_digest observed
+  local loaded_digest pid ticks
+  local -a rows=()
+  path="$(darkirc_generation_record_path "$exchange_id")" || return 1
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  mapfile -t rows <"$path" || return 1
+  [[ ${#rows[@]} == 3 ]] || return 1
+  [[ "${rows[0]}" =~ ^intended\ file\ ([0-9]+:[0-9]+:[0-9]+)\ (sha256:[0-9a-f]{64})\ ([1-9][0-9]{18})$ ]] || return 1
+  identity="${BASH_REMATCH[1]}"
+  intended_digest="${BASH_REMATCH[2]}"
+  observed="${BASH_REMATCH[3]}"
+  [[ "${rows[1]}" == "after file $identity $intended_digest 0" ]] || return 1
+  [[ "${rows[2]}" =~ ^loaded\ fd\ ([0-9]+:[0-9]+:[0-9]+)\ (sha256:[0-9a-f]{64})\ ([1-9][0-9]*):([0-9]+)$ ]] || return 1
+  [[ "${BASH_REMATCH[1]}" == "$identity" ]] || return 1
+  loaded_digest="${BASH_REMATCH[2]}"
+  pid="${BASH_REMATCH[3]}"
+  ticks="${BASH_REMATCH[4]}"
+  config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
+  [[ "$pid" == "$(darkirc_daemon_pid "$name")" ]] || return 1
+  darkirc_config_process_matches "$pid" "$config_path" "$identity" "$observed" || return 1
+  [[ "$(darkirc_process_start_ticks "$pid")" == "$ticks" ]] || return 1
   if [[ "$loaded_digest" == "$intended_digest" ]]; then
     printf 'match %s\n' "$intended_digest"
     return 0
@@ -842,102 +802,14 @@ darkirc_generation_record_clear() {  # <exchange-id>
   rm -f -- "$path"
 }
 
-# Print "sha256:<hex>" of the configuration the running daemon loaded, or fail.
-#
-# The adapter's /health carries no loaded-config fingerprint, so this evidence
-# is collected from the daemon process itself and is deliberately independent
-# of the health verdict. It is a verified restart tied to an unchanged
-# configuration generation:
-#
-# 1. The daemon's own argv must name this tenant's configuration path. A
-#    process started against any other path yields no evidence at all.
-# 2. The process must have started STRICTLY AFTER the configuration's last
-#    inode change, and the configuration must not change while it is being
-#    read. A process that started after the last change has only ever seen the
-#    current bytes, whether it still holds the file open or parsed it and
-#    closed it.
-# 3. The digest is taken through the daemon's own descriptor when it still
-#    holds one on the configuration's inode, so it names the file that process
-#    actually has rather than a path that may since have been replaced.
-#
-# BJR-4/BJT-2: the ordering uses subsecond boot-relative time, not /proc/stat's
-# whole-second btime (which can precede the real boot by nearly a second) or
-# file mtimes at one-second resolution. A reader that parsed version 1 and
-# closed it, followed by a same-second atomic replacement with version 2, must
-# not be accepted. Ambiguity within the clock/tick resolution yields NO
-# evidence, never a path digest; the caller keeps the intent recoverable
-# instead of treating missing evidence as a failed health check.
-#
-# Security-hunter 36931: neither remaining evidence source may be
-# attacker-writable. Two changes close that:
-#
-#   * The ordering leg compares against the inode's ctime, not its mtime. ctime
-#     is maintained by the kernel and cannot be backdated with `touch -d`,
-#     whereas mtime can; every content write, replacement, rename and chmod
-#     moves it forward. Reading the file — through the path or through
-#     /proc/<pid>/fd — does not move it, so a legitimate confirm is unaffected.
-#   * The descriptor leg selects the daemon's fd by INODE IDENTITY, not by
-#     readlink's path string. After an atomic replacement the held fd renders
-#     as "<path> (deleted)", so a path-string match silently misses and the
-#     gate falls back to hashing whatever bytes now sit at the path. An fd is
-#     only usable when it resolves to the same device:inode as the path.
-#
-# Kumo 36984: the path fallback is gone. A daemon that parsed the file and
-# closed it leaves no descriptor, and with only "the file changed before the
-# process started" as a bound an attacker who wrote the file BEFORE the
-# restart had their bytes certified. With no descriptor there is nothing that
-# proves what the daemon loaded, so this now yields NO evidence at all and the
-# caller keeps the intent recoverable (BJR-4). A parse-and-closed daemon is
-# normal, so that is a documented limit rather than a refusal: the operator
-# path records the intended generation across its own restart and compares
-# against that record instead.
-#
-# Both legs are required: an in-place overwrite keeps the inode and is caught
-# only by the ctime ordering, while a backdated atomic replacement is caught by
-# the ctime ordering and by the inode mismatch. Unverifiable evidence yields no
-# digest at all, never a path digest.
+# Diagnostic read using the same argv, ordering and descriptor checks as the
+# operator's capture. This alone cannot prove an activation restart.
 darkirc_loaded_config_digest() {
-  local name="$1" pid config_path argv field digest started_at before_id before_ns after_id
-  local before_inode before_ctime
-  require_cmd sha256sum
+  local name="$1" pid config_path pair
   config_path="$(tenant_state_dir "$name")/darkirc/darkirc_config.toml"
-  [[ -f "$config_path" && ! -L "$config_path" ]] || return 1
   pid="$(darkirc_daemon_pid "$name")" || return 1
-
-  # 1. argv must name this tenant's configuration path.
-  argv="$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null || true)"
-  [[ -n "$argv" ]] || return 1
-  local found_config=false previous=""
-  while IFS= read -r field; do
-    [[ "$previous" == --config && "$field" == "$config_path" ]] && found_config=true
-    previous="$field"
-  done <<<"$argv"
-  [[ "$found_config" == true ]] || return 1
-
-  # 2. The restart must prove the ordering against the inode's ctime. A process
-  #    that predates the last inode change is the "healthy service, stale
-  #    configuration" case health alone cannot see.
-  started_at="$(darkirc_process_start_time_ns "$pid")" || return 1
-  [[ "$started_at" =~ ^[0-9]+$ ]] || return 1
-  before_id="$(darkirc_config_identity "$config_path")" || return 1
-  before_inode="${before_id%% *}"
-  before_ctime="${before_id##* }"
-  before_ns="$(darkirc_timestamp_ns "$before_ctime")" || return 1
-  ((started_at > before_ns)) || return 1
-
-  # 3. The digest must come from the descriptor the process itself holds open
-  #    on this inode. There is no path fallback (Kumo 36984).
-  digest="$(darkirc_daemon_config_fd_digest "$pid" "$before_inode" 2>/dev/null || true)"
-  [[ -n "$digest" ]] || return 1
-
-  # 4. The generation must be unchanged across the read, or the digest
-  #    describes bytes that were not the ones the process started against. The
-  #    inode identity is compared as well as the ctime, so a replacement that
-  #    happens to land in the same clock tick is still refused.
-  after_id="$(darkirc_config_identity "$config_path")" || return 1
-  [[ "$after_id" == "$before_id" ]] || return 1
-  [[ "$digest" =~ ^([0-9a-f]{64})[[:space:]] ]] || return 1
-  printf 'sha256:%s\n' "${BASH_REMATCH[1]}"
+  pair="$(darkirc_daemon_config_generation "$pid" "$config_path")" || return 1
+  printf '%s\n' "${pair##* }"
 }
 
 # Print the sha256sum line for the descriptor <pid> holds on <device:inode>.
@@ -950,13 +822,15 @@ darkirc_loaded_config_digest() {
 # only sound discriminator. Descriptors that cannot be stat'd (sockets, pipes,
 # anonymous inodes) simply do not match.
 darkirc_daemon_config_fd_digest() {  # <pid> <device:inode>
-  local pid="$1" wanted="$2" link candidate
+  local pid="$1" wanted="$2" link candidate digest
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   [[ "$wanted" =~ ^[0-9]+:[0-9]+$ ]] || return 1
   for link in "/proc/$pid/fd/"*; do
     candidate="$(stat -Lc '%d:%i' -- "$link" 2>/dev/null || true)"
     [[ "$candidate" == "$wanted" ]] || continue
-    sha256sum -- "$link" 2>/dev/null || return 1
+    digest="$(sha256sum -- "$link" 2>/dev/null)" || return 1
+    [[ "$(stat -Lc '%d:%i' -- "$link" 2>/dev/null)" == "$wanted" ]] || return 1
+    printf '%s\n' "$digest"
     return 0
   done
   return 1
@@ -973,21 +847,9 @@ darkirc_timestamp_ns() {
   printf '%s\n' "$((10#$seconds * 1000000000 + 10#$fraction))"
 }
 
-# Print a conservative lower bound, in epoch nanoseconds, of a process's
-# start time, or fail.
-#
-# /proc/<pid> directory timestamps track activity, not exec, so they cannot be
-# used here. Field 22 of /proc/<pid>/stat is starttime in clock ticks since
-# boot; the comm field may contain spaces and parentheses, so everything up to
-# the last ')' is dropped before splitting. /proc/stat's btime only has
-# whole-second precision and can land almost a second before the true boot, so
-# pair /proc/uptime (boot-relative, centisecond precision) with a realtime read
-# taken immediately before it. Reading realtime first makes the derived boot
-# epoch a conservative lower bound; flooring starttime ticks is also
-# conservative. A process started after the config write therefore proves the
-# ordering, while a start within the resolution stays inconclusive.
-darkirc_process_start_time_ns() {
-  local pid="$1" stat_line rest ticks hz realtime_ns uptime uptime_ns tick_ns
+# PID plus field 22 identifies the process across separate operator commands.
+darkirc_process_start_ticks() {
+  local pid="$1" stat_line rest ticks
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   stat_line="$(<"/proc/$pid/stat")" || return 1
   # Drop through the last ')' so a comm containing spaces or parentheses
@@ -996,14 +858,22 @@ darkirc_process_start_time_ns() {
   # `rest` now starts at field 3 (state); starttime is field 22, so 20 more.
   ticks="$(awk '{ print $20; exit }' <<<"$rest")"
   [[ "$ticks" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$ticks"
+}
+
+# Read realtime first and allow for /proc/uptime truncating a centisecond.
+# The lower bound must strictly exceed ctime, even near a clock tick.
+darkirc_process_start_time_ns() {
+  local ticks hz realtime_ns uptime uptime_ns tick_ns
+  ticks="$(darkirc_process_start_ticks "$1")" || return 1
   hz="$(getconf CLK_TCK 2>/dev/null || true)"
   [[ "$hz" =~ ^[1-9][0-9]*$ ]] || return 1
   realtime_ns="$(date +%s%N 2>/dev/null || true)"
   [[ "$realtime_ns" =~ ^[0-9]+$ ]] || return 1
   uptime="$(awk 'NR == 1 { print $1; exit }' /proc/uptime 2>/dev/null || true)"
   uptime_ns="$(darkirc_timestamp_ns "$uptime")" || return 1
-  tick_ns=$((ticks * 1000000000 / hz))
-  printf '%s\n' "$((realtime_ns - uptime_ns + tick_ns))"
+  tick_ns=$((ticks / hz * 1000000000 + ticks % hz * 1000000000 / hz))
+  printf '%s\n' "$((realtime_ns - uptime_ns - 10000000 + tick_ns))"
 }
 
 # Restart the tenant's DarkIRC services through mt-admin's own init path.

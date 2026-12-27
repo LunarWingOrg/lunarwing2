@@ -2477,6 +2477,9 @@ darkirc_activation_restart_once() {  # <tenant> <what> [exchange-id]
         "$what: cannot record the intended DarkIRC configuration generation for '$name'; no service was restarted"
       return 1
     fi
+    # Leave a full clock tick and uptime rounding margin before the new PID
+    # can be born. The verifier still checks the observed ordering itself.
+    sleep 0.04 || return 1
   fi
   if ! darkirc_restart_services "$name"; then
     darkirc_activation_fail "$what: DarkIRC service restart failed for '$name'"

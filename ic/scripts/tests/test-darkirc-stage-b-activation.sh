@@ -326,7 +326,7 @@ for init in systemd openrc; do
       }
       _systemctl_user() { [[ "$init:$1:$2" == systemd:alice:restart ]] && simulated_restart "$3"; }
       _openrc_service() { [[ "$init:$2" == openrc:restart ]] && simulated_restart "$1"; }
-      record="$(darkirc_generation_record_path "$EXCHANGE")"
+      record="$(DARKIRC_WRITER_SCOPE="$SCOPE" darkirc_generation_record_path "$EXCHANGE")"
       rm -f "$record"
       case "$fault" in
         intended) darkirc_generation_record_intended() { return 1; } ;;

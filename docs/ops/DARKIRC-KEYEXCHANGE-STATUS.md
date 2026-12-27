@@ -226,8 +226,9 @@ both observations in admin-owned state the tenant cannot reach:
 
 The record lives under the DarkIRC writer lock root (`0700`, root-owned) beside
 the lock that already serializes every activation step, and holds no secret: a
-configuration digest, an inode identity and a process ID. A record is scoped to
-one exchange ID, whose shape is validated before it is used to build a path.
+configuration digest, device, inode, nanosecond ctime, observation time and
+process identity (PID and start ticks). The file name includes both the locked
+tenant scope and the validated exchange ID. Each restart replaces earlier rows.
 
 This is what makes the evidence an observation rather than a re-derivation. The
 pre-fix gate degraded to hashing the path whenever the daemon had parsed the
@@ -250,17 +251,15 @@ descriptor, and with no descriptor nothing observable proves what it read, so
 that now yields no evidence at all. That is a documented limit rather than a
 refusal, because a parse-and-closed loader is normal.
 
-Within a held descriptor, the fd leg is still selected by `stat -Lc '%d:%i'`
-**inode identity**, never by `readlink`'s path string: after an atomic
-replacement the surviving descriptor renders as `<path> (deleted)`, which a
-path-string match silently misses. The process must have started strictly after
-the configuration's last inode change, ordered by subsecond boot-relative start
-time against the nanosecond inode **ctime** — not `/proc/stat`'s whole-second
-`btime` and not a host-writable mtime. `ctime` is kernel-maintained and cannot
-be backdated with `touch -d`; every content write, replacement, rename and chmod
-moves it forward, while reading the file does not, so a legitimate confirmation
-is unaffected. A start within the clock/tick resolution is inconclusive and
-yields no evidence.
+Both confirmation and rollback use `darkirc_generation_verdict`. It requires
+one complete record, the same daemon invocation (including its configuration
+argument), and the same device, inode and **ctime** at capture and decision.
+The process must have started strictly after both the intended observation and
+the last inode change. mt-admin derives a conservative lower bound from process
+start ticks, realtime and `/proc/uptime`, allowing for centisecond truncation.
+An ambiguous start, reused PID, same-byte rewrite, replacement or older record
+format leaves the running configuration unverifiable. Backdating `mtime`
+cannot restore the kernel-maintained `ctime`.
 
 Every terminal path clears the record — a healthy confirmation, a rolled-back
 activation, a cancelled resolution and a retry — so no stale claim can be read

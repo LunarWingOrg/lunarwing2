@@ -51,7 +51,7 @@ write_config() {
 #
 # The argv must survive into the long-lived process, so the shim is a shell
 # script that waits WITHOUT exec-ing: the kernel hands it argv
-# [/bin/sh, <shim>, --config, <path>, 30], which is what /proc/<pid>/cmdline
+# [/bin/sh, <shim>, --config, <path>], which is what /proc/<pid>/cmdline
 # must show. A descriptor opened before exec is inherited and stays open.
 # Only the daemon's identity is stubbed; every /proc read is real.
 shim="$fixture/daemon-shim"
@@ -68,7 +68,7 @@ shim, path, hold = sys.argv[1], sys.argv[2], sys.argv[3]
 if hold == "true":
     fd = os.open(path, os.O_RDONLY)
     os.set_inheritable(fd, True)
-os.execv(shim, ["darkirc", "--config", path, "30"])
+os.execv(shim, ["darkirc", "--config", path])
 PYEOF
   STUB_PID=$!
   holder_pids+=("$STUB_PID")
@@ -238,6 +238,8 @@ fi
 # restart: the daemon's own descriptor, captured before anything else can move
 # the file. These cases drive that record directly against the real /proc reads.
 RECORD_EXCHANGE=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+# shellcheck disable=SC2034 # supplied by the real writer lock in production
+DARKIRC_WRITER_SCOPE=0123456789abcdef0123456789abcdef
 darkirc_generation_record_dir() { printf '%s\n' "$fixture/records"; }
 mkdir -p "$fixture/records"
 chmod 700 "$fixture/records"
@@ -252,33 +254,33 @@ fi
 darkirc_generation_record_path "$RECORD_EXCHANGE" >/dev/null 2>&1 \
   || fail "a valid exchange ID produced no record path"
 
-# A closed-file daemon records `loaded closed`, which is no evidence.
-write_config
-sleep 0.2
-spawn_holder "$config_path" false
-darkirc_generation_record_clear "$RECORD_EXCHANGE" || true
-darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the intended generation was not recorded"
-darkirc_generation_record_after "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the post-restart generation was not recorded"
-darkirc_generation_record_loaded "$RECORD_EXCHANGE" "$config_path" "$STUB_PID" \
-  || fail "the loaded generation was not recorded"
-if darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE" >/dev/null 2>&1; then
-  fail "a parse-and-closed daemon produced a generation verdict"
-fi
+record_start() {
+  write_config
+  darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path"
+  sleep 0.06
+}
+record_finish() {
+  darkirc_generation_record_after "$RECORD_EXCHANGE" "$config_path"
+  darkirc_generation_record_loaded "$RECORD_EXCHANGE" "$config_path" "$STUB_PID"
+}
+no_verdict() {
+  local output
+  if output="$(darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE" 2>/dev/null)" || [[ -n "$output" ]]; then
+    fail "generation verdict accepted $1"
+  fi
+}
+record="$(darkirc_generation_record_path "$RECORD_EXCHANGE")"
 
-# A daemon holding the file open records the generation it actually holds, and
-# only that produces a match.
-write_config
-sleep 0.2
+# A process with no independent load observation must still fail closed.
+record_start
+spawn_holder "$config_path" false
+record_finish
+grep -Fqx "loaded closed - - $STUB_PID" "$record" || fail "unavailable observation missing"
+no_verdict "a process without a configuration descriptor"
+
+record_start
 spawn_holder "$config_path" true
-darkirc_generation_record_clear "$RECORD_EXCHANGE" || true
-darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the intended generation was not recorded"
-darkirc_generation_record_after "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the post-restart generation was not recorded"
-darkirc_generation_record_loaded "$RECORD_EXCHANGE" "$config_path" "$STUB_PID" \
-  || fail "the loaded generation was not recorded"
+record_finish
 verdict="$(darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE")" \
   || fail "a held descriptor produced no generation verdict"
 [[ "${verdict%% *}" == match ]] \
@@ -286,37 +288,55 @@ verdict="$(darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE")" \
 [[ "${verdict##* }" == "$(expected_digest)" ]] \
   || fail "match digest ${verdict##* } != $(expected_digest)"
 
-# A file that moved across the restart window yields no claim at all: the
-# before and after observations describe different generations.
+(
+  export DARKIRC_WRITER_SCOPE=11111111111111111111111111111111
+  no_verdict "another scope's exchange"
+)
+(
+  darkirc_process_start_time_ns() { printf '1\n'; }
+  no_verdict "a process older than the recorded ctime"
+)
+(
+  darkirc_process_start_ticks() { printf '999999999999\n'; }
+  no_verdict "a reused PID"
+)
+(
+  STUB_PID=$$
+  no_verdict "another running daemon"
+)
 write_config
-sleep 0.2
-spawn_holder "$config_path" true
-darkirc_generation_record_clear "$RECORD_EXCHANGE" || true
-darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the intended generation was not recorded"
-printf 'irc_listen = "tcp://127.0.0.1:29993"\n' >"$config_path"
-darkirc_generation_record_after "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the post-restart generation was not recorded"
-darkirc_generation_record_loaded "$RECORD_EXCHANGE" "$config_path" "$STUB_PID" \
-  || fail "the loaded generation was not recorded"
-if darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE" >/dev/null 2>&1; then
-  fail "a generation that moved across the restart window produced a verdict"
-fi
+touch -d '2020-01-01' "$config_path"
+no_verdict "a same-byte in-place rewrite after capture"
 
-# A record whose recorded PID is no longer the running daemon describes a
-# process that has since been replaced, so it proves nothing.
-write_config
-sleep 0.2
+record_start
 spawn_holder "$config_path" true
-darkirc_generation_record_clear "$RECORD_EXCHANGE" || true
-darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the intended generation was not recorded"
-darkirc_generation_record_after "$RECORD_EXCHANGE" "$config_path" \
-  || fail "the post-restart generation was not recorded"
-darkirc_generation_record_loaded "$RECORD_EXCHANGE" "$config_path" 999999 \
-  || fail "the loaded generation was not recorded"
-if darkirc_generation_verdict "$TENANT" "$RECORD_EXCHANGE" >/dev/null 2>&1; then
-  fail "a record for a replaced process produced a verdict"
-fi
+record_finish
+cp -p "$config_path" "$attacker_path"
+mv -f "$attacker_path" "$config_path"
+no_verdict "a same-byte replacement after capture"
+
+record_start
+printf 'irc_listen = "tcp://127.0.0.1:29993"\n' >"$config_path"
+sleep 0.06
+spawn_holder "$config_path" true
+record_finish
+no_verdict "different generations across restart"
+
+record_start
+spawn_holder "$config_path" true
+darkirc_generation_record_intended "$RECORD_EXCHANGE" "$config_path"
+record_finish
+no_verdict "a daemon predating the intended record"
+
+record_start
+spawn_holder "$other_path" true
+record_finish
+no_verdict "wrong configuration argument"
+
+record_start
+spawn_holder "$config_path" true
+record_finish
+printf 'loaded closed - - 0\n' >>"$record"
+no_verdict "extra rows from another attempt"
 
 printf 'ALL TESTS PASSED\n'

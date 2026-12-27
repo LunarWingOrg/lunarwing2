@@ -100,11 +100,10 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    | `after` | the file on disk, hashed by root | immediately after the restart |
    | `loaded` | the daemon's own descriptor on the configuration's inode | after the restart |
 
-   A record holds no secret — a configuration digest, an inode identity and a
-   process ID — and is scoped to one exchange ID whose shape is validated before
-   it is used to build a path. This makes the evidence an observation rather
-   than a re-derivation: a confirmation that re-hashed the path would certify
-   whatever bytes are there now.
+   Each record belongs to a validated writer scope and exchange ID. A new
+   restart replaces earlier observations. Only one complete sequence of three
+   rows is accepted. It contains digests, device/inode/ctime, observation time
+   and the daemon's PID and raw start ticks. It contains no keys.
 
    **This closes the pre-start forge (note 36984, measured).** A daemon that
    parses its configuration and closes it leaves no descriptor, so the digest
@@ -117,30 +116,19 @@ therefore promotes a contact to `LocallyActivated` only when both hold:
    that now yields **no** evidence at all. A parse-and-closed loader is normal,
    so this is a documented limit rather than a refusal.
 
-   Within a held descriptor the ordering proof is unchanged: the daemon's argv
-   must name this tenant's configuration path, the process must have started
-   **strictly after** that file's last inode change, and the configuration must
-   not change while it is read. Process start is ordered through a subsecond
-   boot-relative clock (not `/proc/stat`'s whole-second `btime`) against the
-   nanosecond inode **ctime**, and the descriptor is selected by **inode
-   identity**: an atomic replacement leaves the held descriptor rendering as
-   `<path> (deleted)`, so a path-string match would miss it.
+   Both confirmation and rollback call `darkirc_generation_verdict`. It checks
+   the configuration argument, the current init-managed PID and its raw start
+   ticks, then requires process start **strictly after** the intended observation
+   and the file's last inode change. Realtime sampled before `/proc/uptime`,
+   less a centisecond for uptime truncation, gives a conservative boot epoch;
+   add the start ticks from `/proc/<pid>/stat`. A start within the resolution
+   stays inconclusive.
 
-   Neither evidence source is host-writable. `ctime` is maintained by the
-   kernel and cannot be backdated with `touch -d`, unlike `mtime`; every content
-   write, replacement, rename and chmod moves it forward, while reading the file
-   — through the path or through `/proc/<pid>/fd` — does not. Identity selection
-   uses `stat -Lc '%d:%i'`, which still resolves for an unlinked inode. Both
-   legs are required: an in-place overwrite keeps the inode and is caught only
-   by the `ctime` ordering, while a backdated atomic replacement is caught by
-   the ordering and by the inode mismatch. Unverifiable evidence yields **no**
-   digest, never a path digest.
-
-   A start within the clock/tick resolution is inconclusive and yields **no**
-   evidence. So does a generation that moved across the restart window — the
-   before and after observations describe different files, so no claim about
-   what the daemon loaded can be made — and so does a record whose PID is no
-   longer the running daemon.
+   Device, inode and nanosecond **ctime** must agree across both file reads,
+   the descriptor observation and the final verdict. Inode identity catches
+   atomic replacement even for equal bytes. Kernel-maintained ctime catches
+   in-place rewrites even after `touch -d` backdates mtime. A changed generation,
+   a reused PID or an incomplete or older record yields no evidence.
 
 Three verdict outcomes are kept deliberately distinct:
 
