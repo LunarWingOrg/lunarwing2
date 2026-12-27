@@ -498,6 +498,11 @@ Commands:
   reset-build-stage <name>         Reset the build stage marker to "nothing built"
                                    (TD-5: called by upgrade-tenant.sh before the stop)
 
+  last-stop-phase <name>           Print how far stop-tenant-for-upgrade got:
+                                   start = checking prerequisites, refused =
+                                   prerequisite rejected, started = stop committed,
+                                   unknown = no valid matching marker
+
   build-opencode2-worker           Build the OpenCode 2 worker Docker image
     --no-cache                     Force a full rebuild without Docker cache
     --with-toolchains              Include Rust/Go/C++ toolchains (default: slim)
@@ -555,6 +560,9 @@ Commands:
   cleanup-legacy-weechat <name>   Remove obsolete weechat-<name> service
   restart-weechat-adapter <name>  Restart adapter through detected init system
   stop-tenant-for-upgrade <name>  Verify settled DarkIRC state and stop atomically (preflights opencode2 builder floor)
+                                   Exits 20 when a prerequisite refuses before
+                                   the stop; read last-stop-phase to classify
+                                   any other nonzero exit
   migration-export-boundary <name> [export options]
                                   Run export under retained lifecycle/DarkIRC locks
   restart-tenant <name>           Stop then start
@@ -1454,6 +1462,14 @@ main() {
       require_root
       [[ -n "${1:-}" ]] || die "usage: last-build-stage <name>"
       upgrade_last_completed_stage "$(sanitize_name "$1")"
+      ;;
+
+    last-stop-phase)
+      # WI#1283: read the root-owned marker. The wrapper requests its own
+      # attempt; a standalone query reports the latest recorded phase.
+      require_root
+      [[ -n "${1:-}" ]] || die "usage: last-stop-phase <name>"
+      upgrade_last_stop_phase "$(sanitize_name "$1")"
       ;;
 
     reset-build-stage)

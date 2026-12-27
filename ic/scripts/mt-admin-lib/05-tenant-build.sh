@@ -1158,6 +1158,57 @@ upgrade_daemon_stage_state() {  # <name>
   fi
 }
 
+# WI#1283: which phase of stop_tenant_for_upgrade this run reached. A nonzero
+# exit from that boundary used to mean "the stop may already have happened", so
+# a refused pre-stop prerequisite (DarkIRC migration-ready, opencode2 builder
+# floor, LunarDepth preflight) reached recovery code that restored worker images
+# and started a tenant mt-admin never stopped. The marker is recorded by the
+# boundary itself and read back by the wrapper.
+#
+# Same root-owned 0700 marker directory as the build-stage file (run-291 TD-2):
+# the tenant must not be able to forge or erase the phase of a stop.
+tenant_stop_phase_file() {
+  printf '%s' "${LUNARWING_MT_STOP_PHASE_FILE:-$(_tenant_marker_dir)/$1-stop-phase}"
+}
+
+# Append the decision before returning a refusal or calling stop_tenant.
+_record_stop_phase() {  # <name> <phase>
+  printf '%s\n' "$2" >>"$(tenant_stop_phase_file "$1")"
+}
+
+# A wrapper attempt can fail before this reset. Tag its marker so the wrapper
+# can distinguish that failure from a previous attempt's pre-stop refusal.
+_reset_stop_phase_file() {  # <name>
+  local path
+  path="$(tenant_stop_phase_file "$1")" || return 1
+  if [[ -n "${LUNARWING_MT_STOP_ATTEMPT:-}" ]]; then
+    printf 'attempt=%s\nstart\n' "$LUNARWING_MT_STOP_ATTEMPT" >"$path"
+  else
+    printf 'start\n' >"$path"
+  fi
+}
+
+# An operator can read the latest attempt. The wrapper may only use its own.
+# Accept only sequences the boundary writes, including an early exit at start.
+upgrade_last_stop_phase() {  # <name>
+  local file record attempt="${LUNARWING_MT_STOP_ATTEMPT:-}"
+  file="$(tenant_stop_phase_file "$1")"
+  if [[ ! -f "$file" ]] || ! record="$(cat -- "$file" 2>/dev/null)" \
+    || [[ -n "$attempt" && "$record" != "attempt=$attempt"$'\n'* ]]; then
+    printf 'unknown'
+    return 0
+  fi
+  if [[ "$record" == attempt=*$'\n'* ]]; then
+    record="${record#*$'\n'}"
+  fi
+  case "$record" in
+    start) printf 'start' ;;
+    $'start\nrefused') printf 'refused' ;;
+    $'start\nstarted') printf 'started' ;;
+    *) printf 'unknown' ;;
+  esac
+}
+
 # WI#527: worker lanes built to candidate tags before the stop, oldest first.
 upgrade_candidate_lanes() {  # <name>
   local file

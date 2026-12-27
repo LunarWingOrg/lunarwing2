@@ -97,8 +97,9 @@ export BUILD_LOCK="$fixture/build.lock"
 TENANT_LIFECYCLE_LOCK_DIR="$fixture/locks"
 export TENANT_LIFECYCLE_LOCK_DIR
 export LUNARWING_MT_BUILD_STAGE_FILE="$TENANT_LIFECYCLE_LOCK_DIR/test-build-stages"
+export LUNARWING_MT_STOP_PHASE_FILE="$TENANT_LIFECYCLE_LOCK_DIR/fixture-stop-phase"
 export LUNARWING_MT_CANDIDATE_LANES_FILE="$TENANT_LIFECYCLE_LOCK_DIR/test-candidate-lanes"
-mkdir -p "$TENANT_LIFECYCLE_LOCK_DIR"
+mkdir -m 700 "$TENANT_LIFECYCLE_LOCK_DIR"
 tenant_state_dir() { printf '%s/state' "$fixture"; }
 mkdir -p "$fixture/state"
 
@@ -547,7 +548,7 @@ capture converge_after_failed_upgrade 'tenant build failed (exit 1)'
 if [[ "$rc" -eq 0 || "$output" != *'automatic restore FAILED'* ]]; then
   fail "wrapper misreported a failed restart (rc=$rc): $output"
 else
-  pass 'wrapper reports a failed restart as the tenant remaining stopped'
+  pass 'wrapper reports a failed restart without claiming a successful restore'
 fi
 
 # 5d. WI#708: a mark left by an aborted run must not leak into a later
@@ -910,6 +911,191 @@ if [[ "$stage_missing" != unknown ]]; then
 else
   pass 'a missing build-stage marker is fail-closed (unknown), not none'
 fi
+
+# ── 8. WI#1283: pre-stop refusals leave services and promoted images alone ────
+if ! declare -F _reset_stop_phase_file >/dev/null; then
+  fail 'mt-admin has no stop-phase marker helpers'
+fi
+[[ "${EXIT_STOP_REFUSED:-}" == 20 ]] \
+  || fail "the pre-stop refusal status is '${EXIT_STOP_REFUSED:-unset}' (expected 20)"
+
+# Use the fixture's actual permissions and inodes for the lifecycle lock.
+unset -f stat
+tenant_darkirc_enabled() { return 0; }
+darkirc_writer_lock() { :; }
+darkirc_writer_unlock() { :; }
+darkirc_scope_id() { printf '%s' "$REFUSED_SCOPE_ID"; }
+run_darkirc_key_helper() { [[ "${REFUSED_MIGRATION_READY:-true}" == true ]]; }
+stop_tenant() { printf 'stop\n' >>"$REFUSED_EVENTS"; return 0; }
+tenant_worker_enabled() { return 1; }
+
+REFUSED_EVENTS="$fixture/refused-events"
+: >"$REFUSED_EVENTS"
+REFUSED_SCOPE_ID="0123456789abcdef0123456789abcdef"
+REFUSED_MIGRATION_READY=false
+capture stop_tenant_for_upgrade fixture
+if [[ "$rc" != "${EXIT_STOP_REFUSED:-20}" ]]; then
+  fail "a refused DarkIRC readiness check exited $rc (expected $EXIT_STOP_REFUSED): $output"
+elif [[ -s "$REFUSED_EVENTS" ]]; then
+  fail "a refused readiness check still stopped the tenant: $(cat "$REFUSED_EVENTS")"
+elif [[ "$(upgrade_last_stop_phase fixture)" != refused ]]; then
+  fail "a refused readiness check recorded '$(upgrade_last_stop_phase fixture)' (expected refused)"
+elif [[ "$output" != *'was not stopped'* ]]; then
+  fail "a refused readiness check did not say the tenant was not stopped: $output"
+else
+  pass 'a refused DarkIRC readiness check records a refusal and never calls stop_tenant'
+fi
+
+# An unusable scope ID must also return the explicit refusal status.
+: >"$REFUSED_EVENTS"
+REFUSED_SCOPE_ID="not-a-scope"
+capture stop_tenant_for_upgrade fixture
+if [[ "$rc" != "$EXIT_STOP_REFUSED" || -s "$REFUSED_EVENTS" || "$(upgrade_last_stop_phase fixture)" != refused ]]; then
+  fail "an invalid DarkIRC scope id was not a clean pre-stop refusal (rc=$rc): $output"
+else
+  pass 'an unusable DarkIRC scope id refuses before the stop without dying'
+fi
+
+# A committed stop records "started" before it stops anything, so a stop that
+# fails halfway can never be read back as a pre-stop refusal.
+: >"$REFUSED_EVENTS"
+REFUSED_SCOPE_ID="0123456789abcdef0123456789abcdef"
+REFUSED_MIGRATION_READY=true
+stop_tenant() { printf 'stop\n' >>"$REFUSED_EVENTS"; return 7; }
+capture stop_tenant_for_upgrade fixture
+if [[ "$rc" != 7 || "$(upgrade_last_stop_phase fixture)" != started ]]; then
+  fail "a failing stop recorded '$(upgrade_last_stop_phase fixture)' (rc=$rc); expected started"
+else
+  pass 'a stop that began and failed records started, not a refusal'
+fi
+
+# A missing marker is fail-closed: the wrapper must keep the full recovery path.
+rm -f "$(tenant_stop_phase_file fixture)"
+if [[ "$(upgrade_last_stop_phase fixture)" != unknown ]]; then
+  fail "a missing stop-phase marker read as '$(upgrade_last_stop_phase fixture)' (expected unknown)"
+else
+  pass 'a missing stop-phase marker is fail-closed (unknown), not a refusal'
+fi
+
+# Exercise the wrapper and the mt-admin stop/marker verbs together with
+# offline fixtures for the registry, writer lock, readiness, services, images and Git.
+wrapper_stop="$(awk '/^stop_and_rebuild\(\) \{/{f=1} f{print} f&&/^\}$/{f=0}' "$wrapper")"
+wrapper_classify="$(awk '/^classify_stop_outcome\(\) \{/{f=1} f{print} f&&/^\}$/{f=0}' "$wrapper")"
+[[ "$wrapper_stop" == *'stop_and_rebuild() {'* ]] || fail 'wrapper has no stop_and_rebuild helper'
+[[ "$wrapper_classify" == *'classify_stop_outcome() {'* ]] || fail 'wrapper has no classify_stop_outcome helper'
+
+MT=wrapper_mt_admin
+SKIP_BUILD=false
+STASHED=true
+eval "$wrapper_stop"
+eval "$wrapper_classify"
+
+# Keep the wrapper's lifecycle lock held across the child exit and phase read.
+lifecycle_fd=""
+_lw_lock_open_fd "$TENANT_LIFECYCLE_LOCK_DIR/$TENANT.lock" lifecycle_fd
+flock -x "$lifecycle_fd"
+export LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_FD="$lifecycle_fd"
+export LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_TENANT="$TENANT"
+unset LUNARWING_SERVICE_MANAGER
+OPENRC_INITD_DIR="$fixture/init.d"
+mkdir -p "$OPENRC_INITD_DIR"
+wrapper_mt_admin() (
+  case "$1" in
+    stop-tenant-for-upgrade)
+      if [[ "$scenario" == stale-* ]]; then
+        # A directory cannot be truncated, even by root. The reader still
+        # sees the previous attempt's file after this child exits.
+        LUNARWING_MT_STOP_PHASE_FILE="$TENANT_LIFECYCLE_LOCK_DIR"
+      fi
+      main "$@" ;;
+    last-stop-phase|reset-build-stage|last-build-stage) main "$@" ;;
+    *) mt_admin_stub "$@" ;;
+  esac
+)
+darkirc_writer_lock() {
+  printf 'lock %s\n' "$INIT_SYSTEM" >>"$FIXTURE_EVENTS"
+  if [[ "$scenario" == early-exit ]]; then die 'writer lock unavailable'; fi
+  DARKIRC_WRITER_LOCK_HELD=true
+}
+darkirc_writer_unlock() {
+  printf 'unlock\n' >>"$FIXTURE_EVENTS"
+  # BLA-1: the refusal is durable, but the wrapper never receives exit 20.
+  if [[ "$scenario" == interrupted ]]; then exit 143; fi
+  DARKIRC_WRITER_LOCK_HELD=false
+}
+run_darkirc_key_helper() {
+  [[ "$DARKIRC_WRITER_LOCK_HELD" == true && "$2" == migration-ready ]] || die 'missing writer lock or readiness check'
+  printf 'readiness\n' >>"$FIXTURE_EVENTS"
+  [[ "$scenario" != refused && "$scenario" != interrupted ]]
+}
+stop_tenant() {
+  printf 'stop\n' >>"$FIXTURE_EVENTS"
+  case "$scenario" in
+    missing-phase) rm -f "$(tenant_stop_phase_file "$1")" ;;
+    bad-phase) _record_stop_phase "$1" unrecognized ;;
+    missing-stage) rm -f "$(tenant_build_stage_file "$1")" ;;
+    success) return 0 ;;
+  esac
+  return 7
+}
+sudo() {
+  case "$*" in
+    "-u $TENANT git -C $LWROOT checkout $PRIOR_REV") printf 'checkout\n' >>"$FIXTURE_EVENTS" ;;
+    "-u $TENANT git -C $LWROOT stash pop") printf 'stash\n' >>"$FIXTURE_EVENTS" ;;
+    *) return 64 ;;
+  esac
+}
+
+check_wrapper_stop() {  # <scenario> <expected calls> <diagnostic> [expected rc]
+  local scenario="$1" calls
+  : >"$FIXTURE_EVENTS"
+  capture stop_and_rebuild
+  calls="$(<"$FIXTURE_EVENTS")"
+  if [[ "$rc" != "${4:-1}" || "$calls" != "ensure-darkirc-release fixture"$'\n'"$2" || "$output" != *"$3"* ]]; then
+    fail "$INIT_SYSTEM $scenario (rc=$rc): $output; calls: $calls"
+  elif [[ "$output" == *'remains stopped'* || "$output" == *'was built (unknown)'* ]]; then
+    fail "$INIT_SYSTEM $scenario claimed an unverified state: $output"
+  elif [[ "$scenario" == stale-* && "$(upgrade_last_stop_phase fixture)" != "${scenario#stale-}" ]]; then
+    fail "$INIT_SYSTEM $scenario did not preserve the previous attempt's marker"
+  elif [[ "$scenario" == refused || "$scenario" == interrupted ]]; then
+    if [[ "$output" == *'DarkIRC migration state is not settled'*'neither started nor verified'* \
+        && "$(upgrade_last_stop_phase fixture)" == refused ]]; then
+      pass "$INIT_SYSTEM $scenario: readiness refusal only cleans candidates, checkout and stash"
+    else
+      fail "$INIT_SYSTEM $scenario lost the recorded prerequisite refusal: $output"
+    fi
+  else
+    pass "$INIT_SYSTEM wrapper recovery: $scenario"
+  fi
+}
+
+cleanup_calls=$'cleanup-worker-candidates fixture\ncheckout\nstash'
+restore_calls=$'restore-worker-images fixture\ncheckout\nstash\nstart-tenant fixture'
+for wrapper_init in systemd openrc; do
+  INIT_SYSTEM="$wrapper_init"
+  WRAPPER_START_FAIL=0
+  lock_attempt="lock $wrapper_init"$'\n'
+  ready="${lock_attempt}"$'readiness\n'
+  stopped="${ready}"$'stop\nunlock\n'
+  check_wrapper_stop refused "${ready}unlock"$'\n'"$cleanup_calls" 'never stopped'
+  check_wrapper_stop interrupted "${ready}unlock"$'\n'"$cleanup_calls" 'never stopped'
+  # Leave the previous attempt's real marker in place when initialization fails.
+  check_wrapper_stop stale-refused "$restore_calls" 'outcome: unknown'
+  check_wrapper_stop early-exit "$lock_attempt$cleanup_calls" 'never stopped'
+  check_wrapper_stop stale-start "$restore_calls" 'outcome: unknown'
+  check_wrapper_stop partial "$stopped$restore_calls" 'outcome: started'
+  check_wrapper_stop missing-phase "$stopped$restore_calls" 'outcome: unknown'
+  check_wrapper_stop bad-phase "$stopped$restore_calls" 'outcome: unknown'
+  check_wrapper_stop missing-stage "${stopped}restore-worker-images fixture" 'unverified'
+  if [[ "$output" != *"$MT status fixture"*"$MT stop-tenant fixture"*'checkout '"$PRIOR_REV"*"$MT start-tenant fixture"* ]]; then
+    fail "$wrapper_init unknown stage must give status before manual rollback steps: $output"
+  fi
+  check_wrapper_stop success "${stopped}cleanup-legacy-weechat fixture" '' 0
+  WRAPPER_START_FAIL=1
+  check_wrapper_stop failed-restart "$stopped$restore_calls" 'did not establish'
+done
+flock -u "$lifecycle_fd"
+exec {lifecycle_fd}>&-
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$failures"

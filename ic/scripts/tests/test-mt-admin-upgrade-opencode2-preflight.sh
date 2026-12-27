@@ -36,6 +36,9 @@ target="$(git -C "$fixture_repo" rev-parse HEAD)"
 LUNARWING_ROOT="$fixture/origin.git"
 
 export BUILD_LOCK="$fixture/build.lock"
+# The stop boundary prepares the lifecycle directory even with a file override.
+export TENANT_LIFECYCLE_LOCK_DIR="$fixture"
+export LUNARWING_MT_STOP_PHASE_FILE="$fixture/fixture-stop-phase"
 events="$fixture/events"
 : >"$events"
 
