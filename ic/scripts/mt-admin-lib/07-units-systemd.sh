@@ -1024,6 +1024,13 @@ EOF
 
     # DarkIRC daemon unit
     install_darkirc_config_exec || return 1
+    # WI#1280: UMask only governs what the daemon creates, so a legacy or
+    # pre-hardening state/darkirc keeps its wider mode across a restart. The
+    # key helper requires exact 0700 and fails closed, so re-assert the mode
+    # before every start. The unit runs as the tenant, which already owns the
+    # directory; no ownership change is made here.
+    local darkirc_config_dir
+    darkirc_config_dir="$(tenant_state_dir "$name")/darkirc"
     _write_systemd_unit "$name" "$user_unit_dir/lunarwing-darkirc-${name}.service" 644 <<EOF \
       || return 1
 [Unit]
@@ -1032,6 +1039,9 @@ After=network.target
 
 [Service]
 Type=simple
+# The key helper requires this directory to stay private across a restart.
+ExecStartPre=/usr/bin/test ! -L $darkirc_config_dir
+ExecStartPre=/usr/bin/install -d -m 0700 $darkirc_config_dir
 ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$name")/darkirc/darkirc_config.toml
 Restart=always
 RestartSec=10
