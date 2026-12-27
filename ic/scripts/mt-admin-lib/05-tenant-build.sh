@@ -1158,6 +1158,49 @@ upgrade_daemon_stage_state() {  # <name>
   fi
 }
 
+# WI#1283: which phase of stop_tenant_for_upgrade this run reached. A nonzero
+# exit from that boundary used to mean "the stop may already have happened", so
+# a refused pre-stop prerequisite (DarkIRC migration-ready, opencode2 builder
+# floor, LunarDepth preflight) reached recovery code that restored worker images
+# and started a tenant mt-admin never stopped. The marker is recorded by the
+# boundary itself and read back by the wrapper.
+#
+# Same root-owned 0700 marker directory as the build-stage file (run-291 TD-2):
+# the tenant must not be able to forge or erase the phase of a stop.
+tenant_stop_phase_file() {
+  printf '%s' "${LUNARWING_MT_STOP_PHASE_FILE:-$(_tenant_marker_dir)/$1-stop-phase}"
+}
+
+# Append one phase to the boundary's marker. Phases are append-only so a
+# partially failed stop stays visible after a later "started" record.
+_record_stop_phase() {  # <name> <phase>
+  printf '%s\n' "$2" >>"$(tenant_stop_phase_file "$1")"
+}
+
+# Start a fresh marker for a boundary attempt. The literal "start" sentinel keeps
+# "no stop phase reached yet" distinguishable from "marker unreadable"
+# (run-294 TJ-9), so an unreadable marker never reads as a pre-stop refusal.
+_reset_stop_phase_file() {  # <name>
+  local path
+  path="$(tenant_stop_phase_file "$1")"
+  : >"$path"
+  printf 'start\n' >>"$path"
+}
+
+# WI#1283: the last phase recorded for <name>, or "unknown" when the marker is
+# missing or unreadable. Callers must treat "unknown" as fail-closed (the stop
+# outcome is unproven), never as a pre-stop refusal.
+upgrade_last_stop_phase() {  # <name>
+  local file last=""
+  file="$(tenant_stop_phase_file "$1")"
+  [[ -e "$file" ]] || { printf 'unknown'; return 0; }
+  last="$(grep -v '^[[:space:]]*$' "$file" 2>/dev/null | tail -n 1 || true)"
+  case "$last" in
+    "") printf 'unknown' ;;
+    *) printf '%s' "$last" ;;
+  esac
+}
+
 # WI#527: worker lanes built to candidate tags before the stop, oldest first.
 upgrade_candidate_lanes() {  # <name>
   local file
