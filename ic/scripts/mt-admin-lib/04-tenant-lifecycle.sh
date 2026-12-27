@@ -840,38 +840,6 @@ darkirc_generation_record_clear() {  # <exchange-id>
   rm -f -- "$path"
 }
 
-# Print "<device>:<inode>" of the descriptor <pid> holds on <path>'s inode.
-#
-# Selection is by inode identity, never by readlink's path string: after an
-# atomic replacement the surviving descriptor renders as "<path> (deleted)",
-# which a path-string match would miss.
-darkirc_daemon_config_fd_identity() {  # <pid> <path>
-  local pid="$1" path="$2" wanted link candidate
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  wanted="$(stat -c '%d:%i' -- "$path" 2>/dev/null)" || return 1
-  for link in "/proc/$pid/fd/"*; do
-    candidate="$(stat -Lc '%d:%i' -- "$link" 2>/dev/null || true)"
-    [[ "$candidate" == "$wanted" ]] || continue
-    printf '%s\n' "${link##*/}"
-    return 0
-  done
-  return 1
-}
-
-# Print the descriptor number <pid> holds on <device:inode>, or fail.
-darkirc_daemon_config_fd_link() {  # <pid> <device:inode>
-  local pid="$1" wanted="$2" link candidate
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  [[ "$wanted" =~ ^[0-9]+:[0-9]+$ ]] || return 1
-  for link in "/proc/$pid/fd/"*; do
-    candidate="$(stat -Lc '%d:%i' -- "$link" 2>/dev/null || true)"
-    [[ "$candidate" == "$wanted" ]] || continue
-    printf '%s\n' "${link##*/}"
-    return 0
-  done
-  return 1
-}
-
 # Print "sha256:<hex>" of the configuration the running daemon loaded, or fail.
 #
 # The adapter's /health carries no loaded-config fingerprint, so this evidence

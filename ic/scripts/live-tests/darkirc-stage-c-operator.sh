@@ -68,10 +68,31 @@ ports_registry_init() { :; }
 # Keep the actual intent digest and confirmation checks in the helper.
 darkirc_restart_services() { [[ $operation == activate ]]; }
 darkirc_health_strict() { [[ $operation == confirm-activation ]]; }
-darkirc_loaded_config_digest() {
-  [[ $operation == confirm-activation ]] || return 1
-  printf 'sha256:%s\n' "$(sha256sum "$(tenant_state_dir "$1")/darkirc/darkirc_config.toml" | cut -d' ' -f1)"
+# Kumo 36984: the confirm path reads the admin-owned generation record, not a
+# live path digest, and the record is written around the restart mt-admin
+# performs itself. There is no host daemon here, so the record is modelled
+# directly: an activation restart records the intended and post-restart
+# generations of the real configuration file, and the confirmation reports the
+# match the helper's own intent digest has to agree with.
+darkirc_generation_record_intended() {
+  [[ $operation == activate ]] || return 0
+  darkirc_config_generation "$2" >/dev/null
 }
+darkirc_generation_record_after() {
+  [[ $operation == activate ]] || return 0
+  darkirc_config_generation "$2" >/dev/null
+}
+darkirc_generation_record_loaded() {
+  [[ $operation == activate ]] || return 0
+  darkirc_generation_record_append "$1" loaded fd \
+    "$(darkirc_config_generation "$2")" "$3"
+}
+darkirc_generation_verdict() {
+  [[ $operation == confirm-activation ]] || return 1
+  printf 'match %s\n' \
+    "sha256:$(sha256sum "$(tenant_state_dir "$1")/darkirc/darkirc_config.toml" | cut -d' ' -f1)"
+}
+darkirc_generation_record_clear() { return 0; }
 [[ $1 == stage-c-op-* ]] || die "expected a synthetic tenant"
 jq -n --arg name "$1" --arg scope "$2" \
   '{tenants:{($name):{enable_darkirc:true,darkirc_scope_id:$scope}}}' >"$PORTS_REGISTRY"
