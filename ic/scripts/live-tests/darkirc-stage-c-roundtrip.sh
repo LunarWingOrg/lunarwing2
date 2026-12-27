@@ -201,7 +201,10 @@ assert_stage_c_gated
 for command in cargo rustc taskset unshare mount realpath jq flock sha256sum install python3; do
   command -v "$command" >/dev/null 2>&1 || die "missing required tool: $command"
 done
-/usr/bin/python3 -I -c 'import tomllib' || die "the test loader requires Python 3.11 or newer"
+# Resolve the interpreter the same way the loader fixture does, through PATH.
+# An absolute /usr/bin/python3 does not exist on every image, and the loader
+# runs inside the namespace where only PATH can be relied on.
+python3 -I -c 'import tomllib' || die "the test loader requires Python 3.11 or newer"
 
 cd "$IC_DIR" || die "cannot enter $IC_DIR"
 host="$(rustc -vV | awk '/^host:/ {print $2}')" || die "cannot determine Rust host"
