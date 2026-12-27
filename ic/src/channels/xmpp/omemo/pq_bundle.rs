@@ -262,8 +262,8 @@ pub(super) struct PqIdentity {
 impl PqIdentity {
     /// Generate a fresh hybrid identity and KEM signed pre-key.
     pub(super) fn generate() -> Result<Self, PqBundleError> {
-        let context =
-            Context::new(DefaultCrypto).map_err(|error| PqBundleError::Signal(error.to_string()))?;
+        let context = Context::new(DefaultCrypto)
+            .map_err(|error| PqBundleError::Signal(error.to_string()))?;
         let classical = libsignal_protocol::generate_key_pair(&context)
             .map_err(|error| PqBundleError::Signal(error.to_string()))?;
         let identity_key_pair = IdentityKeyPair::new(&classical.public(), &classical.private())
@@ -302,8 +302,8 @@ impl PqIdentity {
     /// §4.9.1 calls this "a plain XEdDSA signature with the classical identity
     /// key", which is what `curve_calculate_signature` produces.
     fn sign_classical(&self, message: &[u8]) -> Result<Vec<u8>, PqBundleError> {
-        let context =
-            Context::new(DefaultCrypto).map_err(|error| PqBundleError::Signal(error.to_string()))?;
+        let context = Context::new(DefaultCrypto)
+            .map_err(|error| PqBundleError::Signal(error.to_string()))?;
         let signature = libsignal_protocol::calculate_signature(
             &context,
             &self.identity_key_pair.private(),
@@ -330,7 +330,6 @@ impl PqIdentity {
         Ok(signature)
     }
 }
-
 
 /// Sign one raw ML-KEM public key with the classical identity key, as
 /// `<kem-spks>` and each `<kem-pk>` `sig` require.
@@ -444,7 +443,6 @@ pub(super) fn produce_bundle(
 /// The raw ML-KEM-1024 public key bytes, as §4.9.1's `KEM-SPK` and `pub`
 /// define them: exactly what the bundle base64-encodes.
 fn kem_raw_public(key: &DecapsulationKey1024) -> Vec<u8> {
-    use ml_kem::kem::Decapsulator;
     key.encapsulation_key().to_bytes().as_slice().to_vec()
 }
 
@@ -478,7 +476,6 @@ fn append_text_element(
     parent.append_child(builder.append(Node::Text(text.to_string())).build());
     Ok(())
 }
-
 
 /// The child element `name` in this namespace, or `MissingElement`.
 ///
@@ -574,7 +571,11 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
         ik: decode_element(ik_element, "ik", 33)?,
         kem_spk_id: parse_id(kem_spk_element, "id")?,
         kem_spk: kem_spk_wire[1..].to_vec(),
-        kem_spks: decode_element(required_child(&bundle, "kem-spks")?, "kem-spks", KEM_SIG_LEN)?,
+        kem_spks: decode_element(
+            required_child(&bundle, "kem-spks")?,
+            "kem-spks",
+            KEM_SIG_LEN,
+        )?,
         kem_prekeys,
         pq_ik: decode_element(pq_ik_element, "pq-ik", PQ_IK_LEN)?,
         pq_sig: decode_element(required_child(&bundle, "pq-sig")?, "pq-sig", PQ_SIG_LEN)?,
@@ -612,9 +613,7 @@ pub(super) const ML_KEM_1024_PUBLIC_LEN: usize = 1568;
 /// `sig`, a bad `<pq-sig>` and a bad `<ik-sig>` are each their own refusal.
 /// §4.9.4: a bundle that fails any of them is refused, never downgraded to
 /// classical-only.
-pub(super) fn verify_bundle(
-    parsed: &ParsedBundle,
-) -> Result<(Vec<u8>, Vec<u8>), PqBundleError> {
+pub(super) fn verify_bundle(parsed: &ParsedBundle) -> Result<(Vec<u8>, Vec<u8>), PqBundleError> {
     let context =
         Context::new(DefaultCrypto).map_err(|error| PqBundleError::Signal(error.to_string()))?;
 
@@ -771,8 +770,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
         let document = produce_bundle(&identity, 42, &signed_prekey, 1, &[(200, one_time)])
             .expect("a fresh identity must produce a bundle");
@@ -783,7 +782,11 @@ mod tests {
         assert_eq!(parsed.spk.len(), 33, "§4.9.1: the type-prefixed SPK form");
         assert_eq!(parsed.ik.len(), 33, "§4.9.1: the type-prefixed IK form");
         assert_eq!(parsed.pq_ik.len(), PQ_IK_LEN, "§4.9.1: 2592-byte ML-DSA-87");
-        assert_eq!(parsed.pq_sig.len(), PQ_SIG_LEN, "§4.9.1: 4627-byte signature");
+        assert_eq!(
+            parsed.pq_sig.len(),
+            PQ_SIG_LEN,
+            "§4.9.1: 4627-byte signature"
+        );
         assert_eq!(parsed.ik_sig.len(), IK_SIG_LEN, "§4.3.1: 64-byte XEdDSA");
         assert_eq!(parsed.kem_spks.len(), KEM_SIG_LEN);
         assert_eq!(
@@ -793,7 +796,10 @@ mod tests {
         );
         assert_eq!(parsed.kem_prekeys.len(), 1);
         assert_eq!(parsed.kem_prekeys[0].id, 200);
-        assert_eq!(parsed.kem_prekeys[0].public_key.len(), ML_KEM_1024_PUBLIC_LEN);
+        assert_eq!(
+            parsed.kem_prekeys[0].public_key.len(),
+            ML_KEM_1024_PUBLIC_LEN
+        );
 
         // §4.3.2: unknown additional children are ignored, so a document that
         // gained a future element still parses to the same fields.
@@ -818,8 +824,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
         let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
         let parsed = parse_bundle(&document).unwrap();
@@ -851,21 +857,14 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let first = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
-        let second = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
-        let replacement = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let first = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
+        let second =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
+        let replacement =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
-        let document = produce_bundle(
-            &identity,
-            7,
-            &signed_prekey,
-            1,
-            &[(2, first), (3, second)],
-        )
-        .unwrap();
+        let document =
+            produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, first), (3, second)]).unwrap();
         let parsed = parse_bundle(&document).unwrap();
         verify_bundle(&parsed).expect("the unmodified bundle must verify");
 
@@ -905,8 +904,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
         let document = produce_bundle(&victim, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
         let parsed = parse_bundle(&document).unwrap();
@@ -945,8 +944,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
 
         let without = document.replace(" type='ML-DSA-87'", "");
@@ -973,8 +972,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
 
         for (element, expected) in [
@@ -1013,8 +1012,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
         let parsed = parse_bundle(&document).unwrap();
         verify_bundle(&parsed).expect("the unmodified bundle must verify");
@@ -1057,8 +1056,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
         let parsed = parse_bundle(&document).unwrap();
         verify_bundle(&parsed).expect("the unmodified bundle must verify");
@@ -1103,8 +1102,8 @@ mod tests {
         let signed_prekey = libsignal_protocol::generate_key_pair(&context)
             .unwrap()
             .public();
-        let one_time = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng)
-            .unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         // The producer takes the key by value; the round trip below still
         // needs the private half to decapsulate against.
         let document =

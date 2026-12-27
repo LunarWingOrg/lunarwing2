@@ -2784,14 +2784,7 @@ mod tests {
     /// persist; three are inside it, including the largest legal value. Each
     /// store is reopened with automatic selection, a valid override and an
     /// unrelated valid override, so the matrix is 6 x 3 = 18 results.
-    const MATRIX_STORED_IDS: [u32; 6] = [
-        1,
-        42,
-        MAX_DEVICE_ID,
-        0x8000_0000,
-        0x8000_0001,
-        u32::MAX,
-    ];
+    const MATRIX_STORED_IDS: [u32; 6] = [1, 42, MAX_DEVICE_ID, 0x8000_0000, 0x8000_0001, u32::MAX];
     const MATRIX_REQUESTS: [u32; 3] = [0, 42, 7];
 
     /// One matrix cell: what an open with `requested` did to a store whose
@@ -2808,9 +2801,10 @@ mod tests {
             store.initialize(requested),
             store.build_local_bundle(requested),
         ) {
-            (Err(OmemoStoreError::InvalidDeviceId(id)), Err(OmemoStoreError::InvalidDeviceId(_))) => {
-                Err(id)
-            }
+            (
+                Err(OmemoStoreError::InvalidDeviceId(id)),
+                Err(OmemoStoreError::InvalidDeviceId(_)),
+            ) => Err(id),
             (Ok(metadata), Ok((_, bundle_metadata))) => {
                 // Both entry points must agree on the served ID.
                 assert_eq!(
