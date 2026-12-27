@@ -77,6 +77,10 @@ pub(super) const KEM_ALGORITHM: &str = "ML-KEM-1024";
 /// §4.9.1: the FIPS 204 signing context `<pq-sig>` is produced under.
 pub(super) const PQ_SIGNING_CONTEXT: &[u8] = b"monocles:omemo2:pqid:v1";
 
+/// The peer publishes raw EC keys. Libsignal and §4.9.1 include this tag.
+const EC_KEY_TAG: u8 = 0x05;
+const EC_KEY_LEN: usize = 32;
+
 /// §5.1.1: the one-byte algorithm tag that begins every serialized ML-KEM
 /// public key, ahead of the 1568-byte key.
 pub(super) const KEM_KEY_TAG: u8 = 0x0A;
@@ -110,6 +114,8 @@ pub(super) enum PqBundleError {
     WrongLength(&'static str, usize),
     #[error("the `{0}` element is not valid base64")]
     InvalidBase64(&'static str),
+    #[error("the `{0}` EC key must be 32 bytes, optionally prefixed with 0x05")]
+    InvalidEcKey(&'static str),
     #[error("the ML-KEM public key is not a valid encapsulation key")]
     InvalidKemKey,
     #[error("the `{0}` signature did not verify")]
@@ -230,6 +236,7 @@ pub(super) struct ParsedBundle {
     pub(super) spk: Vec<u8>,
     pub(super) spks: Vec<u8>,
     pub(super) ik: Vec<u8>,
+    pub(super) ec_prekeys: Vec<(u32, Vec<u8>)>,
     pub(super) kem_spk_id: u32,
     pub(super) kem_spk: Vec<u8>,
     pub(super) kem_spks: Vec<u8>,
@@ -245,6 +252,9 @@ fn serialize_public(key: &PublicKey) -> Result<Vec<u8>, PqBundleError> {
     let bytes = key
         .serialize()
         .map_err(|error| PqBundleError::Signal(error.to_string()))?;
+    if bytes.as_slice().len() != EC_KEY_LEN + 1 || bytes.as_slice()[0] != EC_KEY_TAG {
+        return Err(PqBundleError::InvalidEcKey("libsignal"));
+    }
     Ok(bytes.as_slice().to_vec())
 }
 
@@ -346,6 +356,7 @@ pub(super) fn produce_bundle(
     identity: &PqIdentity,
     signed_prekey_id: u32,
     signed_prekey: &PublicKey,
+    ec_one_time: (u32, &PublicKey),
     kem_spk_id: u32,
     kem_one_time: &[(u32, DecapsulationKey1024)],
 ) -> Result<String, PqBundleError> {
@@ -383,25 +394,28 @@ pub(super) fn produce_bundle(
     let mut bundle = Element::builder("bundle", NAMESPACE)
         .attr(attribute_name("rev")?, BUNDLE_REV)
         .build();
+    // IqGenerator publishes the 32-byte payloads. The signatures above use
+    // the full libsignal serializations, including the 0x05 type byte.
     append_text_element(
         &mut bundle,
         "spk",
-        &B64.encode(&spk),
+        &B64.encode(&spk[1..]),
         Some(("id", &signed_prekey_id.to_string())),
     )?;
     append_text_element(&mut bundle, "spks", &B64.encode(&spks), None)?;
-    append_text_element(&mut bundle, "ik", &B64.encode(&ik), None)?;
+    append_text_element(&mut bundle, "ik", &B64.encode(&ik[1..]), None)?;
 
     // The one-time EC pre-key contributes only classical forward secrecy, so
     // §4.9.1 omits it from the transcript; it is present because §4.3 keeps the
     // existing OMEMO2 elements unchanged.
     let mut prekeys = Element::builder("prekeys", NAMESPACE).build();
-    prekeys.append_child(
-        Element::builder("pk", NAMESPACE)
-            .attr(attribute_name("id")?, "1")
-            .append(Node::Text(B64.encode([7u8; 33])))
-            .build(),
-    );
+    let (id, key) = ec_one_time;
+    append_text_element(
+        &mut prekeys,
+        "pk",
+        &B64.encode(&serialize_public(key)?[1..]),
+        Some(("id", &id.to_string())),
+    )?;
     bundle.append_child(prekeys);
 
     append_text_element(
@@ -496,6 +510,20 @@ fn element_text(element: &Element) -> String {
     element.texts().collect::<String>().trim().to_string()
 }
 
+/// Normalize the peer's raw XML and legacy 0x05-prefixed XML to libsignal
+/// form. Length disambiguates a raw key whose first byte happens to be 0x05.
+fn decode_ec_key(element: &Element, name: &'static str) -> Result<Vec<u8>, PqBundleError> {
+    let mut key = B64
+        .decode(element_text(element))
+        .map_err(|_| PqBundleError::InvalidBase64(name))?;
+    if key.len() == EC_KEY_LEN {
+        key.insert(0, EC_KEY_TAG);
+    } else if key.len() != EC_KEY_LEN + 1 || key[0] != EC_KEY_TAG {
+        return Err(PqBundleError::InvalidEcKey(name));
+    }
+    Ok(key)
+}
+
 fn decode_element(
     element: &Element,
     name: &'static str,
@@ -534,6 +562,13 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
     let pq_ik_element = required_child(&bundle, "pq-ik")?;
     let kem_prekeys_element = required_child(&bundle, "kem-prekeys")?;
 
+    let mut ec_prekeys = Vec::new();
+    if let Some(prekeys) = bundle.get_child("prekeys", NAMESPACE) {
+        for child in prekeys.children().filter(|child| child.is("pk", NAMESPACE)) {
+            ec_prekeys.push((parse_id(child, "id")?, decode_ec_key(child, "pk")?));
+        }
+    }
+
     // §4.9.1.1: `type` is decorative. Absent or naming the fixed algorithm is
     // accepted; anything else refuses the bundle rather than reinterpreting
     // the key as the fixed algorithm.
@@ -566,9 +601,10 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
 
     Ok(ParsedBundle {
         signed_prekey_id: parse_id(spk_element, "id")?,
-        spk: decode_element(spk_element, "spk", 33)?,
+        spk: decode_ec_key(spk_element, "spk")?,
         spks: decode_element(required_child(&bundle, "spks")?, "spks", IK_SIG_LEN)?,
-        ik: decode_element(ik_element, "ik", 33)?,
+        ik: decode_ec_key(ik_element, "ik")?,
+        ec_prekeys,
         kem_spk_id: parse_id(kem_spk_element, "id")?,
         kem_spk: kem_spk_wire[1..].to_vec(),
         kem_spks: decode_element(
@@ -690,6 +726,21 @@ mod tests {
         bytes.into()
     }
 
+    fn test_bundle(identity: &PqIdentity, kem_one_time: &[(u32, DecapsulationKey1024)]) -> String {
+        let context = Context::new(DefaultCrypto).unwrap();
+        let signed = libsignal_protocol::generate_key_pair(&context).unwrap();
+        let one_time = libsignal_protocol::generate_key_pair(&context).unwrap();
+        produce_bundle(
+            identity,
+            7,
+            &signed.public(),
+            (100, &one_time.public()),
+            1,
+            kem_one_time,
+        )
+        .unwrap()
+    }
+
     /// The §4.9.1 known-answer vector: the SHA3-512 of the identity transcript
     /// with the peer's stated inputs.
     ///
@@ -761,23 +812,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn classical_xml_uses_raw_keys_and_signatures_use_prefixed_keys() {
+        let identity = PqIdentity::generate().unwrap();
+        let context = Context::new(DefaultCrypto).unwrap();
+        let signed = libsignal_protocol::generate_key_pair(&context).unwrap();
+        let one_time = libsignal_protocol::generate_key_pair(&context).unwrap();
+        let document = produce_bundle(
+            &identity,
+            42,
+            &signed.public(),
+            (100, &one_time.public()),
+            1,
+            &[],
+        )
+        .unwrap();
+        let xml: Element = document.parse().unwrap();
+        let parsed = parse_bundle(&document).unwrap();
+        let (binding, transcript) = verify_bundle(&parsed).unwrap();
+        let ik = identity.identity_key_pair.public().serialize().unwrap();
+        let spk = signed.public().serialize().unwrap();
+        let pk = one_time.public().serialize().unwrap();
+        let mut legacy = document.clone();
+        for (parent, name, serialized) in [
+            (&xml, "spk", spk.as_slice()),
+            (&xml, "ik", ik.as_slice()),
+            (
+                xml.get_child("prekeys", NAMESPACE).unwrap(),
+                "pk",
+                pk.as_slice(),
+            ),
+        ] {
+            let encoded = parent.get_child(name, NAMESPACE).unwrap().text();
+            let raw = B64.decode(&encoded).unwrap();
+            assert_eq!(raw.len(), 32);
+            assert_eq!(serialized, [&[0x05], raw.as_slice()].concat());
+            legacy = legacy.replace(&encoded, &B64.encode(serialized));
+
+            let invalid = document.replace(&encoded, &B64.encode([7; 33]));
+            assert_eq!(
+                parse_bundle(&invalid),
+                Err(PqBundleError::InvalidEcKey(name))
+            );
+        }
+        assert_eq!(parsed.ec_prekeys, [(100, pk.as_slice().to_vec())]);
+        assert_eq!(parse_bundle(&legacy).unwrap(), parsed);
+        identity
+            .identity_key_pair
+            .public()
+            .verify_signature(spk.as_slice(), &parsed.spks)
+            .unwrap();
+        assert_eq!(
+            transcript,
+            identity_transcript(
+                ik.as_slice(),
+                &identity.pq_ik_bytes(),
+                42,
+                spk.as_slice(),
+                &binding
+            )
+        );
+    }
+
     /// A produced bundle carries every §4.3 element, in the peer's namespace,
     /// and the peer's stated lengths.
     #[test]
     fn a_produced_bundle_carries_all_seven_pq_elements_at_the_peers_lengths() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
-        let document = produce_bundle(&identity, 42, &signed_prekey, 1, &[(200, one_time)])
-            .expect("a fresh identity must produce a bundle");
+        let document = test_bundle(&identity, &[(200, one_time)]);
         let parsed = parse_bundle(&document).expect("a produced bundle must parse");
 
-        assert_eq!(parsed.signed_prekey_id, 42);
+        assert_eq!(parsed.signed_prekey_id, 7);
         assert_eq!(parsed.kem_spk_id, 1);
         assert_eq!(parsed.spk.len(), 33, "§4.9.1: the type-prefixed SPK form");
         assert_eq!(parsed.ik.len(), 33, "§4.9.1: the type-prefixed IK form");
@@ -820,14 +928,10 @@ mod tests {
     #[test]
     fn a_produced_bundle_verifies_under_the_peers_receiver_rules() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
-        let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time)]);
         let parsed = parse_bundle(&document).unwrap();
 
         let (binding, transcript) =
@@ -853,18 +957,13 @@ mod tests {
     #[test]
     fn substituting_any_kem_key_fails_both_signature_checks() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let first = <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let second =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let replacement =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
-        let document =
-            produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, first), (3, second)]).unwrap();
+        let document = test_bundle(&identity, &[(2, first), (3, second)]);
         let parsed = parse_bundle(&document).unwrap();
         verify_bundle(&parsed).expect("the unmodified bundle must verify");
 
@@ -900,14 +999,10 @@ mod tests {
     fn a_planted_post_quantum_identity_is_refused_by_the_classical_signature() {
         let victim = PqIdentity::generate().unwrap();
         let attacker = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
 
-        let document = produce_bundle(&victim, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
+        let document = test_bundle(&victim, &[(2, one_time)]);
         let parsed = parse_bundle(&document).unwrap();
         let (binding, _) = verify_bundle(&parsed).unwrap();
 
@@ -940,13 +1035,9 @@ mod tests {
     #[test]
     fn the_pq_ik_type_attribute_is_decorative_but_never_steers_the_algorithm() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
-        let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time)]);
 
         let without = document.replace(" type='ML-DSA-87'", "");
         assert!(
@@ -968,13 +1059,9 @@ mod tests {
     #[test]
     fn a_bundle_missing_kem_material_or_hybrid_identity_is_refused_not_downgraded() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
-        let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time)]);
 
         for (element, expected) in [
             ("kem-spk", PqBundleError::MissingElement("kem-spk")),
@@ -1008,13 +1095,9 @@ mod tests {
     #[test]
     fn each_tampered_signature_is_refused_by_its_own_check() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
-        let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time)]);
         let parsed = parse_bundle(&document).unwrap();
         verify_bundle(&parsed).expect("the unmodified bundle must verify");
 
@@ -1052,13 +1135,9 @@ mod tests {
     #[test]
     fn the_two_signatures_are_not_interchangeable() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
-        let document = produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time)]).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time)]);
         let parsed = parse_bundle(&document).unwrap();
         verify_bundle(&parsed).expect("the unmodified bundle must verify");
 
@@ -1098,16 +1177,11 @@ mod tests {
     #[test]
     fn the_published_kem_key_encapsulates_to_the_holders_shared_secret() {
         let identity = PqIdentity::generate().unwrap();
-        let context = Context::new(DefaultCrypto).unwrap();
-        let signed_prekey = libsignal_protocol::generate_key_pair(&context)
-            .unwrap()
-            .public();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         // The producer takes the key by value; the round trip below still
         // needs the private half to decapsulate against.
-        let document =
-            produce_bundle(&identity, 7, &signed_prekey, 1, &[(2, one_time.clone())]).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time.clone())]);
         let parsed = parse_bundle(&document).unwrap();
 
         // The consumer reads the key out of the document, not out of the
