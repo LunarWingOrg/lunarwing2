@@ -1,5 +1,11 @@
-#!/usr/bin/python3 -I
-"""Stand-in for the pinned parser. Only the fixture reads these marker files."""
+#!/usr/bin/env -S python3 -I
+"""Stand-in for the pinned parser. Only the fixture reads these marker files.
+
+The interpreter is resolved through PATH, never through an absolute path: the
+CI image (python:3.12-slim-bookworm) installs python3 at /usr/local/bin and has
+no /usr/bin/python3, so an absolute interpreter made every simulated restart
+fail with exit 127 before this process ever started.
+"""
 
 import os
 from pathlib import Path
