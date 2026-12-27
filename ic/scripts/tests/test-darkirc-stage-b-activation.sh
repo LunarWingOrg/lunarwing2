@@ -107,37 +107,63 @@ run_darkirc_key_helper() {
 
 # Verification-leg state the confirm path reads.
 #
-# LOADED_DIGEST is what the daemon holds before any decision. LOADED_SEQUENCE,
-# when set, is what it holds on each successive read, which is how the harness
-# models a daemon that only picks up the reverted configuration after the
-# rollback restart.
+# Kumo 36984: the confirm path no longer hashes the configuration path. It reads
+# the admin-owned generation record mt-admin wrote around its own restart, so
+# the harness models that record instead of a live digest read.
+#
+# GENERATION_VERDICT is what `darkirc_generation_verdict` reports for the
+# running daemon:
+#
+#   match <digest>     the daemon's own descriptor holds the intended
+#                      generation and the file did not move across the restart
+#                      window; only this may promote LocallyActivated
+#   mismatch <digest>  a proven difference; reaches the contact-only rollback
+#   (unset)            evidence unavailable, which is NOT a failed health check
+#
+# GENERATION_SEQUENCE, when set, is what successive reads report, which is how
+# the harness models a daemon that only picks up the reverted configuration
+# after the rollback restart.
 HEALTH_OK=true
 # A rollback removes the contact that made the daemon unhealthy, so health may
 # only pass once the running service has been restarted against the reverted
 # configuration.
 HEALTH_AFTER_RESTART=false
-LOADED_DIGEST="$DIGEST"
-LOADED_SEQUENCE=()
-loaded_reads="$fixture/loaded-reads"
+GENERATION_VERDICT="match $DIGEST"
+GENERATION_SEQUENCE=()
+generation_reads="$fixture/generation-reads"
+generation_calls="$fixture/generation-calls"
 darkirc_health_strict() {
   [[ "$HEALTH_OK" == true ]] && return 0
   [[ "$HEALTH_AFTER_RESTART" == true && -s "$restarts" ]]
 }
-darkirc_loaded_config_digest() {
+GENERATION_UNAVAILABLE=false
+darkirc_generation_verdict() {
   local index
-  if [[ "${#LOADED_SEQUENCE[@]}" -gt 0 ]]; then
+  printf 'verdict\n' >>"$generation_calls"
+  [[ "$GENERATION_UNAVAILABLE" == true ]] && return 1
+  if [[ "${#GENERATION_SEQUENCE[@]}" -gt 0 ]]; then
     index=0
-    [[ ! -f "$loaded_reads" ]] || index="$(wc -l <"$loaded_reads")"
-    printf '%s\n' "$index" >>"$loaded_reads"
-    if [[ "$index" -lt "${#LOADED_SEQUENCE[@]}" ]]; then
-      printf '%s\n' "${LOADED_SEQUENCE[$index]}"
+    [[ ! -f "$generation_reads" ]] || index="$(wc -l <"$generation_reads")"
+    printf '%s\n' "$index" >>"$generation_reads"
+    if [[ "$index" -lt "${#GENERATION_SEQUENCE[@]}" ]]; then
+      [[ -n "${GENERATION_SEQUENCE[$index]}" ]] || return 1
+      printf '%s\n' "${GENERATION_SEQUENCE[$index]}"
       return 0
     fi
-    printf '%s\n' "${LOADED_SEQUENCE[-1]}"
+    [[ -n "${GENERATION_SEQUENCE[-1]}" ]] || return 1
+    printf '%s\n' "${GENERATION_SEQUENCE[-1]}"
     return 0
   fi
-  [[ -n "$LOADED_DIGEST" ]] || return 1
-  printf '%s\n' "$LOADED_DIGEST"
+  [[ -n "$GENERATION_VERDICT" ]] || return 1
+  printf '%s\n' "$GENERATION_VERDICT"
+}
+
+# The record is cleared on every settled path; the harness records the calls so
+# a stale claim cannot survive an exchange unnoticed.
+record_clears="$fixture/record-clears"
+darkirc_generation_record_clear() {
+  printf '%s\n' "$1" >>"$record_clears"
+  return 0
 }
 
 reset_records() {
@@ -146,8 +172,11 @@ reset_records() {
   : >"$lifecycle"
   : >"$restarts"
   : >"$order"
-  : >"$loaded_reads"
-  LOADED_SEQUENCE=()
+  : >"$generation_reads"
+  : >"$generation_calls"
+  : >"$record_clears"
+  GENERATION_VERDICT="match $DIGEST"
+  GENERATION_SEQUENCE=()
   RESTART_FAILS=false
   HEALTH_AFTER_RESTART=false
 }
@@ -304,7 +333,7 @@ HELPER_STATUS_CONFIRM=0
 # An unreadable digest is a refusal, not a rollback.
 reset_records
 HEALTH_OK=true
-LOADED_DIGEST="$DIGEST"
+GENERATION_VERDICT="match $DIGEST"
 HELPER_STATUS_CONFIG_DIGEST=42
 if ( darkirc_contact_command confirm-activation "$TENANT" \
   --exchange-id "$EXCHANGE" --json ) >/dev/null 2>&1; then
@@ -328,7 +357,7 @@ HELPER_STATUS_ACTIVATE=0
 
 reset_records
 HEALTH_OK=true
-LOADED_DIGEST="$DIGEST"
+GENERATION_VERDICT="match $DIGEST"
 HELPER_STDOUT="{\"config_sha256\":\"$DIGEST\"}"
 darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" --json
 assert_call_contains config-digest
@@ -351,10 +380,9 @@ assert_lock_count "$lifecycle" 1
 reset_records
 HELPER_STDOUT="{\"config_sha256\":\"$DIGEST\"}"
 HEALTH_OK=true
-LOADED_DIGEST="sha256:$(printf 'c%.0s' {1..64})"
-# The first read sees the stale configuration; after the rollback restart the
-# daemon holds the reverted one.
-LOADED_SEQUENCE=("sha256:$(printf 'c%.0s' {1..64})" "$DIGEST")
+# The first verdict proves the daemon holds a different generation; after the
+# rollback restart it holds the reverted one.
+GENERATION_SEQUENCE=("mismatch sha256:$(printf 'c%.0s' {1..64})" "match $DIGEST")
 darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" --json
 assert_call_contains unhealthy
 assert_call_lacks --expect-config-digest
@@ -369,7 +397,7 @@ assert_lock_count "$restarts" 1
 reset_records
 HEALTH_OK=false
 HEALTH_AFTER_RESTART=true
-LOADED_DIGEST="$DIGEST"
+GENERATION_VERDICT="match $DIGEST"
 darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" --json
 assert_call_contains unhealthy
 assert_call_lacks --expect-config-digest
@@ -394,7 +422,7 @@ RESTART_FAILS=false
 
 reset_records
 HEALTH_OK=true
-LOADED_DIGEST=""
+GENERATION_VERDICT=""
 if ( darkirc_contact_command confirm-activation "$TENANT" \
   --exchange-id "$EXCHANGE" --json ) >/dev/null 2>&1; then
   fail "unavailable configuration evidence returned success"
@@ -404,12 +432,42 @@ assert_call_count 1
 assert_call_lacks --health
 assert_lock_count "$restarts" 0
 
+# Kumo 36984: the same outcome must hold when no record survives for the
+# exchange at all — a daemon that parsed the file and closed it, or a
+# generation that moved across the restart window. Neither is a failed health
+# check, so neither may commit a verdict or reach a rollback restart.
+#
+# GENERATION_UNAVAILABLE models a verdict function that reports nothing, which
+# is what a missing or unusable record does; the sequence-aware stub honours it.
+GENERATION_UNAVAILABLE=false
+reset_records
+HEALTH_OK=true
+GENERATION_UNAVAILABLE=true
+if ( darkirc_contact_command confirm-activation "$TENANT" \
+  --exchange-id "$EXCHANGE" --json ) >/dev/null 2>&1; then
+  fail "a missing generation record returned success"
+fi
+assert_call_lacks --health
+assert_lock_count "$restarts" 0
+GENERATION_UNAVAILABLE=false
+
+# A proven mismatch, unlike unavailable evidence, DOES reach the rollback: the
+# difference is established, so the contact must be reverted.
+reset_records
+HELPER_STDOUT="{\"config_sha256\":\"$DIGEST\"}"
+HEALTH_OK=true
+GENERATION_SEQUENCE=("mismatch sha256:$(printf 'd%.0s' {1..64})" "match $DIGEST")
+darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" --json
+assert_call_contains unhealthy
+assert_call_lacks --expect-config-digest
+assert_lock_count "$restarts" 1
+
 # The explicit rollback still works, and verifies the reverted configuration in
 # the running service.
 reset_records
 HELPER_STDOUT="{\"config_sha256\":\"$DIGEST\"}"
 HEALTH_OK=true
-LOADED_DIGEST="$DIGEST"
+GENERATION_VERDICT="match $DIGEST"
 darkirc_contact_command rollback-activation "$TENANT" --exchange-id "$EXCHANGE" --json
 assert_call_contains confirm-activation
 assert_call_contains unhealthy
@@ -417,5 +475,63 @@ assert_call_lacks --expect-config-digest
 assert_lock_count "$locks" 1
 assert_lock_count "$lifecycle" 1
 assert_lock_count "$restarts" 1
+
+# ── Kumo 36984 · no record may outlive its exchange ────────────────────────
+# A record that survives a settled exchange could be read as evidence for a
+# later activation, so every terminal path must clear it. The intent's original
+# deadline, the tenant and scope checks and both locks are unaffected.
+
+assert_clear_count() {
+  local expected="$1" actual=0
+  [[ ! -f "$record_clears" ]] || actual="$(wc -l <"$record_clears")"
+  [[ "$actual" == "$expected" ]] \
+    || fail "expected $expected record clears, got $actual"
+}
+
+# A healthy confirmation commits and then clears.
+reset_records
+HELPER_STDOUT="{\"config_sha256\":\"$DIGEST\"}"
+HEALTH_OK=true
+GENERATION_VERDICT="match $DIGEST"
+darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" --json
+assert_call_contains healthy
+assert_clear_count 1
+
+# A rolled-back activation commits the rollback, verifies it, then clears.
+reset_records
+HELPER_STDOUT="{\"config_sha256\":\"$DIGEST\"}"
+HEALTH_OK=true
+GENERATION_SEQUENCE=("mismatch sha256:$(printf 'e%.0s' {1..64})" "match $DIGEST")
+darkirc_contact_command confirm-activation "$TENANT" --exchange-id "$EXCHANGE" --json
+assert_call_contains unhealthy
+assert_clear_count 1
+
+# A cancelled resolution retires the exchange, so its record goes too.
+reset_records
+darkirc_contact_command resolve-activation "$TENANT" \
+  --exchange-id "$EXCHANGE" --resolution cancelled --json
+assert_call_contains cancelled
+assert_clear_count 1
+
+# A retry reinstalls the contact: the recorded generation no longer describes
+# what is being loaded, so it is dropped before the restart.
+reset_records
+darkirc_contact_command resolve-activation "$TENANT" \
+  --exchange-id "$EXCHANGE" --resolution retried --json
+assert_call_contains retried
+assert_clear_count 1
+assert_lock_count "$restarts" 1
+
+# Unavailable evidence must NOT clear: the intent stays recoverable and the
+# record is the only thing that could still prove the generation on a retry.
+reset_records
+HEALTH_OK=true
+GENERATION_UNAVAILABLE=true
+if ( darkirc_contact_command confirm-activation "$TENANT" \
+  --exchange-id "$EXCHANGE" --json ) >/dev/null 2>&1; then
+  fail "unavailable evidence returned success"
+fi
+assert_clear_count 0
+GENERATION_UNAVAILABLE=false
 
 printf 'ALL TESTS PASSED\n'
