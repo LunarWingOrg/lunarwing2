@@ -48,8 +48,10 @@ unrelated contact. These simulations do not establish live host acceptance.
 
 Use an unprivileged Linux operator account with Bash, `cargo`, `rustc`,
 `taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock`, `awk` and Python 3.11+
-at `/usr/bin/python3`. The host must allow unprivileged user, PID and mount
-namespaces, private procfs, bind mounts and executable tmpfs. Exiting the
+on `PATH`. The loader fixture and this runner's preflight both resolve the
+interpreter through `PATH`, never through an absolute `/usr/bin/python3`, which
+does not exist on every image. The host must allow unprivileged user, PID and
+mount namespaces, private procfs, bind mounts and executable tmpfs. Exiting the
 driver tears down all parser processes in its PID namespace.
 
 ```bash
