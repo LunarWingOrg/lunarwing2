@@ -176,6 +176,29 @@ every check in *Before tagging* against the new head and re-pin this section.
   `UnsafePickleError`.
   ([WI#1247](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1247),
   [!3424](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3424).)
+- **Self-repair no longer calls a healthy tool broken.** An autonomous policy
+  refusal is raised before the tool runs, so those rows are excluded from the
+  broken-tool set — including historical refusal-only rows — while an execution
+  error that merely quotes another tool's refusal is still counted. Per-owner
+  isolation is preserved. A successful lightweight-routine tool execution now
+  clears that tool's failure count and repair attempts on a best-effort basis,
+  off the delivery path; a refusal, timeout, tool error or unexecuted call
+  leaves the incident visible to its owner. A repaired tool can trigger a new
+  incident after five fresh failures, with its own repair budget. Interactive
+  chat clearing unexecuted tool calls, and a DarkIRC Stage B cancellation
+  rewrite, were closed as unreproduced with no production change.
+  ([WI#1266](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1266),
+  [WI#1267](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1267),
+  [WI#1273](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1273),
+  [WI#1275](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1275),
+  [WI#1276](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1276).)
+- **Imported assistant prose is neutralized on replay.** Kawarimi imports keep
+  the original assistant text; on replay LunarWing escapes chat-template role
+  markers in that text before sending it back to the model, so a
+  `<||>`-style role injection at the assistant position cannot survive the
+  round trip. No re-import is needed.
+  ([WI#1272](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1272),
+  [!3483](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3483).)
 - **A worker candidate is not failed by a post-push socket loss.** A rootless
   buildkitd death after the image was fully built and pushed no longer fails a
   worker candidate that already carries its pushed digest.
