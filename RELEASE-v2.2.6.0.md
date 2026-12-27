@@ -146,7 +146,12 @@ every check in *Before tagging* against the new head and re-pin this section.
   `cfg(test)`, so no production build can name it; G3 stays partial. G5's
   conversation selection, isolation and restore run against a labelled test
   double, and its preflight reports offline inventory only — exit 2 still means
-  the exchange is blocked, including when the bindings are unavailable. G1, G2,
+  the exchange is blocked, including when the bindings are unavailable. Offline
+  tests now also check OMEMO bundle XML, prekey and identity signatures, stored
+  device IDs across upgrades, and explicit conversation choices after restore;
+  the codec behind them is `#[cfg(test)]` and has no persistent peer identity
+  state or compatible session stack, and no independent client exchange has
+  run. Production remains classical. G1, G2,
   G6 and G7 are still open, blocked or deferred maintainer decisions, and G4 is
   the only discharged gate.
   ([WI#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240),
@@ -159,10 +164,12 @@ every check in *Before tagging* against the new head and re-pin this section.
   acceptance; `ic/deny.toml` is byte-identical across the cycle delta
   `ae394c0f4..effa8d933`. Wasmtime and `wasmtime-wasi` stay at `48.0.12` with
   the matching `[bans]` floors. The audit's coverage point is `effa8d933`; the
-  pinned head of this draft is 506 commits later, over 70 non-vendor `.rs`
-  files, with no lockfile, vendor or `deny.toml` change in between. The one
-  manifest change in that window adds a private-mount test executable to
-  `ic/Cargo.toml`.
+  pinned head of this draft is 525 commits later, over 71 changed non-vendor
+  `.rs` paths. `ic/Cargo.toml` is the only changed Cargo manifest in that
+  window: it adds the private-mount `darkirc_stage_c_helper` test executable
+  and five direct dev dependencies, and `ic/Cargo.lock` gains five references
+  to already-locked packages. All 941 locked package versions, every
+  `ic/vendor/` source and all 15 advisory acceptances are unchanged.
   ([WI#1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227),
   [audit](docs/ops/v2.2.6.0_CARGO_DENY_AUDIT.md).)
 - **The blocking secret-history gate is retired; a non-blocking advisory scan
@@ -392,10 +399,12 @@ final publication gates.
   still delay delivery, and the retained page does not survive a process
   restart; durable recovery is separate.
 - **The crate audit's coverage point is behind this draft's head.** The audit
-  re-verified at `effa8d933`; 506 commits and 70 non-vendor `.rs` files landed
-  after it. No lockfile, vendor or `deny.toml` change is in that window, and
-  the only manifest change adds a private-mount test executable, but the next
-  audit must cover it.
+  re-verified at `effa8d933`; 525 commits and 71 changed non-vendor `.rs` paths
+  landed after it. `ic/Cargo.toml` is the only changed Cargo manifest, adding
+  one private-mount test executable and five direct dev dependencies, and
+  `ic/Cargo.lock` gains five references to already-locked packages; no locked
+  package version, `ic/vendor/` source or `ic/deny.toml` entry changed, but the
+  next audit must cover that window.
 - **A host sandbox build against the new Debian snapshot was not recorded.**
   The maintainer waived that evidence at closure; the outcome remains
   unverified. The protected worker candidate builds and scans did run (master
