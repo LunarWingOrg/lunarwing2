@@ -264,6 +264,18 @@ every check in *Before tagging* against the new head and re-pin this section.
   as work items; two of them (WI#1259, WI#1260) are fixed in this cycle.
   ([WI#1253](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1253),
   [!3434](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3434).)
+- **DarkIRC multi-tenant operations and OMEMO interop gained runbook coverage.**
+  The multi-tenant guide documents the `lunarwing-darkirc-exec` startup
+  selector, unit regeneration on upgrade or rollback, and the restart needed
+  after an atomic configuration replacement; the local Stage B tests cover a
+  parser closing the file during startup. The OMEMO PQ interop runbook adds an
+  optional text inventory of the vendored session sources and the
+  `bindings.rs` interface gap, reporting text hints only — even a match for
+  every term leaves bundle production and consumption unverified, and missing
+  bindings leave the exit code unchanged. Per-conversation selection tests stay
+  separate from production support.
+  ([multi-tenant guide](docs/ops/DARKIRC-MULTITENANT.md),
+  [interop runbook](docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md).)
 
 ## Compatibility
 
