@@ -449,8 +449,12 @@ final publication gates.
    failed the Stage B activation suite on a loader that could not find a
    system `python3`. That repair has since landed with
    [!3542](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3542);
-   its MR and source pipelines passed all 121 shell suites, but **no release
-   push containing it has finished yet**. The last green release-branch
+   its MR pipeline
+   ([285634](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/285634))
+   and its source pipeline
+   ([10655](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10655))
+   both passed all 121 shell suites, but **no release push containing it has
+   finished yet**. The last green release-branch
    pipeline is still [10641](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10641)
    at `d4691a185` (43/43, including `cargo-deny`, `satellite-advisory-sweep`,
    `lockfile-only-advisory-guard`, `default-graph-advisory-guard` and
