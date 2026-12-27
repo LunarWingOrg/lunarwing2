@@ -2094,6 +2094,15 @@ if [[ -z "${EXIT_STOP_REFUSED:-}" ]]; then
   readonly EXIT_STOP_REFUSED=20
 fi
 
+# Refuse before the stop: record the phase, name the failed prerequisite on
+# stderr (the wording the operator and the wrapper read), and return the refusal
+# status. Returns non-zero when the phase could not be recorded, so the caller
+# falls back to dying instead of reporting a refusal it cannot prove.
+_refuse_stop_for_upgrade() {  # <name> <reason>
+  printf 'error: %s\n' "$2" >&2
+  _record_stop_phase "$1" refused
+}
+
 # External upgrade wrappers use this boundary so migration readiness cannot race
 # another DarkIRC writer between the check and the completed tenant stop.
 stop_tenant_for_upgrade() {
@@ -2116,15 +2125,17 @@ stop_tenant_for_upgrade() {
   # before. Runs root-side and read-only; nothing has been stopped yet.
   if tenant_worker_enabled "$name" opencode2; then
     if ! opencode2_builder_supported; then
-      _record_stop_phase "$name" refused
-      say "tenant '$name' was not stopped" >&2
+      _refuse_stop_for_upgrade "$name" \
+        "$OPENCODE2_BUILDER_FLOOR_PROBLEM; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
       return "$EXIT_STOP_REFUSED"
     fi
   fi
   if tenant_worker_enabled "$name" lunardepth; then
     if ! lunardepth_preflight "$name"; then
-      _record_stop_phase "$name" refused
-      say "LunarDepth preflight failed; tenant '$name' was not stopped" >&2
+      _refuse_stop_for_upgrade "$name" \
+        "LunarDepth preflight failed; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
       return "$EXIT_STOP_REFUSED"
     fi
   fi
@@ -2136,15 +2147,17 @@ stop_tenant_for_upgrade() {
     fi
     scope_id="$(darkirc_scope_id "$name")"
     if ! darkirc_scope_id_usable "$scope_id"; then
-      _record_stop_phase "$name" refused
-      say "DarkIRC scope ID for tenant '$name' is invalid; tenant '$name' was not stopped" >&2
+      _refuse_stop_for_upgrade "$name" \
+        "invalid DarkIRC scope ID; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
       _stop_for_upgrade_unlock "$writer_lock_owned"
       return "$EXIT_STOP_REFUSED"
     fi
     if ! run_darkirc_key_helper "$name" migration-ready \
       --tenant "$name" --scope-id "$scope_id" --json >/dev/null; then
-      _record_stop_phase "$name" refused
-      say "DarkIRC migration state is not settled; refusing upgrade; tenant '$name' was not stopped" >&2
+      _refuse_stop_for_upgrade "$name" \
+        "DarkIRC migration state is not settled; refusing upgrade; tenant '$name' was not stopped" \
+        || die "could not record the stop phase for tenant '$name'; refusing to stop"
       _stop_for_upgrade_unlock "$writer_lock_owned"
       return "$EXIT_STOP_REFUSED"
     fi

@@ -11,6 +11,8 @@ source "$ADMIN_SCRIPT"
 TENANT=fixture
 INIT_SYSTEM=systemd
 TEST_ROOT="$(mktemp -d)"
+# WI#1283: the stop boundary records how far it got in a root-owned marker.
+export LUNARWING_MT_STOP_PHASE_FILE="$TEST_ROOT/fixture-stop-phase"
 SYSTEMD_CALLS="$TEST_ROOT/systemd.calls"
 OPENRC_CALLS="$TEST_ROOT/openrc.calls"
 boundary_pid=""

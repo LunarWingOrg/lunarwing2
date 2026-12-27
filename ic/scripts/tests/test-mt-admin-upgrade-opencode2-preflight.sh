@@ -36,6 +36,8 @@ target="$(git -C "$fixture_repo" rev-parse HEAD)"
 LUNARWING_ROOT="$fixture/origin.git"
 
 export BUILD_LOCK="$fixture/build.lock"
+# WI#1283: the stop boundary records how far it got in a root-owned marker.
+export LUNARWING_MT_STOP_PHASE_FILE="$fixture/fixture-stop-phase"
 events="$fixture/events"
 : >"$events"
 
