@@ -458,6 +458,9 @@ mt_admin_stub() {
   printf '%s\n' "$*" >>"${FIXTURE_EVENTS:?}"
   case "${1:-}" in
     last-build-stage) printf '%s\n' "${WRAPPER_STAGE:-none}" ;;
+    # WI#1283: answer the new read-only verb from the real marker, exactly as
+    # mt-admin does, so the wrapper classifies a stop it did not observe.
+    last-stop-phase) upgrade_last_stop_phase "${2:-fixture}" ;;
     start-tenant)
       if [[ "${WRAPPER_START_FAIL:-}" == "1" ]]; then return 1; fi
       ;;
@@ -909,6 +912,206 @@ if [[ "$stage_missing" != unknown ]]; then
   fail "a missing build-stage marker read as '$stage_missing' (expected unknown)"
 else
   pass 'a missing build-stage marker is fail-closed (unknown), not none'
+fi
+
+# ── 8. WI#1283: a pre-stop refusal must not start or restore anything ─────────
+# The stop boundary records how far it got; the wrapper classifies a nonzero exit
+# from that marker instead of assuming the stop may already have happened. This
+# part drives the REAL stop_tenant_for_upgrade (marker + exit contract) and the
+# REAL stop_and_rebuild (call sequence + operator message), both init systems.
+if ! declare -F _reset_stop_phase_file >/dev/null; then
+  fail 'mt-admin has no stop-phase marker helpers'
+fi
+[[ "${EXIT_STOP_REFUSED:-}" == 20 ]] \
+  || fail "the pre-stop refusal status is '${EXIT_STOP_REFUSED:-unset}' (expected 20)"
+
+# Real boundary against stubs: every prerequisite here refuses, and stop_tenant
+# must never be called. A stubbed die() keeps a refusal from killing the harness
+# and is recorded so the test can prove the marker, not a die, classified it.
+REFUSED_DIE_LOG="$fixture/refused-die.log"
+: >"$REFUSED_DIE_LOG"
+die() { printf 'error: %s\n' "$*" >>"$REFUSED_DIE_LOG"; return 1; }
+tenant_exists_in_registry() { return 0; }
+sanitize_name() { printf '%s' "$1"; }
+_ensure_marker_dir() { :; }
+tenant_darkirc_enabled() { return 0; }
+darkirc_writer_lock() { :; }
+darkirc_writer_unlock() { :; }
+darkirc_scope_id() { printf '%s' "$REFUSED_SCOPE_ID"; }
+run_darkirc_key_helper() { [[ "${REFUSED_MIGRATION_READY:-true}" == true ]]; }
+stop_tenant() { printf 'stop\n' >>"$REFUSED_EVENTS"; return 0; }
+tenant_worker_enabled() { return 1; }
+
+REFUSED_EVENTS="$fixture/refused-events"
+: >"$REFUSED_EVENTS"
+REFUSED_SCOPE_ID="0123456789abcdef0123456789abcdef"
+REFUSED_MIGRATION_READY=false
+capture stop_tenant_for_upgrade fixture
+if [[ "$rc" != "${EXIT_STOP_REFUSED:-20}" ]]; then
+  fail "a refused DarkIRC readiness check exited $rc (expected $EXIT_STOP_REFUSED): $output"
+elif [[ -s "$REFUSED_EVENTS" ]]; then
+  fail "a refused readiness check still stopped the tenant: $(cat "$REFUSED_EVENTS")"
+elif [[ "$(upgrade_last_stop_phase fixture)" != refused ]]; then
+  fail "a refused readiness check recorded '$(upgrade_last_stop_phase fixture)' (expected refused)"
+elif [[ "$output" != *'was not stopped'* ]]; then
+  fail "a refused readiness check did not say the tenant was not stopped: $output"
+else
+  pass 'a refused DarkIRC readiness check records a refusal and never calls stop_tenant'
+fi
+
+# An unusable scope id is a refusal too, not a die, and must not leak the lock.
+: >"$REFUSED_EVENTS"; : >"$REFUSED_DIE_LOG"
+REFUSED_SCOPE_ID="not-a-scope"
+capture stop_tenant_for_upgrade fixture
+if [[ "$rc" != "${EXIT_STOP_REFUSED:-20}" || -s "$REFUSED_EVENTS" || -s "$REFUSED_DIE_LOG" ]]; then
+  fail "an invalid DarkIRC scope id was not a clean pre-stop refusal (rc=$rc): $output"
+else
+  pass 'an unusable DarkIRC scope id refuses before the stop without dying'
+fi
+
+# A committed stop records "started" before it stops anything, so a stop that
+# fails halfway can never be read back as a pre-stop refusal.
+: >"$REFUSED_EVENTS"
+REFUSED_SCOPE_ID="0123456789abcdef0123456789abcdef"
+REFUSED_MIGRATION_READY=true
+stop_tenant() { printf 'stop\n' >>"$REFUSED_EVENTS"; return 7; }
+capture stop_tenant_for_upgrade fixture
+if [[ "$rc" != 7 || "$(upgrade_last_stop_phase fixture)" != started ]]; then
+  fail "a failing stop recorded '$(upgrade_last_stop_phase fixture)' (rc=$rc); expected started"
+else
+  pass 'a stop that began and failed records started, not a refusal'
+fi
+
+# A missing marker is fail-closed: the wrapper must keep the full recovery path.
+rm -f "$(tenant_stop_phase_file fixture)"
+if [[ "$(upgrade_last_stop_phase fixture)" != unknown ]]; then
+  fail "a missing stop-phase marker read as '$(upgrade_last_stop_phase fixture)' (expected unknown)"
+else
+  pass 'a missing stop-phase marker is fail-closed (unknown), not a refusal'
+fi
+
+# The wrapper side: the REAL stop_and_rebuild over a stub mt-admin, both inits.
+# mt-admin has no init-specific behaviour in this path, so one sequence is
+# asserted under both names — that is the point: neither init may diverge.
+wrapper_stop="$(awk '/^stop_and_rebuild\(\) \{/{f=1} f{print} f&&/^\}$/{f=0}' "$wrapper")"
+wrapper_classify="$(awk '/^classify_stop_outcome\(\) \{/{f=1} f{print} f&&/^\}$/{f=0}' "$wrapper")"
+[[ "$wrapper_stop" == *'stop_and_rebuild() {'* ]] || fail 'wrapper has no stop_and_rebuild helper'
+[[ "$wrapper_classify" == *'classify_stop_outcome() {'* ]] || fail 'wrapper has no classify_stop_outcome helper'
+
+WRAPPER_DIE_LOG="$fixture/wrapper-die.log"
+: >"$WRAPPER_DIE_LOG"
+MT=mt_admin_stub
+SKIP_BUILD=false
+die() { printf 'error: %s\n' "$*" >>"$WRAPPER_DIE_LOG"; return 1; }
+eval "$wrapper_stop"
+eval "$wrapper_classify"
+
+# A stub stop boundary that records the phase mt-admin would have recorded, so
+# the wrapper reads a real marker through last-stop-phase.
+wrapper_stop_stub() {
+  printf 'stop-boundary\n' >>"${FIXTURE_EVENTS:?}"
+  : >"$(tenant_stop_phase_file "$TENANT")"
+  printf '%s\n' "$WRAPPER_STOP_PHASE" >>"$(tenant_stop_phase_file "$TENANT")"
+  return "${WRAPPER_STOP_RC:-1}"
+}
+mt_rootful() {
+  if [[ "${1:-}" == stop-tenant-for-upgrade ]]; then
+    wrapper_stop_stub "$@"
+  else
+    "$MT" "$@"
+  fi
+}
+
+for wrapper_init in systemd openrc; do
+  # 8a. a pre-stop refusal: no image restore, no start, no cleanup, and the
+  # operator is told the failed prerequisite rather than an unverified state.
+  : >"$FIXTURE_EVENTS"; : >"$WRAPPER_DIE_LOG"
+  export WRAPPER_STOP_PHASE=start WRAPPER_STOP_RC=20 WRAPPER_STAGE=none WRAPPER_START_FAIL=0
+  capture stop_and_rebuild
+  calls="$(cat "$FIXTURE_EVENTS")"
+  msg="$(cat "$WRAPPER_DIE_LOG")"
+  if [[ "$rc" -eq 0 ]]; then
+    fail "$wrapper_init pre-stop refusal was not reported as a failure"
+  elif grep -qx 'restore-worker-images fixture' <<<"$calls"; then
+    fail "$wrapper_init pre-stop refusal restored promoted worker images: $calls"
+  elif grep -qx 'start-tenant fixture' <<<"$calls"; then
+    fail "$wrapper_init pre-stop refusal started a tenant mt-admin never stopped: $calls"
+  elif grep -qx 'cleanup-legacy-weechat fixture' <<<"$calls"; then
+    fail "$wrapper_init pre-stop refusal continued past the stop: $calls"
+  elif ! grep -qx 'cleanup-worker-candidates fixture' <<<"$calls"; then
+    fail "$wrapper_init pre-stop refusal left this run's candidate bookkeeping behind: $calls"
+  elif [[ "$msg" != *'never stopped'* || "$msg" == *'is running its previous build'* ]]; then
+    fail "$wrapper_init pre-stop refusal claimed an unverified state: $msg"
+  else
+    pass "$wrapper_init pre-stop refusal recovers bookkeeping only and claims no tenant state"
+  fi
+
+  # 8b. a stop that began keeps the full recovery path, build stage included.
+  : >"$FIXTURE_EVENTS"; : >"$WRAPPER_DIE_LOG"
+  export WRAPPER_STOP_PHASE=started WRAPPER_STOP_RC=1
+  capture stop_and_rebuild
+  calls="$(cat "$FIXTURE_EVENTS")"
+  if ! grep -qx 'restore-worker-images fixture' <<<"$calls"; then
+    fail "$wrapper_init started-stop failure lost its image recovery: $calls"
+  elif ! grep -qx 'start-tenant fixture' <<<"$calls"; then
+    fail "$wrapper_init started-stop failure lost its pre-daemon restart: $calls"
+  elif [[ "$(cat "$WRAPPER_DIE_LOG")" != *'automatically restored'* ]]; then
+    fail "$wrapper_init started-stop failure misreported: $(cat "$WRAPPER_DIE_LOG")"
+  else
+    pass "$wrapper_init stop that began keeps image restore and the pre-daemon restart"
+  fi
+
+  # 8c. an unknown stop outcome is fail-closed and never becomes a refusal.
+  : >"$FIXTURE_EVENTS"; : >"$WRAPPER_DIE_LOG"
+  export WRAPPER_STOP_PHASE=unreadable-marker WRAPPER_STOP_RC=1
+  capture stop_and_rebuild
+  calls="$(cat "$FIXTURE_EVENTS")"
+  if ! grep -qx 'restore-worker-images fixture' <<<"$calls" \
+      || grep -qx 'cleanup-worker-candidates fixture' <<<"$calls"; then
+    fail "$wrapper_init unknown stop outcome was not fail-closed: $calls"
+  elif [[ "$(cat "$WRAPPER_DIE_LOG")" != *'outcome: unknown'* ]]; then
+    fail "$wrapper_init unknown stop outcome was not named: $(cat "$WRAPPER_DIE_LOG")"
+  else
+    pass "$wrapper_init unknown stop outcome stays fail-closed on the full recovery path"
+  fi
+
+  # 8d. a pre-stop refusal must not report an unverified "remains stopped".
+  : >"$FIXTURE_EVENTS"; : >"$WRAPPER_DIE_LOG"
+  export WRAPPER_STOP_PHASE=start WRAPPER_STOP_RC=20 WRAPPER_STAGE=none WRAPPER_START_FAIL=1
+  capture stop_and_rebuild
+  msg="$(cat "$WRAPPER_DIE_LOG")"
+  if [[ "$msg" == *'remains stopped'* || "$msg" != *'neither started nor verified'* ]]; then
+    fail "$wrapper_init pre-stop refusal claimed the tenant stopped: $msg"
+  else
+    pass "$wrapper_init pre-stop refusal never reports an unverified stopped tenant"
+  fi
+
+  # 8e. the marker alone classifies a refusal: a boundary that fails with a
+  # generic status but recorded "start" never stopped anything, so the wrapper
+  # must not fall through to image restore and a start.
+  : >"$FIXTURE_EVENTS"; : >"$WRAPPER_DIE_LOG"
+  export WRAPPER_STOP_PHASE=start WRAPPER_STOP_RC=1 WRAPPER_STAGE=none WRAPPER_START_FAIL=0
+  capture stop_and_rebuild
+  calls="$(cat "$FIXTURE_EVENTS")"
+  if grep -qx 'restore-worker-images fixture' <<<"$calls" \
+      || grep -qx 'start-tenant fixture' <<<"$calls"; then
+    fail "$wrapper_init marker-only refusal still recovered a stop that never began: $calls"
+  elif ! grep -qx 'cleanup-worker-candidates fixture' <<<"$calls"; then
+    fail "$wrapper_init marker-only refusal skipped the candidate cleanup: $calls"
+  else
+    pass "$wrapper_init marker alone classifies a refusal with a generic exit status"
+  fi
+done
+
+# A failed automatic restore after a real stop must not assert a state it did
+# not establish either.
+: >"$FIXTURE_EVENTS"; : >"$WRAPPER_DIE_LOG"
+export WRAPPER_STAGE=none WRAPPER_START_FAIL=1
+capture converge_after_failed_upgrade 'stop-tenant-for-upgrade failed (outcome: started)'
+if [[ "$(cat "$WRAPPER_DIE_LOG")" != *'did not establish'* ]]; then
+  fail "a failed automatic restore still claimed a stopped tenant: $(cat "$WRAPPER_DIE_LOG")"
+else
+  pass 'a failed automatic restore reports an unestablished state, not a stopped tenant'
 fi
 
 if [[ "$failures" -ne 0 ]]; then
