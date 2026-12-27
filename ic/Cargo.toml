@@ -249,9 +249,19 @@ nix = { version = "0.31", features = ["fs", "signal", "process", "resource", "us
 security-framework = "3"
 
 # Linux secret-service (GNOME Keyring, KWallet)
+#
+# WI#1282 (2026-12-27): RUSTSEC-2026-0724 flags zbus 4.4.0 (a message with an
+# unknown header field cuts the process off the bus); the patched range is
+# zbus >= 6.9.0 and no 4.x or 5.x release carries the fix, so the whole
+# secret-service major had to move. secret-service 6.0.0 requires zbus ^6 and
+# replaced the v4 `rt-*-crypto-*` feature names with `rt-default` / `rt-tokio`
+# plus `crypto-rust` / `crypto-openssl`; `rt-tokio-crypto-rust` therefore maps
+# to `["rt-tokio", "crypto-rust"]` and the DH session still runs on the caller's
+# tokio runtime. The direct `zbus = "4"` requirement was dead weight (no
+# `zbus::` path is referenced anywhere in this crate or its satellites) and is
+# removed rather than re-pinned.
 [target.'cfg(target_os = "linux")'.dependencies]
-secret-service = { version = "4", features = ["rt-tokio-crypto-rust"] }
-zbus = "4"
+secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 
 [build-dependencies]
 serde_json = "1"

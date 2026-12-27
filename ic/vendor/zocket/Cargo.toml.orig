@@ -1,0 +1,46 @@
+[package]
+name = "zocket"
+version = "0.2.2"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Zeeshan Ali Khan <zeenix@gmail.com>"]
+description = "Pass file descriptors and credentials over unix sockets, and connect sockets without blocking"
+repository = "https://github.com/z-galaxy/zocket"
+keywords = ["unix", "socket", "fd-passing", "scm-rights", "credentials"]
+categories = ["os::unix-apis", "os::windows-apis", "network-programming"]
+readme = "README.md"
+# The tooling of the repository, such as its CI, git hooks and guidance for AI agents, is of no use
+# to those who build the crate.
+exclude = [
+    ".codespellrc",
+    ".commitlintrc.mjs",
+    ".editorconfig",
+    ".githooks/",
+    ".github/",
+    ".gitignore",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "release-plz.toml",
+]
+
+[package.metadata.docs.rs]
+# The API differs between platforms: credentials go along with messages on Linux and on FreeBSD,
+# each in its own way, and on Windows the crate has `connect_tcp_nonblocking` alone.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-freebsd",
+    "x86_64-pc-windows-msvc",
+]
+
+[lints.clippy]
+# Use `<module>/mod.rs` when a module has submodules in separate files.
+self_named_module_files = "warn"
+
+# WASI's preview 1 can't make a socket, so the crate builds nothing there.
+[target.'cfg(any(unix, all(target_os = "wasi", not(target_env = "p1"))))'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }

@@ -10,84 +10,31 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.75.0"
+edition = "2024"
+rust-version = "1.89.0"
 name = "secret-service"
-version = "4.0.0"
+version = "6.0.0"
 authors = ["Walther Chen <walther.chen@gmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Library to interface with Secret Service API"
-homepage = "https://github.com/hwchen/secret-service-rs.git"
 documentation = "https://docs.rs/secret-service"
 readme = "README.md"
 keywords = [
     "secret-service",
     "password",
-    "linux",
-    "keychain",
+    "zbus",
+    "zbus-secret-service",
 ]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/hwchen/secret-service-rs.git"
+repository = "https://github.com/open-source-cooperative/secret-service-rs.git"
 
 [package.metadata.docs.rs]
-features = ["rt-tokio-crypto-rust"]
-
-[dependencies.aes]
-version = "0.8"
-optional = true
-
-[dependencies.cbc]
-version = "0.1"
-features = [
-    "block-padding",
-    "alloc",
-]
-optional = true
-
-[dependencies.futures-util]
-version = "0.3"
-
-[dependencies.generic-array]
-version = "0.14"
-
-[dependencies.hkdf]
-version = "0.12.0"
-optional = true
-
-[dependencies.num]
-version = "0.4.0"
-
-[dependencies.once_cell]
-version = "1"
-
-[dependencies.openssl]
-version = "^0.10.40"
-optional = true
-
-[dependencies.rand]
-version = "0.8.1"
-
-[dependencies.serde]
-version = "1.0.103"
-features = ["derive"]
-
-[dependencies.sha2]
-version = "0.10.0"
-optional = true
-
-[dependencies.zbus]
-version = "4"
-default-features = false
-
-[dev-dependencies.test-with]
-version = "0.8"
-default-features = false
-
-[dev-dependencies.tokio]
-version = "1"
-features = [
-    "rt",
-    "macros",
-]
+features = ["crypto-rust"]
 
 [features]
 crypto-openssl = ["dep:openssl"]
@@ -97,19 +44,81 @@ crypto-rust = [
     "dep:sha2",
     "dep:hkdf",
 ]
-rt-async-io-crypto-openssl = [
-    "zbus/async-io",
-    "crypto-openssl",
+default = ["rt-default"]
+rt-default = ["zbus/default-rt"]
+rt-tokio = ["zbus/tokio"]
+
+[lib]
+name = "secret_service"
+path = "src/lib.rs"
+
+[[example]]
+name = "async"
+path = "examples/async.rs"
+
+[[example]]
+name = "blocking"
+path = "examples/blocking.rs"
+
+[dependencies.aes]
+version = "0.9"
+optional = true
+
+[dependencies.cbc]
+version = "0.2"
+features = [
+    "block-padding",
+    "alloc",
 ]
-rt-async-io-crypto-rust = [
-    "zbus/async-io",
-    "crypto-rust",
+optional = true
+
+[dependencies.futures-util]
+version = "0.3"
+
+[dependencies.getrandom]
+version = "0.4"
+
+[dependencies.hkdf]
+version = "0.13"
+optional = true
+
+[dependencies.hybrid-array]
+version = "0.4"
+
+[dependencies.num]
+version = "0.4"
+
+[dependencies.openssl]
+version = "0.10"
+optional = true
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.sha2]
+version = "0.11.0"
+optional = true
+
+[dependencies.zbus]
+version = "6"
+features = ["proxy"]
+default-features = false
+
+[dependencies.zruntime]
+version = "0.2"
+features = ["helper"]
+
+[dev-dependencies.test-with]
+version = "0.15"
+default-features = false
+
+[dev-dependencies.tokio]
+version = "1"
+features = [
+    "rt",
+    "macros",
 ]
-rt-tokio-crypto-openssl = [
-    "zbus/tokio",
-    "crypto-openssl",
-]
-rt-tokio-crypto-rust = [
-    "zbus/tokio",
-    "crypto-rust",
-]
+
+[lints.rust]
+future_incompatible = "allow"

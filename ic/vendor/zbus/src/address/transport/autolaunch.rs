@@ -11,7 +11,7 @@ impl std::fmt::Display for Autolaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "autolaunch:")?;
         if let Some(scope) = &self.scope {
-            write!(f, "scope={}", scope)?;
+            write!(f, "scope={scope}")?;
         }
 
         Ok(())
@@ -45,11 +45,11 @@ impl Autolaunch {
     pub(super) fn from_options(opts: HashMap<&str, &str>) -> Result<Self> {
         opts.get("scope")
             .map(|scope| -> Result<_> {
-                let decoded = super::decode_percents(scope)?;
-                match decoded.as_slice() {
+                let decoded = super::decode_percents::<true>(scope)?;
+                match &*decoded {
                     b"install-path" => Ok(AutolaunchScope::InstallPath),
                     b"user" => Ok(AutolaunchScope::User),
-                    _ => String::from_utf8(decoded)
+                    _ => String::from_utf8(decoded.into_owned())
                         .map(AutolaunchScope::Other)
                         .map_err(|_| {
                             Error::Address("autolaunch scope is not valid UTF-8".to_owned())
@@ -61,6 +61,7 @@ impl Autolaunch {
     }
 }
 
+/// The `scope` of an [`Autolaunch`] address, which limits the session bus that it refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AutolaunchScope {
@@ -68,7 +69,7 @@ pub enum AutolaunchScope {
     InstallPath,
     /// Limit session bus to the recent user.
     User,
-    /// other values - specify dedicated session bus like "release", "debug" or other.
+    /// Other values - specify dedicated session bus like "release", "debug" or other.
     Other(String),
 }
 

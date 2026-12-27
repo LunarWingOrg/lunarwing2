@@ -1,27 +1,25 @@
 use std::{
+    fmt,
     num::NonZeroU32,
-    sync::atomic::{AtomicU32, Ordering::SeqCst},
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-use enumflags2::{bitflags, BitFlags};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
-use static_assertions::assert_impl_all;
-use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{
-    serialized::{self, Context},
-    Endian, ObjectPath, Signature, Type as VariantType,
-};
-
 use crate::{
-    message::{Field, FieldCode, Fields},
-    Error,
+    Basic, Error, ObjectPath, OwnedVariant, Signature, Type as VariantType, Variant,
+    message::Fields,
+    names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName},
+    utils::fmt_bitflags,
+    wire::{Endian, MAX_ARRAY_LEN},
 };
 
 pub(crate) const PRIMARY_HEADER_SIZE: usize = 12;
 pub(crate) const MIN_MESSAGE_SIZE: usize = PRIMARY_HEADER_SIZE + 4;
 pub(crate) const MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128 MiB
+/// The major version of the protocol, the only one that there is.
+pub(crate) const PROTOCOL_VERSION: u8 = 1;
 
 /// D-Bus code for endianness.
 #[repr(u8)]
@@ -33,8 +31,6 @@ pub enum EndianSig {
     /// The D-Bus message is in little-endian byte order.
     Little = b'l',
 }
-
-assert_impl_all!(EndianSig: Send, Sync, Unpin);
 
 // Such a shame I've to do this manually
 impl TryFrom<u8> for EndianSig {
@@ -90,31 +86,60 @@ pub enum Type {
     Signal = 4,
 }
 
-assert_impl_all!(Type: Send, Sync, Unpin);
+/// Pre-defined flags that can be passed in message headers.
+///
+/// This is a [`bitflags`](https://docs.rs/bitflags) type: a set of zero or more of the flags
+/// below, combined with `|`. Bits that none of the flags define are retained, not rejected, when
+/// a header is decoded, as the D-Bus specification asks unknown flags to be ignored.
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    VariantType,
+    Variant,
+    OwnedVariant,
+)]
+pub struct Flags(u8);
 
-/// Pre-defined flags that can be passed in Message header.
-#[bitflags]
-#[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, VariantType)]
-pub enum Flags {
-    /// This message does not expect method return replies or error replies, even if it is of a
-    /// type that can have a reply; the reply should be omitted.
-    ///
-    /// Note that `Type::MethodCall` is the only message type currently defined in the
-    /// specification that can expect a reply, so the presence or absence of this flag in the other
-    /// three message types that are currently documented is meaningless: replies to those message
-    /// types should not be sent, whether this flag is present or not.
-    NoReplyExpected = 0x1,
-    /// The bus must not launch an owner for the destination name in response to this message.
-    NoAutoStart = 0x2,
-    /// This flag may be set on a method call message to inform the receiving side that the caller
-    /// is prepared to wait for interactive authorization, which might take a considerable time to
-    /// complete. For instance, if this flag is set, it would be appropriate to query the user for
-    /// passwords or confirmation via Polkit or a similar framework.
-    AllowInteractiveAuth = 0x4,
+bitflags::bitflags! {
+    impl Flags: u8 {
+        /// This message does not expect method return replies or error replies, even if it is of
+        /// a type that can have a reply; the reply should be omitted.
+        ///
+        /// Note that `Type::MethodCall` is the only message type currently defined in the
+        /// specification that can expect a reply, so the presence or absence of this flag in the
+        /// other three message types that are currently documented is meaningless: replies to
+        /// those message types should not be sent, whether this flag is present or not.
+        const NO_REPLY_EXPECTED = 0x1;
+        /// The bus must not launch an owner for the destination name in response to this
+        /// message.
+        const NO_AUTO_START = 0x2;
+        /// This flag may be set on a method call message to inform the receiving side that the
+        /// caller is prepared to wait for interactive authorization, which might take a
+        /// considerable time to complete. For instance, if this flag is set, it would be
+        /// appropriate to query the user for passwords or confirmation via Polkit or a similar
+        /// framework.
+        const ALLOW_INTERACTIVE_AUTH = 0x4;
+    }
 }
 
-assert_impl_all!(Flags: Send, Sync, Unpin);
+impl fmt::Debug for Flags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt_bitflags("Flags", self, f)
+    }
+}
+
+impl Basic for Flags {
+    const SIGNATURE_CHAR: char = u8::SIGNATURE_CHAR;
+    const SIGNATURE_STR: &'static str = u8::SIGNATURE_STR;
+}
 
 /// The primary message header, which is present in all D-Bus messages.
 ///
@@ -123,42 +148,103 @@ assert_impl_all!(Flags: Send, Sync, Unpin);
 pub struct PrimaryHeader {
     endian_sig: EndianSig,
     msg_type: Type,
-    flags: BitFlags<Flags>,
+    flags: Flags,
     protocol_version: u8,
     body_len: u32,
     serial_num: NonZeroU32,
 }
 
-assert_impl_all!(PrimaryHeader: Send, Sync, Unpin);
-
 impl PrimaryHeader {
     /// Create a new `PrimaryHeader` instance.
     pub fn new(msg_type: Type, body_len: u32) -> Self {
+        let mut serial_num = SERIAL_NUM.fetch_add(1, Relaxed);
+        if serial_num == 0 {
+            serial_num = SERIAL_NUM.fetch_add(1, Relaxed);
+        }
+
         Self {
             endian_sig: NATIVE_ENDIAN_SIG,
             msg_type,
-            flags: BitFlags::empty(),
-            protocol_version: 1,
+            flags: Flags::empty(),
+            protocol_version: PROTOCOL_VERSION,
             body_len,
-            serial_num: SERIAL_NUM.fetch_add(1, SeqCst).try_into().unwrap(),
+            serial_num: serial_num.try_into().unwrap(),
         }
     }
 
-    pub(crate) fn read(buf: &[u8]) -> Result<(PrimaryHeader, u32), Error> {
-        let endian = Endian::from(EndianSig::try_from(buf[0])?);
-        let ctx = Context::new_dbus(endian, 0);
-        let data = serialized::Data::new(buf, ctx);
+    /// The primary header at the start of `bytes`, and the length of the whole message, from the
+    /// first byte of its header to the last byte of its body.
+    ///
+    /// A program that reads messages off its own socket uses this to find where each message
+    /// ends. The first 16 bytes of a message hold its primary header and the length of its header
+    /// fields. Once they are in, this gives the length of the message, and [`Message::from_parts`]
+    /// makes the message once all of its bytes are in. The header fields and the body are not
+    /// read.
+    ///
+    /// [`Message::from_parts`]: super::Message::from_parts
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::OutOfBounds`] if `bytes` is shorter than 16 bytes.
+    /// * [`Error::ExcessData`] if the message is longer than 128 MiB, or its header fields longer
+    ///   than 64 MiB, the most that the D-Bus specification allows.
+    /// * [`Error::IncorrectEndian`], [`Error::InvalidField`] or [`Error::InvalidSerial`] if the
+    ///   primary header has an unknown endian signature or message type, or a serial number of 0.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use zbus::message::{Message, PrimaryHeader};
+    ///
+    /// let msg = Message::method_call("/org/zbus/Example", "Ping").build(&"pong")?;
+    /// let bytes = msg.data().bytes();
+    ///
+    /// let start = &bytes[..16];
+    /// let (primary_header, len) = PrimaryHeader::parse_with_len(start)?;
+    /// assert_eq!(len, bytes.len());
+    /// assert_eq!(primary_header.serial_num(), msg.primary_header().serial_num());
+    /// # Ok::<(), zbus::Error>(())
+    /// ```
+    pub fn parse_with_len(bytes: &[u8]) -> Result<(PrimaryHeader, usize), Error> {
+        let (primary_header, fields_len) = Self::read(bytes)?;
+        let body_len = primary_header.body_len();
+        // Within the limits of the specification, the lengths add up to no more than a 32-bit
+        // `usize` holds.
+        if fields_len > MAX_ARRAY_LEN || body_len as usize > MAX_MESSAGE_SIZE {
+            return Err(Error::ExcessData);
+        }
+        let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
+        // The body starts on an 8-byte boundary.
+        let len = header_len.next_multiple_of(8) + body_len as usize;
+        if len > MAX_MESSAGE_SIZE {
+            return Err(Error::ExcessData);
+        }
 
-        Self::read_from_data(&data)
+        Ok((primary_header, len))
     }
 
-    pub(crate) fn read_from_data(
-        data: &serialized::Data<'_, '_>,
-    ) -> Result<(PrimaryHeader, u32), Error> {
-        let (primary_header, size) = data.deserialize()?;
-        assert_eq!(size, PRIMARY_HEADER_SIZE);
-        let (fields_len, _) = data.slice(PRIMARY_HEADER_SIZE..).deserialize()?;
-        Ok((primary_header, fields_len))
+    /// A primary header with the given contents.
+    pub(super) fn from_parts(
+        endian_sig: EndianSig,
+        msg_type: Type,
+        flags: Flags,
+        protocol_version: u8,
+        body_len: u32,
+        serial_num: NonZeroU32,
+    ) -> Self {
+        Self {
+            endian_sig,
+            msg_type,
+            flags,
+            protocol_version,
+            body_len,
+            serial_num,
+        }
+    }
+
+    /// Read the primary header at the start of `buf`, and the length of the header fields after it.
+    pub(crate) fn read(buf: &[u8]) -> Result<(PrimaryHeader, u32), Error> {
+        super::parser::parse_primary_header(buf)
     }
 
     /// D-Bus code for endian encoding of the message.
@@ -182,12 +268,12 @@ impl PrimaryHeader {
     }
 
     /// The message flags.
-    pub fn flags(&self) -> BitFlags<Flags> {
+    pub fn flags(&self) -> Flags {
         self.flags
     }
 
     /// Set the message flags.
-    pub fn set_flags(&mut self, flags: BitFlags<Flags>) {
+    pub fn set_flags(&mut self, flags: Flags) {
         self.flags = flags;
     }
 
@@ -232,38 +318,15 @@ impl PrimaryHeader {
 
 /// The message header, containing all the metadata about the message.
 ///
-/// This includes both the [`PrimaryHeader`] and [`Fields`].
+/// This includes both the [`PrimaryHeader`] and the dynamic fields. Fields whose codes zbus doesn't
+/// know are left out, as the D-Bus specification asks for them to be ignored.
 ///
 /// [`PrimaryHeader`]: struct.PrimaryHeader.html
-/// [`Fields`]: struct.Fields.html
 #[derive(Debug, Clone, Serialize, Deserialize, VariantType)]
 pub struct Header<'m> {
     primary: PrimaryHeader,
     #[serde(borrow)]
     fields: Fields<'m>,
-}
-
-assert_impl_all!(Header<'_>: Send, Sync, Unpin);
-
-macro_rules! get_field {
-    ($self:ident, $kind:ident) => {
-        get_field!($self, $kind, (|v| v))
-    };
-    ($self:ident, $kind:ident, $closure:tt) => {
-        #[allow(clippy::redundant_closure_call)]
-        match $self.fields().get_field(FieldCode::$kind) {
-            Some(Field::$kind(value)) => Some($closure(value)),
-            // SAFETY: `Deserialize` impl for `Field` ensures that the code and field match.
-            Some(_) => unreachable!("FieldCode and Field mismatch"),
-            None => None,
-        }
-    };
-}
-
-macro_rules! get_field_u32 {
-    ($self:ident, $kind:ident) => {
-        get_field!($self, $kind, (|v: &u32| *v))
-    };
 }
 
 impl<'m> Header<'m> {
@@ -287,82 +350,91 @@ impl<'m> Header<'m> {
         self.primary
     }
 
-    /// Get a reference to the message fields.
-    fn fields(&self) -> &Fields<'m> {
-        &self.fields
-    }
-
     /// Get a mutable reference to the message fields.
     pub(super) fn fields_mut(&mut self) -> &mut Fields<'m> {
         &mut self.fields
     }
 
-    /// The message type
+    /// The message type.
     pub fn message_type(&self) -> Type {
         self.primary().msg_type()
     }
 
     /// The object to send a call to, or the object a signal is emitted from.
     pub fn path(&self) -> Option<&ObjectPath<'m>> {
-        get_field!(self, Path)
+        self.fields.path.as_ref()
     }
 
     /// The interface to invoke a method call on, or that a signal is emitted from.
     pub fn interface(&self) -> Option<&InterfaceName<'m>> {
-        get_field!(self, Interface)
+        self.fields.interface.as_ref()
     }
 
     /// The member, either the method name or signal name.
     pub fn member(&self) -> Option<&MemberName<'m>> {
-        get_field!(self, Member)
+        self.fields.member.as_ref()
     }
 
     /// The name of the error that occurred, for errors.
     pub fn error_name(&self) -> Option<&ErrorName<'m>> {
-        get_field!(self, ErrorName)
+        self.fields.error_name.as_ref()
     }
 
     /// The serial number of the message this message is a reply to.
     pub fn reply_serial(&self) -> Option<NonZeroU32> {
-        match self.fields().get_field(FieldCode::ReplySerial) {
-            Some(Field::ReplySerial(value)) => Some(*value),
-            // SAFETY: `Deserialize` impl for `Field` ensures that the code and field match.
-            Some(_) => unreachable!("FieldCode and Field mismatch"),
-            None => None,
-        }
+        self.fields.reply_serial
     }
 
     /// The name of the connection this message is intended for.
     pub fn destination(&self) -> Option<&BusName<'m>> {
-        get_field!(self, Destination)
+        self.fields.destination.as_ref()
     }
 
     /// Unique name of the sending connection.
     pub fn sender(&self) -> Option<&UniqueName<'m>> {
-        get_field!(self, Sender)
+        self.fields.sender.as_ref()
     }
 
     /// The signature of the message body.
-    pub fn signature(&self) -> Option<&Signature<'m>> {
-        get_field!(self, Signature)
+    pub fn signature(&self) -> &Signature {
+        &self.fields.signature
     }
 
     /// The number of Unix file descriptors that accompany the message.
     pub fn unix_fds(&self) -> Option<u32> {
-        get_field_u32!(self, UnixFDs)
+        self.fields.unix_fds
     }
 }
 
-static SERIAL_NUM: AtomicU32 = AtomicU32::new(1);
+/// The serial number that the next message built in this process gets.
+#[cfg(all(target_os = "linux", feature = "handover"))]
+pub(crate) fn next_serial() -> NonZeroU32 {
+    // 0 is no serial number, and the next message skips it.
+    NonZeroU32::new(SERIAL_NUM.load(Relaxed)).unwrap_or(NonZeroU32::MIN)
+}
+
+/// Make the messages built in this process from now on get serial numbers from `next` on, unless
+/// they already would.
+#[cfg(all(target_os = "linux", feature = "handover"))]
+pub(crate) fn raise_next_serial(next: NonZeroU32) {
+    SERIAL_NUM.fetch_max(next.get(), Relaxed);
+}
+
+static SERIAL_NUM: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 mod tests {
-    use crate::message::{Field, Fields, Header, PrimaryHeader, Type};
+    use super::{MAX_ARRAY_LEN, MAX_MESSAGE_SIZE, MIN_MESSAGE_SIZE};
+    use crate::message::{EndianSig, Fields, Flags, Header, Message, PrimaryHeader, Type};
 
-    use std::error::Error;
+    use crate::{
+        ObjectPath, Signature, Type as _,
+        names::{InterfaceName, MemberName},
+        signature,
+        wire::{BE, LE},
+    };
+    use std::{borrow::Cow, error::Error};
     use test_log::test;
-    use zbus_names::{InterfaceName, MemberName};
-    use zvariant::{ObjectPath, Signature};
 
     #[test]
     fn header() -> Result<(), Box<dyn Error>> {
@@ -370,10 +442,10 @@ mod tests {
         let iface = InterfaceName::try_from("some.interface")?;
         let member = MemberName::try_from("Member")?;
         let mut f = Fields::new();
-        f.add(Field::Path(path.clone()));
-        f.add(Field::Interface(iface.clone()));
-        f.add(Field::Member(member.clone()));
-        f.add(Field::Sender(":1.84".try_into()?));
+        f.path = Some(path.clone());
+        f.interface = Some(iface.clone());
+        f.member = Some(member.clone());
+        f.sender = Some(":1.84".try_into()?);
         let h = Header::new(PrimaryHeader::new(Type::Signal, 77), f);
 
         assert_eq!(h.message_type(), Type::Signal);
@@ -384,15 +456,15 @@ mod tests {
         assert_eq!(h.destination(), None);
         assert_eq!(h.reply_serial(), None);
         assert_eq!(h.sender().unwrap(), ":1.84");
-        assert_eq!(h.signature(), None);
+        assert_eq!(h.signature(), &Signature::Unit);
         assert_eq!(h.unix_fds(), None);
 
         let mut f = Fields::new();
-        f.add(Field::ErrorName("org.zbus.Error".try_into()?));
-        f.add(Field::Destination(":1.11".try_into()?));
-        f.add(Field::ReplySerial(88.try_into()?));
-        f.add(Field::Signature(Signature::from_str_unchecked("say")));
-        f.add(Field::UnixFDs(12));
+        f.error_name = Some("org.zbus.Error".try_into()?);
+        f.destination = Some(":1.11".try_into()?);
+        f.reply_serial = Some(88.try_into()?);
+        f.signature = Cow::Owned("say".try_into().unwrap());
+        f.unix_fds = Some(12);
         let h = Header::new(PrimaryHeader::new(Type::MethodReturn, 77), f);
 
         assert_eq!(h.message_type(), Type::MethodReturn);
@@ -403,9 +475,119 @@ mod tests {
         assert_eq!(h.destination().unwrap(), ":1.11");
         assert_eq!(h.reply_serial().map(Into::into), Some(88));
         assert_eq!(h.sender(), None);
-        assert_eq!(h.signature(), Some(&Signature::from_str_unchecked("say")));
+        assert_eq!(h.signature(), &signature!("say"));
         assert_eq!(h.unix_fds(), Some(12));
 
         Ok(())
+    }
+
+    #[test]
+    fn flags_signature_and_debug() {
+        assert_eq!(Flags::SIGNATURE, "y");
+        assert_eq!(format!("{:?}", Flags::empty()), "Flags(0x0)");
+        assert_eq!(
+            format!("{:?}", Flags::NO_REPLY_EXPECTED | Flags::NO_AUTO_START),
+            "Flags(NO_REPLY_EXPECTED | NO_AUTO_START)"
+        );
+    }
+
+    #[test]
+    fn flags_convert_from_borrowed_value() {
+        use crate::{
+            Variant,
+            wire::{LE, serialized::Context, to_bytes},
+        };
+
+        // A `Variant` that borrows from the buffer it was decoded from, as one taken out of a
+        // received message does.
+        let flags = Flags::NO_REPLY_EXPECTED | Flags::NO_AUTO_START;
+        let encoded = to_bytes(Context::new(LE, 0), &Variant::from(flags)).unwrap();
+        let (value, _): (Variant<'_>, _) = encoded.deserialize().unwrap();
+        assert_eq!(Flags::try_from(value).unwrap(), flags);
+    }
+
+    #[test]
+    fn unknown_flags_are_retained() {
+        // The primary header of a method call, followed by the length of its (empty) header
+        // fields array. Besides `NO_REPLY_EXPECTED` (0x1), its flags byte sets 0x8, which no flag
+        // defines. The D-Bus specification asks for unknown flags to be ignored, so reading the
+        // header must not fail, and the bit is kept.
+        let bytes = [b'l', 1, 0x9, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let (primary, _) = PrimaryHeader::read(&bytes).unwrap();
+
+        assert_eq!(primary.msg_type(), Type::MethodCall);
+        assert_eq!(primary.flags().bits(), 0x9);
+        assert!(primary.flags().contains(Flags::NO_REPLY_EXPECTED));
+        assert_eq!(
+            format!("{:?}", primary.flags()),
+            "Flags(NO_REPLY_EXPECTED | 0x8)"
+        );
+    }
+
+    /// The first bytes of a message tell how long it is, in either byte order.
+    #[test]
+    fn length_of_a_message() {
+        for endian in [LE, BE] {
+            let msg = Message::method_call("/org/zbus/Test", "Test")
+                .interface("org.zbus.Test")
+                .endian(endian)
+                .build(&(7u32, "seven"))
+                .unwrap();
+            let bytes = msg.data().bytes();
+
+            let start = &bytes[..MIN_MESSAGE_SIZE];
+            let (primary, len) = PrimaryHeader::parse_with_len(start).unwrap();
+            assert_eq!(len, bytes.len(), "{endian:?}");
+            let endian_sig: EndianSig = endian.into();
+            assert_eq!(primary.endian_sig(), endian_sig);
+            assert_eq!(primary.serial_num(), msg.primary_header().serial_num());
+        }
+    }
+
+    /// Too few bytes to hold the length of a message give no length.
+    #[test]
+    fn length_of_too_few_bytes() {
+        let bytes = primary_header(0, 0);
+        PrimaryHeader::parse_with_len(&bytes).unwrap();
+
+        for len in 0..MIN_MESSAGE_SIZE {
+            let error = PrimaryHeader::parse_with_len(&bytes[..len]).unwrap_err();
+            assert_eq!(error, crate::Error::OutOfBounds, "{len} bytes");
+        }
+    }
+
+    /// A message longer than the D-Bus specification allows is an error, as are header fields
+    /// longer than it allows, even where the lengths add up to more than a 32-bit `usize` holds.
+    #[test]
+    fn length_of_a_message_too_long() {
+        let longest = (MAX_MESSAGE_SIZE - MIN_MESSAGE_SIZE) as u32;
+        let (_, len) = PrimaryHeader::parse_with_len(&primary_header(longest, 0)).unwrap();
+        assert_eq!(len, MAX_MESSAGE_SIZE);
+        let (_, len) = PrimaryHeader::parse_with_len(&primary_header(0, MAX_ARRAY_LEN)).unwrap();
+        assert_eq!(len, MIN_MESSAGE_SIZE + MAX_ARRAY_LEN as usize);
+
+        for (body_len, fields_len) in [
+            (longest + 1, 0),
+            (0, MAX_ARRAY_LEN + 1),
+            (u32::MAX, 0),
+            (0, u32::MAX),
+            (u32::MAX, u32::MAX),
+        ] {
+            let bytes = primary_header(body_len, fields_len);
+            let error = PrimaryHeader::parse_with_len(&bytes).unwrap_err();
+            assert_eq!(error, crate::Error::ExcessData, "{body_len}, {fields_len}");
+        }
+    }
+
+    /// The primary header of a little-endian method call with a body of `body_len` bytes,
+    /// followed by `fields_len`, the length of its header fields.
+    fn primary_header(body_len: u32, fields_len: u32) -> [u8; MIN_MESSAGE_SIZE] {
+        let mut bytes = [0; MIN_MESSAGE_SIZE];
+        bytes[..4].copy_from_slice(&[b'l', 1, 0, 1]);
+        bytes[4..8].copy_from_slice(&body_len.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..].copy_from_slice(&fields_len.to_le_bytes());
+
+        bytes
     }
 }

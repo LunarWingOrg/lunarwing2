@@ -1,10 +1,14 @@
 use futures_util::{
-    future::{select, Either},
+    future::{Either, select},
     stream::StreamExt,
 };
 use std::future::ready;
-use zbus::{block_on, fdo, object_server::SignalContext, proxy::CacheProperties};
-use zbus_macros::{interface, proxy, DBusError};
+use zbus::{block_on, fdo, object_server::SignalEmitter, proxy::CacheProperties};
+use zbus_macros::{DBusError, interface, proxy};
+
+// `::mybus` only resolves because of this alias; the test below exercises the `crate` attribute
+// on property setters.
+extern crate zbus as mybus;
 
 mod param {
     #[zbus_macros::proxy(
@@ -19,21 +23,18 @@ mod param {
 }
 
 mod test {
-    use zbus::{
-        fdo,
-        zvariant::{OwnedStructure, Structure},
-    };
+    use zbus::{OwnedStructure, Structure, fdo};
 
     #[zbus_macros::proxy(
         assume_defaults = false,
         interface = "org.freedesktop.zbus_macros.Test",
         default_service = "org.freedesktop.zbus_macros"
     )]
-    trait Test {
+    pub(super) trait Test {
         /// comment for a_test()
         fn a_test(&self, val: &str) -> zbus::Result<u32>;
 
-        /// The generated proxies implement both `zvariant::Type` and `serde::ser::Serialize`
+        /// The generated proxies implement both `zbus::Type` and `serde::ser::Serialize`
         /// which is useful to pass in a proxy as a param. It serializes it as an `ObjectPath`.
         fn some_method<T>(&self, object_path: &T) -> zbus::Result<()>;
 
@@ -71,7 +72,6 @@ fn test_proxy() {
         let connection = zbus::Connection::session().await.unwrap();
         let proxy = test::TestProxy::builder(&connection)
             .path("/org/freedesktop/zbus_macros/test")
-            .unwrap()
             .cache_properties(CacheProperties::No)
             .build()
             .await
@@ -82,7 +82,7 @@ fn test_proxy() {
             .unwrap()
             .request_name(
                 "org.freedesktop.zbus_macros".try_into().unwrap(),
-                fdo::RequestNameFlags::DoNotQueue.into(),
+                fdo::RequestNameFlags::DO_NOT_QUEUE,
             )
             .await
             .unwrap();
@@ -107,8 +107,10 @@ fn test_proxy() {
     });
 }
 
+#[ignore]
 #[test]
 fn test_derive_error() {
+    #[allow(unused)]
     #[derive(Debug, DBusError)]
     #[zbus(prefix = "org.freedesktop.zbus")]
     enum Test {
@@ -120,29 +122,56 @@ fn test_derive_error() {
         LetItBe {
             desc: String,
         },
+        // A description that is never changed can be a `Box<str>`.
+        Boxed(Box<str>),
+        BoxedNamed {
+            desc: Box<str>,
+        },
+        // A named field must not clash with the locals the generated `create_reply` binds.
+        Shadowing {
+            builder: String,
+        },
     }
 }
 
 #[test]
 fn test_interface() {
     use serde::{Deserialize, Serialize};
-    use zbus::{
-        object_server::Interface,
-        zvariant::{Type, Value},
-    };
+    use zbus::{Type, object_server::Interface};
+
+    // Test write-only property
+    struct TestWriteOnlyProperty;
+
+    #[interface(proxy)]
+    impl TestWriteOnlyProperty {
+        #[zbus(property)]
+        fn set_my_property(&self, _val: u32) {}
+    }
+
+    let mut writer = String::new();
+    TestWriteOnlyProperty.introspect_to_writer(&mut writer, 0);
+    assert_eq!(
+        writer,
+        r#"<interface name="org.freedesktop.TestWriteOnlyProperty">
+  <property name="MyProperty" type="u" access="write">
+    <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="false"/>
+  </property>
+</interface>
+"#
+    );
 
     struct Test<T> {
         something: String,
         generic: T,
     }
 
-    #[derive(Serialize, Deserialize, Type, Value)]
+    #[derive(Serialize, Deserialize, Type)]
     struct MyCustomPropertyType(u32);
 
     #[interface(name = "org.freedesktop.zbus.Test", spawn = false)]
     impl<T: 'static> Test<T>
     where
-        T: serde::ser::Serialize + zbus::zvariant::Type + Send + Sync,
+        T: serde::ser::Serialize + zbus::Type + Send + Sync,
     {
         /// Testing `no_arg` documentation is reflected in XML.
         fn no_arg(&self) {
@@ -215,7 +244,7 @@ fn test_interface() {
 
         /// Emit a signal.
         #[zbus(signal)]
-        async fn signal(ctxt: &SignalContext<'_>, arg: u8, other: &str) -> zbus::Result<()>;
+        async fn signal(emitter: &SignalEmitter<'_>, arg: u8, other: &str) -> zbus::Result<()>;
     }
 
     const EXPECTED_XML: &str = r#"<interface name="org.freedesktop.zbus.Test">
@@ -278,14 +307,97 @@ fn test_interface() {
             // check compilation
             let c = zbus::Connection::session().await.unwrap();
             let s = c.object_server();
-            let m = zbus::message::Message::method("/", "StrU32")
-                .unwrap()
+            let m = zbus::message::Message::method_call("/", "StrU32")
                 .build(&(42,))
                 .unwrap();
-            let _ = t.call(&s, &c, &m, "StrU32".try_into().unwrap());
-            let ctxt = SignalContext::new(&c, "/does/not/matter").unwrap();
-            block_on(Test::<u32>::signal(&ctxt, 23, "ergo sum")).unwrap();
+            let _ = t.call(s, &c, &m, "StrU32".try_into().unwrap());
+            let ctxt = SignalEmitter::new(&c, "/does/not/matter").unwrap();
+            ctxt.signal(23, "ergo sum").await.unwrap();
         });
+    }
+}
+
+// Test that the `crate` attribute works for custom crate paths.
+mod crate_attr_test {
+    #[zbus_macros::proxy(
+        interface = "org.freedesktop.zbus_macros.CrateAttrTest",
+        default_service = "org.freedesktop.zbus_macros",
+        default_path = "/org/freedesktop/zbus_macros/crate_attr_test",
+        crate = "zbus"
+    )]
+    trait CrateAttrTest {
+        fn test_method(&self) -> zbus::Result<String>;
+    }
+}
+
+#[test]
+fn test_interface_with_crate_attr() {
+    use zbus::object_server::Interface;
+
+    struct CrateAttrInterface;
+
+    #[interface(name = "org.freedesktop.zbus.CrateAttrTest", crate = "zbus")]
+    impl CrateAttrInterface {
+        fn test_method(&self) -> String {
+            "test".to_string()
+        }
+    }
+
+    assert_eq!(
+        CrateAttrInterface::name(),
+        "org.freedesktop.zbus.CrateAttrTest"
+    );
+}
+
+// An error reply converts into a variant that holds its description as a `Box<str>`, and the
+// variant replies with it.
+#[test]
+fn derive_error_with_boxed_description() {
+    use zbus::message::Message;
+
+    #[derive(Debug, DBusError)]
+    #[zbus(prefix = "org.freedesktop.zbus.test")]
+    enum Test {
+        #[zbus(error)]
+        ZBus(zbus::Error),
+        Boxed(Box<str>),
+        BoxedNamed {
+            desc: Box<str>,
+        },
+    }
+
+    let call = Message::method_call("/", "Foo")
+        .destination(":1.2")
+        .build(&())
+        .unwrap();
+    for name in ["Boxed", "BoxedNamed"] {
+        let name = format!("org.freedesktop.zbus.test.{name}");
+        let reply = Message::error(&call.header(), name.as_str())
+            .build(&"oops")
+            .unwrap();
+        let error = Test::from(zbus::Error::from(reply));
+        assert!(
+            matches!(
+                &error,
+                Test::Boxed(desc) | Test::BoxedNamed { desc } if &**desc == "oops"
+            ),
+            "{error:?}"
+        );
+
+        let reply = zbus::DBusError::create_reply(&error, &call.header()).unwrap();
+        let header = reply.header();
+        assert_eq!(header.error_name().unwrap(), name.as_str());
+        assert_eq!(reply.body().deserialize::<&str>().unwrap(), "oops");
+    }
+}
+
+#[test]
+fn derive_error_with_crate_attr() {
+    #[allow(unused)]
+    #[derive(Debug, DBusError)]
+    #[zbus(prefix = "org.freedesktop.zbus.test", crate = "zbus")]
+    enum CrateAttrError {
+        TestError,
     }
 }
 
@@ -313,7 +425,6 @@ mod signal_from_message {
             "org.freedesktop.zbus_macros.Test",
             "SignalU8",
         )
-        .expect("Failed to create signal message builder")
         .build(&(1u8,))
         .expect("Failed to build signal message");
 
@@ -334,7 +445,6 @@ mod signal_from_message {
             "org.freedesktop.zbus_macros.Test",
             "SignalString",
         )
-        .expect("Failed to create signal message builder")
         .build(&(String::from("test"),))
         .expect("Failed to build signal message");
 
@@ -355,7 +465,6 @@ mod signal_from_message {
             "org.freedesktop.zbus_macros.Test",
             "SignalU8",
         )
-        .expect("Failed to create signal message builder")
         .build(&(String::from("test"),))
         .expect("Failed to build signal message");
 
@@ -364,4 +473,278 @@ mod signal_from_message {
             .args()
             .expect_err("Message does not have correct data");
     }
+}
+
+#[test]
+fn test_proxy_object_list() {
+    zbus::block_on(proxy_object_list());
+}
+
+async fn proxy_object_list() {
+    #[derive(Clone)]
+    struct ObjectList {
+        paths: [zbus::ObjectPath<'static>; 2],
+    }
+
+    #[zbus_macros::interface(
+        name = "org.freedesktop.zbus_macros.ObjectList",
+        proxy(default_service = "org.freedesktop.zbus_macros")
+    )]
+    impl ObjectList {
+        #[zbus(proxy(object = "ObjectList", object_vec))]
+        async fn get_test_objects(&self) -> Vec<zbus::ObjectPath<'static>> {
+            self.paths.to_vec()
+        }
+
+        #[zbus(property, proxy(object = "ObjectList", object_vec))]
+        fn objects(&self) -> Vec<zbus::ObjectPath<'static>> {
+            self.paths.to_vec()
+        }
+    }
+
+    static OBJECT_LIST: ObjectList = ObjectList {
+        paths: [
+            zbus::ObjectPath::from_static_str_unchecked(
+                "/org/freedesktop/zbus_macros/object_list/0",
+            ),
+            zbus::ObjectPath::from_static_str_unchecked(
+                "/org/freedesktop/zbus_macros/object_list/1",
+            ),
+        ],
+    };
+
+    // The proxies must be for the peer that returned their paths, not for the `default_service` of
+    // their type.
+    fn check_return(list: Vec<ObjectListProxy<'_>>, destination: &str) {
+        for (correct, returned) in OBJECT_LIST.paths.iter().zip(list) {
+            assert!(returned.inner().path() == correct);
+            assert_eq!(returned.inner().destination().as_str(), destination);
+        }
+    }
+
+    let connection = zbus::connection::Builder::session()
+        .serve_at(OBJECT_LIST.paths[1].as_ref(), OBJECT_LIST.clone())
+        .build()
+        .await
+        .unwrap();
+    let destination = connection.unique_name().unwrap().clone();
+
+    let proxy = ObjectListProxy::builder(&connection)
+        .path(OBJECT_LIST.paths[1].as_ref())
+        .destination(&destination)
+        .build()
+        .await
+        .unwrap();
+
+    check_return(proxy.get_test_objects().await.unwrap(), &destination);
+    check_return(proxy.objects().await.unwrap(), &destination);
+}
+
+// `proxy_type_name` and its `async_object` alias must both resolve the same method's return
+// type to the named proxy, overriding the `<object>Proxy` derivation.
+#[test]
+fn method_object_proxy_type_name_and_its_alias() {
+    #[zbus_macros::proxy(
+        interface = "org.freedesktop.zbus_macros.ProxyTypeName",
+        default_service = "org.freedesktop.zbus_macros"
+    )]
+    trait ProxyTypeNameTarget {}
+
+    #[zbus_macros::proxy(
+        interface = "org.freedesktop.zbus_macros.UsesProxyTypeName",
+        default_service = "org.freedesktop.zbus_macros",
+        default_path = "/org/freedesktop/zbus_macros/uses_proxy_type_name"
+    )]
+    trait UsesProxyTypeName {
+        #[zbus(object = "ProxyTypeName", proxy_type_name = "ProxyTypeNameTargetProxy")]
+        fn get_target(&self);
+    }
+
+    #[zbus_macros::proxy(
+        interface = "org.freedesktop.zbus_macros.UsesAsyncObjectAlias",
+        default_service = "org.freedesktop.zbus_macros",
+        default_path = "/org/freedesktop/zbus_macros/uses_async_object_alias"
+    )]
+    trait UsesAsyncObjectAlias {
+        #[zbus(object = "ProxyTypeName", async_object = "ProxyTypeNameTargetProxy")]
+        fn get_target(&self);
+    }
+
+    block_on(async move {
+        let connection = zbus::Connection::session().await.unwrap();
+
+        let target = UsesProxyTypeNameProxy::new(&connection).await.unwrap();
+        // Nothing replies, but the point of the call is the return type, checked below.
+        let result: zbus::Result<ProxyTypeNameTargetProxy<'_>> = target.get_target().await;
+        assert!(result.is_err());
+
+        let alias = UsesAsyncObjectAliasProxy::new(&connection).await.unwrap();
+        let result: zbus::Result<ProxyTypeNameTargetProxy<'_>> = alias.get_target().await;
+        assert!(result.is_err());
+    });
+}
+
+// Methods and properties named by raw identifiers return proxies just like the others.
+#[test]
+fn object_with_raw_identifier() {
+    #[zbus_macros::proxy(
+        interface = "org.freedesktop.zbus_macros.RawIdentifier",
+        default_service = "org.freedesktop.zbus_macros",
+        default_path = "/org/freedesktop/zbus_macros/raw_identifier"
+    )]
+    trait RawIdentifier {
+        #[zbus(object = "RawIdentifier")]
+        fn r#match(&self);
+
+        #[zbus(property, object = "RawIdentifier")]
+        fn r#type(&self);
+    }
+
+    block_on(async move {
+        let connection = zbus::Connection::session().await.unwrap();
+        let proxy = RawIdentifierProxy::new(&connection).await.unwrap();
+
+        // Nothing replies, but the point of the calls is their return types, checked below.
+        let result: zbus::Result<RawIdentifierProxy<'_>> = proxy.r#match().await;
+        assert!(result.is_err());
+        let result: zbus::Result<RawIdentifierProxy<'_>> = proxy.r#type().await;
+        assert!(result.is_err());
+    });
+}
+
+// This crate has no `zvariant` dependency, so the path `signature!` expands to has to resolve
+// through the `zbus` re-export.
+#[test]
+fn signature_macro_resolves_zvariant_through_zbus() {
+    use zbus::{Signature, signature};
+
+    const DICT: Signature = signature!("a{sv}");
+
+    assert_eq!(DICT.to_string(), "a{sv}");
+    assert_eq!(signature!("s").to_string(), "s");
+}
+
+#[test]
+fn interface_property_setter_with_crate_attr() {
+    use mybus::{Variant, object_server::Interface};
+
+    struct CrateAttrProperties;
+
+    #[interface(name = "org.freedesktop.CrateAttrProperties", crate = "mybus")]
+    impl CrateAttrProperties {
+        #[zbus(property)]
+        fn set_owned(&self, _value: u32) {}
+
+        #[zbus(property)]
+        fn set_borrowed(&self, _value: Variant<'_>) {}
+    }
+
+    assert_eq!(
+        CrateAttrProperties::name(),
+        "org.freedesktop.CrateAttrProperties"
+    );
+}
+
+#[test]
+fn interface_property_setter_with_serde() {
+    use serde::{Deserialize, Serialize};
+    use zbus::{Type, object_server::Interface};
+
+    #[derive(Deserialize, Serialize, Type)]
+    struct Fahrenheit(u32);
+
+    struct Thermostat;
+
+    #[interface(name = "org.freedesktop.Thermostat")]
+    impl Thermostat {
+        #[zbus(property)]
+        fn set_target(&self, value: Fahrenheit) -> fdo::Result<()> {
+            match value.0 {
+                32..=212 => Ok(()),
+                _ => Err(fdo::Error::InvalidArgs("out of range".to_string())),
+            }
+        }
+    }
+
+    assert_eq!(Thermostat::name(), "org.freedesktop.Thermostat");
+}
+
+#[test]
+fn interface_property_setter_with_lifetime_parameter() {
+    use zbus::{ObjectPath, OwnedObjectPath, object_server::Interface};
+
+    struct Lifetimes;
+
+    // The lifetime parameters of a setter aren't in scope where its value is deserialized.
+    #[interface(name = "org.freedesktop.Lifetimes")]
+    impl Lifetimes {
+        #[zbus(property)]
+        fn path(&self) -> OwnedObjectPath {
+            ObjectPath::from_static_str_unchecked("/").into()
+        }
+
+        #[zbus(property)]
+        fn set_path<'a>(&self, _path: ObjectPath<'a>) {}
+
+        #[zbus(property)]
+        fn borrowed_path(&self) -> OwnedObjectPath {
+            ObjectPath::from_static_str_unchecked("/").into()
+        }
+
+        #[zbus(property)]
+        fn set_borrowed_path<'a>(&self, _path: &ObjectPath<'a>) {}
+    }
+
+    assert_eq!(Lifetimes::name(), "org.freedesktop.Lifetimes");
+}
+
+#[test]
+fn interface_arguments_named_like_generated_locals() {
+    use zbus::{Connection, ObjectServer, message::Header, object_server::Interface};
+
+    struct Names;
+
+    // The generated method dispatch must not depend on names the arguments can take.
+    #[interface(name = "org.freedesktop.Names")]
+    impl Names {
+        fn header_named_msg_body(&self, #[zbus(header)] msg_body: Header<'_>) -> bool {
+            msg_body.path().is_some()
+        }
+
+        fn emitter_named_hdr(&self, #[zbus(signal_emitter)] hdr: SignalEmitter<'_>) -> String {
+            hdr.path().to_string()
+        }
+
+        fn connection_named_hdr(&self, #[zbus(connection)] hdr: &Connection, n: u32) -> u32 {
+            let _ = hdr;
+            n
+        }
+
+        async fn server_named_hdr(
+            &self,
+            #[zbus(object_server)] hdr: &ObjectServer,
+            s: &str,
+        ) -> String {
+            let _ = hdr;
+            s.to_string()
+        }
+
+        fn args_named_hdr_and_msg_body(&self, hdr: u32, msg_body: u32) -> u32 {
+            hdr + msg_body
+        }
+
+        // `GetAll` collects the properties in a map, and `Set` receives the new value.
+        #[zbus(property)]
+        fn connection_named_props(&self, #[zbus(connection)] props: &Connection) -> u32 {
+            let _ = props;
+            0
+        }
+
+        #[zbus(property)]
+        fn set_connection_named_props(&self, input: u32, #[zbus(connection)] value: &Connection) {
+            let _ = (input, value);
+        }
+    }
+
+    assert_eq!(Names::name(), "org.freedesktop.Names");
 }

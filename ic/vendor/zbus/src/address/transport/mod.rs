@@ -1,30 +1,26 @@
 //! D-Bus transport Information module.
 //!
-//! This module provides the trasport information for D-Bus addresses.
-
-#[cfg(windows)]
-use crate::win32::autolaunch_bus_address;
-use crate::{Error, Result};
-#[cfg(not(feature = "tokio"))]
-use async_io::Async;
-use std::collections::HashMap;
-#[cfg(not(feature = "tokio"))]
-use std::net::TcpStream;
-#[cfg(unix)]
-use std::os::unix::net::{SocketAddr, UnixStream};
-#[cfg(feature = "tokio")]
-use tokio::net::TcpStream;
-#[cfg(feature = "tokio-vsock")]
-use tokio_vsock::VsockStream;
-#[cfg(windows)]
-use uds_windows::UnixStream;
-#[cfg(all(feature = "vsock", not(feature = "tokio")))]
-use vsock::VsockStream;
+//! This module provides the transport information for D-Bus addresses.
 
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     fmt::{Display, Formatter},
     str::from_utf8_unchecked,
 };
+
+#[cfg(all(windows, feature = "comms"))]
+use crate::win32::autolaunch_bus_address;
+#[cfg(feature = "comms")]
+use crate::{Address, connection::socket::BoxedSplit, runtime::Runtime};
+use crate::{Error, Result};
+#[cfg(all(target_os = "linux", feature = "handover"))]
+use crate::{connection::handover::SocketKind, runtime::IoSource};
+
+#[cfg(all(unix, feature = "unixexec"))]
+mod unixexec;
+#[cfg(all(unix, feature = "unixexec"))]
+pub use unixexec::Unixexec;
 
 mod unix;
 pub use unix::{Unix, UnixSocket};
@@ -38,20 +34,10 @@ pub use autolaunch::{Autolaunch, AutolaunchScope};
 mod launchd;
 #[cfg(target_os = "macos")]
 pub use launchd::Launchd;
-#[cfg(any(
-    all(feature = "vsock", not(feature = "tokio")),
-    feature = "tokio-vsock"
-))]
-#[path = "vsock.rs"]
-// Gotta rename to avoid name conflict with the `vsock` crate.
-mod vsock_transport;
-#[cfg(target_os = "linux")]
-use std::os::linux::net::SocketAddrExt;
-#[cfg(any(
-    all(feature = "vsock", not(feature = "tokio")),
-    feature = "tokio-vsock"
-))]
-pub use vsock_transport::Vsock;
+#[cfg(all(unix, feature = "ibus"))]
+mod ibus;
+#[cfg(all(unix, feature = "ibus"))]
+pub use ibus::Ibus;
 
 /// The transport properties of a D-Bus address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,150 +45,72 @@ pub use vsock_transport::Vsock;
 pub enum Transport {
     /// A Unix Domain Socket address.
     Unix(Unix),
-    /// TCP address details
+    /// A TCP address.
     Tcp(Tcp),
-    /// autolaunch D-Bus address.
+    /// An autolaunch D-Bus address.
     #[cfg(windows)]
     Autolaunch(Autolaunch),
-    /// launchd D-Bus address.
+    /// A launchd D-Bus address.
     #[cfg(target_os = "macos")]
     Launchd(Launchd),
-    #[cfg(any(
-        all(feature = "vsock", not(feature = "tokio")),
-        feature = "tokio-vsock"
-    ))]
-    /// VSOCK address
+    /// An IBus D-Bus address.
     ///
-    /// This variant is only available when either `vsock` or `tokio-vsock` feature is enabled. The
-    /// type of `stream` is `vsock::VsockStream` with `vsock` feature and
-    /// `tokio_vsock::VsockStream` with `tokio-vsock` feature.
-    Vsock(Vsock),
+    /// IBus (Intelligent Input Bus) is an input method framework. This transport queries the
+    /// IBus daemon for its D-Bus address using the `ibus address` command.
+    ///
+    /// This variant is only available when the `ibus` feature is enabled.
+    #[cfg(all(unix, feature = "ibus"))]
+    Ibus(Ibus),
+    /// A `unixexec` address.
+    ///
+    /// This variant is only available when the `unixexec` feature is enabled.
+    #[cfg(all(unix, feature = "unixexec"))]
+    Unixexec(Unixexec),
 }
 
 impl Transport {
-    #[cfg_attr(any(target_os = "macos", windows), async_recursion::async_recursion)]
-    pub(super) async fn connect(self) -> Result<Stream> {
+    #[cfg(feature = "comms")]
+    pub(super) async fn connect(&self, address: &Address, runtime: &Runtime) -> Result<Stream> {
         match self {
-            Transport::Unix(unix) => {
-                // This is a `path` in case of Windows until uds_windows provides the needed API:
-                // https://github.com/haraldh/rust_uds_windows/issues/14
-                let addr = match unix.take_path() {
-                    #[cfg(unix)]
-                    UnixSocket::File(path) => SocketAddr::from_pathname(path)?,
-                    #[cfg(windows)]
-                    UnixSocket::File(path) => path,
-                    #[cfg(target_os = "linux")]
-                    UnixSocket::Abstract(name) => {
-                        SocketAddr::from_abstract_name(name.as_encoded_bytes())?
-                    }
-                    UnixSocket::Dir(_) | UnixSocket::TmpDir(_) => {
-                        // you can't connect to a unix:dir
-                        return Err(Error::Unsupported);
-                    }
-                };
-                let stream = crate::Task::spawn_blocking(
-                    move || -> Result<_> {
-                        #[cfg(unix)]
-                        let stream = UnixStream::connect_addr(&addr)?;
-                        #[cfg(windows)]
-                        let stream = UnixStream::connect(addr)?;
-                        stream.set_nonblocking(true)?;
+            Transport::Unix(unix) => unix.connect(address, runtime).await,
 
-                        Ok(stream)
-                    },
-                    "unix stream connection",
-                )
-                .await?;
-                #[cfg(not(feature = "tokio"))]
-                {
-                    Async::new(stream)
-                        .map(Stream::Unix)
-                        .map_err(|e| Error::InputOutput(e.into()))
-                }
+            Transport::Tcp(tcp) => tcp.connect(address, runtime).await,
 
-                #[cfg(feature = "tokio")]
-                {
-                    #[cfg(unix)]
-                    {
-                        tokio::net::UnixStream::from_std(stream)
-                            .map(Stream::Unix)
-                            .map_err(|e| Error::InputOutput(e.into()))
-                    }
-
-                    #[cfg(not(unix))]
-                    {
-                        let _ = stream;
-                        Err(Error::Unsupported)
-                    }
-                }
-            }
-            #[cfg(all(feature = "vsock", not(feature = "tokio")))]
-            Transport::Vsock(addr) => {
-                let stream = VsockStream::connect_with_cid_port(addr.cid(), addr.port())?;
-                Async::new(stream).map(Stream::Vsock).map_err(Into::into)
-            }
-
-            #[cfg(feature = "tokio-vsock")]
-            Transport::Vsock(addr) => VsockStream::connect(addr.cid(), addr.port())
+            #[cfg(all(unix, feature = "unixexec"))]
+            Transport::Unixexec(unixexec) => unixexec
+                .connect(address, runtime)
                 .await
-                .map(Stream::Vsock)
-                .map_err(Into::into),
-
-            Transport::Tcp(mut addr) => match addr.take_nonce_file() {
-                Some(nonce_file) => {
-                    #[allow(unused_mut)]
-                    let mut stream = addr.connect().await?;
-
-                    #[cfg(unix)]
-                    let nonce_file = {
-                        use std::os::unix::ffi::OsStrExt;
-                        std::ffi::OsStr::from_bytes(&nonce_file)
-                    };
-
-                    #[cfg(windows)]
-                    let nonce_file = std::str::from_utf8(&nonce_file).map_err(|_| {
-                        Error::Address("nonce file path is invalid UTF-8".to_owned())
-                    })?;
-
-                    #[cfg(not(feature = "tokio"))]
-                    {
-                        let nonce = std::fs::read(nonce_file)?;
-                        let mut nonce = &nonce[..];
-
-                        while !nonce.is_empty() {
-                            let len = stream
-                                .write_with(|mut s| std::io::Write::write(&mut s, nonce))
-                                .await?;
-                            nonce = &nonce[len..];
-                        }
-                    }
-
-                    #[cfg(feature = "tokio")]
-                    {
-                        let nonce = tokio::fs::read(nonce_file).await?;
-                        tokio::io::AsyncWriteExt::write_all(&mut stream, &nonce).await?;
-                    }
-
-                    Ok(Stream::Tcp(stream))
-                }
-                None => addr.connect().await.map(Stream::Tcp),
-            },
+                .map(Stream::Unixexec),
 
             #[cfg(windows)]
             Transport::Autolaunch(Autolaunch { scope }) => match scope {
                 Some(_) => Err(Error::Address(
                     "Autolaunch scopes are currently unsupported".to_owned(),
                 )),
+                // Reading the address takes a named Win32 mutex with an unbounded wait, so this
+                // runs off the calling task rather than risking it blocking on another process.
                 None => {
-                    let addr = autolaunch_bus_address()?;
-                    addr.connect().await
+                    let address = runtime.spawn_blocking(autolaunch_bus_address).await?;
+                    // Boxed, as the future of an `async fn` that calls itself would otherwise
+                    // hold itself.
+                    Box::pin(address.connect(runtime)).await
                 }
             },
 
             #[cfg(target_os = "macos")]
             Transport::Launchd(launchd) => {
-                let addr = launchd.bus_address().await?;
-                addr.connect().await
+                let transport = launchd.bus_address(runtime).await?;
+                // Boxed, as the future of an `async fn` that calls itself would otherwise hold
+                // itself.
+                Box::pin(transport.connect(address, runtime)).await
+            }
+
+            #[cfg(all(unix, feature = "ibus"))]
+            Transport::Ibus(ibus) => {
+                let address = ibus.bus_address(runtime).await?;
+                // Boxed, as the future of an `async fn` that calls itself would otherwise hold
+                // itself.
+                Box::pin(address.connect(runtime)).await
             }
         }
     }
@@ -211,17 +119,16 @@ impl Transport {
     pub(super) fn from_options(transport: &str, options: HashMap<&str, &str>) -> Result<Self> {
         match transport {
             "unix" => Unix::from_options(options).map(Self::Unix),
+            #[cfg(all(unix, feature = "unixexec"))]
+            "unixexec" => Unixexec::from_options(options).map(Self::Unixexec),
             "tcp" => Tcp::from_options(options, false).map(Self::Tcp),
             "nonce-tcp" => Tcp::from_options(options, true).map(Self::Tcp),
-            #[cfg(any(
-                all(feature = "vsock", not(feature = "tokio")),
-                feature = "tokio-vsock"
-            ))]
-            "vsock" => Vsock::from_options(options).map(Self::Vsock),
             #[cfg(windows)]
             "autolaunch" => Autolaunch::from_options(options).map(Self::Autolaunch),
             #[cfg(target_os = "macos")]
             "launchd" => Launchd::from_options(options).map(Self::Launchd),
+            #[cfg(all(unix, feature = "ibus"))]
+            "ibus" => Ibus::from_options(options).map(Self::Ibus),
 
             _ => Err(Error::Address(format!(
                 "unsupported transport '{transport}'"
@@ -230,60 +137,146 @@ impl Transport {
     }
 }
 
-#[cfg(not(feature = "tokio"))]
+/// The socket [`Transport::connect`] created, split into the halves a connection reads and
+/// writes through.
+#[cfg(feature = "comms")]
 #[derive(Debug)]
 pub(crate) enum Stream {
-    Unix(Async<UnixStream>),
-    Tcp(Async<TcpStream>),
-    #[cfg(feature = "vsock")]
-    Vsock(Async<VsockStream>),
+    // WASI has no unix-domain sockets.
+    #[cfg(any(unix, windows))]
+    Unix {
+        split: BoxedSplit,
+        /// The socket itself, which a connection that is handed over gives a descriptor of.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        source: IoSource,
+    },
+    #[cfg(all(unix, feature = "unixexec"))]
+    Unixexec(BoxedSplit),
+    Tcp {
+        split: BoxedSplit,
+        /// As for `Unix`. WASI can't duplicate a descriptor, so it has no use for it.
+        #[cfg(all(target_os = "linux", feature = "handover"))]
+        source: IoSource,
+    },
 }
 
-#[cfg(feature = "tokio")]
-#[derive(Debug)]
-pub(crate) enum Stream {
-    #[cfg(unix)]
-    Unix(tokio::net::UnixStream),
-    Tcp(TcpStream),
-    #[cfg(feature = "tokio-vsock")]
-    Vsock(VsockStream),
+#[cfg(feature = "comms")]
+impl Stream {
+    /// The socket itself, and its kind, which a connection that is handed over gives a descriptor
+    /// of, if zbus drives it.
+    #[cfg(all(target_os = "linux", feature = "handover"))]
+    pub(crate) fn source(&self) -> Option<(IoSource, SocketKind)> {
+        match self {
+            Self::Unix { source, .. } => Some((source.clone(), SocketKind::Unix)),
+            #[cfg(all(unix, feature = "unixexec"))]
+            Self::Unixexec(_) => None,
+            Self::Tcp { source, .. } => Some((source.clone(), SocketKind::Tcp)),
+        }
+    }
+
+    /// The halves of the socket.
+    pub(crate) fn into_split(self) -> BoxedSplit {
+        match self {
+            #[cfg(any(unix, windows))]
+            Self::Unix { split, .. } => split,
+            #[cfg(all(unix, feature = "unixexec"))]
+            Self::Unixexec(split) => split,
+            Self::Tcp { split, .. } => split,
+        }
+    }
 }
 
-fn decode_hex(c: char) -> Result<u8> {
-    match c {
-        '0'..='9' => Ok(c as u8 - b'0'),
-        'a'..='f' => Ok(c as u8 - b'a' + 10),
-        'A'..='F' => Ok(c as u8 - b'A' + 10),
+/// Decode percent-escapes in an address value.
+///
+/// When `STRICT` is `true`, unescaped bytes outside the specification's optionally-escaped set
+/// are rejected. When `STRICT` is `false`, those bytes (such as `:` in `tcp:host=::1` or a space
+/// in a path) are kept as-is for compatibility, while malformed `%` escapes are still rejected.
+#[inline]
+pub(crate) fn decode_percents<const STRICT: bool>(value: &str) -> Result<Cow<'_, [u8]>> {
+    match next_escape::<STRICT>(value) {
+        None => Ok(Cow::Borrowed(value.as_bytes())),
+        Some(first) => decode_percents_owned::<STRICT>(value, first).map(Cow::Owned),
+    }
+}
+
+/// Decode percent-escapes into a native Unix string.
+///
+/// The decoded bytes need not be UTF-8, as for a nonce file path.
+#[cfg(unix)]
+#[inline]
+pub(super) fn decode_percents_os_string(value: &str) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+
+    match decode_percents::<false>(value)? {
+        Cow::Borrowed(_) => Ok(std::ffi::OsString::from(value)),
+        Cow::Owned(bytes) => Ok(std::ffi::OsString::from_vec(bytes)),
+    }
+}
+
+#[cold]
+fn decode_percents_owned<const STRICT: bool>(mut rest: &str, mut pos: usize) -> Result<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(rest.len());
+
+    loop {
+        let bytes = rest.as_bytes();
+        if STRICT && bytes[pos] != b'%' {
+            return Err(Error::Address("Invalid character in address".to_owned()));
+        }
+
+        let hi =
+            decode_hex(*bytes.get(pos + 1).ok_or_else(|| {
+                Error::Address("incomplete percent-encoded sequence".to_owned())
+            })?)?;
+        let lo =
+            decode_hex(*bytes.get(pos + 2).ok_or_else(|| {
+                Error::Address("incomplete percent-encoded sequence".to_owned())
+            })?)?;
+
+        decoded.extend_from_slice(&bytes[..pos]);
+        decoded.push((hi << 4) | lo);
+        rest = &rest[pos + 3..];
+
+        match next_escape::<STRICT>(rest) {
+            Some(next_pos) => pos = next_pos,
+            None => {
+                decoded.extend_from_slice(rest.as_bytes());
+                return Ok(decoded);
+            }
+        }
+    }
+}
+
+#[inline]
+fn next_escape<const STRICT: bool>(value: &str) -> Option<usize> {
+    if STRICT {
+        value.as_bytes().iter().position(|&b| {
+            !matches!(
+                b,
+                b'-' | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'_'
+                    | b'/'
+                    | b'.'
+                    | b'\\'
+                    | b'*'
+            )
+        })
+    } else {
+        value.find('%')
+    }
+}
+
+fn decode_hex(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
 
         _ => Err(Error::Address(
             "invalid hexadecimal character in percent-encoded sequence".to_owned(),
         )),
     }
-}
-
-pub(crate) fn decode_percents(value: &str) -> Result<Vec<u8>> {
-    let mut iter = value.chars();
-    let mut decoded = Vec::new();
-
-    while let Some(c) = iter.next() {
-        if matches!(c, '-' | '0'..='9' | 'A'..='Z' | 'a'..='z' | '_' | '/' | '.' | '\\' | '*') {
-            decoded.push(c as u8)
-        } else if c == '%' {
-            decoded.push(
-                decode_hex(iter.next().ok_or_else(|| {
-                    Error::Address("incomplete percent-encoded sequence".to_owned())
-                })?)?
-                    << 4
-                    | decode_hex(iter.next().ok_or_else(|| {
-                        Error::Address("incomplete percent-encoded sequence".to_owned())
-                    })?)?,
-            );
-        } else {
-            return Err(Error::Address("Invalid character in address".to_owned()));
-        }
-    }
-
-    Ok(decoded)
 }
 
 pub(super) fn encode_percents(f: &mut Formatter<'_>, mut value: &[u8]) -> std::fmt::Result {
@@ -332,17 +325,16 @@ pub(super) fn encode_percents(f: &mut Formatter<'_>, mut value: &[u8]) -> std::f
 impl Display for Transport {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Tcp(tcp) => write!(f, "{}", tcp)?,
-            Self::Unix(unix) => write!(f, "{}", unix)?,
-            #[cfg(any(
-                all(feature = "vsock", not(feature = "tokio")),
-                feature = "tokio-vsock"
-            ))]
-            Self::Vsock(vsock) => write!(f, "{}", vsock)?,
+            Self::Tcp(tcp) => write!(f, "{tcp}")?,
+            Self::Unix(unix) => write!(f, "{unix}")?,
+            #[cfg(all(unix, feature = "unixexec"))]
+            Self::Unixexec(unixexec) => write!(f, "{unixexec}")?,
             #[cfg(windows)]
-            Self::Autolaunch(autolaunch) => write!(f, "{}", autolaunch)?,
+            Self::Autolaunch(autolaunch) => write!(f, "{autolaunch}")?,
             #[cfg(target_os = "macos")]
-            Self::Launchd(launchd) => write!(f, "{}", launchd)?,
+            Self::Launchd(launchd) => write!(f, "{launchd}")?,
+            #[cfg(all(unix, feature = "ibus"))]
+            Self::Ibus(ibus) => write!(f, "{ibus}")?,
         }
 
         Ok(())

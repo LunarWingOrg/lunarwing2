@@ -8,6 +8,10 @@ on:
     branches:
     - master
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   CARGO_NET_RETRY: 3
 
@@ -20,43 +24,33 @@ jobs:
       matrix:
         rust:
           - stable
-        feature:
-          - rt-async-io-crypto-rust
-          - rt-async-io-crypto-openssl
-          - rt-tokio-crypto-rust
-          - rt-tokio-crypto-openssl
+        features:
+          - "crypto-rust"
+          - "crypto-openssl"
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
     
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       with:
         toolchain: ${{ matrix.rust }}
         components: clippy
 
-    - uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: $clippy-cache-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('**/Cargo.lock') }}
-
     - name: "Clippy ${{ matrix.rust }}"
-      run: cargo clippy --features=${{ matrix.feature }} --all-targets --all -- -D clippy::dbg_macro -D warnings -F unused_must_use
+      run: cargo clippy --features=${{ matrix.features }} --all-targets --all -- -D clippy::dbg_macro -D warnings -F unused_must_use
 
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: stable
           components: rustfmt
@@ -72,31 +66,23 @@ jobs:
       matrix:
         rust:
           - stable
-        feature:
-          - rt-async-io-crypto-rust
-          - rt-async-io-crypto-openssl
-          - rt-tokio-crypto-rust
-          - rt-tokio-crypto-openssl
+        features:
+          - "crypto-rust"
+          - "crypto-openssl"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: ${{ matrix.rust }}
 
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: $test-cache-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('**/Cargo.lock') }}
-
       - name: Install gnome-keyring
-        run: sudo apt-get install -y gnome-keyring
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnome-keyring
 
       - name: Start gnome-keyring
         # run gnome-keyring with 'foobar' as password for the login keyring
@@ -106,10 +92,12 @@ jobs:
 
       - name: Run tests
         # run tests single-threaded to avoid race conditions
-        run: cargo test --features=${{ matrix.feature }} -- --test-threads=1
+        run: cargo test --features=${{ matrix.features }} -- --test-threads=1
 
-      - name: Run example
-        run: cargo run --features=${{ matrix.feature }} --example example
+      - name: Run examples
+        run: |
+          cargo run --features=${{ matrix.features }} --example async
+          cargo run --features=${{ matrix.features }} --example blocking
 
   # MSRV, influenced by zbus.
   check_msrv:
@@ -118,33 +106,32 @@ jobs:
 
     strategy:
       matrix:
-       feature:
-         - rt-async-io-crypto-rust
-         - rt-async-io-crypto-openssl
-         - rt-tokio-crypto-rust
-         - rt-tokio-crypto-openssl
+        features:
+          - "crypto-rust"
+          - "crypto-openssl"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          toolchain: "1.75.0"
+          toolchain: "1.89.0"
           components: clippy
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: $clippy-cache-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Generate lockfile
         run: |
           cargo generate-lockfile
 
       - name: Clippy MSRV
-        run: cargo clippy --features=${{ matrix.feature }} --all-targets --all -- -D clippy::dbg_macro -D warnings -F unused_must_use
+        run: cargo clippy --features=${{ matrix.features }} --all-targets --all -- -D clippy::dbg_macro -D warnings -F unused_must_use
+
+  ci-success:
+    if: always()
+    needs: [clippy, fmt, test, check_msrv]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any CI job failed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

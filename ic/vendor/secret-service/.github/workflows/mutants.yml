@@ -1,0 +1,40 @@
+name: Mutants
+
+on:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-mutants:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: cargo-mutants
+      - name: Install gnome-keyring
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnome-keyring
+      - name: Start gnome-keyring
+        run: gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'foobar'
+      - env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/${BASE_REF}...HEAD" > pr.diff
+      # GNOME Keyring does not expose object lock transitions without an interactive prompt.
+      - run: |
+          cargo mutants --in-diff pr.diff --features crypto-rust \
+            --exclude-re 'src/blocking/(collection|item)\.rs:.*::(lock|unlock) ->' \
+            -- -- --test-threads=1
