@@ -2314,8 +2314,11 @@ mod tests {
 
     /// Neutralization layer 1, engine-v2's `sanitize_action_results`
     /// (`ic/crates/lunarwing_engine/orchestrator/default.py`): it neutralizes
-    /// User and ActionResult blobs only. Applied here to reproduce the request
-    /// the Rust provider edge actually receives over the worker proxy.
+    /// User and ActionResult blobs only, leaving System and Assistant to the
+    /// Rust provider edge. `bridge::llm_adapter::thread_msg_to_chat` maps
+    /// engine `ActionResult` onto `Role::Tool`, so that is the pair modeled
+    /// here — this reproduces the request the provider edge receives rather
+    /// than a request that is already clean everywhere.
     fn engine_v2_neutralize(messages: &mut [ChatMessage]) {
         for msg in messages {
             if matches!(msg.role, Role::User | Role::Tool) {
