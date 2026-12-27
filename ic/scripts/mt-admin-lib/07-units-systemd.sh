@@ -1028,9 +1028,14 @@ EOF
     # pre-hardening state/darkirc keeps its wider mode across a restart. The
     # key helper requires exact 0700 and fails closed, so re-assert the mode
     # before every start. The unit runs as the tenant, which already owns the
-    # directory; no ownership change is made here.
-    local darkirc_config_dir
+    # directory; no ownership change is made here. systemd requires absolute
+    # executables, so bake one canonical spelling per tool rather than relying
+    # on the manager's PATH.
+    local darkirc_config_dir darkirc_test_bin darkirc_install_bin
     darkirc_config_dir="$(tenant_state_dir "$name")/darkirc"
+    darkirc_test_bin="$(PATH=/usr/local/bin:/usr/bin:/bin type -P test || true)"
+    darkirc_install_bin="$(PATH=/usr/local/bin:/usr/bin:/bin type -P install || true)"
+    [[ -n "$darkirc_test_bin" && -n "$darkirc_install_bin" ]] || return 1
     _write_systemd_unit "$name" "$user_unit_dir/lunarwing-darkirc-${name}.service" 644 <<EOF \
       || return 1
 [Unit]
@@ -1040,8 +1045,8 @@ After=network.target
 [Service]
 Type=simple
 # The key helper requires this directory to stay private across a restart.
-ExecStartPre=/usr/bin/test ! -L $darkirc_config_dir
-ExecStartPre=/usr/bin/install -d -m 0700 $darkirc_config_dir
+ExecStartPre=$darkirc_test_bin ! -L $darkirc_config_dir
+ExecStartPre=$darkirc_install_bin -d -m 0700 $darkirc_config_dir
 ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$name")/darkirc/darkirc_config.toml
 Restart=always
 RestartSec=10
