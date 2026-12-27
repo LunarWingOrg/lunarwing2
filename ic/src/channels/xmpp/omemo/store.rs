@@ -2856,6 +2856,8 @@ mod stack_selection {
         UnsupportedLabel,
         #[error("invalid OMEMO conversation key")]
         InvalidConversation,
+        #[error("repeated OMEMO conversation key in the selection record")]
+        DuplicateConversation,
         #[error("selected OMEMO stack store is unavailable")]
         StoreUnavailable(ConversationStack),
     }
@@ -2868,6 +2870,87 @@ mod stack_selection {
         selections: BTreeMap<String, String>,
     }
 
+    /// The `selections` map as written, repeated keys included.
+    ///
+    /// A derived map silently keeps the last entry for a key that appears
+    /// twice, so a record that contradicts itself would be served as though
+    /// the first choice had never been written. Reading the entries through
+    /// this visitor lets a repeated conversation key be refused instead.
+    struct RawSelections(Vec<(String, String)>);
+
+    impl<'de> Deserialize<'de> for RawSelections {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(RawSelectionsVisitor)
+        }
+    }
+
+    struct RawSelectionsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RawSelectionsVisitor {
+        type Value = RawSelections;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of conversation key to stack label")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some(entry) = map.next_entry::<String, String>()? {
+                entries.push(entry);
+            }
+            Ok(RawSelections(entries))
+        }
+    }
+
+    /// The persisted record, parsed without collapsing repeated keys.
+    struct RawSelectionDisk {
+        version: u32,
+        selections: Vec<(String, String)>,
+    }
+
+    impl<'de> Deserialize<'de> for RawSelectionDisk {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(RawSelectionDiskVisitor)
+        }
+    }
+
+    struct RawSelectionDiskVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RawSelectionDiskVisitor {
+        type Value = RawSelectionDisk;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an OMEMO stack selection record")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut version = None;
+            let mut selections = None;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "version" => version = Some(map.next_value::<u32>()?),
+                    "selections" => {
+                        selections = Some(map.next_value::<RawSelections>()?.0);
+                    }
+                    other => {
+                        return Err(serde::de::Error::custom(format!("unknown field `{other}`")));
+                    }
+                }
+            }
+            Ok(RawSelectionDisk {
+                version: version.ok_or_else(|| serde::de::Error::missing_field("version"))?,
+                selections: selections
+                    .ok_or_else(|| serde::de::Error::missing_field("selections"))?,
+            })
+        }
+    }
+
     impl SelectionDisk {
         fn empty() -> Self {
             Self {
@@ -2875,6 +2958,31 @@ mod stack_selection {
                 selections: BTreeMap::new(),
             }
         }
+    }
+
+    /// Every conversation key the record lists, duplicates included.
+    ///
+    /// Repeated keys are returned as-is so the caller can refuse them; a
+    /// duplicate must never be resolved by map insertion order.
+    fn raw_selection_entries(body: &[u8]) -> Result<Vec<(String, String)>, StackSelectionError> {
+        // A derived struct also accepts a positional sequence. Require
+        // the named `selections` map even for an explicitly empty record.
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(StackSelectionError::Malformed);
+        }
+        let raw: RawSelectionDisk =
+            serde_json::from_slice(body).map_err(|_| StackSelectionError::Malformed)?;
+        if raw.version != SELECTION_VERSION {
+            return Err(StackSelectionError::UnsupportedVersion);
+        }
+        let mut seen = BTreeSet::new();
+        for (conversation, _) in &raw.selections {
+            if !seen.insert(conversation.as_str()) {
+                // Refused before a map could discard the earlier choice.
+                return Err(StackSelectionError::DuplicateConversation);
+            }
+        }
+        Ok(raw.selections)
     }
 
     fn validate_conversation(conversation: &str) -> Result<(), StackSelectionError> {
@@ -2909,30 +3017,26 @@ mod stack_selection {
         /// A missing file is an empty record, which is what keeps every
         /// existing conversation on the legacy path. Anything present but not
         /// fully understood is refused — never partially served and never
-        /// defaulted.
+        /// defaulted. A repeated conversation key is refused here, before a
+        /// map could discard the first choice the record states.
         fn read_selection_record(&self) -> Result<SelectionDisk, StackSelectionError> {
             let path = self.selection_path();
             if !path.try_exists()? {
                 return Ok(SelectionDisk::empty());
             }
             let body = fs::read(&path)?;
-            // A derived struct also accepts a positional sequence. Require
-            // the named `selections` map even for an explicitly empty record.
-            if !body.trim_ascii_start().starts_with(b"{") {
-                return Err(StackSelectionError::Malformed);
-            }
-            let disk: SelectionDisk =
-                serde_json::from_slice(&body).map_err(|_| StackSelectionError::Malformed)?;
-            if disk.version != SELECTION_VERSION {
-                return Err(StackSelectionError::UnsupportedVersion);
-            }
-            for (conversation, label) in &disk.selections {
-                validate_conversation(conversation)?;
-                if ConversationStack::from_label(label).is_none() {
+            let mut selections = BTreeMap::new();
+            for (conversation, label) in raw_selection_entries(&body)? {
+                validate_conversation(&conversation)?;
+                if ConversationStack::from_label(&label).is_none() {
                     return Err(StackSelectionError::UnsupportedLabel);
                 }
+                selections.insert(conversation, label);
             }
-            Ok(disk)
+            Ok(SelectionDisk {
+                version: SELECTION_VERSION,
+                selections,
+            })
         }
 
         /// The stack that serves `conversation`.
@@ -3108,6 +3212,9 @@ mod stack_selection {
         Address::new(b"bob@example.com", 9)
     }
 
+    /// Stage one peer's session, trust pin, device list and bundle cache in
+    /// `store`, keyed by the address's own name so a record belongs to the
+    /// peer it was staged for.
     fn stage_peer_record(
         store: &OmemoStore,
         address: &Address,
@@ -3128,11 +3235,10 @@ mod stack_selection {
         fs::create_dir_all(pin_path.parent().unwrap()).unwrap();
         fs::write(pin_path, pin).unwrap();
 
+        let jid = std::str::from_utf8(address.bytes()).unwrap();
+        store.save_remote_device_list(jid, devices).unwrap();
         store
-            .save_remote_device_list("bob@example.com", devices)
-            .unwrap();
-        store
-            .save_remote_bundle("bob@example.com", address.device_id() as u32, bundle_xml)
+            .save_remote_bundle(jid, address.device_id() as u32, bundle_xml)
             .unwrap();
     }
 
@@ -3266,32 +3372,45 @@ mod stack_selection {
     /// G5 item 1: selection is read from the record alone. A session that
     /// happens to exist in either store never decides which stack serves a
     /// conversation.
+    ///
+    /// Both sessions belong to the peers actually being selected — each in
+    /// the store the record does *not* name for that conversation — so an
+    /// inference from cached session state would show up as the wrong
+    /// routing rather than as a coincidental match.
     #[test]
     fn selection_is_never_inferred_from_a_cached_session() {
         let (_account, harness) = isolated_harness();
-        let address = shared_address();
-        // A second-stack session exists for conversation A's peer, and a legacy
-        // session for conversation B's peer. Neither may be inferred.
+        let carol = Address::new(CONVERSATION_A.as_bytes(), 9);
+        let dave = Address::new(CONVERSATION_B.as_bytes(), 9);
+        // Carol's session sits in the second store and Dave's in the legacy
+        // store, while the record selects neither conversation.
         stage_peer_record(
             harness.second.store().unwrap(),
-            &address,
-            b"second-session",
+            &carol,
+            b"second-session-carol",
             &[2u8; 33],
             &[9],
             "<second/>",
         );
-        let other = Address::new(CONVERSATION_B.as_bytes(), 9);
         stage_peer_record(
             &harness.legacy,
-            &other,
-            b"legacy-session-b",
+            &dave,
+            b"legacy-session-dave",
             &[3u8; 33],
             &[9],
             "<legacy/>",
         );
 
-        assert!(has_session(harness.second.store().unwrap(), &address));
-        assert!(has_session(&harness.legacy, &other));
+        assert!(has_session(harness.second.store().unwrap(), &carol));
+        assert!(has_session(&harness.legacy, &dave));
+        assert!(
+            !has_session(&harness.legacy, &carol),
+            "the legacy store must hold no session for Carol"
+        );
+        assert!(
+            !has_session(harness.second.store().unwrap(), &dave),
+            "the second store must hold no session for Dave"
+        );
         assert_eq!(
             harness.legacy.selected_stack(CONVERSATION_A).unwrap(),
             ConversationStack::Legacy,
@@ -3302,6 +3421,234 @@ mod stack_selection {
             ConversationStack::Legacy,
             "a legacy session must not decide an unselected conversation either"
         );
+        assert_eq!(
+            harness.resolve(CONVERSATION_A).unwrap().v2_dir(),
+            harness.legacy.v2_dir(),
+            "Carol must be served from the legacy store, not from the second"
+        );
+        assert_eq!(
+            harness.resolve(CONVERSATION_B).unwrap().v2_dir(),
+            harness.legacy.v2_dir(),
+            "Dave must be served from the legacy store"
+        );
+    }
+
+    /// G5 items 1 and 2: explicit selection controls routing in both
+    /// directions, and neither store consumes the other's session or trust
+    /// data.
+    ///
+    /// Each conversation's peer has a cached session in the *opposite* store,
+    /// so a selection that inferred from session state — or a store that
+    /// looked across roots — would serve the wrong record. The account is
+    /// exported, restored into a fresh tree and reopened twice.
+    #[test]
+    fn explicit_selection_routes_both_directions_through_a_restore_and_two_reopens() {
+        let (account, harness) = isolated_harness();
+        let carol = Address::new(CONVERSATION_A.as_bytes(), 9);
+        let dave = Address::new(CONVERSATION_B.as_bytes(), 9);
+
+        // Carol is selected to the second stack, whose session for her lives
+        // in the legacy store; Dave stays classical, whose session for him
+        // lives in the second store.
+        stage_peer_record(
+            &harness.legacy,
+            &carol,
+            b"legacy-session-carol",
+            &[1u8; 33],
+            &[9],
+            "<legacy/>",
+        );
+        stage_peer_record(
+            harness.second.store().unwrap(),
+            &dave,
+            b"second-session-dave",
+            &[2u8; 33],
+            &[9],
+            "<second/>",
+        );
+        harness
+            .legacy
+            .select_stack(CONVERSATION_A, ConversationStack::SecondTest)
+            .unwrap();
+
+        let exported: Vec<ExportedRecord> = export_records(account.path())
+            .into_iter()
+            .map(|(path, bytes)| ExportedRecord { path, bytes })
+            .collect();
+        account.close().unwrap();
+
+        let fresh = TempDir::new().unwrap();
+        let restored_root = fresh.path().join("restored");
+        import_records(&restored_root, &exported).unwrap();
+
+        for reopen in 1..=2 {
+            let restored = StackHarness::reopen(&restored_root).unwrap();
+            assert_eq!(
+                restored.legacy.selected_stack(CONVERSATION_A).unwrap(),
+                ConversationStack::SecondTest,
+                "reopen {reopen} must keep Carol switched"
+            );
+            assert_eq!(
+                restored.legacy.selected_stack(CONVERSATION_B).unwrap(),
+                ConversationStack::Legacy,
+                "reopen {reopen} must keep Dave classical"
+            );
+
+            let carol_store = restored.resolve(CONVERSATION_A).unwrap();
+            let dave_store = restored.resolve(CONVERSATION_B).unwrap();
+            assert_eq!(
+                carol_store.v2_dir(),
+                restored.second.store().unwrap().v2_dir(),
+                "reopen {reopen} must route Carol to the second store"
+            );
+            assert_eq!(
+                dave_store.v2_dir(),
+                restored.legacy.v2_dir(),
+                "reopen {reopen} must route Dave to the legacy store"
+            );
+
+            assert!(
+                !has_session(carol_store, &carol),
+                "reopen {reopen}: the selected store must not consume the \
+                 opposite store's session for Carol"
+            );
+            assert!(
+                !carol_store.trusted_identity_path_for_addr(&carol).exists(),
+                "reopen {reopen}: the selected store must not consume the \
+                 opposite store's trust pin for Carol"
+            );
+            assert!(
+                !has_session(dave_store, &dave),
+                "reopen {reopen}: the legacy store must not consume the \
+                 second store's session for Dave"
+            );
+            assert!(
+                !dave_store.trusted_identity_path_for_addr(&dave).exists(),
+                "reopen {reopen}: the legacy store must not consume the \
+                 second store's trust pin for Dave"
+            );
+
+            // The opposite stores keep their own records untouched.
+            assert!(has_session(&restored.legacy, &carol));
+            assert!(has_session(restored.second.store().unwrap(), &dave));
+            assert_eq!(
+                fs::read(restored.legacy.trusted_identity_path_for_addr(&carol)).unwrap(),
+                [1u8; 33],
+                "reopen {reopen} must leave the legacy pin for Carol intact"
+            );
+            assert_eq!(
+                fs::read(
+                    restored
+                        .second
+                        .store()
+                        .unwrap()
+                        .trusted_identity_path_for_addr(&dave)
+                )
+                .unwrap(),
+                [2u8; 33],
+                "reopen {reopen} must leave the second-store pin for Dave intact"
+            );
+        }
+    }
+
+    /// G5 item 1: a record that names one conversation twice contradicts
+    /// itself, so it is refused for reads and updates alike, and the original
+    /// bytes survive both.
+    ///
+    /// A map would keep whichever choice came last and silently drop the
+    /// first; refusing keeps the record the writer intended from being
+    /// destroyed by an unrelated update.
+    #[test]
+    fn a_repeated_conversation_key_is_refused_on_read_and_update() {
+        let (_account, harness) = isolated_harness();
+        let legacy = &harness.legacy;
+        let second = harness.second.store().unwrap();
+        stage_shared_peer(legacy, second);
+
+        for bytes in [
+            // The conflicting order from the review: second profile first,
+            // then legacy.
+            &br#"{"version":1,"selections":{"carol@example.com":"test-second-omemo-profile","carol@example.com":"legacy-omemo-0.3.0"}}"#[..],
+            // The reverse order, so the refusal cannot depend on which
+            // choice a map would have kept.
+            &br#"{"version":1,"selections":{"carol@example.com":"legacy-omemo-0.3.0","carol@example.com":"test-second-omemo-profile"}}"#[..],
+            // A repeat alongside an unrelated conversation.
+            &br#"{"version":1,"selections":{"dave@example.com":"legacy-omemo-0.3.0","carol@example.com":"test-second-omemo-profile","carol@example.com":"test-second-omemo-profile"}}"#[..],
+        ] {
+            legacy.write_raw_selection(bytes).unwrap();
+            let before = store_files(account_path_of(legacy));
+            let legacy_before = store_files(legacy.v2_dir());
+            let second_before = store_files(second.v2_dir());
+
+            for conversation in [CONVERSATION_A, CONVERSATION_B] {
+                let read = legacy.selected_stack(conversation);
+                assert!(
+                    matches!(read, Err(StackSelectionError::DuplicateConversation)),
+                    "reading {conversation} from {bytes:?} must be refused, got {read:?}"
+                );
+                let routed = harness.resolve(conversation);
+                assert!(
+                    matches!(routed, Err(StackSelectionError::DuplicateConversation)),
+                    "routing {conversation} from {bytes:?} must be refused, got {routed:?}"
+                );
+                // An update to an unrelated conversation must be refused too.
+                let update = legacy.select_stack(conversation, ConversationStack::Legacy);
+                assert!(
+                    matches!(update, Err(StackSelectionError::DuplicateConversation)),
+                    "updating {conversation} from {bytes:?} must be refused, got {update:?}"
+                );
+                let labelled = legacy.select_by_label(conversation, pq::PROFILE_TAG);
+                assert!(
+                    matches!(labelled, Err(StackSelectionError::DuplicateConversation)),
+                    "labelled update of {conversation} from {bytes:?} must be refused, \
+                     got {labelled:?}"
+                );
+            }
+
+            assert_eq!(
+                fs::read(legacy.selection_path()).unwrap(),
+                bytes,
+                "a refused duplicate must leave the original bytes unchanged"
+            );
+            assert!(
+                !legacy.selection_tmp_path().exists(),
+                "a refused duplicate must leave no uncommitted file"
+            );
+            assert!(store_files(legacy.v2_dir()) == legacy_before);
+            assert!(store_files(second.v2_dir()) == second_before);
+            assert!(store_files(account_path_of(legacy)) == before);
+        }
+
+        // A unique-key record still reads and updates.
+        legacy
+            .write_raw_selection(
+                br#"{"version":1,"selections":{"dave@example.com":"test-second-omemo-profile"}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::Legacy
+        );
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_B).unwrap(),
+            ConversationStack::SecondTest
+        );
+        legacy
+            .select_stack(CONVERSATION_A, ConversationStack::SecondTest)
+            .unwrap();
+        assert_eq!(
+            legacy.selected_stack(CONVERSATION_A).unwrap(),
+            ConversationStack::SecondTest
+        );
+    }
+
+    /// The account directory holding both roots and the selection record.
+    fn account_path_of(store: &OmemoStore) -> PathBuf {
+        store
+            .root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| store.root.clone())
     }
 
     /// G5 item 1: an invalid choice is refused and leaves no record behind.
