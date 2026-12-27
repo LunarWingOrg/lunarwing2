@@ -686,8 +686,14 @@ darkirc_generation_record_append() {  # <exchange-id> <kind> <subject> <pair> <p
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   identity="${pair%% *}"
   digest="${pair##* }"
-  [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
-  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  # A `closed` subject carries no observation at all, so its two halves are
+  # placeholders. Every other subject must name a real generation.
+  if [[ "$subject" == closed ]]; then
+    [[ "$identity" == - && "$digest" == - ]] || return 1
+  else
+    [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  fi
   darkirc_generation_record_dir_ready || return 1
   [[ ! -L "$path" ]] || return 1
   tmp="$(mktemp "$path.tmp.XXXXXX")" || return 1
@@ -747,7 +753,7 @@ darkirc_generation_record_loaded() {  # <exchange-id> <config-path> <pid>
     darkirc_generation_record_append "$exchange_id" loaded fd "$pair" "$pid"
     return 0
   fi
-  darkirc_generation_record_append "$exchange_id" loaded closed "-" "-" "$pid"
+  darkirc_generation_record_append "$exchange_id" loaded closed "-" "$pid"
 }
 
 # Succeed when the record already holds a `loaded` line for <pid>.
@@ -757,10 +763,11 @@ darkirc_generation_record_has_loaded() {  # <exchange-id> <pid>
   [[ -f "$path" && ! -L "$path" ]] || return 1
   awk -v want="$pid" \
     '$1 == "loaded" && $5 == want { found = 1 } END { exit(found ? 0 : 1) }' \
-    -- "$path" 2>/dev/null
+    "$path" 2>/dev/null
 }
 
-# Print "<kind> <identity> <digest> <pid>" for the LAST line of <kind>, or fail.
+# Print "<kind> <subject> <identity> <digest> <pid>" for the LAST line of
+# <kind>, or fail.
 #
 # Only a well-formed line of the requested kind is returned, so a record that
 # was truncated or hand-edited yields no claim at all rather than a partial one.
@@ -769,9 +776,11 @@ darkirc_generation_record_last() {  # <exchange-id> <kind>
   [[ "$kind" == intended || "$kind" == after || "$kind" == loaded ]] || return 1
   path="$(darkirc_generation_record_path "$exchange_id")" || return 1
   [[ -f "$path" && ! -L "$path" ]] || return 1
+  # The path is built only from a validated exchange ID and a root-owned
+  # directory, so it never begins with '-' and needs no option separator.
   line="$(awk -v want="$kind" \
     '$1 == want { last = $0 } END { if (last != "") print last }' \
-    -- "$path" 2>/dev/null)" || return 1
+    "$path" 2>/dev/null)" || return 1
   [[ -n "$line" ]] || return 1
   read -r kind_field subject identity digest pid <<<"$line"
   [[ "$kind_field" == "$kind" ]] || return 1
@@ -779,7 +788,7 @@ darkirc_generation_record_last() {  # <exchange-id> <kind>
   [[ "$identity" =~ ^([0-9]+:[0-9]+|-)$ ]] || return 1
   [[ "$digest" =~ ^(sha256:[0-9a-f]{64}|-)$ ]] || return 1
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  printf '%s %s %s %s\n' "$kind" "$identity" "$digest" "$pid"
+  printf '%s %s %s %s %s\n' "$kind" "$subject" "$identity" "$digest" "$pid"
 }
 
 # Decide whether the running daemon provably holds the intended generation.
