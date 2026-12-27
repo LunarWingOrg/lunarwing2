@@ -323,14 +323,16 @@ final publication gates.
    `client_turn_id`. Keep that response across view switches; chat history has
    no separate row for it. See
    [`docs/guides/GATEWAY_CHAT_API.md`](docs/guides/GATEWAY_CHAT_API.md).
-5. **A sandbox job now records exactly one terminal outcome.** A deferred
+5. **A sandbox job now records a single terminal outcome.** A deferred
    `wait=true` Docker sandbox job persists its terminal status: the callback, a
-   cancellation and both waiters are guarded so exactly one terminal write
-   occurs in either order, and the first sandbox outcome survives chat
-   cancellation, deadlines and eviction. Reaching the observation deadline alone
+   cancellation and both waiters are guarded so the **first successful terminal
+   write wins** in either order, and the first sandbox outcome survives chat
+   cancellation, deadlines and eviction. That guarantee covers competing writers
+   with working persistence; a storage error can still leave zero writes, which
+   is logged rather than retried. Reaching the observation deadline alone
    leaves a running job active. Startup still marks leftover
    `running`/`creating` sandbox rows `interrupted` on both backends as a
-   backstop, which is the only case that loses the original outcome. This is
+   backstop. This is
    separate from the live reply: persisting job status adds no chat-history row.
    ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
    [WI#1268](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1268),
@@ -372,9 +374,11 @@ final publication gates.
   namespace, G5's migration work runs against a test double, and no
   post-quantum session has been established with any client.
 - **A sandbox job that is swept at startup loses its original outcome.** The
-  single-terminal-write fixes cover the callback, cancellation, deadlines and
-  eviction, but startup still marks leftover `running`/`creating` sandbox rows
-  `interrupted` on both backends, which discards the original outcome. That is
+  first-successful-terminal-write fixes cover the callback, cancellation,
+  deadlines and eviction for competing writers with working persistence, but
+  startup still marks leftover `running`/`creating` sandbox rows `interrupted`
+  on both backends, which discards the original outcome, and a storage error
+  can leave no terminal write at all. That is
   the residual backstop, not a live defect
   ([WI#1262](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1262),
   closed).
