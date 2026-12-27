@@ -289,10 +289,13 @@ every check in *Before tagging* against the new head and re-pin this section.
   `bindings.rs` interface gap, reporting text hints only — even a match for
   every term leaves bundle production and consumption unverified, and missing
   bindings leave the exit code unchanged. Per-conversation selection tests stay
-  separate from production support. The runbook also records the two separate
-  interpreter requirements the Stage C round-trip harness enforces: the caller
-  needs `python3` with `tomllib` on its own `PATH`, and the isolated operator
-  path needs one reachable on `/usr/bin:/bin` before compilation.
+  separate from production support. The Stage C round-trip runbook records two
+  separate interpreter requirements: the caller needs `python3` with `tomllib`
+  on its own `PATH`, and the isolated operator path clears the caller's
+  environment and needs a `python3` that can import `tomllib` under
+  `PATH=/usr/bin:/bin`, checked before compilation — an interpreter available
+  only under `/usr/local/bin` suffices for the standalone Stage B tests but
+  fails the Stage C preflight.
   ([multi-tenant guide](docs/ops/DARKIRC-MULTITENANT.md),
   [interop runbook](docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md),
   [Stage C runbook](docs/ops/DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md).)
