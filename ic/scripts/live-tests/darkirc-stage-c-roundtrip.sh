@@ -8,6 +8,16 @@
 # invocation enables it: `--assert-stage-c-gated` proves that default refusal and
 # the gated dispatch, and `--assert-no-stage-c-promotion` proves the library grew
 # no entry point that bypasses the caller-measured verdict.
+
+# The operator clears the environment. Its private bin directory contains
+# the sudo shim but no Python, so only these two system directories count.
+stage_c_loader_available() {
+  /usr/bin/env -i PATH=/usr/bin:/bin python3 -I -c 'import tomllib'
+}
+
+# The offline loader regression sources only the probe, even on CI as root.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 set -uo pipefail
 umask 077
 
@@ -198,13 +208,10 @@ esac
 assert_no_stage_c_promotion
 assert_stage_c_gated
 
-for command in cargo rustc taskset unshare mount realpath jq flock sha256sum install python3; do
+stage_c_loader_available || die "the isolated loader requires Python 3.11+ with tomllib on PATH=/usr/bin:/bin"
+for command in cargo rustc taskset unshare mount realpath jq flock sha256sum install; do
   command -v "$command" >/dev/null 2>&1 || die "missing required tool: $command"
 done
-# Resolve the interpreter the same way the loader fixture does, through PATH.
-# An absolute /usr/bin/python3 does not exist on every image, and the loader
-# runs inside the namespace where only PATH can be relied on.
-python3 -I -c 'import tomllib' || die "the test loader requires Python 3.11 or newer"
 
 cd "$IC_DIR" || die "cannot enter $IC_DIR"
 host="$(rustc -vV | awk '/^host:/ {print $2}')" || die "cannot determine Rust host"
