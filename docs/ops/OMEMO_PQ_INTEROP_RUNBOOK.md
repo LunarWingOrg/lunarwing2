@@ -32,7 +32,7 @@ python3 ic/scripts/omemo-pq-interop-preflight.py \
 ```
 
 Run the preflight before preparing a test environment. Omitting `--client-path`
-records the candidate file as missing. The report has three sections:
+records the candidate file as missing. The report has four sections:
 
 1. **Fixtures** — the three published transcript vectors, via
    `ic/scripts/verify-omemo-pq-transcripts.py`. Matching fixtures exercise no
@@ -44,11 +44,19 @@ records the candidate file as missing. The report has three sections:
 3. **Vendored session sources** — case-insensitive text matches in the Rust
    files under `ic/vendor/libsignal-protocol`. Comments count. Even a match
    for every term leaves bundle production and consumption unverified.
+4. **Session interface gap (optional)** — text hints in
+   `ic/vendor/libsignal-protocol-sys/bindings.rs` alongside the required
+   interfaces. Comments and substrings count: `kem_pk` alone matches `kem`.
+   The report lists suffixes matching `session_pre_key_bundle_get_…` and
+   checks three names individually: `kem_pk`, `pq_sig` and `ik_sig`. Even
+   three matches leave the operations and coverage of the seven §4.3 elements
+   unverified. If the bindings are missing or unreadable, the report says
+   `interface gap not evaluated` and the exit code stays the same.
 
 | Exit | Meaning | Action |
 |---|---|---|
-| `1` | A local check failed, such as a fixture mismatch or unreadable vendor sources. | Correct the failure and rerun. |
-| `2` | The inventory completed. The exchange is **blocked** pending independent verification. | Check §3 and report outstanding prerequisites under §6. |
+| `1` | A required check failed, such as a fixture mismatch, a client file inspection error or an incomplete source scan in section 3. | Correct the failure and rerun. |
+| `2` | Required checks completed, even if section 4 could not run. The exchange is **blocked** pending independent verification. | Check §3 and report outstanding prerequisites under §6. |
 
 There is no offline ready result. An operator can establish prerequisites
 independently of this report. To test the inventory without live services:
@@ -66,6 +74,13 @@ python3 -B -m unittest discover -s ic/scripts/tests -p 'test_omemo_pq_interop_pr
    produce the §4.3 bundle nor consume one. Before proceeding, require
    evidence that the test build's session implementation produces and
    consumes that bundle with its own store, PEP nodes and device list.
+
+   On this tree the fourth section reports no text hints for any of the six
+   interfaces. It lists eight classical accessor names and no match for the
+   three tracked names. Verify the implementation directly: the vendored
+   `PreKeyBundle` type has no field for post-quantum material, and
+   `SessionBuilder::process_pre_key_bundle` takes that type. A change in the
+   scan results alone cannot satisfy this prerequisite.
 2. **An authorized device or emulator** running the exact pinned build, or
    an authorized desktop running a build of the same commit. Verify the
    installed version and build provenance against §1. The client
@@ -124,7 +139,8 @@ Report these as separate results — never as one merged "interop passed":
 If prerequisites remain outstanding, post into
 [#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240):
 
-- the three preflight sections, redacting any private local paths;
+- all four preflight sections, including any unevaluated result, with private
+  local paths redacted;
 - the tested SHA and the commands run;
 - which prerequisites are missing and which are unverified (session library,
   client build, device authorization, server availability or G1/G6 decisions);
