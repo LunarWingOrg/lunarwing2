@@ -683,4 +683,76 @@ GENERATION_UNAVAILABLE=false
   done
 )
 
+# ── The loader must start from a PATH interpreter, not an absolute one ──────
+# The CI image has no /usr/bin/python3, so an absolute interpreter made every
+# simulated restart exit before the loader started and the only report was
+# "loader did not signal ready" on two different runners. The fixture must
+# resolve its interpreter through PATH, and the readiness wait must separate a
+# child exit from a timeout rather than collapsing both into one message.
+(
+  # shellcheck source=fixtures/darkirc-init.sh
+  source "$SCRIPT_DIR/tests/fixtures/darkirc-init.sh"
+  export TEST_TENANT="$TENANT"
+  TEST_LOADER_DIR="$fixture/loader-interpreter"
+  mkdir "$TEST_LOADER_DIR"
+  trap loader_stop EXIT
+  shebang="$(head -n 1 "$SCRIPT_DIR/tests/fixtures/darkirc-loader.py")"
+  [[ "$shebang" == "#!/"*env*python3* ]] \
+    || fail "loader interpreter is not resolved through PATH: $shebang"
+  # A PATH-only interpreter: the absolute /usr/bin/python3 path must never be
+  # what makes this fixture runnable.
+  python_bin="$(command -v python3)" || fail "no python3 on PATH"
+  isolated_dir="$fixture/interpreter-bin"
+  mkdir "$isolated_dir"
+  ln -s "$python_bin" "$isolated_dir/python3"
+  DARKIRC_CONFIG_EXEC="$SCRIPT_DIR/lunarwing-darkirc-exec.sh"
+  DARKIRC_RELEASE_DAEMON="$fixture/darkirc-interpreter"
+  install -m 0755 "$SCRIPT_DIR/tests/fixtures/darkirc-loader.py" "$DARKIRC_RELEASE_DAEMON"
+  # The simulated init path reads the configuration through tenant_state_dir,
+  # which the harness defines outside this subshell.
+  for INIT_SYSTEM in systemd openrc; do
+    loader_stop
+    : >"$TEST_LOADER_DIR/restarts"
+    output="$(
+      PATH="$isolated_dir:/usr/bin:/bin" TEST_LOADER_MODE=early \
+        loader_restart "lunarwing-darkirc-$TEST_TENANT" 2>&1
+    )" || fail "$INIT_SYSTEM: loader did not start from a PATH interpreter: $output"
+    grep -qx 'lunarwing-darkirc-'"$TEST_TENANT" "$TEST_LOADER_DIR/restarts" \
+      || fail "$INIT_SYSTEM: the restart was not dispatched"
+    [[ -s "$TEST_LOADER_DIR/ready" ]] || fail "$INIT_SYSTEM: loader never signalled ready"
+    loader_stop
+  done
+)
+
+# An early child exit must be reported as an exit, with a sanitized reason,
+# never as a readiness timeout: the two are different failures and the CI
+# report could not tell them apart. Driven through the real restart dispatch,
+# which is what captures the child's stderr.
+(
+  # shellcheck source=fixtures/darkirc-init.sh
+  source "$SCRIPT_DIR/tests/fixtures/darkirc-init.sh"
+  export TEST_TENANT="$TENANT"
+  TEST_LOADER_DIR="$fixture/loader-exit"
+  mkdir "$TEST_LOADER_DIR"
+  trap loader_stop EXIT
+  # The launcher forwards the child, so a daemon that exits at once is exactly
+  # the shape the CI failure had.
+  printf '#!/bin/sh\nprintf "%%s\\n" "deliberate child failure" >&2\nexit 7\n' \
+    >"$fixture/exiting-daemon"
+  chmod 0755 "$fixture/exiting-daemon"
+  DARKIRC_CONFIG_EXEC="$SCRIPT_DIR/lunarwing-darkirc-exec.sh"
+  DARKIRC_RELEASE_DAEMON="$fixture/exiting-daemon"
+  output="$(
+    TEST_LOADER_MODE=early loader_restart "lunarwing-darkirc-$TEST_TENANT" 2>&1
+  )" || true
+  [[ "$output" == *"exited with status 7"* ]] \
+    || fail "an early child exit was not reported as an exit: $output"
+  [[ "$output" == *"deliberate child failure"* ]] \
+    || fail "the child's own reason was discarded: $output"
+  [[ "$output" != *"did not signal"* ]] \
+    || fail "a child exit was reported as a readiness timeout: $output"
+  [[ ! -e "$TEST_LOADER_DIR/ready" ]] \
+    || fail "an exiting daemon still signalled ready"
+)
+
 printf 'ALL TESTS PASSED\n'
