@@ -994,7 +994,7 @@ mod tests {
 
         // §4.9.4: a wrong length is refused too, before any verification.
         let truncated = document.replace(
-            &B64.encode(&identity.pq_ik_bytes()),
+            &B64.encode(identity.pq_ik_bytes()),
             &B64.encode([0u8; PQ_IK_LEN - 1]),
         );
         assert_eq!(
@@ -1144,9 +1144,12 @@ mod tests {
     /// classical profile is unchanged by its presence.
     #[test]
     fn the_bundle_half_is_test_only_and_leaves_the_classical_profile_alone() {
-        assert_eq!(
-            crate::channels::xmpp::omemo::pq::OFFERS_POST_QUANTUM,
-            false,
+        // Read the constant through a `let` so the assertion is not a
+        // constant expression: the point is to check the value the shipped
+        // build carries, not to restate a literal.
+        let offers_post_quantum = crate::channels::xmpp::omemo::pq::OFFERS_POST_QUANTUM;
+        assert!(
+            !offers_post_quantum,
             "the shipped stack must still offer no post-quantum session"
         );
         assert!(
