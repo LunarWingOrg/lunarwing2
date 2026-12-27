@@ -313,12 +313,18 @@ converge_after_failed_upgrade() {  # <cause> [refused_before_stop]
   # running; don't try to restore or start it. run-300 TO-4: the clone was
   # already checked out to the target and the pre-upgrade changes stashed, so
   # return both — otherwise the next attempt's PRIOR_REV is the wrong revision.
+  # WI#1283: the stop was never invoked, so the running tenant keeps its own
+  # promoted images and services — discard this run's candidate bookkeeping
+  # instead of restoring promoted images, never start anything, and do not claim
+  # a running or stopped state this run never established.
   if $refused_before_stop; then
     if ! $SKIP_BUILD; then
+      run mt cleanup-worker-candidates "$TENANT" >/dev/null 2>&1 \
+        || say "WARNING: could not discard this run's candidate worker images; run: $MT cleanup-worker-candidates $TENANT" >&2
       revert_clone_position \
         || say "WARNING: could not return the clone to $PRIOR_REV; check: git -C $LWROOT status" >&2
     fi
-    die "$cause; tenant '$TENANT' was not stopped and is running its previous build"
+    die "$cause; tenant '$TENANT' was never stopped, so its services were left untouched — this run neither started nor verified it; check it with: $MT status $TENANT"
   fi
   # TJ-5: put back any worker :latest tag this run already promoted, so a
   # restored daemon never runs beside newer worker images (the SX-1 class).
@@ -334,7 +340,11 @@ converge_after_failed_upgrade() {  # <cause> [refused_before_stop]
       && run mt_rootful start-tenant "$TENANT"; then
       die "$cause; tenant '$TENANT' was automatically restored and is running $PRIOR_REV"
     fi
-    die "$cause; automatic restore FAILED — tenant '$TENANT' remains stopped. Fix the failure and run: $MT start-tenant $TENANT"
+    # WI#1283: the start never returned success, so this run has not established
+    # that the tenant is stopped — the stop boundary may have failed before it
+    # stopped anything, or its outcome may be unknown. Report what is known and
+    # send the operator to the read-only status verb.
+    die "$cause; automatic restore FAILED — this run did not establish whether tenant '$TENANT' is running or stopped. Check it with: $MT status $TENANT; then start it with: $MT start-tenant $TENANT"
   fi
   say "upgrade aborted: $cause; the target daemon was built ($stage), so a restart would run the new binary against the preserved store." >&2
   say "Tenant '$TENANT' remains stopped. Data has not been switched over: the old" >&2
@@ -345,6 +355,29 @@ converge_after_failed_upgrade() {  # <cause> [refused_before_stop]
   say "    sudo $MT build-tenant $TENANT --with-wasm --require-wasm" >&2
   say "    sudo LUNARWING_MT_ROOTLESS=false $MT start-tenant $TENANT" >&2
   die "$cause; tenant '$TENANT' remains stopped (stage: $stage)"
+}
+
+# WI#1283: classify a nonzero stop-tenant-for-upgrade exit from the boundary's
+# own marker instead of treating every failure as "the stop may have happened".
+#   refused  — a prerequisite refused and stop_tenant was never called; the
+#              tenant keeps running and only this run's checkout, stash and
+#              candidate bookkeeping need recovering.
+#   started  — the stop was committed; recovery (including a restart) applies.
+#   unknown  — the marker is missing, unreadable, or names an unrecognized
+#              phase: fail closed and keep the full recovery path.
+# An explicit refusal status from the boundary is accepted on its own, because a
+# marker this run cannot read must not turn a proven refusal into "unknown".
+classify_stop_outcome() {  # <stop_rc>
+  local stop_rc="$1" phase
+  if [[ "$stop_rc" == "${EXIT_STOP_REFUSED:-20}" ]]; then
+    printf 'refused'; return 0
+  fi
+  phase="$("$MT" last-stop-phase "$TENANT" 2>/dev/null </dev/null || printf 'unknown')"
+  case "$phase" in
+    start) printf 'refused' ;;
+    started) printf 'started' ;;
+    *) printf 'unknown' ;;
+  esac
 }
 
 # TD-11: return the clone to the position recorded before the target checkout
@@ -373,14 +406,28 @@ revert_clone_position() {
 # TD-5: reset stage markers before the stop so a stale marker from a prior
 # build run cannot mislead convergence.
 stop_and_rebuild() {
+  local stop_rc=0 stop_outcome
   # TD-5: reset the stage marker so convergence starts from "nothing built".
   $DRY_RUN || "$MT" reset-build-stage "$TENANT" 2>/dev/null || true
   # TD-5: run ensure-darkirc-release BEFORE the stop so a refusal leaves the
   # tenant running, not stopped.
   run mt ensure-darkirc-release "$TENANT" \
     || converge_after_failed_upgrade "DarkIRC release build failed" true
-  run mt_rootful stop-tenant-for-upgrade "$TENANT" \
-    || converge_after_failed_upgrade "stop-tenant-for-upgrade failed"
+  # WI#1283: the stop boundary's own marker decides whether a failure here is a
+  # refusal that never stopped anything or a stop that began. Every other
+  # nonzero exit keeps the full recovery path, including the fail-closed
+  # handling of an unknown build stage.
+  set +e
+  run mt_rootful stop-tenant-for-upgrade "$TENANT"
+  stop_rc=$?
+  set -e
+  if [[ "$stop_rc" -ne 0 ]]; then
+    stop_outcome="$(classify_stop_outcome "$stop_rc")"
+    if [[ "$stop_outcome" == refused ]]; then
+      converge_after_failed_upgrade "stop-tenant-for-upgrade refused before stopping the tenant" true
+    fi
+    converge_after_failed_upgrade "stop-tenant-for-upgrade failed (outcome: $stop_outcome)"
+  fi
   run mt cleanup-legacy-weechat "$TENANT"
 }
 
