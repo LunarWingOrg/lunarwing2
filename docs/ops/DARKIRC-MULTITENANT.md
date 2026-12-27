@@ -245,23 +245,25 @@ The template placeholders use `__UPPERCASE__` form, not shell `${VAR}` form. Sec
 
 `start-tenant`, `stop-tenant`, `restart-tenant`, and `status` include DarkIRC services.
 
-Re-render existing systemd-user and OpenRC units on upgrade. Both now start
-the daemon through `lunarwing-darkirc-exec`. It opens the tenant configuration
-read-only on descriptor 3, then replaces itself with the selected executable
-using `--config /proc/self/fd/3`. The running process retains the startup inode
-until it exits. After an atomic configuration replacement, a restart is needed
-to pick up the new inode. Both init systems re-assert mode `0700` on
-`state/darkirc` before the daemon starts — OpenRC in `start_pre`, systemd
-through `ExecStartPre=` — so that the key helper can reopen it after restart.
-`UMask=0077` alone is not enough: it governs what the daemon creates and
-leaves an existing directory's mode untouched. The systemd pre-start refuses a
-symlinked `state/darkirc` and changes neither owner nor any managed file.
-Both upgrade boundaries (`upgrade-tenant` and `stop-tenant-for-upgrade`) also
-restore `0700` on `state/darkirc` before the key helper's readiness check, so
-a legacy mode is repaired in place instead of refusing the upgrade; that
-repair never changes ownership, never recurses, and never follows a link.
-Re-render the matching units when rolling back the
-admin scripts too. Live key exchange still requires separate acceptance.
+Re-render each enabled tenant's units with `render-units <TENANT>` on
+upgrade or rollback. Both init systems use the shared `lunarwing-darkirc-exec`
+launcher. An older systemd unit may leave a legacy mode in place and the
+updated launcher will refuse to start the daemon.
+
+OpenRC requests `0700` in `start_pre`. The systemd user unit refuses a link
+at `state/darkirc` and runs `install -d -m 00700` as the tenant. The extra
+zero clears inherited setgid and setuid bits. `UMask=0077` applies only to
+new files and directories. The launcher checks for an exact `0700` directory
+before opening the configuration read-only on descriptor 3. It passes
+`--config /proc/self/fd/3` to the daemon, which retains that inode until
+it exits. Restart after an atomic configuration replacement.
+
+Before `migration-ready`, mt-admin repairs and verifies `state/darkirc`
+under the DarkIRC writer lock. This applies to `upgrade-tenant` for enabled
+tenants with managed state and to `stop-tenant-for-upgrade` for every
+DarkIRC-enabled tenant. The repair runs as the tenant, rejects symlinks
+and leaves ownership and directory contents unchanged. Live key exchange
+still requires separate acceptance.
 
 ```bash
 sudo ic/scripts/lunarwing-mt-admin.sh start-tenant <TENANT>
@@ -531,13 +533,17 @@ the tenant and inspect the exact failing inode. If no managed transaction state
 exists, `patch-env <TENANT>` can safely regenerate the baseline through the
 typed helper.
 
-A mode failure on `state/darkirc` itself is the one case mt-admin repairs on
-its own: both rendered units re-assert `0700` before the daemon starts, and
-both upgrade boundaries restore it before the key helper's readiness check. If
-that repair is refused — the path is not a safe regular directory, or the mode
-cannot be set as the tenant — the refusal names the exact path and stops
-before anything is stopped or rebuilt. Inspect that path, then run
-`patch-env <TENANT>`; do not widen the directory by hand.
+If a mode repair fails, check the reported directory and observed mode.
+`patch-env <TENANT>` sets and verifies exact `0700` on both `state/darkirc`
+and `state/darkirc/datastore` before rewriting the configuration.
+
+- **Upgrade:** a failed pre-upgrade check prevents mt-admin from calling
+  `stop_tenant`. The external `upgrade-tenant.sh` wrapper may already have
+  built worker candidates and prepared the DarkIRC release. Its recovery
+  can also attempt a start. Check `status <TENANT>` before taking action.
+- **Restart:** `restart-tenant` calls `stop_tenant` before the start checks.
+  After correcting the reported problem, use `start-tenant <TENANT>` and
+  verify `status <TENANT>`.
 
 ### Adapter `/health` returns `{"error": "unauthorized"}`
 

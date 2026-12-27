@@ -14,8 +14,9 @@ TENANT="fixture"
 CONFIG_ROOT="$TMP_ROOT/lunarwing"
 STATE_ROOT="$CONFIG_ROOT/state"
 CONFIG_DIR="$STATE_ROOT/darkirc"
-mkdir -p "$CONFIG_DIR" "$CONFIG_ROOT/logs"
-chmod 0700 "$CONFIG_DIR"
+mkdir -p "$CONFIG_DIR/datastore" "$CONFIG_ROOT/logs"
+# Exercise patch-env's recovery path with special bits on existing directories.
+chmod 2750 "$CONFIG_DIR" "$CONFIG_DIR/datastore"
 
 DARKIRC_WRITER_LOCK_HELD="false"
 REGISTRY_LOCKED=false
@@ -75,7 +76,7 @@ ensure_darkirc_scope_id() {
   printf '00112233445566778899aabbccddeeff\n'
 }
 run_darkirc_key_helper() {
-  local _tenant="$1" operation="$2"
+  local _tenant="$1" operation="$2" path
   shift 2
   [[ "$_tenant" == "$TENANT" && "$operation" == rewrite-baseline ]] \
     || fail "unexpected helper invocation"
@@ -85,6 +86,9 @@ run_darkirc_key_helper() {
     || fail "root must not chown tenant DarkIRC config before helper invocation"
   [[ "$REGISTRY_LOCKED" == true ]] \
     || fail "DarkIRC helper commit occurred outside registry lock"
+  for path in "$CONFIG_DIR" "$CONFIG_DIR/datastore"; do
+    [[ "$(stat -c '%a' "$path")" == 700 ]] || fail "expected exact 0700 before rewrite: $path"
+  done
 
   local baseline existing_contacts
   baseline="$(cat)"
@@ -121,6 +125,18 @@ grep -Fq 'legacy_field = "preserve-me"' "$CONFIG_DIR/darkirc_config.toml"
 
 [[ "$(stat -c '%a' "$CONFIG_DIR/darkirc_config.toml")" == 600 ]]
 [[ "$(stat -c '%a' "$CONFIG_DIR")" == 700 ]]
+
+# A successful chmod that leaves datastore setgid must stop regeneration
+# before rewrite-baseline, even when the parent is already private.
+chmod 02750 "$CONFIG_DIR/datastore"
+if output="$(
+  chmod() { return 0; }
+  generate_darkirc_config "$TENANT" 2>&1
+)"; then
+  fail "config generation accepted an incomplete datastore repair"
+fi
+[[ "$output" == *"$CONFIG_DIR/datastore"* && "$output" == *2750* ]] \
+  || fail "datastore refusal omitted its path or actual mode"
 
 [[ -r "$MT_ADMIN_LIB_DIR/06-env-generation.sh" ]] || fail "missing config generator"
 if grep -Eq 'render_template[[:space:]]+.*darkirc_config\.toml' "$MT_ADMIN_LIB_DIR/06-env-generation.sh"; then

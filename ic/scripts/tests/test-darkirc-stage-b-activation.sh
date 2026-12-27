@@ -44,6 +44,7 @@ mkdir -p "$TENANT_LIFECYCLE_LOCK_DIR" "$DARKIRC_WRITER_LOCK_DIR"
 chmod 700 "$TENANT_LIFECYCLE_LOCK_DIR" "$DARKIRC_WRITER_LOCK_DIR"
 tenant_state_dir() { printf '%s/state\n' "$fixture"; }
 mkdir -p "$fixture/state/darkirc"
+chmod 00700 "$fixture/state/darkirc"
 config="$fixture/state/darkirc/darkirc_config.toml"
 printf 'irc_listen = "tcp://127.0.0.1:21001"\n' >"$config"
 DIGEST="sha256:$(sha256sum "$config" | cut -d' ' -f1)"

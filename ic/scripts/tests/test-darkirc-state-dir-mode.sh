@@ -9,7 +9,8 @@
 #      the configuration, so a legacy mode must be repaired there rather than
 #      refusing the upgrade from inside the key helper.
 #
-# Offline only: no host service manager, no tenant account, no key helper.
+# Offline only: execute the systemd pre-start commands and shared launcher;
+# check the OpenRC template without invoking checkpath or a service manager.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -82,12 +83,20 @@ chown() { :; }
 # The fixture tenant is not a real account; map the tenant-side drop onto the
 # invoking user, which owns every fixture path.
 sudo() {
-  [[ "${1:-}" == "-u" ]] || return 1
+  [[ "${1:-}" == "-u" && "${2:-}" == "$TENANT" ]] || return 1
   shift 2
   "$@"
 }
 
 echo "=== case 1: restart with an existing configuration ==="
+
+DARKIRC_CONFIG_EXEC="$SCRIPT_DIR/lunarwing-darkirc-exec.sh"
+DARKIRC_RELEASE_DAEMON="$(type -P true)"
+config="$CONFIG_DIR/darkirc_config.toml"
+printf 'fixture configuration\n' >"$config"
+chmod 0600 "$config"
+mkdir -m 0750 "$CONFIG_DIR/datastore"
+before="$(stat -c '%d:%i:%u:%g:%a' "$config" "$CONFIG_DIR/datastore")"
 
 render_tenant_systemd_units "$TENANT" >/dev/null
 SYSTEMD_UNIT="$(tenant_home "$TENANT")/.config/systemd/user/lunarwing-darkirc-${TENANT}.service"
@@ -95,10 +104,19 @@ SYSTEMD_UNIT="$(tenant_home "$TENANT")/.config/systemd/user/lunarwing-darkirc-${
 assert_contains "systemd unit still starts through the configuration launcher" \
   "$SYSTEMD_UNIT" \
   "ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config $CONFIG_DIR/darkirc_config.toml"
-assert_contains "systemd unit refuses a symlinked state directory before start" \
-  "$SYSTEMD_UNIT" "ExecStartPre=/usr/bin/test ! -L $CONFIG_DIR"
-assert_contains "systemd unit re-asserts mode 0700 before start" \
-  "$SYSTEMD_UNIT" "ExecStartPre=/usr/bin/install -d -m 0700 $CONFIG_DIR"
+# Both directives are plain argument lists. Reject unexpected executables,
+# paths, arguments or order before running anything from the fixture.
+mapfile -t pre < <(sed -n 's/^ExecStartPre=//p' "$SYSTEMD_UNIT")
+[[ ${#pre[@]} == 2 ]] || die "expected exactly two DarkIRC pre-start commands"
+read -r -a guard <<<"${pre[0]}"
+read -r -a repair <<<"${pre[1]}"
+[[ ${#guard[@]} == 4 && ${guard[0]} =~ ^(/usr/local|/usr)?/bin/test$ &&
+   ${guard[*]:1} == "! -L $CONFIG_DIR" ]] || die "unexpected symlink guard: ${pre[0]}"
+[[ ${#repair[@]} == 5 && ${repair[0]} =~ ^(/usr/local|/usr)?/bin/install$ &&
+   ${repair[*]:1} == "-d -m 00700 $CONFIG_DIR" ]] || die "unexpected directory repair: ${pre[1]}"
+run_pre_start() {
+  "${guard[@]}" && "${repair[@]}"
+}
 assert_contains "systemd unit keeps its creation umask" "$SYSTEMD_UNIT" "UMask=0077"
 # The mode restore must not widen anything else: no ownership change and no
 # recursive walk may reach the managed key-exchange subtree from the unit.
@@ -108,29 +126,66 @@ assert_not_contains "systemd unit does not walk the subtree" "$SYSTEMD_UNIT" "ch
 render_tenant_openrc_units "$TENANT" >/dev/null
 OPENRC_UNIT="$OPENRC_INITD_DIR/lunarwing-darkirc-${TENANT}"
 [[ -f "$OPENRC_UNIT" ]] || { printf 'FAIL: OpenRC DarkIRC unit was not rendered\n' >&2; exit 1; }
-assert_contains "OpenRC start_pre still re-asserts mode 0700" \
+assert_contains "OpenRC start_pre template requests mode 0700" \
   "$OPENRC_UNIT" 'checkpath -d -m 0700 -o "${darkirc_user}:${darkirc_group}" "${darkirc_state_dir}/darkirc"'
 
-# Both init systems must produce the same end state on an existing directory
-# that started wider, and must leave an already-correct directory alone.
-for start_mode in 0700 0750 0755; do
-  chmod "$start_mode" "$CONFIG_DIR"
-  for pre in "/usr/bin/test ! -L $CONFIG_DIR" "/usr/bin/install -d -m 0700 $CONFIG_DIR"; do
-    # shellcheck disable=SC2086  # the unit line is deliberately word-split
-    $pre || fail "rendered pre-start command refused a plain directory: $pre"
-  done
+for start_mode in 0700 0750 0755 2750 4750 6750; do
+  chmod "0$start_mode" -- "$CONFIG_DIR"
+  [[ "$(stat -c '%a' "$CONFIG_DIR")" == "${start_mode#0}" ]] || die "could not seed mode $start_mode"
+  run_pre_start || fail "rendered pre-start commands refused mode $start_mode"
   if [[ "$(stat -c '%a' "$CONFIG_DIR")" == 700 ]]; then
     pass "pre-start leaves $start_mode state/darkirc at 0700"
   else
     fail "pre-start left $start_mode state/darkirc at $(stat -c '%a' "$CONFIG_DIR")"
   fi
+  "$DARKIRC_CONFIG_EXEC" "$DARKIRC_RELEASE_DAEMON" --config "$config" \
+    || fail "launcher refused the repaired directory"
 done
+[[ "$(stat -c '%d:%i:%u:%g:%a' "$config" "$CONFIG_DIR/datastore")" == "$before" &&
+   "$(<"$config")" == 'fixture configuration' ]] || fail "restart changed config or datastore"
+
+# If a pre-start tool returns success without clearing setgid, neither init
+# system may launch the daemon with that directory.
+chmod 2700 "$CONFIG_DIR"
+if output="$("$DARKIRC_CONFIG_EXEC" "$DARKIRC_RELEASE_DAEMON" --config "$config" 2>&1)"; then
+  fail "launcher accepted mode 2700"
+elif [[ "$output" == *"$CONFIG_DIR"* && "$output" == *2700* ]]; then
+  pass "launcher reports the path and actual mode after an incomplete repair"
+else
+  fail "launcher omitted the path or actual mode: $output"
+fi
+# A Type=simple start can be acknowledged before the launcher exits.
+simulate_systemd_start() (
+  local start_rc="$1"
+  _tenant_user_manager_gate() { :; }
+  darkirc_service_uses_release_selector() { :; }
+  _systemctl_user() { if [[ "$2" == start ]]; then return "$start_rc"; fi; }
+  sleep() { :; }
+  start_tenant_systemd "$TENANT"
+)
+if output="$(simulate_systemd_start 0 2>&1)"; then
+  fail "mt-admin accepted a systemd start with mode 2700"
+elif [[ "$output" == *"$CONFIG_DIR"* && "$output" == *2700* && "$output" == *"patch-env $TENANT"* ]]; then
+  pass "mt-admin checks the mode after an acknowledged systemd start"
+else
+  fail "missing systemd recovery diagnostic: $output"
+fi
+chmod 00700 "$CONFIG_DIR"
+if output="$(simulate_systemd_start 1 2>&1)"; then
+  fail "mt-admin ignored a failed systemd start"
+elif [[ "$output" == *"failed to start"* && "$output" != *patch-env* ]]; then
+  pass "unrelated start failures do not recommend a mode repair"
+else
+  fail "unexpected systemd start diagnostic: $output"
+fi
+rm "$config"
+rmdir "$CONFIG_DIR/datastore" "$CONFIG_DIR"
 
 # A symlinked path must be refused rather than silently chmod'ed through.
-ln -sfn "$FIXTURE/elsewhere" "$FIXTURE/state/darkirc-link"
 mkdir -p "$FIXTURE/elsewhere"
-chmod 0755 "$FIXTURE/elsewhere"
-if /usr/bin/test ! -L "$FIXTURE/state/darkirc-link"; then
+chmod 00755 "$FIXTURE/elsewhere"
+ln -s "$FIXTURE/elsewhere" "$CONFIG_DIR"
+if run_pre_start; then
   fail "rendered symlink guard accepted a link"
 else
   pass "rendered symlink guard refuses a link"
@@ -140,6 +195,8 @@ if [[ "$(stat -c '%a' "$FIXTURE/elsewhere")" == 755 ]]; then
 else
   fail "a refused link still changed its target"
 fi
+unlink "$CONFIG_DIR"
+mkdir "$CONFIG_DIR"
 
 echo "=== case 2: pre-upgrade readiness check ==="
 
@@ -185,8 +242,10 @@ fi
 rm -rf "$CONFIG_DIR"
 mkdir -p "$CONFIG_DIR"
 chmod 0750 "$CONFIG_DIR"
-sudo() { return 1; }
-if output="$(darkirc_restore_config_dir_mode "$TENANT" 2>&1)"; then
+if output="$(
+  sudo() { return 1; }
+  darkirc_restore_config_dir_mode "$TENANT" 2>&1
+)"; then
   fail "an unrepairable mode was reported as success"
 else
   pass "an unrepairable mode refuses the upgrade"
@@ -195,42 +254,52 @@ fi
   && pass "unrepairable refusal names the recovery command" \
   || fail "unrepairable refusal omitted the recovery command: $output"
 
-# 2f. Both readiness boundaries must repair before they ask the key helper,
-#     which requires exact 0700 and fails closed otherwise.
-sudo() {
-  [[ "${1:-}" == "-u" ]] || return 1
-  shift 2
-  "$@"
-}
-rm -rf "$CONFIG_DIR"
-mkdir -p "$CONFIG_DIR"
-chmod 0750 "$CONFIG_DIR"
-
+# 2f. A successful chmod exit alone must not authorize readiness or a stop.
 CALLS="$FIXTURE/calls"
-: >"$CALLS"
 darkirc_scope_id() { printf '00112233445566778899aabbccddeeff\n'; }
 validate_darkirc_scope_id() { return 0; }
 run_darkirc_key_helper() {
+  [[ "$2" == migration-ready && "$DARKIRC_WRITER_LOCK_HELD" == true ]] || return 1
   printf 'helper %s\n' "$(stat -c '%a' "$CONFIG_DIR")" >>"$CALLS"
 }
 upgrade_tenant_locked() { printf 'upgrade\n' >>"$CALLS"; }
 stop_tenant() { printf 'stop\n' >>"$CALLS"; }
 tenant_exists_in_registry() { return 0; }
 tenant_worker_enabled() { return 1; }
-# shellcheck disable=SC2034  # read by the sourced lifecycle helper
 DARKIRC_WRITER_LOCK_HELD=true
 
-upgrade_tenant_darkirc_locked "$TENANT" "$TENANT" master true true
-[[ "$(<"$CALLS")" == "helper 700"$'\n'"upgrade" ]] \
-  && pass "upgrade repairs the mode before the readiness check" \
-  || fail "upgrade order was: $(tr '\n' ' ' <"$CALLS")"
+chmod 2700 "$CONFIG_DIR"
+for boundary in upgrade_tenant_darkirc_locked stop_tenant_for_upgrade; do
+  : >"$CALLS"
+  if output="$(
+    sudo() { return 0; }
+    "$boundary" "$TENANT" 2>&1
+  )"; then
+    fail "$boundary accepted a no-op chmod"
+  elif [[ ! -s "$CALLS" && "$output" == *"$CONFIG_DIR"* && "$output" == *2700* &&
+          "$output" == *"patch-env $TENANT"* && "$output" != *"restored mode 0700"* ]]; then
+    pass "$boundary reports the failed repair before readiness"
+  else
+    fail "$boundary continued or omitted the actual mode: $output"
+  fi
+done
 
-: >"$CALLS"
-chmod 0750 "$CONFIG_DIR"
-stop_tenant_for_upgrade "$TENANT"
-[[ "$(<"$CALLS")" == "helper 700"$'\n'"stop" ]] \
-  && pass "stop-for-upgrade repairs the mode before the readiness check" \
-  || fail "stop-for-upgrade order was: $(tr '\n' ' ' <"$CALLS")"
+# 2g. Both readiness boundaries must repair before they ask the key helper.
+for start_mode in 0750 2750 4750 6750; do
+  : >"$CALLS"
+  chmod "0$start_mode" -- "$CONFIG_DIR"
+  upgrade_tenant_darkirc_locked "$TENANT" "$TENANT" master true true
+  [[ "$(<"$CALLS")" == "helper 700"$'\n'"upgrade" ]] \
+    && pass "upgrade repairs $start_mode before the readiness check" \
+    || fail "upgrade order was: $(tr '\n' ' ' <"$CALLS")"
+
+  : >"$CALLS"
+  chmod "0$start_mode" -- "$CONFIG_DIR"
+  stop_tenant_for_upgrade "$TENANT"
+  [[ "$(<"$CALLS")" == "helper 700"$'\n'"stop" ]] \
+    && pass "stop-for-upgrade repairs $start_mode before the readiness check" \
+    || fail "stop-for-upgrade order was: $(tr '\n' ' ' <"$CALLS")"
+done
 
 echo ""
 if ((failures == 0)); then

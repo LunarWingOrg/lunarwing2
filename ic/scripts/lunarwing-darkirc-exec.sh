@@ -11,6 +11,17 @@ shift 3
 for arg do
   case "$arg" in --|--config|--config=*|-c*) exit 1 ;; esac
 done
+# Both init systems run this launcher as the tenant, including on automatic
+# restarts. Refuse an incomplete mode repair before opening the configuration.
+case "$config" in
+  */*) state_dir=${config%/*}; state_dir=${state_dir:-/} ;;
+  *) state_dir=. ;;
+esac
+mode=$(PATH=/usr/local/bin:/usr/bin:/bin stat -c '%a' -- "$state_dir" 2>/dev/null) || mode=unknown
+if [ "$mode" != 700 ] || [ ! -d "$state_dir" ] || [ -L "$state_dir" ]; then
+  printf 'DarkIRC: refusing %s (observed mode: %s, expected directory mode 0700)\n' "$state_dir" "$mode" >&2
+  exit 1
+fi
 [ -f "$config" ] && [ ! -L "$config" ] || exit 1
 exec 3<"$config"
 [ -f /proc/self/fd/3 ] || exit 1

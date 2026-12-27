@@ -2434,9 +2434,7 @@ stop the tenant, check that exact path, then run: $0 patch-env $name"
   fi
   mode="$(stat -c '%a' "$config_dir" 2>/dev/null || true)"
   [[ "$mode" == 700 ]] && return 0
-  sudo -u "$name" chmod 0700 -- "$config_dir" \
-    || die "could not restore mode 0700 on $config_dir for tenant '$name'; \
-stop the tenant, confirm the directory is tenant-owned and not a link, then run: $0 patch-env $name"
+  darkirc_set_private_dir_mode "$name" "$config_dir"
   say "restored mode 0700 on $config_dir for tenant '$name'"
 }
 

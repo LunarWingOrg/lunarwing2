@@ -1044,9 +1044,9 @@ After=network.target
 
 [Service]
 Type=simple
-# The key helper requires this directory to stay private across a restart.
+# Five octal digits also clear inherited setgid on an existing directory.
 ExecStartPre=$darkirc_test_bin ! -L $darkirc_config_dir
-ExecStartPre=$darkirc_install_bin -d -m 0700 $darkirc_config_dir
+ExecStartPre=$darkirc_install_bin -d -m 00700 $darkirc_config_dir
 ExecStart=$DARKIRC_CONFIG_EXEC $DARKIRC_RELEASE_DAEMON --config $(tenant_state_dir "$name")/darkirc/darkirc_config.toml
 Restart=always
 RestartSec=10
@@ -1541,13 +1541,19 @@ start_tenant_systemd() {
   fi
   _systemctl_user "$name" enable "${enable_list[@]}"
   if tenant_darkirc_enabled "$name"; then
-    # WI#1280: the unit's pre-start re-asserts 0700 on state/darkirc and refuses
-    # a symlinked path, so a refusal must name that path instead of leaving a
-    # bare job failure behind the following sleep.
-    if ! _systemctl_user "$name" start "lunarwing-darkirc-${name}.service"; then
-      _systemctl_user "$name" status "lunarwing-darkirc-${name}.service" --no-pager >&2 || true
-      die "lunarwing-darkirc-${name}.service failed to start; if the unit refused $(tenant_state_dir "$name")/darkirc, \
+    # Type=simple can acknowledge start before the launcher has run. Check
+    # the pre-start result here too, before proceeding to the other services.
+    local darkirc_dir darkirc_mode start_failed=false mode_error=""
+    darkirc_dir="$(tenant_state_dir "$name")/darkirc"
+    _systemctl_user "$name" start "lunarwing-darkirc-${name}.service" || start_failed=true
+    darkirc_mode="$(stat -c '%a' -- "$darkirc_dir" 2>/dev/null)" || darkirc_mode=unknown
+    if [[ "$darkirc_mode" != 700 || ! -d "$darkirc_dir" || -L "$darkirc_dir" ]]; then
+      mode_error="; check $darkirc_dir (observed mode: $darkirc_mode, expected 0700); \
 stop the tenant, confirm it is a tenant-owned directory and not a link, then run: $0 patch-env $name"
+    fi
+    if [[ "$start_failed" == true || -n "$mode_error" ]]; then
+      _systemctl_user "$name" status "lunarwing-darkirc-${name}.service" --no-pager >&2 || true
+      die "lunarwing-darkirc-${name}.service failed to start$mode_error"
     fi
     sleep 2
   fi

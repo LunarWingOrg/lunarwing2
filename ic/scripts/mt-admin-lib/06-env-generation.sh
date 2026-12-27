@@ -3046,6 +3046,21 @@ darkirc_contact_doctor_all() {
   done < <(all_tenant_names)
 }
 
+# GNU chmod preserves directory setuid/setgid with 0700. The extra zero
+# explicitly clears them. The key helper checks all four permission digits.
+darkirc_set_private_dir_mode() {  # <tenant> <directory>
+  local name="$1" path="$2" mode failed=false
+  darkirc_path_components_safe "$path" && [[ -d "$path" && ! -L "$path" ]] \
+    || die "unsafe DarkIRC state directory for tenant '$name': $path"
+  sudo -u "$name" chmod 00700 -- "$path" || failed=true
+  mode="$(stat -c '%a' -- "$path" 2>/dev/null)" || mode=unknown
+  if [[ "$failed" == true || "$mode" != 700 || ! -d "$path" ]] \
+    || ! darkirc_path_components_safe "$path"; then
+    die "could not restore mode 0700 on $path for tenant '$name' (observed mode: $mode); \
+stop the tenant, confirm the directory is tenant-owned and not a link, then run: $0 patch-env $name"
+  fi
+}
+
 darkirc_prepare_tenant_dirs() {
   local name="$1" state_dir config_dir datastore_dir path
   state_dir="$(tenant_state_dir "$name")"
@@ -3057,15 +3072,8 @@ darkirc_prepare_tenant_dirs() {
   done
   sudo -u "$name" mkdir -p "$config_dir" "$datastore_dir" \
     || die "could not create DarkIRC state directories for '$name'"
-  sudo -u "$name" chmod 0700 "$config_dir" "$datastore_dir" \
-    || die "could not secure DarkIRC state directories for '$name'"
-  for path in "$state_dir" "$config_dir" "$datastore_dir"; do
-    darkirc_path_components_safe "$path" \
-      || die "unsafe DarkIRC state path for tenant '$name': $path"
-  done
-  [[ -d "$config_dir" && ! -L "$config_dir" \
-    && -d "$datastore_dir" && ! -L "$datastore_dir" ]] \
-    || die "DarkIRC state path is not a regular directory for '$name'"
+  darkirc_set_private_dir_mode "$name" "$config_dir"
+  darkirc_set_private_dir_mode "$name" "$datastore_dir"
 }
 
 generate_darkirc_config() {
