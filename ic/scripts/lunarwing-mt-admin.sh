@@ -498,6 +498,11 @@ Commands:
   reset-build-stage <name>         Reset the build stage marker to "nothing built"
                                    (TD-5: called by upgrade-tenant.sh before the stop)
 
+  last-stop-phase <name>          Print how far stop-tenant-for-upgrade got
+                                   (start = refused before the stop, started =
+                                   the stop was committed, or unknown when the
+                                   marker is missing or unreadable)
+
   build-opencode2-worker           Build the OpenCode 2 worker Docker image
     --no-cache                     Force a full rebuild without Docker cache
     --with-toolchains              Include Rust/Go/C++ toolchains (default: slim)
@@ -555,6 +560,9 @@ Commands:
   cleanup-legacy-weechat <name>   Remove obsolete weechat-<name> service
   restart-weechat-adapter <name>  Restart adapter through detected init system
   stop-tenant-for-upgrade <name>  Verify settled DarkIRC state and stop atomically (preflights opencode2 builder floor)
+                                   Exits 20 when a prerequisite refuses before
+                                   the stop; read last-stop-phase to classify
+                                   any other nonzero exit
   migration-export-boundary <name> [export options]
                                   Run export under retained lifecycle/DarkIRC locks
   restart-tenant <name>           Stop then start
@@ -1454,6 +1462,18 @@ main() {
       require_root
       [[ -n "${1:-}" ]] || die "usage: last-build-stage <name>"
       upgrade_last_completed_stage "$(sanitize_name "$1")"
+      ;;
+
+    last-stop-phase)
+      # WI#1283: how far stop-tenant-for-upgrade got for <name> — "start" when
+      # it refused before the stop, "started" when the stop was committed, or
+      # "unknown" when the marker is missing or unreadable. Read by the upgrade
+      # wrapper to tell a pre-stop refusal from a stop that may have happened.
+      # Read-only, and the marker lives in the root-owned lock dir (TJ-13 keeps
+      # root-only access explicit).
+      require_root
+      [[ -n "${1:-}" ]] || die "usage: last-stop-phase <name>"
+      upgrade_last_stop_phase "$(sanitize_name "$1")"
       ;;
 
     reset-build-stage)
