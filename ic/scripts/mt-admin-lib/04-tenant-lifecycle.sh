@@ -2084,20 +2084,14 @@ stop_tenant() {
     || die "tenant '$name' stopped, but legacy Nanocode retirement failed"
 }
 
-# WI#1283: every pre-stop refusal below leaves the tenant running, so each one
-# records a "refused" phase before it exits. That phase is what lets the external
-# wrapper tell a refusal apart from a stop that started, partly failed, or has
-# an unknown outcome — without it every nonzero exit read as "the stop may
-# already have happened". EXIT_STOP_REFUSED is the wrapper-facing status for a
-# boundary that provably never called stop_tenant.
+# WI#1283: the boundary returns 20 when a prerequisite explicitly refuses
+# before stop_tenant. Record that decision before unlocking so an interruption
+# during cleanup cannot turn a refusal into a request to restart services.
 if [[ -z "${EXIT_STOP_REFUSED:-}" ]]; then
   readonly EXIT_STOP_REFUSED=20
 fi
 
-# Refuse before the stop: record the phase, name the failed prerequisite on
-# stderr (the wording the operator and the wrapper read), and return the refusal
-# status. Returns non-zero when the phase could not be recorded, so the caller
-# falls back to dying instead of reporting a refusal it cannot prove.
+# Report the prerequisite on stderr and return the marker write status.
 _refuse_stop_for_upgrade() {  # <name> <reason>
   printf 'error: %s\n' "$2" >&2
   _record_stop_phase "$1" refused
@@ -2109,10 +2103,7 @@ stop_tenant_for_upgrade() {
   local name="$1" scope_id result=0 writer_lock_owned=false
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
-  # WI#1283: a fresh marker per attempt, so a stale phase from an earlier run
-  # cannot classify this attempt. The reset must succeed: an unwritable marker
-  # would make every later refusal read as "unknown" (fail-closed, but the
-  # operator loses the distinction this boundary exists to provide).
+  # Initialize this attempt before any prerequisite can exit early.
   _ensure_marker_dir || die "could not prepare the stop-phase marker directory for tenant '$name'"
   _reset_stop_phase_file "$name" \
     || die "could not record the stop phase for tenant '$name'; refusing to stop"

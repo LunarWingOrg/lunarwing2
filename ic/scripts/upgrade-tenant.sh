@@ -294,13 +294,13 @@ STASHED=false
 # the tenant whatever stage failed, which in rootless-adopt mode starts a newly
 # built binary against the preserved root store and migrates it. So classify by
 # the build's stage markers: before the daemon stage, restore the previous
-# revision and restart; past it, never auto-start — report the tenant stopped
-# with the rollback steps. Never dies itself; the caller writes the final error.
+# revision and restart; past it, withhold automatic restart and give rollback
+# steps. If the stage is unknown, ask the operator to check tenant status first.
 # TD-10: an unknown/unreadable stage is treated as past-the-daemon (fail closed),
 # not as "none" (restore and start), so a recording failure after cargo replaced
 # the binary cannot start the new binary and claim "restored".
 converge_after_failed_upgrade() {  # <cause> [refused_before_stop]
-  local cause="$1" refused_before_stop="${2:-false}" stage
+  local cause="$1" refused_before_stop="${2:-false}" stage summary
   stage="unknown"
   if ! $DRY_RUN; then
     # stdout only: the stage value. A failing probe is "unknown", which the
@@ -309,14 +309,8 @@ converge_after_failed_upgrade() {  # <cause> [refused_before_stop]
     [[ "$stage" =~ ^(none|daemon|bridge|wasm)$ ]] || stage="unknown"
   fi
   say "" >&2
-  # TD-5: a refusal before the stop (opencode2 floor, DarkIRC) leaves the tenant
-  # running; don't try to restore or start it. run-300 TO-4: the clone was
-  # already checked out to the target and the pre-upgrade changes stashed, so
-  # return both — otherwise the next attempt's PRIOR_REV is the wrong revision.
-  # WI#1283: the stop was never invoked, so the running tenant keeps its own
-  # promoted images and services — discard this run's candidate bookkeeping
-  # instead of restoring promoted images, never start anything, and do not claim
-  # a running or stopped state this run never established.
+  # WI#1283: a pre-stop failure only needs candidate and checkout cleanup.
+  # Restore the stash too, so a retry sees the original clone position.
   if $refused_before_stop; then
     if ! $SKIP_BUILD; then
       run mt cleanup-worker-candidates "$TENANT" >/dev/null 2>&1 \
@@ -346,25 +340,33 @@ converge_after_failed_upgrade() {  # <cause> [refused_before_stop]
     # send the operator to the read-only status verb.
     die "$cause; automatic restore FAILED — this run did not establish whether tenant '$TENANT' is running or stopped. Check it with: $MT status $TENANT; then start it with: $MT start-tenant $TENANT"
   fi
-  say "upgrade aborted: $cause; the target daemon was built ($stage), so a restart would run the new binary against the preserved store." >&2
-  say "Tenant '$TENANT' remains stopped. Data has not been switched over: the old" >&2
-  say "root-store container and your pre-upgrade backup are intact. Recover with:" >&2
+  if [[ "$stage" == unknown ]]; then
+    summary="build stage unknown; state of tenant '$TENANT' unverified"
+    say "upgrade aborted: $cause; $summary. Skipping automatic restart because the daemon binary may have changed." >&2
+    say "Check status first: sudo $MT status $TENANT" >&2
+    say "If rollback is needed, run:" >&2
+  else
+    summary="tenant '$TENANT' remains stopped (stage: $stage)"
+    say "upgrade aborted: $cause; the target daemon was built ($stage), so a restart would run the new binary against the preserved store." >&2
+    say "Tenant '$TENANT' remains stopped. Data has not been switched over: the old" >&2
+    say "root-store container and your pre-upgrade backup are intact. Recover with:" >&2
+  fi
   say "    sudo $MT stop-tenant $TENANT" >&2
   say "    sudo $MT restore-worker-images $TENANT" >&2
   say "    sudo -u $TENANT git -C $LWROOT checkout $PRIOR_REV" >&2
   say "    sudo $MT build-tenant $TENANT --with-wasm --require-wasm" >&2
   say "    sudo LUNARWING_MT_ROOTLESS=false $MT start-tenant $TENANT" >&2
-  die "$cause; tenant '$TENANT' remains stopped (stage: $stage)"
+  die "$cause; $summary"
 }
 
 # WI#1283: classify a nonzero stop-tenant-for-upgrade exit from the boundary's
 # own marker instead of treating every failure as "the stop may have happened".
-#   refused  — a prerequisite refused and stop_tenant was never called; the
-#              tenant keeps running and only this run's checkout, stash and
+#   refused  — this attempt exited during preflight (start) or explicitly
+#              recorded a refusal (refused). Only the checkout, stash and
 #              candidate bookkeeping need recovering.
 #   started  — the stop was committed; recovery (including a restart) applies.
-#   unknown  — the marker is missing, unreadable, or names an unrecognized
-#              phase: fail closed and keep the full recovery path.
+#   unknown  — the marker is stale, missing, unreadable or unrecognized:
+#              keep the full recovery path.
 # An explicit refusal status from the boundary is accepted on its own, because a
 # marker this run cannot read must not turn a proven refusal into "unknown".
 classify_stop_outcome() {  # <stop_rc>
@@ -374,7 +376,7 @@ classify_stop_outcome() {  # <stop_rc>
   fi
   phase="$("$MT" last-stop-phase "$TENANT" 2>/dev/null </dev/null || printf 'unknown')"
   case "$phase" in
-    start) printf 'refused' ;;
+    start|refused) printf 'refused' ;;
     started) printf 'started' ;;
     *) printf 'unknown' ;;
   esac
@@ -413,10 +415,9 @@ stop_and_rebuild() {
   # tenant running, not stopped.
   run mt ensure-darkirc-release "$TENANT" \
     || converge_after_failed_upgrade "DarkIRC release build failed" true
-  # WI#1283: the stop boundary's own marker decides whether a failure here is a
-  # refusal that never stopped anything or a stop that began. Every other
-  # nonzero exit keeps the full recovery path, including the fail-closed
-  # handling of an unknown build stage.
+  # Match the stop and last-stop-phase calls even if mt-admin exits before
+  # resetting the previous marker. The inherited lifecycle lock spans both.
+  local -x LUNARWING_MT_STOP_ATTEMPT="$BASHPID-$RANDOM-$RANDOM"
   set +e
   run mt_rootful stop-tenant-for-upgrade "$TENANT"
   stop_rc=$?

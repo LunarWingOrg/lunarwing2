@@ -1171,33 +1171,41 @@ tenant_stop_phase_file() {
   printf '%s' "${LUNARWING_MT_STOP_PHASE_FILE:-$(_tenant_marker_dir)/$1-stop-phase}"
 }
 
-# Append one phase to the boundary's marker. Phases are append-only so a
-# partially failed stop stays visible after a later "started" record.
+# Append the decision before returning a refusal or calling stop_tenant.
 _record_stop_phase() {  # <name> <phase>
   printf '%s\n' "$2" >>"$(tenant_stop_phase_file "$1")"
 }
 
-# Start a fresh marker for a boundary attempt. The literal "start" sentinel keeps
-# "no stop phase reached yet" distinguishable from "marker unreadable"
-# (run-294 TJ-9), so an unreadable marker never reads as a pre-stop refusal.
+# A wrapper attempt can fail before this reset. Tag its marker so the wrapper
+# can distinguish that failure from a previous attempt's pre-stop refusal.
 _reset_stop_phase_file() {  # <name>
   local path
-  path="$(tenant_stop_phase_file "$1")"
-  : >"$path"
-  printf 'start\n' >>"$path"
+  path="$(tenant_stop_phase_file "$1")" || return 1
+  if [[ -n "${LUNARWING_MT_STOP_ATTEMPT:-}" ]]; then
+    printf 'attempt=%s\nstart\n' "$LUNARWING_MT_STOP_ATTEMPT" >"$path"
+  else
+    printf 'start\n' >"$path"
+  fi
 }
 
-# WI#1283: the last phase recorded for <name>, or "unknown" when the marker is
-# missing or unreadable. Callers must treat "unknown" as fail-closed (the stop
-# outcome is unproven), never as a pre-stop refusal.
+# An operator can read the latest attempt. The wrapper may only use its own.
+# Accept only sequences the boundary writes, including an early exit at start.
 upgrade_last_stop_phase() {  # <name>
-  local file last=""
+  local file record attempt="${LUNARWING_MT_STOP_ATTEMPT:-}"
   file="$(tenant_stop_phase_file "$1")"
-  [[ -e "$file" ]] || { printf 'unknown'; return 0; }
-  last="$(grep -v '^[[:space:]]*$' "$file" 2>/dev/null | tail -n 1 || true)"
-  case "$last" in
-    "") printf 'unknown' ;;
-    *) printf '%s' "$last" ;;
+  if [[ ! -f "$file" ]] || ! record="$(cat -- "$file" 2>/dev/null)" \
+    || [[ -n "$attempt" && "$record" != "attempt=$attempt"$'\n'* ]]; then
+    printf 'unknown'
+    return 0
+  fi
+  if [[ "$record" == attempt=*$'\n'* ]]; then
+    record="${record#*$'\n'}"
+  fi
+  case "$record" in
+    start) printf 'start' ;;
+    $'start\nrefused') printf 'refused' ;;
+    $'start\nstarted') printf 'started' ;;
+    *) printf 'unknown' ;;
   esac
 }
 

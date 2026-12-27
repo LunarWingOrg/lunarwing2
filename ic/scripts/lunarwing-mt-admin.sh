@@ -498,10 +498,10 @@ Commands:
   reset-build-stage <name>         Reset the build stage marker to "nothing built"
                                    (TD-5: called by upgrade-tenant.sh before the stop)
 
-  last-stop-phase <name>          Print how far stop-tenant-for-upgrade got
-                                   (start = refused before the stop, started =
-                                   the stop was committed, or unknown when the
-                                   marker is missing or unreadable)
+  last-stop-phase <name>           Print how far stop-tenant-for-upgrade got:
+                                   start = checking prerequisites, refused =
+                                   prerequisite rejected, started = stop committed,
+                                   unknown = no valid matching marker
 
   build-opencode2-worker           Build the OpenCode 2 worker Docker image
     --no-cache                     Force a full rebuild without Docker cache
@@ -1465,12 +1465,8 @@ main() {
       ;;
 
     last-stop-phase)
-      # WI#1283: how far stop-tenant-for-upgrade got for <name> — "start" when
-      # it refused before the stop, "started" when the stop was committed, or
-      # "unknown" when the marker is missing or unreadable. Read by the upgrade
-      # wrapper to tell a pre-stop refusal from a stop that may have happened.
-      # Read-only, and the marker lives in the root-owned lock dir (TJ-13 keeps
-      # root-only access explicit).
+      # WI#1283: read the root-owned marker. The wrapper requests its own
+      # attempt; a standalone query reports the latest recorded phase.
       require_root
       [[ -n "${1:-}" ]] || die "usage: last-stop-phase <name>"
       upgrade_last_stop_phase "$(sanitize_name "$1")"
