@@ -343,9 +343,8 @@ impl PqIdentity {
 
 /// Produce a §4.3 bundle document.
 ///
-/// The seven new child elements are all present: `<kem-spk>`, `<kem-spks>`,
-/// `<kem-prekeys>` (with one `<kem-pk>`), `<pq-ik>`, `<pq-sig>` and `<ik-sig>`,
-/// alongside the existing OMEMO2 elements.
+/// The signed last-resort KEM key is mandatory. Like the pinned publisher,
+/// omit `<kem-prekeys>` once the one-time KEM set is exhausted (§4.5.3).
 pub(super) fn produce_bundle(
     identity: &PqIdentity,
     signed_prekey_id: u32,
@@ -420,17 +419,7 @@ pub(super) fn produce_bundle(
     )?;
     append_text_element(&mut bundle, "kem-spks", &B64.encode(&kem_spks), None)?;
 
-    let mut kem_prekeys = Element::builder("kem-prekeys", NAMESPACE).build();
-    for row in &kem_prekey_rows {
-        kem_prekeys.append_child(
-            Element::builder("kem-pk", NAMESPACE)
-                .attr(attribute_name("id")?, row.id.to_string())
-                .attr(attribute_name("sig")?, B64.encode(&row.signature))
-                .append(Node::Text(B64.encode(&row.public_key)))
-                .build(),
-        );
-    }
-    bundle.append_child(kem_prekeys);
+    append_kem_prekeys(&mut bundle, &kem_prekey_rows)?;
 
     append_text_element(
         &mut bundle,
@@ -446,6 +435,24 @@ pub(super) fn produce_bundle(
         .write_to(&mut serialized)
         .map_err(|_| PqBundleError::Malformed)?;
     String::from_utf8(serialized).map_err(|_| PqBundleError::Malformed)
+}
+
+fn append_kem_prekeys(bundle: &mut Element, rows: &[KemPreKey]) -> Result<(), PqBundleError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut kem_prekeys = Element::builder("kem-prekeys", NAMESPACE).build();
+    for row in rows {
+        kem_prekeys.append_child(
+            Element::builder("kem-pk", NAMESPACE)
+                .attr(attribute_name("id")?, row.id.to_string())
+                .attr(attribute_name("sig")?, B64.encode(&row.signature))
+                .append(Node::Text(B64.encode(&row.public_key)))
+                .build(),
+        );
+    }
+    bundle.append_child(kem_prekeys);
+    Ok(())
 }
 
 /// Serialize once for the XML, the per-key signature and §4.9.1 KEM-BINDING.
@@ -497,8 +504,7 @@ fn required_child<'a>(
     name: &'static str,
 ) -> Result<&'a Element, PqBundleError> {
     bundle
-        .children()
-        .find(|child| child.name() == name && child.ns() == NAMESPACE)
+        .get_child(name, NAMESPACE)
         .ok_or(PqBundleError::MissingElement(name))
 }
 
@@ -541,6 +547,23 @@ fn parse_id(element: &Element, attribute: &'static str) -> Result<u32, PqBundleE
         .ok_or(PqBundleError::UnexpectedAttribute(attribute))
 }
 
+/// §4.9.1.1: an unsigned type may repeat the fixed algorithm or be absent.
+fn check_fixed_type(element: &Element, algorithm: &str) -> Result<(), PqBundleError> {
+    if element.attr("type").is_some_and(|value| value != algorithm) {
+        return Err(PqBundleError::UnexpectedAttribute("type"));
+    }
+    Ok(())
+}
+
+fn decode_kem_key(element: &Element, name: &'static str) -> Result<Vec<u8>, PqBundleError> {
+    check_fixed_type(element, KEM_ALGORITHM)?;
+    let wire = decode_element(element, name, 1 + ML_KEM_1024_PUBLIC_LEN)?;
+    if wire.first() != Some(&KEM_KEY_TAG) {
+        return Err(PqBundleError::InvalidKemKey);
+    }
+    Ok(wire)
+}
+
 /// Parse a §4.3 bundle document into the fields a verifier recomputes over.
 ///
 /// `ML_KEM_1024_PUBLIC_LEN` is checked structurally here; whether the bytes
@@ -556,7 +579,8 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
     let ik_element = required_child(&bundle, "ik")?;
     let kem_spk_element = required_child(&bundle, "kem-spk")?;
     let pq_ik_element = required_child(&bundle, "pq-ik")?;
-    let kem_prekeys_element = required_child(&bundle, "kem-prekeys")?;
+    check_fixed_type(pq_ik_element, PQ_IK_ALGORITHM)?;
+    let kem_spk = decode_kem_key(kem_spk_element, "kem-spk")?;
 
     let mut ec_prekeys = Vec::new();
     if let Some(prekeys) = bundle.get_child("prekeys", NAMESPACE) {
@@ -565,34 +589,19 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
         }
     }
 
-    // §4.9.1.1: `type` is decorative. Absent or naming the fixed algorithm is
-    // accepted; anything else refuses the bundle rather than reinterpreting
-    // the key as the fixed algorithm.
-    if let Some(declared) = pq_ik_element.attr("type")
-        && declared != PQ_IK_ALGORITHM
-    {
-        return Err(PqBundleError::UnexpectedAttribute("type"));
-    }
-
-    let kem_spk_wire = decode_element(kem_spk_element, "kem-spk", 1 + ML_KEM_1024_PUBLIC_LEN)?;
-    if kem_spk_wire.first() != Some(&KEM_KEY_TAG) {
-        return Err(PqBundleError::UnexpectedAttribute("kem-spk tag"));
-    }
-
+    // An omitted set still contributes the empty manifest to KEM-BINDING.
     let mut kem_prekeys = Vec::new();
-    for child in kem_prekeys_element.children() {
-        if child.name() != "kem-pk" || child.ns() != NAMESPACE {
-            continue;
+    if let Some(prekeys) = bundle.get_child("kem-prekeys", NAMESPACE) {
+        for child in prekeys
+            .children()
+            .filter(|child| child.is("kem-pk", NAMESPACE))
+        {
+            kem_prekeys.push(KemPreKey {
+                id: parse_id(child, "id")?,
+                public_key: decode_kem_key(child, "kem-pk")?,
+                signature: decode_attribute(child, "sig", KEM_SIG_LEN)?,
+            });
         }
-        let wire = decode_element(child, "kem-pk", 1 + ML_KEM_1024_PUBLIC_LEN)?;
-        if wire.first() != Some(&KEM_KEY_TAG) {
-            return Err(PqBundleError::UnexpectedAttribute("kem-pk tag"));
-        }
-        kem_prekeys.push(KemPreKey {
-            id: parse_id(child, "id")?,
-            public_key: wire,
-            signature: decode_attribute(child, "sig", KEM_SIG_LEN)?,
-        });
     }
 
     Ok(ParsedBundle {
@@ -602,7 +611,7 @@ pub(super) fn parse_bundle(document: &str) -> Result<ParsedBundle, PqBundleError
         ik: decode_ec_key(ik_element, "ik")?,
         ec_prekeys,
         kem_spk_id: parse_id(kem_spk_element, "id")?,
-        kem_spk: kem_spk_wire,
+        kem_spk,
         kem_spks: decode_element(
             required_child(&bundle, "kem-spks")?,
             "kem-spks",
@@ -1087,27 +1096,105 @@ mod tests {
         );
     }
 
-    /// §4.9.1.1: the `type` attribute is decorative. Absent or naming the
-    /// fixed algorithm is accepted; anything else refuses the bundle rather
-    /// than reinterpreting the key as the fixed algorithm.
+    /// §4.9.1.1 fixes the algorithm even when the unsigned `type` is omitted.
     #[test]
-    fn the_pq_ik_type_attribute_is_decorative_but_never_steers_the_algorithm() {
+    fn only_the_fixed_type_is_accepted_for_each_pq_key_kind() {
         let identity = PqIdentity::generate().unwrap();
         let one_time =
             <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
         let document = test_bundle(&identity, &[(2, one_time)]);
 
         let without = document.replace(" type='ML-DSA-87'", "");
-        assert!(
-            parse_bundle(&without).is_ok(),
-            "an absent type attribute must be accepted"
-        );
+        assert_ne!(without, document);
+        let parsed = parse_bundle(&without).unwrap();
+        verify_bundle(&parsed).unwrap();
+        for (name, fixed, other) in [
+            ("pq-ik", "ML-DSA-87", "ML-DSA-44"),
+            ("kem-spk", "ML-KEM-1024", "ML-KEM-768"),
+            ("kem-pk", "ML-KEM-1024", "ML-KEM-768"),
+        ] {
+            let next = if name == "pq-ik" { ">" } else { " " };
+            let typed = |algorithm: &str| {
+                without.replacen(
+                    &format!("<{name}{next}"),
+                    &format!("<{name} type='{algorithm}'{next}"),
+                    1,
+                )
+            };
+            let matching = typed(fixed);
+            assert_ne!(matching, without);
+            assert_eq!(parse_bundle(&matching).unwrap(), parsed);
+            assert_eq!(
+                parse_bundle(&typed(other)),
+                Err(PqBundleError::UnexpectedAttribute("type")),
+                "unexpected algorithm for <{name}>"
+            );
+        }
+    }
 
-        let wrong = document.replace("type='ML-DSA-87'", "type='ML-DSA-44'");
+    #[test]
+    fn both_kem_key_kinds_require_the_binary_tag_and_full_payload() {
+        let identity = PqIdentity::generate().unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time)]);
+        let parsed = parse_bundle(&document).unwrap();
+        for (name, key) in [
+            ("kem-spk", &parsed.kem_spk),
+            ("kem-pk", &parsed.kem_prekeys[0].public_key),
+        ] {
+            let encoded = B64.encode(key);
+            let mut wrong_tag = key.clone();
+            wrong_tag[0] = 0;
+            assert_eq!(
+                parse_bundle(&document.replace(&encoded, &B64.encode(wrong_tag))),
+                Err(PqBundleError::InvalidKemKey)
+            );
+            assert_eq!(
+                parse_bundle(&document.replace(&encoded, &B64.encode(&key[1..]))),
+                Err(PqBundleError::WrongLength(name, 1569))
+            );
+        }
+    }
+
+    #[test]
+    fn exhausted_kem_prekeys_leave_a_signed_last_resort_bundle() {
+        let identity = PqIdentity::generate().unwrap();
+        let document = test_bundle(&identity, &[]);
+        let xml: Element = document.parse().unwrap();
+        assert!(xml.get_child("kem-prekeys", NAMESPACE).is_none());
+        let mut parsed = parse_bundle(&document).unwrap();
+        assert!(parsed.kem_prekeys.is_empty());
+        let (binding, _) = verify_bundle(&parsed).unwrap();
+        assert_eq!(binding, kem_binding(1, &parsed.kem_spk, &[]));
+        let empty = document.replace("</bundle>", "<kem-prekeys/></bundle>");
+        assert_ne!(empty, document);
+        assert_eq!(parse_bundle(&empty).unwrap(), parsed);
+
+        for name in ["kem-spk", "kem-spks"] {
+            assert_eq!(
+                parse_bundle(&strip_element(&document, name)),
+                Err(PqBundleError::MissingElement(name))
+            );
+        }
+        flip_one_bit(&mut parsed.kem_spks);
         assert_eq!(
-            parse_bundle(&wrong),
-            Err(PqBundleError::UnexpectedAttribute("type")),
-            "a type naming another algorithm must refuse the bundle"
+            verify_bundle(&parsed),
+            Err(PqBundleError::SignatureInvalid("kem-spks"))
+        );
+    }
+
+    #[test]
+    fn removing_published_kem_prekeys_invalidates_the_signed_transcript() {
+        let identity = PqIdentity::generate().unwrap();
+        let one_time =
+            <DecapsulationKey1024 as Generate>::try_generate_from_rng(&mut SysRng).unwrap();
+        let document = test_bundle(&identity, &[(2, one_time)]);
+        let stripped = strip_element(&document, "kem-prekeys");
+        let parsed = parse_bundle(&stripped).unwrap();
+        assert_eq!(
+            verify_bundle(&parsed),
+            Err(PqBundleError::SignatureInvalid("pq-sig"))
         );
     }
 
@@ -1124,7 +1211,6 @@ mod tests {
         for (element, expected) in [
             ("kem-spk", PqBundleError::MissingElement("kem-spk")),
             ("kem-spks", PqBundleError::MissingElement("kem-spks")),
-            ("kem-prekeys", PqBundleError::MissingElement("kem-prekeys")),
             ("pq-ik", PqBundleError::MissingElement("pq-ik")),
             ("pq-sig", PqBundleError::MissingElement("pq-sig")),
             ("ik-sig", PqBundleError::MissingElement("ik-sig")),
