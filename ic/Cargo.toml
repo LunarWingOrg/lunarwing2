@@ -257,6 +257,16 @@ zbus = "4"
 serde_json = "1"
 
 [dev-dependencies]
+# The §4.3 OMEMO bundle codec (WI#1240, G2) is behind `#[cfg(test)]`.
+# These five new direct dependencies are test-only. All five were already
+# locked, and the default build uses some of them transitively.
+# `aws-lc-rs` needs `default-features = false` because the workspace resolves
+# it without `untrusted` 0.7.1, which `ring-sig-verify` would require.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["unstable"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+minidom = "0.19"
+ml-kem = "0.3"
+sha3 = "0.12"
 # Test-only `LogScrubber::remove_secret` (WI#633): tests that register a
 # fixture secret with the process-wide daemon scrubber must be able to
 # unregister it again. Dev-dependencies are not built into the shipped

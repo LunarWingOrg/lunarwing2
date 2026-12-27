@@ -285,6 +285,18 @@ timings, unavailable evidence and rollback through simulated systemd-user and
 OpenRC. The isolated Stage C driver repeats these cases with the shipped
 helper and real ledger, checking recovery and unrelated contacts.
 
+The Stage B harness's loader fixture resolves its interpreter through `PATH`.
+It previously named `/usr/bin/python3`, which does not exist in the CI image
+(`python:3.12-slim-bookworm` keeps `python3` at `/usr/local/bin`), so every
+simulated restart exited 127 before the loader started and CI reported only
+`loader did not signal ready` on two different runners. The fixture now also
+separates an early child exit (status plus a sanitized first stderr line) from a
+readiness timeout, and `test-darkirc-stage-b-activation.sh` asserts both the
+`PATH`-resolved interpreter and that split. The isolated Stage C operator clears
+the caller's environment. Its preflight checks that `python3 -I` can import
+`tomllib` with `PATH=/usr/bin:/bin` before compilation. An installation only
+under `/usr/local/bin` suffices for Stage B but fails the Stage C preflight.
+
 Neither init system has been exercised on a real host, and no secret-leak scan
 has been run against this path, so it must not be relied on for a live
 activation yet.

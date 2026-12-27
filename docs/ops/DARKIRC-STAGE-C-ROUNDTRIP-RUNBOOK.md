@@ -47,10 +47,15 @@ unrelated contact. These simulations do not establish live host acceptance.
 ## Run
 
 Use an unprivileged Linux operator account with Bash, `cargo`, `rustc`,
-`taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock`, `awk` and Python 3.11+
-at `/usr/bin/python3`. The host must allow unprivileged user, PID and mount
-namespaces, private procfs, bind mounts and executable tmpfs. Exiting the
-driver tears down all parser processes in its PID namespace.
+`taskset`, `unshare`, `mount`, `realpath`, `jq`, `flock`, `awk` and Python 3.11+.
+The isolated operator clears the caller's environment. Before compilation the
+runner checks that `/usr/bin/env -i PATH=/usr/bin:/bin python3 -I -c 'import tomllib'`
+succeeds. An interpreter available only in `/usr/local/bin` or a virtual
+environment can run the standalone Stage B tests but cannot run this driver.
+
+The host must allow unprivileged user, PID and mount namespaces, private procfs,
+bind mounts and executable tmpfs. Exiting the driver tears down all parser
+processes in its PID namespace.
 
 ```bash
 ic/scripts/live-tests/darkirc-stage-c-roundtrip.sh

@@ -2776,6 +2776,92 @@ mod tests {
         assert!(!store.identity_path().exists());
         assert!(store_files(dir.path()) == before);
     }
+
+    /// The six prior-release device IDs and the three requests, as the
+    /// 2026-12-26 upgrade matrix at !3528 recorded them.
+    ///
+    /// Three stored IDs are outside the 31-bit range an earlier writer could
+    /// persist; three are inside it, including the largest legal value. Each
+    /// store is reopened with automatic selection, a valid override and an
+    /// unrelated valid override, so the matrix is 6 x 3 = 18 results.
+    const MATRIX_STORED_IDS: [u32; 6] = [1, 42, MAX_DEVICE_ID, 0x8000_0000, 0x8000_0001, u32::MAX];
+    const MATRIX_REQUESTS: [u32; 3] = [0, 42, 7];
+
+    /// One matrix cell: what an open with `requested` did to a store whose
+    /// persisted ID is `stored`.
+    ///
+    /// `Ok(served)` means the store opened and served `served`; `Err(id)`
+    /// means the open was refused, naming the offending persisted ID. The
+    /// second value is whether the store's files survived the open unchanged.
+    fn upgrade_matrix_cell(stored: u32, requested: u32) -> (Result<u32, u32>, bool) {
+        let (_dir, store) = prior_release_store(stored);
+        let before = store_files(store.v2_dir());
+
+        let outcome = match (
+            store.initialize(requested),
+            store.build_local_bundle(requested),
+        ) {
+            (
+                Err(OmemoStoreError::InvalidDeviceId(id)),
+                Err(OmemoStoreError::InvalidDeviceId(_)),
+            ) => Err(id),
+            (Ok(metadata), Ok((_, bundle_metadata))) => {
+                // Both entry points must agree on the served ID.
+                assert_eq!(
+                    metadata.device_id, bundle_metadata.device_id,
+                    "stored {stored} requested {requested}: manager and bundle disagree"
+                );
+                Ok(metadata.device_id)
+            }
+            (manager, bundle) => panic!(
+                "stored {stored} requested {requested}: inconsistent outcome \
+                 (manager {manager:?}, bundle {bundle:?})"
+            ),
+        };
+
+        (outcome, store_files(store.v2_dir()) == before)
+    }
+
+    /// Task 5 of #1240: rerun the six prior-release stores with requested IDs
+    /// `0`, `42` and `7` at the current revision.
+    ///
+    /// Three properties are checked for all 18 combinations: an in-range
+    /// persisted ID is preserved whatever is requested, an out-of-range one is
+    /// refused without renumbering, and every store's files are unchanged
+    /// either way.
+    #[test]
+    fn the_prior_release_upgrade_matrix_preserves_valid_ids_and_refuses_invalid_ones() {
+        let mut cells = 0usize;
+        for stored in MATRIX_STORED_IDS {
+            let valid = (1..=MAX_DEVICE_ID).contains(&stored);
+            for requested in MATRIX_REQUESTS {
+                let (outcome, unchanged) = upgrade_matrix_cell(stored, requested);
+                cells += 1;
+
+                if valid {
+                    assert_eq!(
+                        outcome,
+                        Ok(stored),
+                        "stored {stored} requested {requested}: a valid persisted ID \
+                         must be preserved"
+                    );
+                } else {
+                    assert_eq!(
+                        outcome,
+                        Err(stored),
+                        "stored {stored} requested {requested}: an out-of-range \
+                         persisted ID must be refused, naming that ID"
+                    );
+                }
+
+                assert!(
+                    unchanged,
+                    "stored {stored} requested {requested}: the open changed the store"
+                );
+            }
+        }
+        assert_eq!(cells, 18, "the matrix must cover all 18 combinations");
+    }
 }
 
 /// One-based source lines enclosed by the test harness. Both markers must
@@ -3478,6 +3564,20 @@ mod stack_selection {
             .legacy
             .select_stack(CONVERSATION_A, ConversationStack::SecondTest)
             .unwrap();
+        // BKM-3: persist Dave's choice explicitly rather than relying on the
+        // missing-key default. A restored record that names both conversations
+        // is the only way to tell a persisted `Legacy` from an absent entry,
+        // which is what makes the reopen assertions below meaningful.
+        harness
+            .legacy
+            .select_stack(CONVERSATION_B, ConversationStack::Legacy)
+            .unwrap();
+        let exported_selection = selection_bytes(&harness.legacy)
+            .expect("the harness must have written a selection record");
+        assert!(
+            String::from_utf8_lossy(&exported_selection).contains(CONVERSATION_B),
+            "the exported record must name Dave explicitly"
+        );
 
         let exported: Vec<ExportedRecord> = export_records(account.path())
             .into_iter()
@@ -3500,6 +3600,23 @@ mod stack_selection {
                 restored.legacy.selected_stack(CONVERSATION_B).unwrap(),
                 ConversationStack::Legacy,
                 "reopen {reopen} must keep Dave classical"
+            );
+            // BKM-3: check the saved entry itself on each reopen, so a
+            // restored record that silently lost Dave's key — and fell back
+            // to the missing-key default — cannot pass as a persisted choice.
+            assert_eq!(
+                selection_bytes(&restored.legacy).as_deref(),
+                Some(exported_selection.as_slice()),
+                "reopen {reopen} must restore the selection record byte for byte"
+            );
+            let entries = raw_selection_entries(&exported_selection)
+                .expect("the exported record must still parse");
+            assert!(
+                entries
+                    .iter()
+                    .any(|(conversation, label)| conversation == CONVERSATION_B
+                        && label == ConversationStack::Legacy.as_str()),
+                "reopen {reopen}: Dave's persisted entry must name {CONVERSATION_B} explicitly"
             );
 
             let carol_store = restored.resolve(CONVERSATION_A).unwrap();

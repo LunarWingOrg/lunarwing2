@@ -19,6 +19,10 @@
 pub mod pq;
 pub mod store;
 
+// Offline §4.3 bundle encoding and signature checks. G2 still needs a session stack.
+#[cfg(test)]
+mod pq_bundle;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
