@@ -232,8 +232,11 @@ every check in *Before tagging* against the new head and re-pin this section.
   Dockerfiles, the sandbox and CI. The refresh was verified against
   `snapshot.debian.org` and the config validator. The protected worker
   candidate builds and scans ran on master pipeline
-  [10429](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10429) on
-  the same tree: all five candidates built and pushed successfully. A host
+  [10429](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10429) at
+  `11389e5a7` using this snapshot: all five candidates built and pushed
+  successfully. That revision shares tree `f304a295c` with this draft's
+  original pin `93c788f09`; the five worker Dockerfiles and the snapshot pins
+  are unchanged at this head. A host
   sandbox build against the new snapshot was waived by the maintainer at
   closure and remains unverified.
   ([WI#1234](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1234),
@@ -396,7 +399,7 @@ final publication gates.
 - **A host sandbox build against the new Debian snapshot was not recorded.**
   The maintainer waived that evidence at closure; the outcome remains
   unverified. The protected worker candidate builds and scans did run (master
-  pipeline 10429).
+  pipeline 10429 at `11389e5a7`).
 - **Worker exposure and Console-policy checks are not a containment boundary.**
   They are detection and configuration safeguards against a compromised agent.
 - **DarkIRC live-host acceptance is still open.** The source and local
