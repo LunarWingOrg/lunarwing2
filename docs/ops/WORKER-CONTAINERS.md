@@ -4506,10 +4506,14 @@ never enables a lane.
 **Upgrading a tenant that shows this symptom:** run
 `sudo ic/scripts/lunarwing-mt-admin.sh patch-env <name>` (or a full
 `upgrade-tenant`) to drop the stale route, then restart the tenant. Confirm with
-`worker_config_consistency`, which is also what `status <name>` prints — a lane
-disabled in the registry and still present in `config.toml` is reported as a
-mismatch and exits non-zero. A daemon that keeps refusing after the route is
-gone is a real lane failure, not configuration drift: use `worker-listeners`,
+`sudo ic/scripts/lunarwing-mt-admin.sh status <name>`, which prints the
+`Worker config:` lines from `worker_config_consistency`: a lane disabled in the
+registry and still present in `config.toml` is reported as a mismatch
+(`disabled in registry but still configured in ... — the daemon will dial a
+lane the operator disabled`). Note that `status` treats that report as advisory
+— it prints the lines and does not fail the command — so read the lines rather
+than the exit code. A daemon that keeps refusing after the route is gone is a
+real lane failure, not configuration drift: use `worker-listeners`,
 `worker-readiness` and `worker-failure-log <name> <lane>`.
 
 The daemon's periodic re-probe now also names the workers still unreachable on
