@@ -895,25 +895,19 @@ PEM private key, PKCS#12 bundle, or generic API token in existing vendor
 content: review refresh-vendor diffs and `LUNARWING-PATCH.md` edits for those
 shapes.
 
-A pin is a fingerprint, never a rule or a path allowlist, so a pin that has
-drifted silently suppresses nothing while still reading like coverage. Two
-drift shapes turn that into a red release branch for a reason nobody can see
-from the diff: a line shift in a pinned file turns a live pin into a dead one,
-so the finding it suppressed comes back and fails `secret-detection`; and a pin
-naming an untracked file, or a line past the end of its file, can never match.
-`ci-config` runs `.gitlab/scripts/check_gitleaksignore.py` to refuse both
-shapes, plus globs, duplicates and malformed entries, on the change that
-drifted the pin instead of on the release branch.
-`.gitlab/tests/test_gitleaksignore_guard.py` covers the refusal paths and
-requires the committed pin set to satisfy the guard.
+`ci-config` runs `.gitlab/scripts/check_gitleaksignore.py` to reject malformed
+or duplicate pins, path globs, missing files and out-of-range line numbers.
+When `git ls-files` succeeds, the guard also rejects untracked paths. The lint
+image has no Git, so the guard checks file existence in the clean checkout.
+Only the index-membership test in `.gitlab/tests/test_gitleaksignore_guard.py`
+requires Git. The fixture tests and committed-pin validation run in both cases.
 
-The guard is deliberately structural: it reads the tree, not the scanner, so it
-needs no Gitleaks image and no network. Whether a *well-formed* pin still
-matches a live finding is a scanner question and stays with `secret-detection` —
-a pin can be in range and still dead if the finding moved within its file, so a
-green guard is not evidence that a scan would pass. To measure that, replay the
-pinned image over the tree with no ignore file present and diff the reported
-`path:rule:line` fingerprints against the pin set.
+The guard runs offline without Gitleaks. If a finding moves from line 2 to
+line 3, a pin for line 2 still passes the range check. The blocking
+`secret-detection` scan can then report the finding at its new location.
+To check which pins still match, replay the pinned image over the tree with
+no ignore file present and compare the reported `path:rule:line` fingerprints
+with the pin set.
 
 `scan-secrets.sh` makes up to `SCAN_SECRETS_CLEANUP_ATTEMPTS` removal attempts
 per temporary root (1–5, default 3), waiting `SCAN_SECRETS_CLEANUP_DELAY`

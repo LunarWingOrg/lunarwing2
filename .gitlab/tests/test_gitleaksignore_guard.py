@@ -3,6 +3,7 @@
 
 import importlib.util
 import pathlib
+import shutil
 import tempfile
 import unittest
 
@@ -183,6 +184,7 @@ class RepositoryPinSetTests(unittest.TestCase):
                 self.assertTrue(rule)
                 self.assertGreaterEqual(line, 1)
 
+    @unittest.skipUnless(shutil.which("git"), "git not installed in this image")
     def test_no_committed_pin_names_an_untracked_file(self):
         tracked = guard.tracked_files()
         self.assertIsNotNone(tracked)

@@ -1,26 +1,13 @@
 #!/usr/bin/env python3
 """Structural guard for /.gitleaksignore (WI#1291).
 
-`.gitleaksignore` pins suppress current-tree Gitleaks findings by exact
-``path:rule:line`` fingerprint. A pin is only a fingerprint, never a rule or a
-path allowlist, so a pin that has drifted silently suppresses nothing while
-still reading like coverage. Two drift shapes make a release branch red for a
-reason nobody can see from the diff:
+Each pin is an exact ``path:rule:line`` fingerprint. The guard rejects
+malformed entries, path globs, duplicates, missing files and out-of-range
+line numbers. When Git can list tracked files, it also rejects untracked paths.
 
-* a line-number shift in a pinned file turns a live pin into a dead one, so
-  the finding it used to suppress comes back and fails ``secret-detection``;
-* a pin that names a file which is no longer tracked, or a line past the end
-  of that file, can never match and is pure noise in the review surface.
-
-This module refuses both shapes before a tag is cut, so the red shows up on
-the merge request that introduced the drift instead of on the release branch.
-It is deliberately structural: it reads the tree, not the scanner, so it needs
-no Gitleaks image and no network. Whether a *valid* pin still matches a live
-finding is a scanner question and stays with the `secret-detection` job.
-
-It also refuses the shapes the project forbids outright: a glob in the path
-(`.gitleaksignore` is fingerprint-only, broad path or rule exclusions are
-forbidden), a duplicate pin, and a malformed entry.
+The guard runs offline without Gitleaks. If a finding moves but the pinned
+line remains in range, the guard cannot detect the move. The ``secret-detection``
+job checks whether the current tree has unsuppressed findings.
 """
 
 from __future__ import annotations

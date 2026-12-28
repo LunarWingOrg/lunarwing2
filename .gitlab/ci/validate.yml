@@ -8,12 +8,9 @@ ci-config:
     - export PATH="/tmp/lunarwing-go/go/bin:$PATH"
   script:
     - python3 .gitlab/scripts/validate_config.py
-    # WI#1291: a .gitleaksignore pin is an exact path:rule:line fingerprint, so
-    # a line shift in a pinned file silently turns a live pin into a dead one
-    # and the finding it suppressed comes back to fail secret-detection. Refuse
-    # that drift here, on the change that caused it, instead of on the release
-    # branch. Structural only: it reads the tree, not the scanner, so whether a
-    # well-formed pin still matches a live finding stays with secret-detection.
+    # WI#1291: check pin syntax, missing files and out-of-range lines.
+    # A finding can move while the pinned line stays in range; secret-detection
+    # still scans the current tree.
     - python3 .gitlab/scripts/check_gitleaksignore.py
     # WI#738: -v names each test before it runs, so a job cut off by the runner
     # limit ends on the name of the test it was in (job 183172 named nothing
