@@ -24,15 +24,17 @@ not a verified claim.
 
 ## What this draft is pinned to
 
-Checked against **`b1e7517ea98c782df963d34a1c500b476e12d12b`** (2026-12-27,
+Checked against **`0c0ca46ff05a4cac0aea5eb6a3c706d7123d25ca`** (2026-12-27,
 `Merge branch 'master' into 'aragents/kimil00p/v2.2.6.0'`), the head of the
 release branch `aragents/kimil00p/v2.2.6.0` when this draft was re-pinned. The
-release branch and `master` share tree `242f11010`; the two histories differ by
-one commit. The cycle covers changes reachable since the `v2.2.5.1` tag
-(`bee7c73b4`, 2026-12-19): 658 commits.
+release branch and `master` (`9e844a6b6`) share tree `1c0a6c706`; the two
+histories differ by one commit (696 against 695). The cycle covers changes
+reachable since the `v2.2.5.1` tag (`bee7c73b4`, 2026-12-19): **696 commits**.
+Since the crate audit point `effa8d933`: **563 commits**, **71 changed
+non-vendor `.rs` paths** and **30 changed `ic/vendor/` directories**.
 
-This draft was first pinned to `93c788f09` (293 commits) and re-pinned once to
-`b9caf071d` (639 commits). Every count, attribution and behavioural claim
+This draft was first pinned to `93c788f09` (293 commits), then to `b9caf071d`
+(639) and to `b1e7517ea` (658). Every count, attribution and behavioural claim
 below has been re-measured at the current head rather than carried forward.
 
 Nothing re-pins this automatically. The v2.2.4.0 draft went stale three times
@@ -157,20 +159,30 @@ every check in *Before tagging* against the new head and re-pin this section.
   ([WI#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240),
   [plan](docs/plans/OMEMO_PQ_EXTENSION_PLAN.md),
   [inventory](docs/security/crypto-inventory.md).)
-- **The crate graph is clean at the audited head.** The v2.2.6.0 crate
-  security audit re-verified all **15** standing advisory acceptances against
-  RustSec `c5d0516f4`, found no unaccepted reachable vulnerability, unsound
-  finding or yanked pin, and removed none. The WI#1226 sweep added no advisory
-  acceptance; `ic/deny.toml` is byte-identical across the cycle delta
-  `ae394c0f4..effa8d933`. Wasmtime and `wasmtime-wasi` stay at `48.0.12` with
-  the matching `[bans]` floors. The audit's coverage point is `effa8d933`; the
-  pinned head of this draft is 525 commits later, over 71 changed non-vendor
-  `.rs` paths. `ic/Cargo.toml` is the only changed Cargo manifest in that
-  window: it adds the private-mount `darkirc_stage_c_helper` test executable
-  and five direct dev dependencies, and `ic/Cargo.lock` gains five references
-  to already-locked packages. All 941 locked package versions, every
-  `ic/vendor/` source and all 15 advisory acceptances are unchanged.
+- **The crate graph is clean at the audited head, and the Linux secret-service
+  stack moved under WI#1282.** The v2.2.6.0 crate security audit re-verified all
+  **15** standing advisory acceptances against RustSec `c5d0516f4`, found no
+  unaccepted reachable vulnerability, unsound finding or yanked pin, and removed
+  none. The WI#1226 sweep added no advisory acceptance; `ic/deny.toml` is
+  byte-identical across the cycle delta `ae394c0f4..effa8d933` and still carries
+  the same **15** IDs at this head. Wasmtime and `wasmtime-wasi` stay at
+  `48.0.12` with the matching `[bans]` floors. The audit's coverage point stays
+  `effa8d933` at its original date and scope; the pinned head of this draft is
+  **563** commits later, over **71** changed non-vendor `.rs` paths and **30**
+  changed `ic/vendor/` directories. `ic/Cargo.toml` is the only changed Cargo
+  manifest in that window: it adds the private-mount `darkirc_stage_c_helper`
+  test executable and five direct dev dependencies, drops a dead direct `zbus`
+  requirement, and moves the Linux secret-service dependency to
+  `secret-service 6.0.0` on `zbus 6.9.0` for RUSTSEC-2026-0724 (the 4.x and 5.x
+  lines carry no fix). **The locked package set did change**: `ic/Cargo.lock` and
+  `ic/bridges/xmpp-bridge/Cargo.lock` each add seven package versions and remove
+  26, moving from 941 / 861 to **922 / 842** locked packages and retiring the
+  whole `zvariant` 4 / `zbus_names` 3 family. Across the 27 lock roots the
+  registry records fall from 4,091 to **4,053** (1,145 → **1,127** distinct
+  name-version pairs, 834 → **817** names), and 63 — not 62 — names now appear
+  in only one root.
   ([WI#1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227),
+  [WI#1282](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1282),
   [audit](docs/ops/v2.2.6.0_CARGO_DENY_AUDIT.md).)
 - **The blocking secret-history gate is retired; a non-blocking advisory scan
   replaces it.** v2.2.5.1 retired the blocking history gate and its
