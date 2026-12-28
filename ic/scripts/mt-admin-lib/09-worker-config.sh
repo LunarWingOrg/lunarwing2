@@ -1674,6 +1674,172 @@ PY
   say "removed retired '$worker' route from $config_path"
 }
 
+# WI#1257/WI#1288: drop the daemon entry of a lane this tenant no longer
+# selects. A fresh write is gated on selection (see
+# `ensure_external_worker_config`), but a tenant provisioned before that gate
+# still carries a stale `[[sandbox.external_workers]]` block — the daemon keeps
+# dialing a port no container answers, so every boot logs the lane unreachable
+# (os error 111) with no `reachable again` line. This is the reconciliation
+# path: it never enables a lane, never edits a selected lane's settings, and
+# leaves operator-managed entries and unrelated TOML alone.
+#
+# Tenant-safe file handling, like every other writer in this module: the
+# config is read AS THE TENANT into a root-private staging copy (WI#390 — root
+# never opens the tenant-writable path), edited as root, and committed through
+# the tenant-side atomic writer. A symlink, named pipe, unreadable or
+# non-regular config is left untouched and reported.
+#
+# Return contract: 0 when the config is clean (no entry for an unselected
+# lane), 1 on a refusal or failed write. The caller decides whether that is
+# fatal; `patch_tenant_env` treats it as fatal so a broken config is loud.
+reconcile_unselected_external_worker_config() {  # <tenant>
+  local name="$1" lane config_path staged_in staged_out edit_status=0
+  local -a stale=()
+
+  for lane in pebble opencode kimi opencode2 lunardepth; do
+    tenant_worker_enabled "$name" "$lane" && continue
+    stale+=("$lane")
+  done
+  [[ "${#stale[@]}" -gt 0 ]] || return 0
+
+  config_path="$(tenant_state_dir "$name")/config.toml"
+  # An absent config has nothing to reconcile; a present-but-unreadable one is
+  # a refusal, not a clean pass (worker_config_consistency makes the same
+  # distinction).
+  [[ -e "$config_path" || -L "$config_path" ]] || return 0
+  staged_in="$(mktemp)" || return 1
+  if ! tenant_read_regular_file_bounded "$name" "$config_path" >"$staged_in" 2>/dev/null; then
+    rm -f -- "$staged_in"
+    say "could not read the tenant config $config_path as tenant '$name' (not a regular file, or unreadable); leaving it untouched" >&2
+    return 1
+  fi
+  staged_out="$(mktemp)" || { rm -f -- "$staged_in"; return 1; }
+
+  python3 -I - "${stale[@]}" "$staged_in" "$staged_out" <<'PY' || edit_status=$?
+import re
+import sys
+import tomllib
+
+lanes = sys.argv[1:-2]
+src, dst = sys.argv[-2], sys.argv[-1]
+
+with open(src, encoding="utf-8") as handle:
+    text = handle.read()
+before = tomllib.loads(text)
+
+root = "sandbox.external_workers"
+header_re = re.compile(r"^\s*(\[\[?)([^\]]+)(\]\]?)\s*(?:#.*)?$")
+
+
+def header(line):
+    match = header_re.match(line.rstrip("\r\n"))
+    if not match or len(match.group(1)) != len(match.group(3)):
+        return None
+    return len(match.group(1)), "".join(match.group(2).split())
+
+
+def name_of(lines):
+    for line in lines:
+        match = re.match(r"^\s*name\s*=\s*([\"'])([^\"']+)\1\s*(?:#.*)?$", line.rstrip("\r\n"))
+        if match:
+            return match.group(2)
+    return None
+
+
+lines = text.splitlines(keepends=True)
+drop = []
+index = 0
+while index < len(lines):
+    info = header(lines[index])
+    if info != (2, root):
+        index += 1
+        continue
+    end = len(lines)
+    scalar_end = len(lines)
+    for cursor in range(index + 1, len(lines)):
+        child = header(lines[cursor])
+        if child is None:
+            continue
+        if scalar_end == len(lines):
+            scalar_end = cursor
+        if child[1] == root or not child[1].startswith(root + "."):
+            end = cursor
+            break
+    entry_name = name_of(lines[index + 1:scalar_end])
+    if entry_name in lanes:
+        start = index
+        # Also drop the generated "# External worker: <lane>" banner (and the
+        # blank line before it) so the file does not accumulate orphan
+        # comments. An operator's own comment stays with its block only when
+        # it is not that banner.
+        cursor = index - 1
+        if cursor >= 0 and re.match(
+            rf"^\s*#\s*External worker:\s*{re.escape(entry_name)}\b",
+            lines[cursor],
+            re.IGNORECASE,
+        ):
+            start = cursor
+            if start > 0 and not lines[start - 1].strip():
+                start -= 1
+        drop.append((start, end))
+    index = end
+
+kept = []
+cursor = 0
+for start, end in drop:
+    kept.extend(lines[cursor:start])
+    cursor = end
+kept.extend(lines[cursor:])
+result = "".join(kept)
+
+after = tomllib.loads(result)
+if not drop:
+    sys.exit(3)
+
+remaining = {
+    item.get("name")
+    for item in after.get("sandbox", {}).get("external_workers", [])
+    if isinstance(item, dict)
+}
+if remaining & set(lanes):
+    raise SystemExit("failed to drop unselected external worker entries")
+
+# Everything else must survive byte-for-byte at the TOML level: a selected
+# lane's settings, a custom endpoint, an operator-managed entry and any
+# unrelated table. Only the dropped blocks may differ.
+expected = [item for item in before.get("sandbox", {}).get("external_workers", [])
+            if not (isinstance(item, dict) and item.get("name") in lanes)]
+if after.get("sandbox", {}).get("external_workers", []) != expected:
+    raise SystemExit("reconciliation changed an entry it must not touch")
+rest_before = {k: v for k, v in before.items() if k != "sandbox"}
+rest_after = {k: v for k, v in after.items() if k != "sandbox"}
+sandbox_before = {k: v for k, v in before.get("sandbox", {}).items() if k != "external_workers"}
+sandbox_after = {k: v for k, v in after.get("sandbox", {}).items() if k != "external_workers"}
+if rest_before != rest_after or sandbox_before != sandbox_after:
+    raise SystemExit("reconciliation changed unrelated configuration")
+
+with open(dst, "w", encoding="utf-8") as handle:
+    handle.write(result)
+PY
+
+  if [[ "$edit_status" -eq 3 ]]; then
+    rm -f -- "$staged_in" "$staged_out"
+    return 0
+  fi
+  if [[ "$edit_status" -ne 0 ]]; then
+    rm -f -- "$staged_in" "$staged_out"
+    say "could not reconcile the unselected external-worker entries in $config_path; leaving it untouched" >&2
+    return 1
+  fi
+  if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_out"; then
+    rm -f -- "$staged_in" "$staged_out"
+    say "could not safely write the reconciled $config_path for tenant '$name'" >&2
+    return 1
+  fi
+  rm -f -- "$staged_in" "$staged_out"
+  say "removed unselected external-worker route(s) from $config_path: ${stale[*]}"
+}
+
 _nanocode_openrc_service_known() {
   local svc="$1" link
   [[ -e "$OPENRC_INITD_DIR/$svc" || -e "$OPENRC_CONFD_DIR/$svc" ]] && return 0
