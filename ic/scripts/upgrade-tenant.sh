@@ -384,7 +384,7 @@ classify_stop_outcome() {  # <stop_rc>
     printf 'refused'; return 0
   fi
   case "$phase" in
-    start|refused) printf 'refused' ;;
+    start) printf 'refused' ;;
     started) printf 'started' ;;
     *) printf 'unknown' ;;
   esac
