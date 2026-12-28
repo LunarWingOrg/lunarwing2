@@ -23,9 +23,11 @@ sudo() { [[ "$1" != -u ]] || shift 2; command "$@"; }
 say() { :; }
 mkdir -p "$fixture/state" "$fixture/env"
 config="$fixture/state/config.toml"
+# Run the bounded config reader as the invoking account, without real sudo.
+tenant="$(id -un)"
 
 for worker in opencode opencode2 kimi pebble; do
-  ensure_external_worker_config fixture "$worker" "${worker}_wss"
+  ensure_external_worker_config "$tenant" "$worker" "${worker}_wss"
 done
 python3 - "$config" <<'PY'
 import sys, tomllib
@@ -61,7 +63,7 @@ auth_token = "synthetic-worker-token"
 TOML
 cp "$config" "$fixture/before.toml"
 for worker in opencode opencode2; do
-  ensure_external_worker_config fixture "$worker" "${worker}_wss"
+  ensure_external_worker_config "$tenant" "$worker" "${worker}_wss"
 done
 python3 - "$fixture/before.toml" "$config" <<'PY'
 import sys, tomllib
@@ -76,7 +78,7 @@ print('PASS: existing OpenCode entries converge without unrelated TOML changes')
 PY
 cp "$config" "$fixture/after.toml"
 for worker in opencode opencode2; do
-  ensure_external_worker_config fixture "$worker" "${worker}_wss"
+  ensure_external_worker_config "$tenant" "$worker" "${worker}_wss"
 done
 cmp "$config" "$fixture/after.toml"
 printf 'PASS: repeated migration is byte-idempotent\n'

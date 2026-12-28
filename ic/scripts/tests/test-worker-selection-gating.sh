@@ -7,10 +7,11 @@
 #  - an unselected lane writes no daemon config at all (and never queries its
 #    port), for every managed lane
 #  - a selected lane still gets its full entry
-#  - an existing tenant carrying a stale unselected entry converges: only that
-#    block is dropped, everything else survives at the parsed-TOML level
+#  - only identifiable generated entries are dropped, and diagnostics report
+#    actual removals without exposing endpoints
 #  - reconciliation never enables a lane and never edits a selected lane
-#  - a clean config is left byte-identical
+#  - a clean or refused config is left byte-identical
+#  - the first worker can be enabled after saving an empty worker array
 #  - an unconfirmable registry state refuses instead of stripping every route
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,79 +20,90 @@ source "$SCRIPT_DIR/../lunarwing-mt-admin.sh"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
+# Use the invoking account for the real bounded reader and atomic writer.
+tenant="$(id -un)"
 failures=0
 pass() { printf 'PASS: %s\n' "$1"; }
 fail() { printf 'FAIL: %s\n' "$1"; failures=$((failures + 1)); }
 
 tenant_state_dir() { printf '%s/state\n' "$fixture"; }
 tenant_env_dir() { printf '%s/env\n' "$fixture"; }
-tenant_exists_in_registry() { return 0; }
-# Real selection reader shape: only the lanes named in SELECTED are on.
-SELECTED="kimi opencode2"
-tenant_worker_enabled() { [[ " $SELECTED " == *" $2 "* ]]; }
-ports_get() {
-  case "$2" in
-    pebble_wss) printf '10008\n' ;;
-    opencode_wss) printf '20007\n' ;;
-    kimi_wss) printf '30000\n' ;;
-    opencode2_wss) printf '51000\n' ;;
-    lunardepth_wss) printf '52000\n' ;;
-    *) printf '0\n' ;;
-  esac
-}
 resolve_worker_auth_token() { printf 'synthetic-worker-token'; }
-tenant_read_regular_file_bounded() { cat -- "$2"; }
-write_tenant_file_atomic() {
-  [[ "$3" == 600 && "$4" == owned-parent ]]
-  cat >"$2"
-  chmod "$3" "$2"
-}
-sudo() { [[ "$1" != -u ]] || shift 2; command "$@"; }
-say() { :; }
 mkdir -p "$fixture/state" "$fixture/env"
+chmod 700 "$fixture/state"
 config="$fixture/state/config.toml"
 
-# ── 1. an unselected lane writes nothing, and never asks for its port ────────
-PORT_QUERIED=""
-ports_get() {
-  PORT_QUERIED="$PORT_QUERIED $2"
-  case "$2" in
-    pebble_wss) printf '10008\n' ;;
-    opencode_wss) printf '20007\n' ;;
-    kimi_wss) printf '30000\n' ;;
-    opencode2_wss) printf '51000\n' ;;
-    lunardepth_wss) printf '52000\n' ;;
-    *) printf '0\n' ;;
-  esac
+# Use real reservations, selection and lookup without host locks or live probes.
+PORTS_REGISTRY="$fixture/ports.json"
+acquire_ports_lock() { PORTS_LOCK_HELD=true; }
+# shellcheck disable=SC2034  # read by ports_enable_worker on resume
+release_ports_lock() { PORTS_LOCK_HELD=false; }
+ports_warn_block_in_use() { :; }
+lanes=(pebble opencode kimi opencode2 lunardepth)
+seed_selection() {
+  local workers
+  printf '{"version":19,"tenants":{}}\n' >"$PORTS_REGISTRY"
+  workers="$(jq -nc 'reduce $ARGS.positional[] as $w ({}; .[$w] = true)' --args "$@")"
+  ports_allocate "$tenant" false false "$workers" >/dev/null
 }
-for lane in pebble opencode lunardepth; do
+
+# ── 1. an unselected lane writes nothing, and never asks for its port ────────
+seed_selection
+for lane in "${lanes[@]}"; do
   rm -f "$config"
-  PORT_QUERIED=""
-  ensure_external_worker_config fixture "$lane" "${lane}_wss"
+  : >"$fixture/queries"
+  (
+    # The lookup runs in a command substitution, so record it outside that shell.
+    ports_get() { printf '%s\n' "$2" >>"$fixture/queries"; }
+    ensure_external_worker_config "$tenant" "$lane" "${lane}_wss"
+  )
   if [[ -e "$config" ]]; then
     fail "unselected $lane wrote daemon config"
-  elif [[ -n "$PORT_QUERIED" ]]; then
-    fail "unselected $lane queried a port ($PORT_QUERIED)"
+  elif [[ -s "$fixture/queries" ]]; then
+    fail "unselected $lane queried a port"
   else
     pass "unselected $lane writes no daemon config and asks for no port"
   fi
 done
 
-# ── 2. a selected lane still gets its full entry ─────────────────────────────
-rm -f "$config"
-ensure_external_worker_config fixture kimi kimi_wss
-ensure_external_worker_config fixture opencode2 opencode2_wss
-python3 - "$config" <<'PY'
+# ── 2. run the lifecycle writers twice with each registry selection ─────────
+for selection in missing none "${lanes[@]}" all; do
+  case "$selection" in
+    missing|none) selected=() ;;
+    all) selected=("${lanes[@]}") ;;
+    *) selected=("$selection") ;;
+  esac
+  seed_selection "${selected[@]}"
+  if [[ "$selection" == missing ]]; then
+    jq --arg t "$tenant" 'del(.tenants[$t].workers)' "$PORTS_REGISTRY" >"$fixture/legacy"
+    mv "$fixture/legacy" "$PORTS_REGISTRY"
+  fi
+  printf '[sandbox]\nexternal_workers = []\n' >"$config"
+  for run in 1 2; do
+    for lane in "${lanes[@]}"; do
+      ensure_external_worker_config "$tenant" "$lane" "${lane}_wss" >/dev/null
+    done
+    reconcile_unselected_external_worker_config "$tenant"
+    worker_config_consistency "$tenant" >/dev/null
+    python3 - "$config" "${selected[@]}" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as handle:
     workers = tomllib.load(handle)['sandbox']['external_workers']
-names = sorted(w['name'] for w in workers)
-assert names == ['kimi', 'opencode2'], names
+assert [w['name'] for w in workers] == sys.argv[2:]
 assert all(w['url'].startswith('ws://127.0.0.1:') for w in workers)
-print('PASS: selected lanes get their full entries; unselected lanes get none')
+assert all(w['auth_token'] == 'synthetic-worker-token' for w in workers)
 PY
+    if [[ "$run" == 1 ]]; then
+      cp "$config" "$fixture/first"
+    else
+      cmp "$fixture/first" "$config"
+    fi
+  done
+  pass "registry selection '$selection' matches parsed routes and status on both passes"
+done
 
 # ── 3. an existing tenant carrying a stale unselected entry converges ───────
+seed_selection kimi opencode2
 cat >"$config" <<'TOML'
 # LunarWing tenant configuration (auto-generated by lunarwing-mt-admin.sh).
 [owner]
@@ -124,7 +136,7 @@ supports_credentials = false
 TOML
 cp "$config" "$fixture/before.toml"
 
-reconcile_unselected_external_worker_config fixture
+reconcile_unselected_external_worker_config "$tenant"
 python3 - "$fixture/before.toml" "$config" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as handle:
@@ -145,7 +157,7 @@ PY
 
 # ── 4. a clean config is byte-identical after reconciliation ────────────────
 cp "$config" "$fixture/clean.toml"
-reconcile_unselected_external_worker_config fixture
+reconcile_unselected_external_worker_config "$tenant"
 if cmp -s "$config" "$fixture/clean.toml"; then
   pass 'reconciling an already-clean config is byte-idempotent'
 else
@@ -156,7 +168,7 @@ fi
 # WI#1257 requires preserving operator-managed configuration and custom
 # endpoints. Only an entry that still points at this tenant's own reserved
 # loopback WSS port and carries nothing beyond the generator's keys is dropped.
-SELECTED="kimi"
+seed_selection kimi
 cat >"$config" <<'TOML'
 # External worker: pebble — create_job(mode: "pebble")
 [[sandbox.external_workers]]
@@ -167,7 +179,7 @@ timeout_ms = 3600000
 
 [[sandbox.external_workers]]
 name = "opencode"
-url = "wss://operator.example.com/ws/agent"
+url = "wss://operator.example.com/private-path?token=private-query"
 auth_token = "operator-token"
 
 [[sandbox.external_workers]]
@@ -186,7 +198,19 @@ timeout_ms = 3600000
 max_messages = 4
 TOML
 cp "$config" "$fixture/operator.toml"
-reconcile_unselected_external_worker_config fixture 2>/dev/null
+reconcile_unselected_external_worker_config "$tenant" >"$fixture/removed" 2>"$fixture/preserved"
+private_pattern='wss?://|operator\.example|private-path|private-query|operator-token'
+if [[ "$(<"$fixture/removed")" == *": pebble" ]] &&
+   grep -q "'opencode': custom or unconfirmed endpoint" "$fixture/preserved" &&
+   ! grep -Eq "$private_pattern" "$fixture/removed" "$fixture/preserved"; then
+  pass 'reports only the removed lane and preserves custom endpoint privacy'
+else
+  fail 'inaccurate removal report or exposed operator settings'
+fi
+reconcile_unselected_external_worker_config "$tenant" >"$fixture/repeat" 2>&1
+if grep -Eq "removed |$private_pattern" "$fixture/repeat"; then
+  fail 'no-op reconciliation reported removals or exposed operator settings'
+fi
 python3 - "$fixture/operator.toml" "$config" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as handle:
@@ -204,30 +228,21 @@ print('PASS: operator-managed entries and custom endpoints are preserved')
 PY
 
 # ── 5. reconciliation never enables a lane ──────────────────────────────────
-SELECTED="kimi opencode2 pebble"
+seed_selection kimi opencode2 pebble
 rm -f "$config"
-ensure_external_worker_config fixture pebble pebble_wss
-before_names="$(python3 -c "
-import sys, tomllib
-with open('$config','rb') as h: print(' '.join(sorted(w['name'] for w in tomllib.load(h)['sandbox']['external_workers'])))
-")"
-reconcile_unselected_external_worker_config fixture
-after_names="$(python3 -c "
-import sys, tomllib
-with open('$config','rb') as h: print(' '.join(sorted(w['name'] for w in tomllib.load(h)['sandbox']['external_workers'])))
-")"
-if [[ "$before_names" == "$after_names" ]]; then
+ensure_external_worker_config "$tenant" pebble pebble_wss
+cp "$config" "$fixture/selected-only.toml"
+reconcile_unselected_external_worker_config "$tenant"
+if cmp -s "$config" "$fixture/selected-only.toml"; then
   pass 'reconciliation never enables or removes a selected lane'
 else
-  fail "reconciliation changed selected lanes: [$before_names] -> [$after_names]"
+  fail 'reconciliation changed selected lanes'
 fi
 
 # ── 6. an unconfirmable registry state refuses, it does not strip routes ────
-tenant_exists_in_registry() { return 1; }
-SELECTED="kimi opencode2"
-cp "$config" "$fixture/selected-only.toml"
+printf '{"version":19,"tenants":{}}\n' >"$PORTS_REGISTRY"
 rc=0
-reconcile_unselected_external_worker_config fixture >/dev/null 2>&1 || rc=$?
+reconcile_unselected_external_worker_config "$tenant" >/dev/null 2>&1 || rc=$?
 if [[ "$rc" -eq 0 ]]; then
   fail 'reconciliation passed on an unconfirmable registry state'
 elif cmp -s "$config" "$fixture/selected-only.toml"; then
@@ -235,7 +250,155 @@ elif cmp -s "$config" "$fixture/selected-only.toml"; then
 else
   fail 'unconfirmable registry state stripped routes'
 fi
-tenant_exists_in_registry() { return 0; }
+
+# ── 7. a report-sized prefix is never a complete edit snapshot ──────────────
+seed_selection
+python3 - "$config" <<'PY'
+import sys
+prefix = b'[[sandbox.external_workers]]\nname = "pebble"\nurl = "ws://127.0.0.1:10008/ws/agent"\n'
+with open(sys.argv[1], "wb") as f:
+    f.write(prefix + b"#" + b"x" * (1048576 - len(prefix) - 2) + b"\n")
+PY
+cp "$config" "$fixture/at-limit"
+printf '[unrelated]\nkeep = true\n' >>"$config"
+cp "$config" "$fixture/oversized"
+if reconcile_unselected_external_worker_config "$tenant" >"$fixture/log" 2>&1 ||
+   ! cmp -s "$config" "$fixture/oversized"; then
+  fail 'oversized config was accepted or modified'
+else
+  pass 'oversized config with a valid prefix is refused byte-identically'
+fi
+cp "$fixture/at-limit" "$config"
+tail -n +4 "$fixture/at-limit" >"$fixture/comment"
+if reconcile_unselected_external_worker_config "$tenant" && cmp -s "$config" "$fixture/comment"; then
+  pass 'a complete config exactly at the limit can be reconciled'
+else
+  fail 'exactly 1 MiB was treated as oversized'
+fi
+
+# ── 8. ownership depends on the complete parsed entry ───────────────────────
+cat >"$config" <<'TOML'
+[[sandbox.external_workers]]
+name = "pebble"
+url = "ws://127.0.0.1:10008/ws/agent"
+"tool_allowlist" = ["memory_read"]
+
+[[sandbox.external_workers]]
+name = "kimi"
+url = "ws://127.0.0.1:30000/ws/agent"
+prompt_context.max_messages = 7
+
+[[sandbox.external_workers]]
+name = "opencode2"
+url = "ws://127.0.0.1:51000/ws/agent"
+supports_credentials = true
+
+TOML
+cp "$config" "$fixture/expected"
+cat >>"$config" <<'TOML'
+[[sandbox.external_workers]]
+name = "opencode"
+url = "ws://127.0.0.1:20007/ws/agent"
+timeout_ms = 3600000
+TOML
+cat >"$fixture/suffix" <<'TOML'
+# Operator note for the next table.
+[other]
+keep = true
+TOML
+cat "$fixture/suffix" >>"$config"
+cat "$fixture/suffix" >>"$fixture/expected"
+reconcile_unselected_external_worker_config "$tenant"
+if cmp -s "$config" "$fixture/expected"; then
+  pass 'quoted keys, dotted settings and unrelated comments survive a neighboring removal'
+else
+  fail 'operator settings or comments were lost during removal'
+fi
+cat >"$config" <<'TOML'
+note = """
+[[sandbox.external_workers]]
+"""
+[[sandbox.external_workers]]
+name = "pebble"
+url = "ws://127.0.0.1:10008/ws/agent"
+TOML
+cp "$config" "$fixture/ambiguous"
+if reconcile_unselected_external_worker_config "$tenant" && cmp -s "$config" "$fixture/ambiguous"; then
+  pass 'ambiguous worker headers are left untouched'
+else
+  fail 'ambiguous worker header mapping was not preserved'
+fi
+
+# Two blocks with one name cannot establish which one mt-admin owns.
+cat >"$config" <<'TOML'
+[[sandbox.external_workers]]
+name = "pebble"
+url = "ws://127.0.0.1:10008/ws/agent"
+[[sandbox.external_workers]]
+name = "pebble"
+url = "wss://operator.example.com/private-path"
+TOML
+cp "$config" "$fixture/duplicate"
+reconcile_unselected_external_worker_config "$tenant"
+cmp "$config" "$fixture/duplicate"
+pass 'duplicate worker names are preserved together'
+
+# ── 9. first enablement after a zero-worker settings save ───────────────────
+ports_allocate "$tenant" false false '{"pebble":true}' >/dev/null
+cat >"$config" <<'TOML'
+[sandbox]
+enabled = true
+external_workers = [] # saved without workers
+[other]
+keep = "unchanged"
+name = "pebble"
+TOML
+ensure_external_worker_config "$tenant" pebble pebble_wss
+python3 - "$config" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    cfg = tomllib.load(f)
+assert cfg["other"] == {"keep": "unchanged", "name": "pebble"}
+assert cfg["sandbox"]["enabled"] is True
+worker, = cfg["sandbox"]["external_workers"]
+assert worker["name"] == "pebble" and worker["auth_token"] == "synthetic-worker-token"
+assert worker["url"] == "ws://127.0.0.1:10008/ws/agent"
+PY
+cp "$config" "$fixture/enabled"
+ports_allocate "$tenant" >/dev/null
+tenant_worker_enabled "$tenant" pebble
+ensure_external_worker_config "$tenant" pebble pebble_wss
+reconcile_unselected_external_worker_config "$tenant"
+cmp "$config" "$fixture/enabled"
+[[ "$(stat -c %a "$config")" == 600 ]]
+pass 'first enablement after an empty worker array is valid, private and idempotent'
+
+for kind in malformed inline-array inline-sandbox oversized would-overflow; do
+  case "$kind" in
+    malformed) printf '[bad\n' >"$config" ;;
+    inline-array) printf 'sandbox = { external_workers = [] }\n' >"$config" ;;
+    inline-sandbox) printf 'sandbox = { enabled = true }\n' >"$config" ;;
+    oversized) cp "$fixture/oversized" "$config" ;;
+    would-overflow) cp "$fixture/comment" "$config" ;;
+  esac
+  cp "$config" "$fixture/untouched"
+  if (ensure_external_worker_config "$tenant" pebble pebble_wss) >"$fixture/log" 2>&1 ||
+     ! cmp -s "$config" "$fixture/untouched"; then
+    fail "$kind: accepted an unsafe worker edit or changed the tenant config"
+  else
+    pass "$kind: refused worker edit leaves the original unchanged"
+  fi
+done
+
+# A rejected publish must not fall back to a direct write or claim success.
+cp "$fixture/enabled" "$config"
+seed_selection
+if (write_tenant_file_atomic() { return 1; }; reconcile_unselected_external_worker_config "$tenant") \
+     >"$fixture/log" 2>&1 || grep -q 'removed ' "$fixture/log" || ! cmp -s "$config" "$fixture/enabled"; then
+  fail 'failed reconciliation reported a removal or changed the file'
+else
+  pass 'a refused tenant write leaves the route intact and reports no removal'
+fi
 
 echo ""
 if [[ "$failures" -eq 0 ]]; then

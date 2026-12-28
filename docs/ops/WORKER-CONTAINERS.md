@@ -4488,33 +4488,36 @@ selection in `/etc/lunarwing/ports.json`. `build-tenant --with-<worker>` and the
 standalone build commands build shared images but do not select a worker for a
 tenant.
 
-Selection also gates the **daemon-side** entry (WI#1288). `ensure_external_worker_config`
-writes a `[[sandbox.external_workers]]` block only for a lane the registry
-selects, and `reconcile_unselected_external_worker_config` — called by
-`add-tenant` and `patch_tenant_env`, so every `upgrade-tenant` converges — drops
-blocks for lanes the tenant no longer selects. Ports stay reserved for all five
-lanes regardless of selection, so a reserved port alone no longer creates a
-route. Before WI#1288 only kimi, opencode2 and lunardepth were gated: a tenant
-without pebble or opencode v1 selected still got both routes while
-`_start_tenant_workers` skipped their containers, so the daemon dialed
-`loopback:<pebble_wss>` on every boot and logged the unreachable WARN/ERROR
-pair (os error 111) with no `reachable again` line. The reconciliation is
-read-only-safe: it stages the config as the tenant (WI#390), verifies at the
-parsed-TOML level that every other entry and unrelated table is unchanged, and
-never enables a lane.
+Selection also gates the **daemon-side** `[[sandbox.external_workers]]` entry
+(WI#1288). All five lanes keep their reserved ports. Resuming `add-tenant`
+keeps existing selections even when you omit their `--with-*` flags. Older
+tenants may have Pebble or OpenCode v1 routes even though the registry never
+selected those workers. The daemon can then report connection refused on every
+boot because the corresponding container never starts.
 
-**Upgrading a tenant that shows this symptom:** run
-`sudo ic/scripts/lunarwing-mt-admin.sh patch-env <name>` (or a full
-`upgrade-tenant`) to drop the stale route, then restart the tenant. Confirm with
-`sudo ic/scripts/lunarwing-mt-admin.sh status <name>`, which prints the
-`Worker config:` lines from `worker_config_consistency`: a lane disabled in the
-registry and still present in `config.toml` is reported as a mismatch
-(`disabled in registry but still configured in ... — the daemon will dial a
-lane the operator disabled`). Note that `status` treats that report as advisory
-— it prints the lines and does not fail the command — so read the lines rather
-than the exit code. A daemon that keeps refusing after the route is gone is a
-real lane failure, not configuration drift: use `worker-listeners`,
-`worker-readiness` and `worker-failure-log <name> <lane>`.
+`add-tenant`, `patch-env` and `upgrade-tenant` remove an unselected entry only
+when it matches the lane's reserved loopback endpoint, contains only generated
+fields and can be located unambiguously in `config.toml`. They preserve custom
+endpoints, extra settings and uncertain entries. Saving settings in the daemon
+can add `endpoints = []`, `tool_allowlist = []` or a `prompt_context` table.
+These entries need review even when all the added values are defaults.
+Adding and removing routes uses a tenant-side read and atomic write. The
+editor checks the staged TOML against the expected change and refuses
+configurations larger than 1 MiB.
+
+**Checking an affected tenant:**
+
+1. Run `sudo ic/scripts/lunarwing-mt-admin.sh patch-env <name>` or perform
+   the planned `upgrade-tenant`. Check which lanes were removed or preserved.
+2. Read the `Worker config:` lines from
+   `sudo ic/scripts/lunarwing-mt-admin.sh status <name>`. Mismatches are
+   advisory and can appear even when `status` succeeds. Inspect preserved
+   entries in the tenant's `config.toml` before removing any confirmed stale
+   routes manually. Keep credentials and endpoint details private.
+3. After changing the configuration, run
+   `sudo ic/scripts/lunarwing-mt-admin.sh restart-tenant <name>`. If a selected
+   lane still refuses connections, check `worker-listeners <name>`,
+   `worker-readiness <name>` and `worker-failure-log <name> <lane>`.
 
 The daemon's periodic re-probe now also names the workers still unreachable on
 every pass (WI#1288), so continued refusal is visible in `daemon.log` instead of
