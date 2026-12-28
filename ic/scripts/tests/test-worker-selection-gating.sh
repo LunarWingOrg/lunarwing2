@@ -152,6 +152,57 @@ else
   fail 'reconciliation rewrote an already-clean config'
 fi
 
+# ── 4b. operator-managed entries and custom endpoints survive ───────────────
+# WI#1257 requires preserving operator-managed configuration and custom
+# endpoints. Only an entry that still points at this tenant's own reserved
+# loopback WSS port and carries nothing beyond the generator's keys is dropped.
+SELECTED="kimi"
+cat >"$config" <<'TOML'
+# External worker: pebble — create_job(mode: "pebble")
+[[sandbox.external_workers]]
+name = "pebble"
+url = "ws://127.0.0.1:10008/ws/agent"
+auth_token = "synthetic-worker-token"
+timeout_ms = 3600000
+
+[[sandbox.external_workers]]
+name = "opencode"
+url = "wss://operator.example.com/ws/agent"
+auth_token = "operator-token"
+
+[[sandbox.external_workers]]
+name = "opencode2"
+url = "ws://127.0.0.1:51000/ws/agent"
+auth_token = "synthetic-worker-token"
+timeout_ms = 3600000
+tool_allowlist = ["memory_read"]
+
+[[sandbox.external_workers]]
+name = "lunardepth"
+url = "ws://127.0.0.1:52000/ws/agent"
+auth_token = "synthetic-worker-token"
+timeout_ms = 3600000
+[sandbox.external_workers.prompt_context]
+max_messages = 4
+TOML
+cp "$config" "$fixture/operator.toml"
+reconcile_unselected_external_worker_config fixture 2>/dev/null
+python3 - "$fixture/operator.toml" "$config" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], 'rb') as handle:
+    before = tomllib.load(handle)
+with open(sys.argv[2], 'rb') as handle:
+    after = tomllib.load(handle)
+before_by_name = {w['name']: w for w in before['sandbox']['external_workers']}
+after_by_name = {w['name']: w for w in after['sandbox']['external_workers']}
+# Only the plain generated pebble entry (own reserved port, generator keys) goes.
+assert 'pebble' not in after_by_name, after_by_name
+# Custom endpoint, extra key and subtable all survive untouched.
+for name in ('opencode', 'opencode2', 'lunardepth'):
+    assert after_by_name.get(name) == before_by_name[name], (name, after_by_name.get(name))
+print('PASS: operator-managed entries and custom endpoints are preserved')
+PY
+
 # ── 5. reconciliation never enables a lane ──────────────────────────────────
 SELECTED="kimi opencode2 pebble"
 rm -f "$config"

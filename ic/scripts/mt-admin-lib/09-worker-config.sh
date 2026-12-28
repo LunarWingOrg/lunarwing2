@@ -1693,8 +1693,8 @@ PY
 # lane), 1 on a refusal or failed write. The caller decides whether that is
 # fatal; `patch_tenant_env` treats it as fatal so a broken config is loud.
 reconcile_unselected_external_worker_config() {  # <tenant>
-  local name="$1" lane config_path staged_in staged_out edit_status=0
-  local -a stale=()
+  local name="$1" lane wss_port config_path staged_in staged_out reconcile_report edit_status=0
+  local -a stale=() generated_urls=()
 
   # An unreadable or absent registry makes tenant_worker_enabled answer false
   # for EVERY lane (it defaults to off), and a destructive pass must never run
@@ -1709,6 +1709,12 @@ reconcile_unselected_external_worker_config() {  # <tenant>
   for lane in pebble opencode kimi opencode2 lunardepth; do
     tenant_worker_enabled "$name" "$lane" && continue
     stale+=("$lane")
+    # The URL mt-admin itself would have written for this lane. An entry is
+    # only dropped when it still points here, so a custom endpoint is never
+    # touched. An unallocated port yields a URL nothing can match, so the
+    # entry is preserved rather than guessed at.
+    wss_port="$(ports_get "$name" "${lane}_wss" 2>/dev/null || true)"
+    generated_urls+=("${lane}=ws://127.0.0.1:${wss_port}/ws/agent")
   done
   [[ "${#stale[@]}" -gt 0 ]] || return 0
 
@@ -1724,14 +1730,19 @@ reconcile_unselected_external_worker_config() {  # <tenant>
     return 1
   fi
   staged_out="$(mktemp)" || { rm -f -- "$staged_in"; return 1; }
+  reconcile_report="$(mktemp)" || { rm -f -- "$staged_in" "$staged_out"; return 1; }
 
-  python3 -I - "${stale[@]}" "$staged_in" "$staged_out" <<'PY' || edit_status=$?
+  python3 -I - "$staged_in" "$staged_out" "$reconcile_report" \
+      "${stale[@]}" -- "${generated_urls[@]}" <<'PY' || edit_status=$?
 import re
 import sys
 import tomllib
 
-lanes = sys.argv[1:-2]
-src, dst = sys.argv[-2], sys.argv[-1]
+args = sys.argv[1:]
+src, dst, report = args[0], args[1], args[2]
+split = args.index("--")
+lanes = args[3:split]
+generated_urls = dict(item.split("=", 1) for item in args[split + 1:])
 
 with open(src, encoding="utf-8") as handle:
     text = handle.read()
@@ -1739,6 +1750,15 @@ before = tomllib.loads(text)
 
 root = "sandbox.external_workers"
 header_re = re.compile(r"^\s*(\[\[?)([^\]]+)(\]\]?)\s*(?:#.*)?$")
+name_re = re.compile(r"^\s*name\s*=\s*([\"'])([^\"']+)\1\s*(?:#.*)?$")
+url_re = re.compile(r"^\s*url\s*=\s*([\"'])([^\"']+)\1\s*(?:#.*)?$")
+# mt-admin's own banner (written by ensure_external_worker_config). Used only
+# to take the orphan comment with the block, never as the drop criterion — the
+# daemon's save_toml strips comments, so a saved config has no banner.
+banner_re = re.compile(r"^\s*#\s*External worker:\s*(.+?)\s*$", re.IGNORECASE)
+# The keys ensure_external_worker_config writes. An entry carrying anything
+# else was shaped by an operator, so it is preserved.
+GENERATED_KEYS = {"name", "url", "auth_token", "timeout_ms", "supports_credentials"}
 
 
 def header(line):
@@ -1748,16 +1768,44 @@ def header(line):
     return len(match.group(1)), "".join(match.group(2).split())
 
 
-def name_of(lines):
+def scalar(lines, pattern):
     for line in lines:
-        match = re.match(r"^\s*name\s*=\s*([\"'])([^\"']+)\1\s*(?:#.*)?$", line.rstrip("\r\n"))
+        match = pattern.match(line.rstrip("\r\n"))
         if match:
             return match.group(2)
     return None
 
 
+def subtables(lines):
+    return [header(line)[1] for line in lines if header(line) and header(line)[1].startswith(root + ".")]
+
+
+def keys(lines):
+    found = set()
+    for line in lines:
+        match = re.match(r"^\s*([A-Za-z0-9_-]+)\s*=", line.rstrip("\r\n"))
+        if match:
+            found.add(match.group(1))
+    return found
+
+
+def banner_before(lines, start):
+    """The lane named by mt-admin's own banner directly above `start`, if any."""
+    cursor = start - 1
+    while cursor >= 0 and not lines[cursor].strip():
+        cursor -= 1
+    if cursor < 0:
+        return None, start
+    match = banner_re.match(lines[cursor].rstrip("\r\n"))
+    if not match:
+        return None, start
+    return match.group(1), cursor
+
+
 lines = text.splitlines(keepends=True)
 drop = []
+preserved = []
+dropped_names = set()
 index = 0
 while index < len(lines):
     info = header(lines[index])
@@ -1775,23 +1823,33 @@ while index < len(lines):
         if child[1] == root or not child[1].startswith(root + "."):
             end = cursor
             break
-    entry_name = name_of(lines[index + 1:scalar_end])
+    body = lines[index + 1:scalar_end]
+    entry_name = scalar(body, name_re)
     if entry_name in lanes:
-        start = index
-        # Also drop the generated "# External worker: <lane>" banner (and the
-        # blank line before it) so the file does not accumulate orphan
-        # comments. An operator's own comment stays with its block only when
-        # it is not that banner.
-        cursor = index - 1
-        if cursor >= 0 and re.match(
-            rf"^\s*#\s*External worker:\s*{re.escape(entry_name)}\b",
-            lines[cursor],
-            re.IGNORECASE,
-        ):
-            start = cursor
-            if start > 0 and not lines[start - 1].strip():
-                start -= 1
-        drop.append((start, end))
+        # WI#1257 requires preserving operator-managed configuration and custom
+        # endpoints. Only an entry mt-admin itself generated may be dropped:
+        # it must still point at this tenant's own reserved loopback WSS port
+        # for that lane and carry nothing beyond the keys the generator writes
+        # (the daemon's own save_toml strips comments, so a banner cannot be
+        # the criterion). Anything else — a custom endpoint, an extra key, a
+        # subtable — is left exactly as it is and named in the report.
+        url = scalar(body, url_re) or ""
+        url_ok = generated_urls.get(entry_name) == url
+        body_ok = not subtables(lines[index + 1:end]) and keys(body) <= GENERATED_KEYS
+        if url_ok and body_ok:
+            start = index
+            # Take mt-admin's own "# External worker: <lane>" banner with the
+            # block so the file does not accumulate orphan comments. An
+            # operator's comment is not that banner, so it stays.
+            banner, banner_at = banner_before(lines, index)
+            if banner == entry_name:
+                start = banner_at
+                if start > 0 and not lines[start - 1].strip():
+                    start -= 1
+            drop.append((start, end))
+            dropped_names.add(entry_name)
+        else:
+            preserved.append(f"{entry_name} (url={url or 'unset'})")
     index = end
 
 kept = []
@@ -1802,23 +1860,25 @@ for start, end in drop:
 kept.extend(lines[cursor:])
 result = "".join(kept)
 
-after = tomllib.loads(result)
 if not drop:
+    with open(report, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(preserved) + ("\n" if preserved else ""))
     sys.exit(3)
+
+after = tomllib.loads(result)
 
 remaining = {
     item.get("name")
     for item in after.get("sandbox", {}).get("external_workers", [])
     if isinstance(item, dict)
 }
-if remaining & set(lanes):
+if remaining & dropped_names:
     raise SystemExit("failed to drop unselected external worker entries")
 
-# Everything else must survive byte-for-byte at the TOML level: a selected
-# lane's settings, a custom endpoint, an operator-managed entry and any
-# unrelated table. Only the dropped blocks may differ.
+# Everything else must survive at the TOML level: a selected lane's settings, an
+# operator-managed entry and any unrelated table. Only the dropped blocks differ.
 expected = [item for item in before.get("sandbox", {}).get("external_workers", [])
-            if not (isinstance(item, dict) and item.get("name") in lanes)]
+            if not (isinstance(item, dict) and item.get("name") in dropped_names)]
 if after.get("sandbox", {}).get("external_workers", []) != expected:
     raise SystemExit("reconciliation changed an entry it must not touch")
 rest_before = {k: v for k, v in before.items() if k != "sandbox"}
@@ -1830,10 +1890,20 @@ if rest_before != rest_after or sandbox_before != sandbox_after:
 
 with open(dst, "w", encoding="utf-8") as handle:
     handle.write(result)
+with open(report, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(preserved) + ("\n" if preserved else ""))
 PY
+
+  local preserved_note=""
+  [[ -s "$reconcile_report" ]] && preserved_note="$(cat "$reconcile_report")"
+  rm -f -- "$reconcile_report"
 
   if [[ "$edit_status" -eq 3 ]]; then
     rm -f -- "$staged_in" "$staged_out"
+    if [[ -n "$preserved_note" ]]; then
+      say "no generated unselected external-worker entry to drop in $config_path; left operator-managed entr(ies) alone:" >&2
+      say "$preserved_note" >&2
+    fi
     return 0
   fi
   if [[ "$edit_status" -ne 0 ]]; then
@@ -1848,6 +1918,10 @@ PY
   fi
   rm -f -- "$staged_in" "$staged_out"
   say "removed unselected external-worker route(s) from $config_path: ${stale[*]}"
+  if [[ -n "$preserved_note" ]]; then
+    say "left operator-managed unselected entr(ies) untouched (not generated by mt-admin):" >&2
+    say "$preserved_note" >&2
+  fi
 }
 
 _nanocode_openrc_service_known() {
