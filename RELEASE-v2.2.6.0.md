@@ -105,26 +105,24 @@ every check in *Before tagging* against the new head and re-pin this section.
   [WI#1242](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1242),
   [!3406](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3406).)
 - **DarkIRC Stage A has settled terminal ledger states, and export now asks
-  the manager instead of guessing.** The Rust ledger validator accepts a
-  verified `Installed` Stage A record as settled, so a completed exchange no
-  longer wedges upgrade, export, baseline rewrite or adoption on the ledger
-  alone. The blanket refusal of any tenant with a nonempty
-  `key-exchange/pending` directory is gone: a real export asks
-  `darkirc-contact migration-ready`, while a dry run defers that check and says
-  so. The five eligible states are `legacy-active`, `legacy-noncompliant`,
-  `Installed`, `LocallyActivated` and `PeerVerified`, owned by one production
-  constant that `validate_ledger` reads. A readable ledger can still block
-  migration: an open activation or verification intent must be resolved first,
-  so an `Installed` contact mid-activation or a `LocallyActivated` contact
-  mid-verification is refused even under an eligible name. Deferred states
-  (`RolledBack`, `VerificationOverdue`, `VerificationFailed`) carry an
-  unfinished decision and never travel in a bundle; `Expired`, `Cancelled` and
-  `Revoked` make a ledger unreadable. Pending exchange files and rollback
-  snapshots stay on the source. The export includes installed contacts' local
-  private keys (`my_dm_chacha_secret`) — protect it as an owner-only
-  credential archive. Stage B is implemented in the
-  library and reachable through mt-admin's `activate`,
-  `confirm-activation`, `resolve-activation` and `rollback-activation`; the
+  the manager instead of guessing.** A verified `Installed` Stage A record
+  no longer blocks upgrade, export, baseline rewrite or adoption on its own.
+  A nonempty `key-exchange/pending` directory no longer rules out export.
+  A real export calls `darkirc-contact migration-ready`; a dry run reports
+  that it defers this check. Migration accepts five contact states:
+  `legacy-active`, `legacy-noncompliant`, `Installed`, `LocallyActivated` and
+  `PeerVerified`.
+  An open activation or verification intent still blocks migration, even for
+  an `Installed` contact mid-activation or a `LocallyActivated` contact
+  mid-verification. Ledger validation accepts the deferred states `RolledBack`,
+  `VerificationOverdue` and `VerificationFailed`, but those contacts cannot
+  travel in a bundle. `Expired`, `Cancelled` and `Revoked` are invalid contact
+  states. `Expired` and `Cancelled` are valid on tombstones for consumed
+  exchanges. Pending exchange files and rollback snapshots stay on the source.
+  The export includes installed contacts' local private keys
+  (`my_dm_chacha_secret`) — protect it as an owner-only credential archive.
+  mt-admin exposes Stage B through `activate`, `confirm-activation`,
+  `resolve-activation` and `rollback-activation`; the
   four Stage C verbs refuse without `--enable-stage-c` and live operation is
   disabled, so the shipped key helper links no transport. Live-host acceptance
   of Stage A is still open.
@@ -148,14 +146,13 @@ every check in *Before tagging* against the new head and re-pin this section.
   `cfg(test)`, so no production build can name it; G3 stays partial. G5's
   conversation selection, isolation and restore run against a labelled test
   double, and its preflight reports offline inventory only — exit 2 still means
-  the exchange is blocked, including when the bindings are unavailable. Offline
-  tests now also check OMEMO bundle XML, prekey and identity signatures, stored
-  device IDs across upgrades, and explicit conversation choices after restore;
-  the codec behind them is `#[cfg(test)]` and has no persistent peer identity
-  state or compatible session stack, and no independent client exchange has
-  run. Production remains classical. G1, G2,
-  G6 and G7 are still open, blocked or deferred maintainer decisions, and G4 is
-  the only discharged gate.
+  the exchange is blocked, including when the bindings are unavailable. The
+  test-only bundle codec checks XML and verifies prekey and identity signatures
+  offline. Separate store tests check device IDs across upgrades and explicit
+  conversation choices after restore. G1 (namespace) and G6 (authentication)
+  await maintainer decisions. G2 and G7 remain blocked on a compatible session
+  stack and a live exchange with an independent client. G4 is the only
+  discharged gate.
   ([WI#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240),
   [plan](docs/plans/OMEMO_PQ_EXTENSION_PLAN.md),
   [inventory](docs/security/crypto-inventory.md).)
@@ -169,12 +166,13 @@ every check in *Before tagging* against the new head and re-pin this section.
   `48.0.12` with the matching `[bans]` floors. The audit's coverage point stays
   `effa8d933` at its original date and scope; the pinned head of this draft is
   **563** commits later, over **71** changed non-vendor `.rs` paths and **30**
-  changed `ic/vendor/` directories. `ic/Cargo.toml` is the only changed Cargo
-  manifest in that window: it adds the private-mount `darkirc_stage_c_helper`
-  test executable and five direct dev dependencies, drops a dead direct `zbus`
-  requirement, and moves the Linux secret-service dependency to
-  `secret-service 6.0.0` on `zbus 6.9.0` for RUSTSEC-2026-0724 (the 4.x and 5.x
-  lines carry no fix). **The locked package set did change**: `ic/Cargo.lock` and
+  changed `ic/vendor/` directories.
+  `ic/Cargo.toml` is the only changed non-vendor Cargo manifest. It adds the
+  private-mount `darkirc_stage_c_helper` test executable and five direct dev
+  dependencies, drops a dead direct `zbus` requirement, and moves the Linux
+  secret-service dependency to `secret-service 6.0.0` on `zbus 6.9.0` for
+  RUSTSEC-2026-0724 (the 4.x and 5.x lines carry no fix).
+  **The locked package set did change**: `ic/Cargo.lock` and
   `ic/bridges/xmpp-bridge/Cargo.lock` each add seven package versions and remove
   26, moving from 941 / 861 to **922 / 842** locked packages and retiring the
   whole `zvariant` 4 / `zbus_names` 3 family. Across the 27 lock roots the
@@ -301,13 +299,11 @@ every check in *Before tagging* against the new head and re-pin this section.
   `bindings.rs` interface gap, reporting text hints only — even a match for
   every term leaves bundle production and consumption unverified, and missing
   bindings leave the exit code unchanged. Per-conversation selection tests stay
-  separate from production support. The Stage C round-trip runbook records two
-  separate interpreter requirements: the caller needs `python3` with `tomllib`
-  on its own `PATH`, and the isolated operator path clears the caller's
-  environment and needs a `python3` that can import `tomllib` under
-  `PATH=/usr/bin:/bin`, checked before compilation — an interpreter available
-  only under `/usr/local/bin` suffices for the standalone Stage B tests but
-  fails the Stage C preflight.
+  separate from production support. The standalone Stage B tests find `python3`
+  with `tomllib` on the caller's `PATH`. Before compilation, the Stage C runner
+  checks that `python3 -I` can import `tomllib` in a cleared environment with
+  `PATH=/usr/bin:/bin`. An interpreter available only under `/usr/local/bin`
+  suffices for Stage B but fails the Stage C preflight.
   ([multi-tenant guide](docs/ops/DARKIRC-MULTITENANT.md),
   [interop runbook](docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md),
   [Stage C runbook](docs/ops/DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md).)
@@ -385,19 +381,22 @@ final publication gates.
    exits, so a restart is needed after an atomic configuration replacement to
    pick up the new inode. OpenRC also preserves mode `0700` on
    `state/darkirc` so the key helper can reopen it after a restart.
-8. **DarkIRC: a refused upgrade now stops before the tenant is touched.**
-   `stop-tenant-for-upgrade` records how far it got in a root-owned
-   attempt-scoped marker, readable with
-   `ic/scripts/lunarwing-mt-admin.sh last-stop-phase <tenant>`, and returns a
-   distinct refusal exit (20). On a **confirmed pre-stop refusal** — the marker
-   reads `start` or `refused` for this attempt, or the boundary returned the
-   refusal status — the wrapper discards this run's candidate worker images and
-   restores the checkout and the pre-upgrade stash. It leaves services and
-   already-promoted images untouched, and tells you to check the tenant with
-   `mt-admin status <tenant>` before retrying. A **partial or uncertain stop**
-   (`started`, or a marker that is missing, unreadable or from another attempt)
-   keeps the full build-stage recovery path, including a restart. This
-   correction does **not** repair a legacy `state/darkirc` mode on its own: the
+8. **DarkIRC: a pre-stop refusal leaves tenant services untouched.**
+   If `stop-tenant-for-upgrade` fails, check the root-owned marker with
+   `ic/scripts/lunarwing-mt-admin.sh last-stop-phase <tenant>`. Exit code 20
+   or a marker of `start` or `refused` for this attempt confirms a **pre-stop
+   refusal**. The wrapper discards this run's candidate worker images and
+   restores the checkout and pre-upgrade stash. It leaves services and promoted
+   images untouched. Check `mt-admin status <tenant>` before retrying.
+
+   Otherwise, the wrapper treats the stop as **partial or uncertain**. This
+   includes `started` and missing, unreadable, malformed or stale markers.
+   Check the build stage with `mt-admin last-build-stage <tenant>`. The wrapper
+   attempts an automatic restart only if the build stage is `none` and the
+   previous checkout was restored. If the build stage is unknown, the wrapper
+   skips the restart. Check `mt-admin status <tenant>` before manual rollback.
+
+   This change does **not** repair a legacy `state/darkirc` mode on its own: the
    key helper still requires tenant ownership and exactly `0700` before upgrade
    readiness, and the systemd counterpart of the OpenRC hardening is still open
    ([WI#1280](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1280)).
@@ -416,22 +415,24 @@ final publication gates.
 11. **Kimi: a failed prompt turn now reports the model alias and endpoint.** The
    lane snapshots the guard's checked configuration before launch, so a config
    rewrite during a prompt can no longer change the destination reported on
-   exit; invalid endpoints are skipped and both fields are bounded. This is a
-   diagnostics improvement only — it cannot establish whether a request reached
-   the provider or why a turn failed. Whether Kimi prompt execution works at
-   all on a live tenant is still open
-   ([WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)).
+   exit; invalid endpoints are skipped and both fields are bounded.
+   [!3548](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3548)
+   improves diagnostics only. These fields cannot establish whether a request
+   reached the provider or why a turn failed. On a fresh tenant at `0c0ca46ff`,
+   [SweetieBot reported six successful prompt jobs](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279#note_37731):
+   three Kimi, two Pebble and one OpenCode v1 control. The original failure
+   did not recur, so the run never exercised the new failure diagnostics.
 
 ## Known limitations
 
-- **The OMEMO production protocol is still classical.** No negotiated
-  post-quantum option exists. G1, G2, G6 and G7 are open, blocked or deferred
-  maintainer decisions, G3's discovery half advertises only the classical
-  namespace, and G5's migration work runs against a test double. The §4.3 bundle
-  codec is offline and `#[cfg(test)]`: it checks XML, prekey and identity
-  signatures against the pinned peer format but has no persistent peer identity
-  state, publishes nothing, and no post-quantum session has been established
-  with any client.
+- **The OMEMO production protocol is still classical.** The namespace (G1) and
+  authentication (G6) decisions are deferred. G2 and G7 still require a
+  compatible stack and a live exchange with an independent client. G3 advertises
+  only the classical namespace, and G5 tests conversation selection and restore
+  with a test double. The offline §4.3 bundle codec (`#[cfg(test)]`) checks
+  XML and verifies prekey and identity signatures against the pinned peer
+  format. It stores no peer identities and publishes nothing. No post-quantum
+  session has been established with any client.
 - **A sandbox job that is swept at startup loses its original outcome.** The
   first-successful-terminal-write fixes cover the callback, cancellation,
   deadlines and eviction for competing writers with working persistence, but
@@ -450,9 +451,9 @@ final publication gates.
 - **The crate audit's coverage point is behind this draft's head.** The audit
   re-verified at `effa8d933`; **563** commits, **71** changed non-vendor `.rs`
   paths and **30** changed `ic/vendor/` directories landed after it.
-  `ic/Cargo.toml` is the only changed Cargo manifest, adding one private-mount
-  test executable and five direct dev dependencies, dropping a dead direct
-  `zbus` requirement and moving the Linux secret-service dependency to
+  `ic/Cargo.toml` is the only changed non-vendor Cargo manifest. It adds one
+  private-mount test executable and five direct dev dependencies, drops a dead
+  direct `zbus` requirement and moves the Linux secret-service dependency to
   `secret-service 6.0.0` on `zbus 6.9.0` (WI#1282). Both `ic/Cargo.lock` and
   `ic/bridges/xmpp-bridge/Cargo.lock` add seven package versions and remove 26,
   so the locked package set is **not** unchanged at this head; `ic/deny.toml`
@@ -479,10 +480,11 @@ final publication gates.
   closed unmerged and the work is tracked in
   [WI#1280](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1280)
   for a later milestone.
-- **Whether Kimi prompt execution works on a live tenant is unverified.** This
-  release only improves the failure diagnostics; the live prompt tests are still
-  outstanding
-  ([WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)).
+- **The cause of the Kimi prompt failure at `d4691a18` remains unknown.** All
+  six jobs passed on [one fresh tenant at `0c0ca46ff`](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279#note_37731).
+  That run did not reproduce the original failure or exercise the diagnostics
+  added in !3548. [WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)
+  remains open.
 - **Kimi Code stays on 2.9.0** for this release; the Node 24 floor is a shared
   maintainer decision, not a lane-local bump.
 - **Wingtip is the desktop client, not a third worker lane.** The mobile and
