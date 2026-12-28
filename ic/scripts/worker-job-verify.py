@@ -261,13 +261,14 @@ def run_one_job(gateway, spec, timeout_secs):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--env-file", default="", help="readable copy of the tenant env file")
     parser.add_argument("--plan", required=True, help="JSON file with the job specs")
     parser.add_argument("--out", required=True)
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("--only", default="", help="comma-separated worker filter")
     args = parser.parse_args()
 
-    env_path = f"/home/{args.tenant}/lunarwing/env/lunarwing.env"
+    env_path = args.env_file or f"/home/{args.tenant}/lunarwing/env/lunarwing.env"
     env = read_env_file(env_path)
     port = env.get("GATEWAY_PORT")
     token = env.get("GATEWAY_AUTH_TOKEN")
