@@ -4004,6 +4004,14 @@ patch_tenant_env() {
     || die "could not safely write the opencode2 external-worker config for tenant '$name'"
   ensure_external_worker_config "$name" "lunardepth" "lunardepth_wss" \
     || die "could not safely write the LunarDepth external-worker config for tenant '$name'"
+  # WI#1288: this is the path an existing tenant takes on every upgrade
+  # (upgrade_tenant -> patch_tenant_env), so it is where a stale entry for a
+  # lane the registry does not select gets dropped. Without it the daemon
+  # keeps dialing a port no container answers and logs the lane unreachable on
+  # every boot. Converge after the writes above so a selected lane that was
+  # just (re)written is never considered stale.
+  reconcile_unselected_external_worker_config "$name" \
+    || die "could not safely reconcile the unselected external-worker entries for tenant '$name'"
 }
 
 extract_host_from_url() {

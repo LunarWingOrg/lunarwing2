@@ -1057,6 +1057,12 @@ add_tenant() {
     || die "could not safely write the opencode2 external-worker config for tenant '$name'"
   ensure_external_worker_config "$name" "lunardepth" "lunardepth_wss" \
     || die "could not safely write the LunarDepth external-worker config for tenant '$name'"
+  # WI#1288: an existing tenant can carry entries for lanes it no longer
+  # selects (a re-run of add-tenant with fewer --with-* flags, or a tenant
+  # provisioned before the writer gated on selection). Converge after the
+  # writes above, so the daemon never dials a lane with no container.
+  reconcile_unselected_external_worker_config "$name" \
+    || die "could not safely reconcile the unselected external-worker entries for tenant '$name'"
   if [[ "$with_lunardepth" == "true" ]]; then
     configure_lunardepth "$name" "$lunardepth_model" "$lunardepth_base_url" "$lunardepth_api_key" \
       "$lunardepth_allow_insecure" "$lunardepth_allow_placeholder" \
