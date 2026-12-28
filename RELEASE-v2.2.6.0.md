@@ -498,26 +498,24 @@ final publication gates.
 
 1. Re-pin this document to the head that is actually tagged and re-run every
    check above against it.
-2. Confirm the branch pipeline is green on that head. At the previous pin
-   `b9caf071d`, pipeline
-   [10652](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10652)
-   finished **42 passed, 1 failed**: its `shell-harnesses` job
-   ([285421](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/285421))
-   failed the Stage B activation suite on a loader that could not find a
-   system `python3`. That repair has since landed with
-   [!3542](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3542);
-   its MR pipeline
-   ([285634](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/285634))
-   and its source pipeline
-   ([10655](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10655))
-   both passed all 121 shell suites, but **no release push containing it has
-   finished yet**. The last green release-branch
-   pipeline is still [10641](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10641)
-   at `d4691a185` (43/43, including `cargo-deny`, `satellite-advisory-sweep`,
-   `lockfile-only-advisory-guard`, `default-graph-advisory-guard` and
-   `version-policy`); 38 commits and six non-vendor `.rs` files landed between
-   it and this pin. **Cite a fresh successful release push for the exact head
-   you tag, not this one.**
+2. Confirm the branch pipeline is green on that head. At development pin
+   `0c0ca46ff`, the release push
+   [10703](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10703) on
+   `aragents/kimil00p/v2.2.6.0` finished **43/43**. Its `shell-harnesses` job
+   ([286880](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286880))
+   passed all 121 shell suites, including the Stage B loader and upgrade
+   recovery tests; `cargo-deny` ([286885](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286885)),
+   `satellite-advisory-sweep` ([286886](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286886)),
+   `lockfile-only-advisory-guard` ([286887](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286887)),
+   `default-graph-advisory-guard` ([286888](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286888))
+   and `version-policy` ([286853](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286853))
+   all passed. [Master push 10701](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10701)
+   passed 63/63 at `9e844a6b6`, the same tree with a different SHA. That sweep
+   ran against advisory database `a2b2d2237`; its Pebble override
+   `cargo-audit` check still reports one inconclusive yank lookup
+   (`tinyvec_macros`), which was also present on earlier green pushes. **Cite a
+   fresh successful release push for the exact head you tag, not this one** —
+   the push above predates this draft's own text.
 3. Re-read the Compatibility table against the real manifests and locks, and
    re-count the `ic/deny.toml` `[advisories].ignore` IDs — do not carry the
    number forward from this draft.
@@ -531,7 +529,7 @@ final publication gates.
 
 ## Contributors
 
-The `v2.2.5.1..b1e7517ea` history records all 658 commits under nine author
+The `v2.2.5.1..0c0ca46ff` history records all 696 commits under nine author
 names: **Applejack (autonomous), SweetieBot (autonomous), Rarity (autonomous),
 lunarwingorg, Paseo Lunarwing, crucible, baud, volta** and **LunarWing** — a Git
 attribution, not an independent count of people or a claim that every account
