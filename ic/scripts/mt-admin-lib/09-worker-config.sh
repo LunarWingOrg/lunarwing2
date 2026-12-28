@@ -1182,16 +1182,18 @@ ensure_external_worker_config() {
 
   local state_dir env_path config_path wss_port auth_token default_timeout_ms
 
-  if [[ "$worker" == "kimi" ]] && ! tenant_worker_enabled "$name" kimi; then
-    say "kimi worker not selected for $name (skipping external-worker config)"
-    return 0
-  fi
-  if [[ "$worker" == "opencode2" ]] && ! tenant_worker_enabled "$name" opencode2; then
-    say "opencode2 worker not selected for $name (skipping external-worker config)"
-    return 0
-  fi
-  if [[ "$worker" == "lunardepth" ]] && ! tenant_worker_enabled "$name" lunardepth; then
-    say "LunarDepth worker not selected for $name (skipping external-worker config)"
+  # WI#1257/WI#1288: every managed lane is gated on the tenant's persisted
+  # selection, not just kimi/opencode2/lunardepth. Ports are reserved for all
+  # five lanes regardless of selection (ports-registry keeps them independent),
+  # so a reserved port alone used to be enough to write a pebble or opencode v1
+  # entry — and `_start_tenant_workers` gates the *container* on selection. An
+  # unselected lane therefore ended up configured in the daemon and advertised
+  # for dispatch with nothing listening on its port: the daemon's boot liveness
+  # probe reported it unreachable (os error 111) on every boot, forever.
+  # Read selection BEFORE any port lookup, so an unselected lane never queries
+  # or writes anything.
+  if ! tenant_worker_enabled "$name" "$worker"; then
+    say "$worker worker not selected for $name (skipping external-worker config)"
     return 0
   fi
   state_dir="$(tenant_state_dir "$name")"
