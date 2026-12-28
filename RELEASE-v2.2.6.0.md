@@ -421,12 +421,16 @@ final publication gates.
   still delay delivery, and the retained page does not survive a process
   restart; durable recovery is separate.
 - **The crate audit's coverage point is behind this draft's head.** The audit
-  re-verified at `effa8d933`; 525 commits and 71 changed non-vendor `.rs` paths
-  landed after it. `ic/Cargo.toml` is the only changed Cargo manifest, adding
-  one private-mount test executable and five direct dev dependencies, and
-  `ic/Cargo.lock` gains five references to already-locked packages; no locked
-  package version, `ic/vendor/` source or `ic/deny.toml` entry changed, but the
-  next audit must cover that window.
+  re-verified at `effa8d933`; **563** commits, **71** changed non-vendor `.rs`
+  paths and **30** changed `ic/vendor/` directories landed after it.
+  `ic/Cargo.toml` is the only changed Cargo manifest, adding one private-mount
+  test executable and five direct dev dependencies, dropping a dead direct
+  `zbus` requirement and moving the Linux secret-service dependency to
+  `secret-service 6.0.0` on `zbus 6.9.0` (WI#1282). Both `ic/Cargo.lock` and
+  `ic/bridges/xmpp-bridge/Cargo.lock` add seven package versions and remove 26,
+  so the locked package set is **not** unchanged at this head; `ic/deny.toml`
+  still carries the same 15 advisory acceptances. The next audit must cover
+  that window.
 - **A host sandbox build against the new Debian snapshot was not recorded.**
   The maintainer waived that evidence at closure; the outcome remains
   unverified. The protected worker candidate builds and scans did run (master
