@@ -94,12 +94,15 @@ def tracked_files() -> set[str] | None:
     return set(result.stdout.splitlines())
 
 
-def check_pin(pin: str, tracked: set[str] | None) -> list[str]:
+def check_pin(
+    pin: str, tracked: set[str] | None, root: pathlib.Path = ROOT
+) -> list[str]:
     """Every structural problem with one pin. Empty means the pin is well formed.
 
-    Line-range checking is skipped when the pinned file cannot be read from
-    the checkout: an unreadable file is reported by the tracked-set check
-    instead, and a missing file has no line count to compare against.
+    A file that cannot be read is reported by the tracked-set or existence
+    check instead, because a missing file has no line count to compare
+    against. ``root`` exists so the checks can be exercised against a fixture
+    tree rather than the repository itself.
     """
     try:
         path, _rule, line = parse_pin(pin)
@@ -114,7 +117,7 @@ def check_pin(pin: str, tracked: set[str] | None) -> list[str]:
         )
         return problems
 
-    target = ROOT / path
+    target = root / path
     if not target.is_file():
         # No git binary to answer with; fall back to checkout existence.
         problems.append(
@@ -129,7 +132,12 @@ def check_pin(pin: str, tracked: set[str] | None) -> list[str]:
         problems.append(f"{pin}: {path} could not be read ({error})")
         return problems
 
-    if not 1 <= line <= line_count:
+    if line < 1:
+        problems.append(
+            f"{pin}: line {line} is not a 1-based line number; the pin has "
+            "drifted and now suppresses nothing"
+        )
+    elif line > line_count:
         problems.append(
             f"{pin}: line {line} is past the end of {path} ({line_count} lines); "
             "the pin has drifted and now suppresses nothing"
@@ -138,7 +146,9 @@ def check_pin(pin: str, tracked: set[str] | None) -> list[str]:
 
 
 def validate_pins(
-    pins: list[str], tracked: set[str] | None = None
+    pins: list[str],
+    tracked: set[str] | None = None,
+    root: pathlib.Path = ROOT,
 ) -> list[str]:
     """Every problem in a whole pin set, duplicates included."""
     if tracked is None:
@@ -150,7 +160,7 @@ def validate_pins(
             errors.append(f"{pin}: duplicated pin; one fingerprint is enough")
             continue
         seen.add(pin)
-        errors.extend(check_pin(pin, tracked))
+        errors.extend(check_pin(pin, tracked, root))
     return errors
 
 
