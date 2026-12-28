@@ -819,6 +819,74 @@ else
   fi
 fi
 
+# ── 6f. WI#1290: the lock wrapper must not rewrite a refused boundary status ──
+# with_tenant_lifecycle_lock used to coerce a non-zero callback result to 1
+# whenever its own release flock failed. stop_tenant_for_upgrade's exit 20 is
+# the contract the upgrade wrapper classifies on (WI#1283); losing it there
+# re-opened the recovery path that starts a tenant mt-admin never stopped.
+if ! declare -F with_tenant_lifecycle_lock >/dev/null; then
+  fail 'mt-admin has no tenant lifecycle lock wrapper'
+fi
+wi1290_real_flock="$(command -v flock)"
+wi1290_real_open_fd="$(declare -f _lw_lock_open_fd)"
+wi1290_real_preflight="$(declare -f _lifecycle_lock_preflight)"
+wi1290_real_dir_prepare="$(declare -f _lw_lock_dir_prepare)"
+wi1290_release_fail=false
+wi1290_lock_file="$TENANT_LIFECYCLE_LOCK_DIR/wi1290.lock"
+wi1290_callback_events="$fixture/wi1290-callbacks"
+: >"$wi1290_callback_events"
+wi1290_callback() { printf 'callback %s\n' "$1" >>"$wi1290_callback_events"; return "$1"; }
+# Only the release attempt fails; acquisition and the wrapper's other probes
+# keep using the real flock.
+flock() {
+  if [[ "$wi1290_release_fail" == true && "${1:-}" == -u ]]; then return 1; fi
+  "$wi1290_real_flock" "$@"
+}
+_lw_lock_dir_prepare() { :; }
+_lw_lock_open_fd() { printf -v "$2" '%s' 9; }
+_lifecycle_lock_preflight() { :; }
+# The wrapper closes the descriptor it was given, so every case opens its own.
+wi1290_open_lock() { exec 9<>"$wi1290_lock_file"; }
+
+wi1290_lock_status() {  # <expected-rc> <diagnostic>
+  local want="$1" what="$2"
+  if [[ "$rc" == "$want" ]]; then
+    pass "$what"
+  else
+    fail "$what (rc=$rc, expected $want): $output"
+  fi
+}
+
+wi1290_release_fail=false
+wi1290_open_lock
+capture with_tenant_lifecycle_lock wi1290 wi1290_callback 20
+wi1290_lock_status 20 'the lock wrapper passes a refused boundary status through'
+wi1290_release_fail=true
+: >"$wi1290_callback_events"
+wi1290_open_lock
+capture with_tenant_lifecycle_lock wi1290 wi1290_callback 20
+wi1290_lock_status 20 'a failed lock release does not rewrite a refused boundary status'
+if [[ "$output" != *'could not release the tenant lifecycle lock'* ]]; then
+  fail "a failed lock release was not reported: $output"
+elif [[ "$(<"$wi1290_callback_events")" != 'callback 20' ]]; then
+  fail "the refused boundary did not run exactly once: $(<"$wi1290_callback_events")"
+else
+  pass 'a failed lock release is reported and leaves the boundary status intact'
+fi
+: >"$wi1290_callback_events"
+wi1290_open_lock
+capture with_tenant_lifecycle_lock wi1290 wi1290_callback 7
+wi1290_lock_status 7 'a failed lock release does not rewrite another failing status'
+: >"$wi1290_callback_events"
+wi1290_open_lock
+capture with_tenant_lifecycle_lock wi1290 wi1290_callback 0
+wi1290_lock_status 1 'a failed lock release after a successful callback still fails'
+unset -f flock _lw_lock_dir_prepare _lw_lock_open_fd _lifecycle_lock_preflight
+eval "$wi1290_real_open_fd"
+eval "$wi1290_real_preflight"
+eval "$wi1290_real_dir_prepare"
+rm -f "$wi1290_lock_file"
+
 # ── 7. the upgrade wrapper's own verbs must not deadlock (run-300 TO-1) ──────
 # The wrapper's boundary takes flock on <build lock>.<tenant>.upgrade for the
 # whole run and re-enters mt-admin for build-worker-candidates and
