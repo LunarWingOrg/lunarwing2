@@ -8,6 +8,10 @@ ci-config:
     - export PATH="/tmp/lunarwing-go/go/bin:$PATH"
   script:
     - python3 .gitlab/scripts/validate_config.py
+    # WI#1291: check pin syntax, missing files and out-of-range lines.
+    # A finding can move while the pinned line stays in range; secret-detection
+    # still scans the current tree.
+    - python3 .gitlab/scripts/check_gitleaksignore.py
     # WI#738: -v names each test before it runs, so a job cut off by the runner
     # limit ends on the name of the test it was in (job 183172 named nothing
     # for an hour). unittest writes that name to stderr and flushes it itself;
