@@ -4495,6 +4495,11 @@ tenants may have Pebble or OpenCode v1 routes even though the registry never
 selected those workers. The daemon can then report connection refused on every
 boot because the corresponding container never starts.
 
+For an existing tenant, a missing `workers` map or a missing lane flag means
+the lane is off. A present flag must be a JSON boolean. If mt-admin cannot
+read the selection or finds an invalid value, it stops the worker edit and
+cancels any pending route removals. Check the registry before retrying.
+
 `add-tenant`, `patch-env` and `upgrade-tenant` remove an unselected entry only
 when it matches the lane's reserved loopback endpoint, contains only generated
 fields and can be located unambiguously in `config.toml`. They preserve custom
@@ -4502,8 +4507,10 @@ endpoints, extra settings and uncertain entries. Saving settings in the daemon
 can add `endpoints = []`, `tool_allowlist = []` or a `prompt_context` table.
 These entries need review even when all the added values are defaults.
 Adding and removing routes uses a tenant-side read and atomic write. The
-editor checks the staged TOML against the expected change and refuses
-configurations larger than 1 MiB.
+editor checks the staged TOML against the expected change. The 1 MiB limit
+applies to both the input and each proposed write, including timeout, token
+and credential-policy migrations. If an edit would exceed that limit, mt-admin
+leaves the current file in place. Reduce its size before retrying.
 
 **Checking an affected tenant:**
 

@@ -13,7 +13,10 @@
 #  - a clean or refused config is left byte-identical
 #  - the first worker can be enabled after saving an empty worker array
 #  - an unconfirmable registry state refuses instead of stripping every route
+#  - existing-worker migrations cannot publish more than 1 MiB
 set -euo pipefail
+# The timeout boundary fixture exercises the default 300000 -> 3600000 migration.
+unset LUNARWING_MT_EXTERNAL_WORKER_TIMEOUT_MS LUNARWING_MT_MIGRATE_LEGACY_EXTERNAL_WORKER_TIMEOUTS
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lunarwing-mt-admin.sh
 source "$SCRIPT_DIR/../lunarwing-mt-admin.sh"
@@ -240,6 +243,66 @@ else
 fi
 
 # ── 6. an unconfirmable registry state refuses, it does not strip routes ────
+seed_selection pebble kimi
+ensure_external_worker_config "$tenant" kimi kimi_wss
+worker_config_consistency "$tenant" >/dev/null
+cp "$config" "$fixture/selected-only.toml"
+cp "$PORTS_REGISTRY" "$fixture/selected.json"
+
+# Fail only the Pebble selection query once. Existence and port reads still
+# work, and even plausible output from a failed query must not authorize edits.
+rc=0
+(
+  jq() {
+    if [[ "${FUNCNAME[1]}" == tenant_worker_enabled && "$*" == *pebble* && ! -e "$fixture/fault" ]]; then
+      : >"$fixture/fault"
+      printf 'false\n'
+      return 2
+    fi
+    command jq "$@"
+  }
+  reconcile_unselected_external_worker_config "$tenant"
+) >"$fixture/log" 2>&1 || rc=$?
+if [[ "$rc" == 1 && -e "$fixture/fault" ]] &&
+   cmp -s "$config" "$fixture/selected-only.toml" &&
+   cmp -s "$PORTS_REGISTRY" "$fixture/selected.json" &&
+   worker_config_consistency "$tenant" >/dev/null; then
+  pass 'a single failed selection read preserves both selected routes and the registry'
+else
+  fail 'failed Pebble selection read did not stop reconciliation safely'
+fi
+
+# A later invalid flag must also cancel an earlier pending removal.
+for workers in '{"pebble":1}' '{"pebble":"false"}' '{"pebble":null}' '{"pebble":false,"kimi":"true"}' 'null' '[]'; do
+  cp "$fixture/selected-only.toml" "$config"
+  jq --arg t "$tenant" --argjson workers "$workers" \
+    '.tenants[$t].workers = $workers' "$fixture/selected.json" >"$PORTS_REGISTRY"
+  if reconcile_unselected_external_worker_config "$tenant" >"$fixture/log" 2>&1 ||
+     ! cmp -s "$config" "$fixture/selected-only.toml"; then
+    fail "malformed selection accepted or changed routes: $workers"
+  else
+    pass "malformed selection refuses before any removal: $workers"
+  fi
+done
+
+# A string that looks like a true flag must neither enable a new route nor
+# label an existing one as disabled in the operator's consistency report.
+jq --arg t "$tenant" '.tenants[$t].workers.pebble = "true"' "$fixture/selected.json" >"$PORTS_REGISTRY"
+rm -f "$config"
+if (ensure_external_worker_config "$tenant" pebble pebble_wss) >"$fixture/log" 2>&1 || [[ -e "$config" ]]; then
+  fail 'writer accepted a non-boolean selection'
+else
+  pass 'writer refuses an unknown selection before first activation'
+fi
+cp "$fixture/selected-only.toml" "$config"
+if worker_config_consistency "$tenant" >"$fixture/log" ||
+   ! grep -q 'cannot confirm pebble selection' "$fixture/log" ||
+   grep -q 'pebble disabled' "$fixture/log"; then
+  fail 'consistency report misrepresented an unknown selection'
+else
+  pass 'consistency report distinguishes unknown and disabled selections'
+fi
+
 printf '{"version":19,"tenants":{}}\n' >"$PORTS_REGISTRY"
 rc=0
 reconcile_unselected_external_worker_config "$tenant" >/dev/null 2>&1 || rc=$?
@@ -399,6 +462,41 @@ if (write_tenant_file_atomic() { return 1; }; reconcile_unselected_external_work
 else
   pass 'a refused tenant write leaves the route intact and reports no removal'
 fi
+
+# ── 10. each existing-worker migration can grow its input by one byte ────────
+for migration in timeout auth-token credentials; do
+  lane=pebble
+  if [[ "$migration" == credentials ]]; then lane=opencode; fi
+  seed_selection "$lane"
+  rm -f "$config"
+  ensure_external_worker_config "$tenant" "$lane" "${lane}_wss" >/dev/null
+  size="$(stat -c %s "$config")"
+  printf '#%*s\n' "$((1048576 - size - 2))" '' >>"$config"
+  cp "$config" "$fixture/migrated"
+  case "$migration" in
+    timeout) sed -i 's/^timeout_ms = 3600000$/timeout_ms = 300000/' "$config" ;;
+    auth-token) sed -i 's/^auth_token = "synthetic-worker-token"$/auth_token = "synthetic-worker-toke"/' "$config" ;;
+    credentials) sed -i 's/^supports_credentials = false$/supports_credentials = true/' "$config" ;;
+  esac
+  [[ "$(stat -c %s "$config")" == 1048575 ]]
+  cp "$config" "$fixture/one-below"
+  printf '\n' >>"$config"
+  cp "$config" "$fixture/at-limit"
+  if (ensure_external_worker_config "$tenant" "$lane" "${lane}_wss") >"$fixture/log" 2>&1 ||
+     ! grep -q '1 MiB' "$fixture/log" || ! cmp -s "$config" "$fixture/at-limit"; then
+    fail "$migration migration accepted an overflow or changed the original"
+  else
+    pass "$migration migration refuses a one-byte overflow before publication"
+  fi
+
+  cp "$fixture/one-below" "$config"
+  for run in 1 2; do
+    ensure_external_worker_config "$tenant" "$lane" "${lane}_wss" >/dev/null
+    reconcile_unselected_external_worker_config "$tenant"
+    cmp "$config" "$fixture/migrated"
+  done
+  pass "$migration migration to exactly 1 MiB succeeds and stays byte-identical"
+done
 
 echo ""
 if [[ "$failures" -eq 0 ]]; then

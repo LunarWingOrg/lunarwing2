@@ -13,7 +13,6 @@ tenant_env_dir() { printf '%s/env\n' "$fixture"; }
 tenant_worker_enabled() { return 0; }
 ports_get() { printf '20001\n'; }
 resolve_worker_auth_token() { printf 'synthetic-worker-token'; }
-tenant_cat() { cat -- "$2"; }
 write_tenant_file_atomic() {
   [[ "$3" == 600 && "$4" == owned-parent ]]
   cat >"$2"
@@ -93,7 +92,7 @@ for kind in malformed duplicate misleading-string; do
       ;;
   esac
   cp "$config" "$fixture/unsafe.toml"
-  if upgrade_external_worker_credentials fixture opencode "$config"; then
+  if upgrade_external_worker_credentials "$tenant" opencode "$config"; then
     printf 'FAIL: accepted %s config\n' "$kind" >&2
     exit 1
   fi
@@ -102,7 +101,7 @@ done
 printf 'PASS: malformed, duplicate and misleading headers cannot change config\n'
 
 cp "$fixture/before.toml" "$config"
-if (write_tenant_file_atomic() { return 1; }; upgrade_external_worker_credentials fixture opencode "$config"); then
+if (write_tenant_file_atomic() { return 1; }; upgrade_external_worker_credentials "$tenant" opencode "$config"); then
   printf 'FAIL: ignored tenant writer refusal\n' >&2
   exit 1
 fi

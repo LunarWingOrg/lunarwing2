@@ -157,6 +157,7 @@ envval() {  # <key> — extract DECODED value from the last-written fixture env
   patch_tenant_coordination_env() { :; }
   backfill_tenant_worker_base_urls() { :; }
   ensure_external_worker_config() { :; }
+  reconcile_unselected_external_worker_config() { :; }
   _tenant_env_append() { cat >>"$2"; }
   parent="$MT_FIXTURE"
   for scope in first second; do
@@ -1414,9 +1415,9 @@ echo "=== WI#390 (IG-3): HH-3 upgrade helpers refuse a symlinked existing config
 # The HH-3 conversion made the fresh-config branch's refusal explicit; the
 # existing-config branch had no pin. A symlinked config.toml must fail with
 # the contract's failure code (2) and leave the redirect target untouched —
-# the tenant-side atomic writer refuses it at commit time. The redirect
-# target carries a legacy pebble worker block so each helper's awk pass
-# reaches the commit (a block-free target exits the no-change path first).
+# the bounded tenant-side reader refuses it before editing. Run the reader
+# as the invoking account; fixture-tenant has no OS account.
+ig3_tenant="$(id -un)"
 printf 'WORKER_AUTH_TOKEN=fixture-worker-token\n' >"$MT_FIXTURE/env/lunarwing.env"
 chmod 600 "$MT_FIXTURE/env/lunarwing.env"
 mk_ig3_target() {  # <path>
@@ -1432,14 +1433,14 @@ EOF
 mk_ig3_target "$sensitive"
 ln -s "$sensitive" "$MT_FIXTURE/state/config.toml"
 ig3_rc=0
-( upgrade_external_worker_timeout fixture-tenant pebble "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
+( upgrade_external_worker_timeout "$ig3_tenant" pebble "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
 assert_eq "timeout upgrade on a symlinked config returns 2" "$ig3_rc" "2"
 assert_eq "timeout upgrade refusal preserves the redirect target" \
   "$(grep -c 'timeout_ms = 300000' "$sensitive")" "1"
 
 mk_ig3_target "$sensitive"
 ig3_rc=0
-( upgrade_external_worker_auth_token fixture-tenant pebble "$MT_FIXTURE/state/config.toml" "$MT_FIXTURE/env/lunarwing.env" ) >/dev/null 2>&1 || ig3_rc=$?
+( upgrade_external_worker_auth_token "$ig3_tenant" pebble "$MT_FIXTURE/state/config.toml" "$MT_FIXTURE/env/lunarwing.env" ) >/dev/null 2>&1 || ig3_rc=$?
 assert_eq "auth-token upgrade on a symlinked config returns 2" "$ig3_rc" "2"
 assert_eq "auth-token upgrade refusal preserves the redirect target" \
   "$(grep -c 'auth_token = "stale-token"' "$sensitive")" "1"
@@ -1449,7 +1450,7 @@ mk_ig3_target "$sensitive"
 sed -i 's/name = "pebble"/name = "opencode"/' "$sensitive"
 ig3_before="$(cat "$sensitive")"
 ig3_rc=0
-( upgrade_external_worker_credentials fixture-tenant opencode "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
+( upgrade_external_worker_credentials "$ig3_tenant" opencode "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
 assert_eq "credential capability upgrade on a symlinked config returns 2" "$ig3_rc" "2"
 assert_eq "credential capability refusal preserves the redirect target" "$(cat "$sensitive")" "$ig3_before"
 assert_eq "upgrade refusals leave the symlink in place" \
@@ -1460,18 +1461,18 @@ rm -f "$MT_FIXTURE/state/config.toml"
 # so the refusals above came from the symlink, not the fixture content.
 mk_ig3_target "$MT_FIXTURE/state/config.toml"
 ig3_rc=0
-( upgrade_external_worker_timeout fixture-tenant pebble "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
+( upgrade_external_worker_timeout "$ig3_tenant" pebble "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
 assert_eq "timeout upgrade on a clean config succeeds" "$ig3_rc" "0"
 assert_eq "clean timeout upgrade applied" \
   "$(grep -c 'timeout_ms = 3600000' "$MT_FIXTURE/state/config.toml")" "1"
 ig3_rc=0
-( upgrade_external_worker_auth_token fixture-tenant pebble "$MT_FIXTURE/state/config.toml" "$MT_FIXTURE/env/lunarwing.env" ) >/dev/null 2>&1 || ig3_rc=$?
+( upgrade_external_worker_auth_token "$ig3_tenant" pebble "$MT_FIXTURE/state/config.toml" "$MT_FIXTURE/env/lunarwing.env" ) >/dev/null 2>&1 || ig3_rc=$?
 assert_eq "auth-token upgrade on a clean config succeeds" "$ig3_rc" "0"
 assert_eq "clean auth-token upgrade applied" \
   "$(grep -c 'auth_token = "fixture-worker-token"' "$MT_FIXTURE/state/config.toml")" "1"
 sed -i 's/name = "pebble"/name = "opencode"/' "$MT_FIXTURE/state/config.toml"
 ig3_rc=0
-( upgrade_external_worker_credentials fixture-tenant opencode "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
+( upgrade_external_worker_credentials "$ig3_tenant" opencode "$MT_FIXTURE/state/config.toml" ) >/dev/null 2>&1 || ig3_rc=$?
 assert_eq "credential capability upgrade on a clean config succeeds" "$ig3_rc" "0"
 assert_eq "clean credential capability upgrade applied" \
   "$(grep -c 'supports_credentials = false' "$MT_FIXTURE/state/config.toml")" "1"

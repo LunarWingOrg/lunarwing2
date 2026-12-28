@@ -376,7 +376,7 @@ check_tenant_worker_readiness() {  # <tenant>
 # anything else that is not a regular file reads as unreadable. Only the five
 # known lane names are compared; nothing from the file is printed.
 worker_config_consistency() {  # <tenant>
-  local name="$1" config_path configured="" lane status=0 staged readable=false
+  local name="$1" config_path configured="" lane selection_rc status=0 staged readable=false
   config_path="$(tenant_state_dir "$name")/config.toml"
   staged="$(mktemp)" || return 0
   if tenant_read_regular_file_bounded "$name" "$config_path" >"$staged" 2>/dev/null; then
@@ -394,13 +394,18 @@ worker_config_consistency() {  # <tenant>
   fi
 
   for lane in pebble opencode opencode2 kimi lunardepth; do
-    if tenant_worker_enabled "$name" "$lane"; then
+    selection_rc=0
+    tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+    if (( selection_rc == 0 )); then
       if [[ " $configured " == *" $lane "* ]]; then
         say "Worker config: $lane enabled in registry and configured for the daemon"
       else
         say "Worker config: $lane enabled in registry but MISSING from $config_path — the daemon cannot dispatch to it"
         status=1
       fi
+    elif (( selection_rc != 1 )); then
+      say "Worker config: cannot confirm $lane selection in the ports registry"
+      status=1
     elif [[ " $configured " == *" $lane "* ]]; then
       say "Worker config: $lane disabled in registry but still configured in $config_path — the daemon will dial a lane the operator disabled"
       status=1
@@ -938,7 +943,7 @@ upgrade_external_worker_auth_token() {
   # config as the tenant) and commit through the tenant-side atomic writer,
   # exactly like the fresh-config branch of ensure_external_worker_config.
   staged_in="$(mktemp)" || return 2
-  if ! tenant_cat "$name" "$config_path" >"$staged_in"; then
+  if ! _stage_external_worker_config "$name" "$config_path" "$staged_in"; then
     rm -f -- "$staged_in"
     return 2
   fi
@@ -1009,7 +1014,7 @@ upgrade_external_worker_auth_token() {
         if (!changed && !has_token) exit 43
       }
     ' "$staged_in" "$staged_in" >"$staged_out"; then
-    if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_out"; then
+    if ! _publish_external_worker_config "$name" "$config_path" "$staged_out"; then
       rm -f -- "$staged_in" "$staged_out"
       return 2
     fi
@@ -1039,7 +1044,7 @@ upgrade_external_worker_timeout() {
   # a root mktemp+redirect+chown in the tenant dir could be redirected onto an
   # attacker-chosen path by a symlink swapped in between mktemp and the write.
   staged_in="$(mktemp)" || return 2
-  if ! tenant_cat "$name" "$config_path" >"$staged_in"; then
+  if ! _stage_external_worker_config "$name" "$config_path" "$staged_in"; then
     rm -f -- "$staged_in"
     return 2
   fi
@@ -1075,7 +1080,7 @@ upgrade_external_worker_timeout() {
       { print }
       END { if (!changed) exit 42 }
     ' "$staged_in" >"$staged_out"; then
-    if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_out"; then
+    if ! _publish_external_worker_config "$name" "$config_path" "$staged_out"; then
       rm -f -- "$staged_in" "$staged_out"
       return 2
     fi
@@ -1100,7 +1105,7 @@ upgrade_external_worker_credentials() {
   local name="$1" worker="$2" config_path="$3" staged_in staged_out edit_status=0
   [[ "$worker" == "opencode" || "$worker" == "opencode2" || "$worker" == "lunardepth" ]] || return 0
   staged_in="$(mktemp)" || return 2
-  if ! tenant_cat "$name" "$config_path" >"$staged_in"; then
+  if ! _stage_external_worker_config "$name" "$config_path" "$staged_in"; then
     rm -f -- "$staged_in"
     return 2
   fi
@@ -1164,7 +1169,7 @@ with open(dst, "w", encoding="utf-8") as handle:
 PY
   case "$edit_status" in
     0)
-      if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_out"; then
+      if ! _publish_external_worker_config "$name" "$config_path" "$staged_out"; then
         rm -f -- "$staged_in" "$staged_out"
         return 2
       fi
@@ -1176,32 +1181,44 @@ PY
   rm -f -- "$staged_in" "$staged_out"
 }
 
+# Each migration can grow a valid input. Apply the same byte limit to every
+# private snapshot before editing and again before the tenant writer commits it.
+WORKER_CONFIG_MAX_BYTES=1048576
+_check_external_worker_config_size() {  # <config path> <private copy>
+  local path="$1" copy="$2" bytes
+  bytes="$(stat -c %s -- "$copy")" || return 1
+  if (( bytes > WORKER_CONFIG_MAX_BYTES )); then
+    say "worker configuration for $path exceeds the 1 MiB limit; nothing written" >&2
+    return 1
+  fi
+}
+
 # A successful bounded read can be a prefix. Ask for one extra byte on both
 # sides of the tenant boundary and check the private copy before any edit.
-WORKER_CONFIG_MAX_BYTES=1048576
 _stage_external_worker_config() {  # <tenant> <config path> <private copy>
-  local name="$1" path="$2" copy="$3" bytes
+  local name="$1" path="$2" copy="$3"
   if ! tenant_read_regular_file_bounded "$name" "$path" "$((WORKER_CONFIG_MAX_BYTES + 1))" >"$copy" 2>/dev/null; then
     say "could not read $path as tenant '$name' (not a regular file or unreadable); leaving it untouched" >&2
     return 1
   fi
-  bytes="$(stat -c %s -- "$copy")" || return 1
-  if (( bytes > WORKER_CONFIG_MAX_BYTES )); then
-    say "$path exceeds the 1 MiB worker configuration limit; leaving it untouched" >&2
-    return 1
-  fi
+  _check_external_worker_config_size "$path" "$copy"
+}
+
+_publish_external_worker_config() {  # <tenant> <config path> <private copy>
+  _check_external_worker_config_size "$2" "$3" || return 1
+  write_tenant_file_atomic "$1" "$2" 600 owned-parent <"$3"
 }
 
 # Edit only the private snapshot. A parsed match (42) takes the existing
 # migration path. FD 3 carries the scoped credential outside process arguments.
 _append_external_worker_config() {  # <snapshot> <worker> <port> <timeout_ms>
-  python3 -I - "$@" "$WORKER_CONFIG_MAX_BYTES" <<'PY'
+  python3 -I - "$@" <<'PY'
 import json
 import re
 import sys
 import tomllib
 
-path, worker, port, timeout, limit = sys.argv[1:]
+path, worker, port, timeout = sys.argv[1:]
 
 
 def refuse():
@@ -1265,8 +1282,6 @@ if worker in ("opencode", "opencode2", "lunardepth"):
 entries.append(entry)
 text += f'\n# External worker: {worker} — create_job(mode: "{worker}")\n[[sandbox.external_workers]]\n'
 text += "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in entry.items())
-if len(text.encode("utf-8")) > int(limit):
-    raise SystemExit("config.toml would exceed the 1 MiB worker configuration limit; nothing written")
 if parse(text) != expected:
     refuse()
 with open(path, "w", encoding="utf-8", newline="") as f:
@@ -1291,9 +1306,14 @@ ensure_external_worker_config() {
   # probe reported it unreachable (os error 111) on every boot, forever.
   # Read selection BEFORE any port lookup, so an unselected lane never queries
   # or writes anything.
-  if ! tenant_worker_enabled "$name" "$worker"; then
+  local selection_rc=0
+  tenant_worker_enabled "$name" "$worker" || selection_rc=$?
+  if (( selection_rc == 1 )); then
     say "$worker worker not selected for $name (skipping external-worker config)"
     return 0
+  elif (( selection_rc != 0 )); then
+    say "cannot confirm $worker selection for tenant '$name' in the ports registry; skipping worker edit" >&2
+    return 1
   fi
   state_dir="$(tenant_state_dir "$name")"
   env_path="$(tenant_env_dir "$name")/lunarwing.env"
@@ -1356,7 +1376,7 @@ ensure_external_worker_config() {
   fi
 
   if [[ "$edit_status" -ne 0 ]] ||
-     ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_cfg"; then
+     ! _publish_external_worker_config "$name" "$config_path" "$staged_cfg"; then
     rm -f -- "$staged_cfg"
     return 1
   fi
@@ -1847,21 +1867,20 @@ PY
 # Return 0 on success, including preserved entries that need operator review.
 # A refusal or failed write returns 1 and stops provisioning or patch-env.
 reconcile_unselected_external_worker_config() {  # <tenant>
-  local name="$1" lane wss_port config_path staged removed
+  local name="$1" lane wss_port config_path staged removed selection_rc
   local -a generated_urls=()
 
-  # An unreadable or absent registry makes tenant_worker_enabled answer false
-  # for EVERY lane (it defaults to off), and a destructive pass must never run
-  # on an unknown tenant state: that would strip every route the tenant has.
-  # Fail safe and leave the config alone — the write path is the one that must
-  # refuse, this one must not act.
-  if ! tenant_exists_in_registry "$name"; then
-    say "cannot confirm tenant '$name' in the ports registry; leaving its external-worker config untouched" >&2
-    return 1
-  fi
-
+  # Each read must confirm the tenant and the lane. A failed lookup cancels
+  # the whole removal pass, including any earlier candidates.
   for lane in pebble opencode kimi opencode2 lunardepth; do
-    tenant_worker_enabled "$name" "$lane" && continue
+    selection_rc=0
+    tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+    if (( selection_rc == 0 )); then
+      continue
+    elif (( selection_rc != 1 )); then
+      say "cannot confirm $lane selection for tenant '$name' in the ports registry; leaving its external-worker config untouched" >&2
+      return 1
+    fi
     # A missing reservation cannot establish ownership.
     if wss_port="$(ports_get "$name" "${lane}_wss" 2>/dev/null)" && [[ "$wss_port" =~ ^[1-9][0-9]*$ ]]; then
       generated_urls+=("${lane}=ws://127.0.0.1:${wss_port}/ws/agent")
@@ -1887,7 +1906,7 @@ reconcile_unselected_external_worker_config() {  # <tenant>
     rm -f -- "$staged"
     return 0
   fi
-  if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged"; then
+  if ! _publish_external_worker_config "$name" "$config_path" "$staged"; then
     rm -f -- "$staged"
     say "could not safely write the reconciled $config_path for tenant '$name'" >&2
     return 1
