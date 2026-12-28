@@ -623,7 +623,19 @@ with_tenant_lifecycle_lock() {
     unset LUNARWING_MT_ACTIVE_LIFECYCLE_LOCK_FD LUNARWING_MT_ACTIVE_LIFECYCLE_LOCK_TENANT
   fi
   if [[ "$owns_lock" == true ]]; then
-    flock -u "$lock_fd" || result=1
+    # WI#1290: a failed release must never rewrite the callback's status. The
+    # boundary's exit code is a contract (stop_tenant_for_upgrade returns 20 for
+    # a pre-stop refusal); coercing it to 1 made the upgrade wrapper classify a
+    # refusal from a marker instead, and a marker this run cannot read turns a
+    # proven refusal into a full recovery against a tenant that never stopped.
+    if ! flock -u "$lock_fd"; then
+      say "WARNING: could not release the tenant lifecycle lock for '$name'; the descriptor is closed instead" >&2
+      if ((result == 0)); then
+        # A silent success would claim work this process can no longer vouch
+        # for; the closed descriptor releases the lock anyway.
+        result=1
+      fi
+    fi
     exec {lock_fd}>&-
   fi
   if [[ "$caller_errexit" == true ]]; then set -e; else set +e; fi
