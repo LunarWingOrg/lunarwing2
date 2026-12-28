@@ -4488,6 +4488,34 @@ selection in `/etc/lunarwing/ports.json`. `build-tenant --with-<worker>` and the
 standalone build commands build shared images but do not select a worker for a
 tenant.
 
+Selection also gates the **daemon-side** entry (WI#1288). `ensure_external_worker_config`
+writes a `[[sandbox.external_workers]]` block only for a lane the registry
+selects, and `reconcile_unselected_external_worker_config` — called by
+`add-tenant` and `patch_tenant_env`, so every `upgrade-tenant` converges — drops
+blocks for lanes the tenant no longer selects. Ports stay reserved for all five
+lanes regardless of selection, so a reserved port alone no longer creates a
+route. Before WI#1288 only kimi, opencode2 and lunardepth were gated: a tenant
+without pebble or opencode v1 selected still got both routes while
+`_start_tenant_workers` skipped their containers, so the daemon dialed
+`loopback:<pebble_wss>` on every boot and logged the unreachable WARN/ERROR
+pair (os error 111) with no `reachable again` line. The reconciliation is
+read-only-safe: it stages the config as the tenant (WI#390), verifies at the
+parsed-TOML level that every other entry and unrelated table is unchanged, and
+never enables a lane.
+
+**Upgrading a tenant that shows this symptom:** run
+`sudo ic/scripts/lunarwing-mt-admin.sh patch-env <name>` (or a full
+`upgrade-tenant`) to drop the stale route, then restart the tenant. Confirm with
+`worker_config_consistency`, which is also what `status <name>` prints — a lane
+disabled in the registry and still present in `config.toml` is reported as a
+mismatch and exits non-zero. A daemon that keeps refusing after the route is
+gone is a real lane failure, not configuration drift: use `worker-listeners`,
+`worker-readiness` and `worker-failure-log <name> <lane>`.
+
+The daemon's periodic re-probe now also names the workers still unreachable on
+every pass (WI#1288), so continued refusal is visible in `daemon.log` instead of
+going silent after the boot ERROR.
+
 ### Shared startup isolation (WI#469 / goal 113; WI#552)
 
 `start-tenant` and `restart-tenant` attempt selected workers in the existing
