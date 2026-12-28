@@ -1165,6 +1165,91 @@ done
 flock -u "$lifecycle_fd"
 exec {lifecycle_fd}>&-
 
+# ── 9. WI#1290: a refused stop must survive a failing lock release ────────
+# The boundary records its refusal and returns 20, and the upgrade wrapper
+# classifies on that status (WI#1283). The dispatch runs the boundary as the
+# callback of with_tenant_lifecycle_lock, whose own release flock used to
+# rewrite a non-zero result to 1 — the wrapper then classified a tenant
+# mt-admin never stopped from a marker this attempt may not have written, and
+# ran the full recovery (restore images, revert, start-tenant) against it.
+# These rows drive the real boundary through the real lock wrapper inside a
+# child mt-admin, with the release flock failing, and then the real wrapper
+# functions.
+stop_tenant() { printf 'stop\n' >>"$REFUSED_EVENTS"; return 0; }
+tenant_darkirc_enabled() { return 0; }
+darkirc_writer_lock() { :; }
+darkirc_writer_unlock() { :; }
+darkirc_scope_id() { printf '%s' "$REFUSED_SCOPE_ID"; }
+run_darkirc_key_helper() { [[ "${REFUSED_MIGRATION_READY:-true}" == true ]]; }
+tenant_worker_enabled() { return 1; }
+REFUSED_EVENTS="$fixture/release-failure-events"
+: >"$REFUSED_EVENTS"
+REFUSED_SCOPE_ID="0123456789abcdef0123456789abcdef"
+REFUSED_MIGRATION_READY=false
+wrapper_stop="$(
+  awk '/^stop_and_rebuild\(\) \{/{f=1} f{print} f&&/^\}$/{f=0}' \
+    "$SCRIPT_DIR/../upgrade-tenant.sh"
+)"
+wrapper_classify="$(
+  awk '/^classify_stop_outcome\(\) \{/{f=1} f{print} f&&/^\}$/{f=0}' \
+    "$SCRIPT_DIR/../upgrade-tenant.sh"
+)"
+[[ "$wrapper_stop" == *'stop_and_rebuild() {'* ]] || fail 'wrapper has no stop_and_rebuild helper'
+[[ "$wrapper_classify" == *'classify_stop_outcome() {'* ]] || fail 'wrapper has no classify_stop_outcome helper'
+eval "$wrapper_stop"
+eval "$wrapper_classify"
+
+# upgrade-tenant.sh invokes stop-tenant-for-upgrade directly, so the child
+# inherits no lock descriptor — section 8 left its own behind.
+unset LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_FD LUNARWING_MT_INHERITED_LIFECYCLE_LOCK_TENANT
+unset LUNARWING_MT_ACTIVE_LIFECYCLE_LOCK_FD LUNARWING_MT_ACTIVE_LIFECYCLE_LOCK_TENANT
+release_failure_flock="$(command -v flock)"
+release_failure_child() (
+  # Every release attempt fails; acquisition and the preflight's own probes
+  # keep using the real tool (the preflight tolerates a failed release).
+  flock() {
+    if [[ "${1:-}" == -u ]]; then return 1; fi
+    "$release_failure_flock" "$@"
+  }
+  case "${1:-}" in
+    stop-tenant-for-upgrade)
+      set +e
+      with_tenant_lifecycle_lock fixture stop_tenant_for_upgrade fixture
+      exit "$?" ;;
+    last-stop-phase) main "$@" ;;
+    # Only the verbs the boundary itself needs reach the real dispatch.
+    *) mt_admin_stub "$@" ;;
+  esac
+)
+
+check_release_failure_refusal() {
+  local stop_rc outcome
+  : >"$REFUSED_EVENTS"
+  rm -f "$(tenant_stop_phase_file fixture)"
+  MT=release_failure_child
+  set +e
+  LUNARWING_MT_STOP_ATTEMPT="$BASHPID-$RANDOM-$RANDOM" \
+    release_failure_child stop-tenant-for-upgrade fixture
+  stop_rc=$?
+  set -e
+  # The phase read a process without this attempt's tag performs: only a
+  # refusal the boundary recorded for THIS attempt can classify as one.
+  outcome="$(classify_stop_outcome 1)"
+  if [[ "$stop_rc" != "${EXIT_STOP_REFUSED:-20}" ]]; then
+    fail "a refused stop under a failing lock release exited $stop_rc (expected $EXIT_STOP_REFUSED)"
+  elif [[ "$outcome" != refused ]]; then
+    fail "a refused stop under a failing lock release classified as '$outcome'"
+  elif [[ -s "$REFUSED_EVENTS" ]]; then
+    fail "a refused stop under a failing lock release still stopped the tenant: $(<"$REFUSED_EVENTS")"
+  elif [[ "$(main last-stop-phase fixture)" != refused ]]; then
+    fail "the refused stop recorded '$(main last-stop-phase fixture)' (expected refused)"
+  else
+    pass 'a refused stop under a failing lock release still classifies as a refusal'
+  fi
+}
+
+check_release_failure_refusal
+
 if [[ "$failures" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$failures"
   exit 1
