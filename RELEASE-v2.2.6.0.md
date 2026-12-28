@@ -469,6 +469,20 @@ final publication gates.
   recorded, and Stage D and delivery remain disabled
   ([status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md),
   [WI#1111](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111)).
+- **A legacy `state/darkirc` mode is not repaired automatically.** The OpenRC
+  unit re-applies mode `0700`, but the systemd-user unit has no counterpart, so
+  a legacy directory keeps its prior mode until the configuration is
+  regenerated. The key helper still refuses to open the state unless it is
+  tenant-owned and exactly `0700`, so upgrade readiness can fail on an existing
+  tenant until an operator fixes it. The intended repair
+  ([!3549](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3549))
+  closed unmerged and the work is tracked in
+  [WI#1280](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1280)
+  for a later milestone.
+- **Whether Kimi prompt execution works on a live tenant is unverified.** This
+  release only improves the failure diagnostics; the live prompt tests are still
+  outstanding
+  ([WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)).
 - **Kimi Code stays on 2.9.0** for this release; the Node 24 floor is a shared
   maintainer decision, not a lane-local bump.
 - **Wingtip is the desktop client, not a third worker lane.** The mobile and
