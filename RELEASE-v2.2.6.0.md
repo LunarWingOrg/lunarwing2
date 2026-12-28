@@ -385,15 +385,42 @@ final publication gates.
    exits, so a restart is needed after an atomic configuration replacement to
    pick up the new inode. OpenRC also preserves mode `0700` on
    `state/darkirc` so the key helper can reopen it after a restart.
-8. **Re-check port reservations on an existing fleet.** The allocator now
+8. **DarkIRC: a refused upgrade now stops before the tenant is touched.**
+   `stop-tenant-for-upgrade` records how far it got in a root-owned
+   attempt-scoped marker, readable with
+   `ic/scripts/lunarwing-mt-admin.sh last-stop-phase <tenant>`, and returns a
+   distinct refusal exit (20). On a **confirmed pre-stop refusal** — the marker
+   reads `start` or `refused` for this attempt, or the boundary returned the
+   refusal status — the wrapper discards this run's candidate worker images and
+   restores the checkout and the pre-upgrade stash. It leaves services and
+   already-promoted images untouched, and tells you to check the tenant with
+   `mt-admin status <tenant>` before retrying. A **partial or uncertain stop**
+   (`started`, or a marker that is missing, unreadable or from another attempt)
+   keeps the full build-stage recovery path, including a restart. This
+   correction does **not** repair a legacy `state/darkirc` mode on its own: the
+   key helper still requires tenant ownership and exactly `0700` before upgrade
+   readiness, and the systemd counterpart of the OpenRC hardening is still open
+   ([WI#1280](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1280)).
+   See the recovery guidance in
+   [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
+   ([WI#1283](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1283)).
+9. **Re-check port reservations on an existing fleet.** The allocator now
    refuses duplicate and out-of-range worker reservations, but it does not
    renumber tenants that already collided; those need the documented manual
    recovery.
-9. **Review affected Kawarimi imports.** A replaced indexed document now
+10. **Review affected Kawarimi imports.** A replaced indexed document now
    retires its chunks and invalidates the index marker, and startup walks the
    repair backlog in 100-document pages. Follow the reconciliation guidance in
    [WI#1251](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1251)
    for imports made before the fix.
+11. **Kimi: a failed prompt turn now reports the model alias and endpoint.** The
+   lane snapshots the guard's checked configuration before launch, so a config
+   rewrite during a prompt can no longer change the destination reported on
+   exit; invalid endpoints are skipped and both fields are bounded. This is a
+   diagnostics improvement only — it cannot establish whether a request reached
+   the provider or why a turn failed. Whether Kimi prompt execution works at
+   all on a live tenant is still open
+   ([WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)).
 
 ## Known limitations
 
