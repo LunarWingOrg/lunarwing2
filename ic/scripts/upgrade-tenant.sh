@@ -374,7 +374,15 @@ classify_stop_outcome() {  # <stop_rc>
   if [[ "$stop_rc" == "${EXIT_STOP_REFUSED:-20}" ]]; then
     printf 'refused'; return 0
   fi
+  # WI#1290: the marker is a record of THIS attempt, so a same-attempt
+  # `refused` is as authoritative as the exit status. The boundary can still be
+  # interrupted between recording the refusal and exiting, and anything that
+  # rewrites the status would otherwise turn a refusal mt-admin never acted on
+  # into a full recovery — starting a tenant that was never stopped.
   phase="$("$MT" last-stop-phase "$TENANT" 2>/dev/null </dev/null || printf 'unknown')"
+  if [[ "$phase" == refused ]]; then
+    printf 'refused'; return 0
+  fi
   case "$phase" in
     start|refused) printf 'refused' ;;
     started) printf 'started' ;;
