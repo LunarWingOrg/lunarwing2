@@ -130,6 +130,32 @@ def job_detail(gateway, job_id):
     return gateway.get_json(f"/api/jobs/{job_id}")
 
 
+def job_terminal_result(gateway, job_id):
+    """The `result` event body for one job, or an empty string when absent."""
+    chunks = []
+    before = None
+    for _ in range(20):
+        path = f"/api/jobs/{job_id}/events?limit=200"
+        if before is not None:
+            path += f"&before={before}"
+        try:
+            payload = gateway.get_json(path)
+        except HarnessError:
+            break
+        events = payload.get("events", [])
+        if not events:
+            break
+        for event in events:
+            if event.get("event_type") == "result":
+                chunks.append(json.dumps(event.get("data", {}), default=str))
+        if not payload.get("has_more"):
+            break
+        before = payload.get("next_before")
+        if before is None:
+            break
+    return "\n".join(chunks)
+
+
 def job_events_text(gateway, job_id):
     """Every event body for one job, concatenated, oldest first."""
     chunks = []
@@ -242,8 +268,14 @@ def run_one_job(gateway, spec, timeout_secs):
     record["event_types"] = sorted(
         {line for line in events_text.splitlines() if line and len(line) < 40}
     )
-    found = MARKER_RE.search(events_text)
-    record["expected_result_found"] = marker in events_text
+
+    # The marker string is part of the prompt the daemon stored, so searching
+    # every event would also match the echoed instruction. Only the terminal
+    # `result` event carries what the worker actually returned.
+    terminal = job_terminal_result(gateway, job_id)
+    record["terminal_result"] = terminal
+    record["expected_result_found"] = marker in terminal
+    found = MARKER_RE.search(terminal)
     if found:
         record["result_evidence"] = found.group(0)
 
