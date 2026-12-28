@@ -1657,10 +1657,33 @@ impl ExternalWorkerManager {
     /// WI#464 (ask #2): one periodic re-probe pass.  Uses the same
     /// state-change logging as the boot passes, so a poisoned lock is
     /// recovered here too rather than silently disabling re-probe recording.
+    ///
+    /// WI#1288: a worker that is still unreachable pass after pass produced no
+    /// line at all, so a log could not distinguish "the re-probe never ran"
+    /// from "the re-probe ran and the lane is still refusing" — the sunburst
+    /// report read as silence after the boot ERROR.  Each pass now emits one
+    /// summary line naming the workers still unreachable, so continued refusal
+    /// is visible without waiting for a transition that never comes.
     async fn periodic_reprobe(&self) {
-        for (worker_name, endpoints) in &self.probe_configs() {
+        let configs = self.probe_configs();
+        let mut still_unreachable: Vec<String> = Vec::new();
+        for (worker_name, endpoints) in &configs {
             let outcome = probe_worker_config(worker_name, endpoints).await;
+            if !outcome.state.reachable {
+                still_unreachable.push(worker_name.clone());
+            }
             self.record_probe_state(outcome.state);
+        }
+        if still_unreachable.is_empty() {
+            tracing::debug!(
+                "periodic external worker re-probe: all {} worker(s) reachable",
+                configs.len()
+            );
+        } else {
+            tracing::warn!(
+                "periodic external worker re-probe: still unreachable: {}",
+                still_unreachable.join(", ")
+            );
         }
     }
 
@@ -7398,6 +7421,32 @@ mod tests {
         assert!(
             boot_confirm_delay() >= WORKER_LIVENESS_CONFIRM_DELAY,
             "the confirmation still keeps the original minimum delay"
+        );
+    }
+
+    #[tokio::test]
+    async fn periodic_reprobe_records_every_pass_for_a_still_dead_worker() {
+        // WI#1288 ask #3: a lane that never binds produced no line after the
+        // boot ERROR, because the periodic pass only logged a transition.  The
+        // pass must keep recording state (and now reports continued refusal)
+        // rather than going silent.
+        let dead = closed_loopback_addr().await;
+        let mgr = ExternalWorkerManager::new(vec![ExternalWorkerConfig::test_config(
+            "pebble",
+            &format!("ws://{dead}/ws/agent"),
+        )]);
+
+        mgr.periodic_reprobe().await;
+        let first = mgr.worker_probe_states();
+        assert_eq!(first.len(), 1, "the pass records the worker");
+        assert!(!first[0].reachable, "a dead lane reads unreachable");
+
+        mgr.periodic_reprobe().await;
+        let second = mgr.worker_probe_states();
+        assert_eq!(second.len(), 1, "a second pass still records the worker");
+        assert!(
+            !second[0].reachable,
+            "continued refusal stays visible instead of vanishing"
         );
     }
 

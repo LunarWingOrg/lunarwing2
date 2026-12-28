@@ -895,6 +895,20 @@ PEM private key, PKCS#12 bundle, or generic API token in existing vendor
 content: review refresh-vendor diffs and `LUNARWING-PATCH.md` edits for those
 shapes.
 
+`ci-config` runs `.gitlab/scripts/check_gitleaksignore.py` to reject malformed
+or duplicate pins, path globs, missing files and out-of-range line numbers.
+When `git ls-files` succeeds, the guard also rejects untracked paths. The lint
+image has no Git, so the guard checks file existence in the clean checkout.
+Only the index-membership test in `.gitlab/tests/test_gitleaksignore_guard.py`
+requires Git. The fixture tests and committed-pin validation run in both cases.
+
+The guard runs offline without Gitleaks. If a finding moves from line 2 to
+line 3, a pin for line 2 still passes the range check. The blocking
+`secret-detection` scan can then report the finding at its new location.
+To check which pins still match, replay the pinned image over the tree with
+no ignore file present and compare the reported `path:rule:line` fingerprints
+with the pin set.
+
 `scan-secrets.sh` makes up to `SCAN_SECRETS_CLEANUP_ATTEMPTS` removal attempts
 per temporary root (1–5, default 3), waiting `SCAN_SECRETS_CLEANUP_DELAY`
 seconds between attempts (0–5, default 2). Each override must be a single

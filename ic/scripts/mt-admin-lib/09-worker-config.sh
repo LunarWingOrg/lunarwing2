@@ -376,7 +376,7 @@ check_tenant_worker_readiness() {  # <tenant>
 # anything else that is not a regular file reads as unreadable. Only the five
 # known lane names are compared; nothing from the file is printed.
 worker_config_consistency() {  # <tenant>
-  local name="$1" config_path configured="" lane status=0 staged readable=false
+  local name="$1" config_path configured="" lane selection_rc status=0 staged readable=false
   config_path="$(tenant_state_dir "$name")/config.toml"
   staged="$(mktemp)" || return 0
   if tenant_read_regular_file_bounded "$name" "$config_path" >"$staged" 2>/dev/null; then
@@ -394,13 +394,18 @@ worker_config_consistency() {  # <tenant>
   fi
 
   for lane in pebble opencode opencode2 kimi lunardepth; do
-    if tenant_worker_enabled "$name" "$lane"; then
+    selection_rc=0
+    tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+    if (( selection_rc == 0 )); then
       if [[ " $configured " == *" $lane "* ]]; then
         say "Worker config: $lane enabled in registry and configured for the daemon"
       else
         say "Worker config: $lane enabled in registry but MISSING from $config_path — the daemon cannot dispatch to it"
         status=1
       fi
+    elif (( selection_rc != 1 )); then
+      say "Worker config: cannot confirm $lane selection in the ports registry"
+      status=1
     elif [[ " $configured " == *" $lane "* ]]; then
       say "Worker config: $lane disabled in registry but still configured in $config_path — the daemon will dial a lane the operator disabled"
       status=1
@@ -915,17 +920,18 @@ resolve_worker_auth_token() {  # <tenant> <env_path>
 }
 
 # Rewrite one worker's `auth_token` when it drifts from the scoped credential.
+# The writer can pass the credential it already resolved for this tenant.
 #
 # Return contract mirrors upgrade_external_worker_timeout: 0 upgraded,
 # 1 no change needed, 2 failure.
 upgrade_external_worker_auth_token() {
   local name="$1" worker="$2" config_path="$3" env_path="$4"
-  local awk_status staged_in staged_out new_token
+  local awk_status staged_in staged_out new_token="${5:-}"
   # Run-166 LF-2: the resolver's die only exits the $(...) subshell; a plain
   # assignment under suppressed errexit would continue with an empty token and
   # the `[[ -n ]] || return 1` below would misreport the refusal as "no change
   # needed". Report it as the failure leg of the 0/1/2 contract.
-  if ! new_token="$(resolve_worker_auth_token "$name" "$env_path")"; then
+  if [[ -z "$new_token" ]] && ! new_token="$(resolve_worker_auth_token "$name" "$env_path")"; then
     return 2
   fi
   [[ -n "$new_token" ]] || return 1
@@ -937,7 +943,7 @@ upgrade_external_worker_auth_token() {
   # config as the tenant) and commit through the tenant-side atomic writer,
   # exactly like the fresh-config branch of ensure_external_worker_config.
   staged_in="$(mktemp)" || return 2
-  if ! tenant_cat "$name" "$config_path" >"$staged_in"; then
+  if ! _stage_external_worker_config "$name" "$config_path" "$staged_in"; then
     rm -f -- "$staged_in"
     return 2
   fi
@@ -1008,7 +1014,7 @@ upgrade_external_worker_auth_token() {
         if (!changed && !has_token) exit 43
       }
     ' "$staged_in" "$staged_in" >"$staged_out"; then
-    if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_out"; then
+    if ! _publish_external_worker_config "$name" "$config_path" "$staged_out"; then
       rm -f -- "$staged_in" "$staged_out"
       return 2
     fi
@@ -1038,7 +1044,7 @@ upgrade_external_worker_timeout() {
   # a root mktemp+redirect+chown in the tenant dir could be redirected onto an
   # attacker-chosen path by a symlink swapped in between mktemp and the write.
   staged_in="$(mktemp)" || return 2
-  if ! tenant_cat "$name" "$config_path" >"$staged_in"; then
+  if ! _stage_external_worker_config "$name" "$config_path" "$staged_in"; then
     rm -f -- "$staged_in"
     return 2
   fi
@@ -1074,7 +1080,7 @@ upgrade_external_worker_timeout() {
       { print }
       END { if (!changed) exit 42 }
     ' "$staged_in" >"$staged_out"; then
-    if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_out"; then
+    if ! _publish_external_worker_config "$name" "$config_path" "$staged_out"; then
       rm -f -- "$staged_in" "$staged_out"
       return 2
     fi
@@ -1099,7 +1105,7 @@ upgrade_external_worker_credentials() {
   local name="$1" worker="$2" config_path="$3" staged_in staged_out edit_status=0
   [[ "$worker" == "opencode" || "$worker" == "opencode2" || "$worker" == "lunardepth" ]] || return 0
   staged_in="$(mktemp)" || return 2
-  if ! tenant_cat "$name" "$config_path" >"$staged_in"; then
+  if ! _stage_external_worker_config "$name" "$config_path" "$staged_in"; then
     rm -f -- "$staged_in"
     return 2
   fi
@@ -1163,7 +1169,7 @@ with open(dst, "w", encoding="utf-8") as handle:
 PY
   case "$edit_status" in
     0)
-      if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_out"; then
+      if ! _publish_external_worker_config "$name" "$config_path" "$staged_out"; then
         rm -f -- "$staged_in" "$staged_out"
         return 2
       fi
@@ -1175,6 +1181,114 @@ PY
   rm -f -- "$staged_in" "$staged_out"
 }
 
+# Each migration can grow a valid input. Apply the same byte limit to every
+# private snapshot before editing and again before the tenant writer commits it.
+WORKER_CONFIG_MAX_BYTES=1048576
+_check_external_worker_config_size() {  # <config path> <private copy>
+  local path="$1" copy="$2" bytes
+  bytes="$(stat -c %s -- "$copy")" || return 1
+  if (( bytes > WORKER_CONFIG_MAX_BYTES )); then
+    say "worker configuration for $path exceeds the 1 MiB limit; nothing written" >&2
+    return 1
+  fi
+}
+
+# A successful bounded read can be a prefix. Ask for one extra byte on both
+# sides of the tenant boundary and check the private copy before any edit.
+_stage_external_worker_config() {  # <tenant> <config path> <private copy>
+  local name="$1" path="$2" copy="$3"
+  if ! tenant_read_regular_file_bounded "$name" "$path" "$((WORKER_CONFIG_MAX_BYTES + 1))" >"$copy" 2>/dev/null; then
+    say "could not read $path as tenant '$name' (not a regular file or unreadable); leaving it untouched" >&2
+    return 1
+  fi
+  _check_external_worker_config_size "$path" "$copy"
+}
+
+_publish_external_worker_config() {  # <tenant> <config path> <private copy>
+  _check_external_worker_config_size "$2" "$3" || return 1
+  write_tenant_file_atomic "$1" "$2" 600 owned-parent <"$3"
+}
+
+# Edit only the private snapshot. A parsed match (42) takes the existing
+# migration path. FD 3 carries the scoped credential outside process arguments.
+_append_external_worker_config() {  # <snapshot> <worker> <port> <timeout_ms>
+  python3 -I - "$@" <<'PY'
+import json
+import re
+import sys
+import tomllib
+
+path, worker, port, timeout = sys.argv[1:]
+
+
+def refuse():
+    raise SystemExit("cannot safely add the external worker to config.toml; nothing written")
+
+
+def parse(text):
+    try:
+        return tomllib.loads(text)
+    except (ValueError, RecursionError):
+        refuse()
+
+
+with open(path, encoding="utf-8", newline="") as f:
+    text = f.read()
+expected = parse(text)
+sandbox = expected.setdefault("sandbox", {})
+if not isinstance(sandbox, dict):
+    refuse()
+entries = sandbox.get("external_workers")
+if entries is None:
+    entries = sandbox["external_workers"] = []
+elif not isinstance(entries, list) or any(not isinstance(w, dict) for w in entries):
+    refuse()
+elif not entries:
+    # /model serializes a zero-worker sandbox as a static array. TOML forbids
+    # extending it with [[...]]. Only remove a unique empty assignment, and
+    # prove below that this affected exactly the intended key.
+    empty = re.compile(
+        r'''(?m)^[ \t]*(?:(?:sandbox|"sandbox"|'sandbox')[ \t]*\.[ \t]*)?'''
+        r'''(?:external_workers|"external_workers"|'external_workers')[ \t]*=[ \t]*'''
+        r'\[[ \t\r\n]*\][ \t]*(?=#|\r?$)'
+    )
+    text, count = empty.subn("", text)
+    if count != 1:
+        refuse()
+else:
+    matches = sum(w.get("name") == worker for w in entries)
+    if matches > 1:
+        refuse()
+    if matches:
+        sys.exit(42)
+
+if not text:
+    text = """# LunarWing tenant configuration (auto-generated by lunarwing-mt-admin.sh).
+#
+# Priority: env var > this file > database settings > defaults.
+# The external-worker blocks below wire create_job(mode: "<name>") to the
+# per-tenant worker containers. Hand edits outside these blocks are preserved.
+"""
+with open(3, encoding="utf-8", newline="") as f:
+    token = f.read().removesuffix("\n")
+entry = {
+    "name": worker,
+    "url": f"ws://127.0.0.1:{port}/ws/agent",
+    "auth_token": token,
+    "timeout_ms": int(timeout),
+}
+if worker in ("opencode", "opencode2", "lunardepth"):
+    entry["supports_credentials"] = False
+entries.append(entry)
+text += f'\n# External worker: {worker} — create_job(mode: "{worker}")\n[[sandbox.external_workers]]\n'
+text += "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in entry.items())
+if parse(text) != expected:
+    refuse()
+with open(path, "w", encoding="utf-8", newline="") as f:
+    f.write(text)
+PY
+}
+
 ensure_external_worker_config() {
   local name="$1"      # tenant name
   local worker="$2"    # logical worker name, matches create_job mode
@@ -1182,17 +1296,24 @@ ensure_external_worker_config() {
 
   local state_dir env_path config_path wss_port auth_token default_timeout_ms
 
-  if [[ "$worker" == "kimi" ]] && ! tenant_worker_enabled "$name" kimi; then
-    say "kimi worker not selected for $name (skipping external-worker config)"
+  # WI#1257/WI#1288: every managed lane is gated on the tenant's persisted
+  # selection, not just kimi/opencode2/lunardepth. Ports are reserved for all
+  # five lanes regardless of selection (ports-registry keeps them independent),
+  # so a reserved port alone used to be enough to write a pebble or opencode v1
+  # entry — and `_start_tenant_workers` gates the *container* on selection. An
+  # unselected lane therefore ended up configured in the daemon and advertised
+  # for dispatch with nothing listening on its port: the daemon's boot liveness
+  # probe reported it unreachable (os error 111) on every boot, forever.
+  # Read selection BEFORE any port lookup, so an unselected lane never queries
+  # or writes anything.
+  local selection_rc=0
+  tenant_worker_enabled "$name" "$worker" || selection_rc=$?
+  if (( selection_rc == 1 )); then
+    say "$worker worker not selected for $name (skipping external-worker config)"
     return 0
-  fi
-  if [[ "$worker" == "opencode2" ]] && ! tenant_worker_enabled "$name" opencode2; then
-    say "opencode2 worker not selected for $name (skipping external-worker config)"
-    return 0
-  fi
-  if [[ "$worker" == "lunardepth" ]] && ! tenant_worker_enabled "$name" lunardepth; then
-    say "LunarDepth worker not selected for $name (skipping external-worker config)"
-    return 0
+  elif (( selection_rc != 0 )); then
+    say "cannot confirm $worker selection for tenant '$name' in the ports registry; skipping worker edit" >&2
+    return 1
   fi
   state_dir="$(tenant_state_dir "$name")"
   env_path="$(tenant_env_dir "$name")/lunarwing.env"
@@ -1214,11 +1335,23 @@ ensure_external_worker_config() {
     default_timeout_ms=14400000
   fi
 
-  # Already configured? Upgrade only the exact legacy timeout, then skip so
-  # re-runs / patch-env are idempotent. The daemon's
-  # TOML writer emits `name = "<worker>"` identically, so this also matches a
-  # file that has been load-modify-saved by `/model`.
-  if [[ -f "$config_path" ]] && grep -q "name = \"$worker\"" "$config_path" 2>/dev/null; then
+  # WI#390: root edits a private snapshot only. Read and publish as the tenant.
+  tenant_mkdir_p "$name" "$state_dir" || return 1
+  local staged_cfg edit_status=0
+  staged_cfg="$(mktemp)" || return 1
+  if [[ -e "$config_path" || -L "$config_path" ]] &&
+     ! _stage_external_worker_config "$name" "$config_path" "$staged_cfg"; then
+    rm -f -- "$staged_cfg"
+    return 1
+  fi
+  if ! auth_token="$(resolve_worker_auth_token "$name" "$env_path")" || [[ -z "$auth_token" ]]; then
+    rm -f -- "$staged_cfg"
+    return 1
+  fi
+  _append_external_worker_config "$staged_cfg" "$worker" "$wss_port" "$default_timeout_ms" \
+    3<<<"$auth_token" || edit_status=$?
+  if [[ "$edit_status" -eq 42 ]]; then
+    rm -f -- "$staged_cfg"
     upgrade_external_worker_credentials "$name" "$worker" "$config_path" \
       || die "failed to disable unsupported credential grants for '$worker' in $config_path"
     local upgrade_status=0
@@ -1233,7 +1366,7 @@ ensure_external_worker_config() {
     # re-provisioning; the worker units pick up the same value on their next
     # render because both read it through resolve_worker_auth_token().
     local auth_status=0
-    upgrade_external_worker_auth_token "$name" "$worker" "$config_path" "$env_path" \
+    upgrade_external_worker_auth_token "$name" "$worker" "$config_path" "$env_path" "$auth_token" \
       || auth_status=$?
     case "$auth_status" in
       0 | 1) ;;
@@ -1242,70 +1375,14 @@ ensure_external_worker_config() {
     return 0
   fi
 
-  # Scoped worker credential (WI#205). Derived through the shared resolver so
-  # the value can never drift from what the worker container's
-  # AGENT_AUTH_TOKEN will be; tenants provisioned before WORKER_AUTH_TOKEN
-  # existed fall back to the gateway bearer until their next lifecycle pass
-  # migrates both sides together. Run-166 LF-2: a resolver refusal is fatal —
-  # a config.toml without the credential would run the worker bridge with
-  # auth disabled on its loopback port.
-  if ! auth_token="$(resolve_worker_auth_token "$name" "$env_path")"; then
-    return 1
-  fi
-
-  # add-tenant runs before the daemon ever starts, so config.toml usually does
-  # not exist yet — create it with a header. Appending a fresh
-  # `[[sandbox.external_workers]]` array-of-tables to an existing file is valid
-  # TOML because we only ever append when no entry for this array exists yet.
-  #
-  # WI#390: stage the current content (read as the tenant), extend the staged
-  # copy as root, and commit through the tenant-side atomic writer — root never
-  # opens the tenant-writable config.toml for writing, so a pre-placed or raced
-  # symlink there cannot redirect the write.
-  sudo -u "$name" mkdir -p "$state_dir"
-  local staged_cfg
-  staged_cfg="$(mktemp)" || return 1
-  if [[ -f "$config_path" ]] \
-    && ! tenant_cat "$name" "$config_path" >"$staged_cfg"; then
-    rm -f -- "$staged_cfg"
-    return 1
-  fi
-  if [[ ! -s "$staged_cfg" ]]; then
-    cat >>"$staged_cfg" <<'HDR'
-# LunarWing tenant configuration (auto-generated by lunarwing-mt-admin.sh).
-#
-# Priority: env var > this file > database settings > defaults.
-# The external-worker blocks below wire create_job(mode: "<name>") to the
-# per-tenant worker containers. Hand edits outside these blocks are preserved.
-HDR
-  fi
-
-  {
-    printf '\n# External worker: %s — create_job(mode: "%s")\n' "$worker" "$worker"
-    printf '[[sandbox.external_workers]]\n'
-    printf 'name = "%s"\n' "$worker"
-    printf 'url = "ws://127.0.0.1:%s/ws/agent"\n' "$wss_port"
-    if [[ -n "$auth_token" ]]; then
-      printf 'auth_token = "%s"\n' "$auth_token"
-    fi
-    printf 'timeout_ms = %s\n' "$default_timeout_ms"
-    if [[ "$worker" == "opencode" || "$worker" == "opencode2" || "$worker" == "lunardepth" ]]; then
-      printf 'supports_credentials = false\n'
-    fi
-  } >>"$staged_cfg"
-
-  if ! write_tenant_file_atomic "$name" "$config_path" 600 owned-parent <"$staged_cfg"; then
+  if [[ "$edit_status" -ne 0 ]] ||
+     ! _publish_external_worker_config "$name" "$config_path" "$staged_cfg"; then
     rm -f -- "$staged_cfg"
     return 1
   fi
   rm -f -- "$staged_cfg"
 
-  if [[ -z "$auth_token" ]]; then
-    say "WARNING: GATEWAY_AUTH_TOKEN not found in $env_path;" \
-        "'$worker' worker config written WITHOUT auth_token (connections will fail until set)"
-  fi
-
-  say "wrote $worker external-worker config to $config_path (ws://127.0.0.1:$wss_port/ws/agent)"
+  say "wrote $worker external-worker config to $config_path"
 }
 
 # ── Worker proxied-tool grant (WI#324, KL-15(a)) ──────────────────────────────
@@ -1670,6 +1747,172 @@ PY
     return 1
   fi
   say "removed retired '$worker' route from $config_path"
+}
+
+# Edit a private snapshot and return only the lane names actually removed.
+# Decisions use the complete parsed entries. The text scan only locates the
+# lines to cut, and must agree with both the entry and the final document.
+_remove_unselected_worker_entries() {  # <snapshot> <lane=generated_url>...
+  python3 -I - "$@" <<'PY'
+import re
+import sys
+import tomllib
+
+path = sys.argv[1]
+generated_urls = dict(arg.split("=", 1) for arg in sys.argv[2:])
+fields = {"name": str, "url": str, "auth_token": str, "timeout_ms": int, "supports_credentials": bool}
+header = re.compile(r"^\s*\[\[\s*sandbox\s*\.\s*external_workers\s*\]\]\s*(?:#.*)?$")
+
+
+def parse(text):
+    # Removing the last array-of-tables can also remove an implicit [sandbox].
+    try:
+        doc = tomllib.loads(text)
+    except (ValueError, RecursionError):
+        raise SystemExit("cannot parse worker configuration")
+    sandbox = doc.setdefault("sandbox", {})
+    if not isinstance(sandbox, dict):
+        raise SystemExit("invalid sandbox configuration")
+    workers = sandbox.setdefault("external_workers", [])
+    if not isinstance(workers, list) or any(not isinstance(w, dict) for w in workers):
+        raise SystemExit("invalid external worker list")
+    return doc
+
+
+def generated_lines(start, lane, entry):
+    # Generated entries have one scalar per line. Keep standalone comments
+    # (including notes for the next table) and all unrelated whitespace.
+    body = []
+    for i in range(start + 1, len(lines)):
+        line = lines[i].strip()
+        if line.startswith("["):
+            break
+        if line and not line.startswith("#"):
+            body.append(i)
+    try:
+        if tomllib.loads("".join(lines[i] for i in body)) != entry:
+            return None
+    except (ValueError, RecursionError):
+        return None
+    body.append(start)
+    if start and lines[start - 1].strip() in (
+        f"# External worker: {lane}",
+        f'# External worker: {lane} — create_job(mode: "{lane}")',
+    ):
+        body.append(start - 1)
+    return body
+
+
+with open(path, encoding="utf-8", newline="") as handle:
+    text = handle.read()
+expected = parse(text)
+workers = expected["sandbox"]["external_workers"]
+lines = text.splitlines(keepends=True)
+headers = [i for i, line in enumerate(lines) if header.match(line)]
+drop = set()
+removed = {}
+for lane, url in generated_urls.items():
+    indices = [i for i, w in enumerate(workers) if w.get("name") == lane]
+    if not indices:
+        continue
+    idx = indices[0]
+    entry = workers[idx]
+    if len(indices) != 1 or len(headers) != len(workers):
+        reason = "ambiguous worker layout"
+    elif not url or entry.get("url") != url:
+        reason = "custom or unconfirmed endpoint"
+    elif any(type(value) is not fields.get(key) for key, value in entry.items()):
+        reason = "additional settings"
+    elif "supports_credentials" in entry and (
+        lane not in ("opencode", "opencode2", "lunardepth") or entry["supports_credentials"]
+    ):
+        reason = "custom credential policy"
+    else:
+        block = generated_lines(headers[idx], lane, entry)
+        if block is not None:
+            drop.update(block)
+            removed[idx] = lane
+            continue
+        reason = "ambiguous worker layout"
+    # Never echo a configured endpoint, credential, or arbitrary TOML value.
+    print(f"preserved unselected external worker '{lane}': {reason}", file=sys.stderr)
+
+if not removed:
+    sys.exit(0)
+result = "".join(line for i, line in enumerate(lines) if i not in drop)
+expected["sandbox"]["external_workers"] = [w for i, w in enumerate(workers) if i not in removed]
+if parse(result) != expected:
+    raise SystemExit("reconciliation would change unrelated configuration")
+with open(path, "w", encoding="utf-8", newline="") as handle:
+    handle.write(result)
+print(*removed.values())
+PY
+}
+
+# WI#1257/WI#1288: drop the daemon entry of a lane this tenant no longer
+# selects. A fresh write is gated on selection (see
+# `ensure_external_worker_config`), but a tenant provisioned before that gate
+# still carries a stale `[[sandbox.external_workers]]` block — the daemon keeps
+# dialing a port no container answers, so every boot logs the lane unreachable
+# (os error 111) with no `reachable again` line. This is the reconciliation
+# path: it never enables a lane, never edits a selected lane's settings, and
+# leaves operator-managed entries and unrelated TOML alone.
+#
+# Tenant-safe file handling, like every other writer in this module: the
+# config is read AS THE TENANT into a root-private staging copy (WI#390 — root
+# never opens the tenant-writable path), edited as root, and committed through
+# the tenant-side atomic writer. A symlink, named pipe, unreadable or
+# non-regular config is left untouched and reported.
+#
+# Return 0 on success, including preserved entries that need operator review.
+# A refusal or failed write returns 1 and stops provisioning or patch-env.
+reconcile_unselected_external_worker_config() {  # <tenant>
+  local name="$1" lane wss_port config_path staged removed selection_rc
+  local -a generated_urls=()
+
+  # Each read must confirm the tenant and the lane. A failed lookup cancels
+  # the whole removal pass, including any earlier candidates.
+  for lane in pebble opencode kimi opencode2 lunardepth; do
+    selection_rc=0
+    tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+    if (( selection_rc == 0 )); then
+      continue
+    elif (( selection_rc != 1 )); then
+      say "cannot confirm $lane selection for tenant '$name' in the ports registry; leaving its external-worker config untouched" >&2
+      return 1
+    fi
+    # A missing reservation cannot establish ownership.
+    if wss_port="$(ports_get "$name" "${lane}_wss" 2>/dev/null)" && [[ "$wss_port" =~ ^[1-9][0-9]*$ ]]; then
+      generated_urls+=("${lane}=ws://127.0.0.1:${wss_port}/ws/agent")
+    else
+      generated_urls+=("${lane}=")
+    fi
+  done
+  [[ "${#generated_urls[@]}" -gt 0 ]] || return 0
+
+  config_path="$(tenant_state_dir "$name")/config.toml"
+  # An absent config has nothing to reconcile; a present-but-unreadable one is
+  # a refusal, not a clean pass (worker_config_consistency makes the same
+  # distinction).
+  [[ -e "$config_path" || -L "$config_path" ]] || return 0
+  staged="$(mktemp)" || return 1
+  if ! _stage_external_worker_config "$name" "$config_path" "$staged" ||
+     ! removed="$(_remove_unselected_worker_entries "$staged" "${generated_urls[@]}")"; then
+    rm -f -- "$staged"
+    say "could not reconcile the unselected external-worker entries in $config_path; leaving it untouched" >&2
+    return 1
+  fi
+  if [[ -z "$removed" ]]; then
+    rm -f -- "$staged"
+    return 0
+  fi
+  if ! _publish_external_worker_config "$name" "$config_path" "$staged"; then
+    rm -f -- "$staged"
+    say "could not safely write the reconciled $config_path for tenant '$name'" >&2
+    return 1
+  fi
+  rm -f -- "$staged"
+  say "removed unselected external-worker route(s) from $config_path: $removed"
 }
 
 _nanocode_openrc_service_known() {

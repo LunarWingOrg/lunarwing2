@@ -623,7 +623,19 @@ with_tenant_lifecycle_lock() {
     unset LUNARWING_MT_ACTIVE_LIFECYCLE_LOCK_FD LUNARWING_MT_ACTIVE_LIFECYCLE_LOCK_TENANT
   fi
   if [[ "$owns_lock" == true ]]; then
-    flock -u "$lock_fd" || result=1
+    # WI#1290: a failed release must never rewrite the callback's status. The
+    # boundary's exit code is a contract (stop_tenant_for_upgrade returns 20 for
+    # a pre-stop refusal); coercing it to 1 made the upgrade wrapper classify a
+    # refusal from a marker instead, and a marker this run cannot read turns a
+    # proven refusal into a full recovery against a tenant that never stopped.
+    if ! flock -u "$lock_fd"; then
+      say "WARNING: could not release the tenant lifecycle lock for '$name'; the descriptor is closed instead" >&2
+      if ((result == 0)); then
+        # A silent success would claim work this process can no longer vouch
+        # for; the closed descriptor releases the lock anyway.
+        result=1
+      fi
+    fi
     exec {lock_fd}>&-
   fi
   if [[ "$caller_errexit" == true ]]; then set -e; else set +e; fi
@@ -831,18 +843,31 @@ tenant_weechat_enabled() {
   [[ "$val" != "false" ]]
 }
 
-# Whether a supported external worker (pebble|opencode|kimi|opencode2) is selected for this
-# tenant. The selection is persisted at add-tenant into
+# Whether a supported external worker is selected for this tenant.
+# The selection is persisted at add-tenant into
 # .tenants[<name>].workers.<worker> and gates start_tenant_<worker> — otherwise a
 # tenant would start every worker whose SHARED host image happens to exist,
 # regardless of what was chosen (see docs/proposals/PER_TENANT_WORKER_GATING.md).
 # Absent key = false (OFF): a tenant provisioned before this flag existed does not
 # auto-start workers until re-selected via `add-tenant <name> --with-<worker>`.
+# Return 0 for selected, 1 for unselected, 2 for unknown. Only 1 permits cleanup.
 tenant_worker_enabled() {
-  local name="$1" worker="$2"
-  local val
-  val="$(jq -r ".tenants[\"$name\"].workers[\"$worker\"] // false" "$PORTS_REGISTRY" 2>/dev/null)"
-  [[ "$val" == "true" ]]
+  local name="$1" worker="$2" val
+  # Require one registry document and an existing tenant on this very read.
+  # Default only absent keys; explicit nulls and strings are invalid flags.
+  val="$(jq -s --arg name "$name" --arg worker "$worker" '
+    select(length == 1)
+    | .[0].tenants[$name] | select(type == "object")
+    | if has("workers") then .workers else {} end
+    | select(type == "object")
+    | if has($worker) then .[$worker] else false end
+    | select(type == "boolean")
+  ' "$PORTS_REGISTRY" 2>/dev/null)" || return 2
+  case "$val" in
+    true) return 0 ;;
+    false) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 # OpenRC worker pause state. Existing enabled workers default to running when
