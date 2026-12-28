@@ -1178,6 +1178,14 @@ rm -f "$MT_FIXTURE/env/vision.env"
 
 # 09-worker-config.sh: the external-worker config writer must refuse a
 # symlinked config.toml in the tenant state dir.
+#
+# WI#1288: this section pins the writer's file handling, not its selection
+# gate, so the fixture needs an explicit Pebble selection — the writer now
+# refuses an unselected lane before it looks at any path. The stub is scoped to
+# this section and the real registry reader is restored below, so the later
+# registry-backed sections keep testing the real thing.
+REAL_TENANT_WORKER_ENABLED_DEF="$(declare -f tenant_worker_enabled)"
+tenant_worker_enabled() { [[ "$1" == fixture-tenant && "$2" == pebble ]]; }
 printf 'WORKER_AUTH_TOKEN=fixture-worker-token\n' >"$MT_FIXTURE/env/lunarwing.env"
 chmod 600 "$MT_FIXTURE/env/lunarwing.env"
 ln -s "$sensitive" "$MT_FIXTURE/state/config.toml"
@@ -1196,6 +1204,20 @@ else
   echo "  FAIL: external-worker config refused a clean target"; failures=$((failures + 1))
 fi
 rm -f "$MT_FIXTURE/state/config.toml"
+# WI#1288: an unselected lane must now write nothing at all — the gate is what
+# stops the daemon from dialing a lane with no container.
+rm -f "$MT_FIXTURE/state/config.toml"
+if ( ensure_external_worker_config fixture-tenant opencode opencode_wss ) >/dev/null 2>&1; then
+  if [[ -e "$MT_FIXTURE/state/config.toml" ]]; then
+    echo "  FAIL: unselected opencode wrote daemon config"; failures=$((failures + 1))
+  else
+    echo "  PASS: unselected opencode writes no daemon config"
+  fi
+else
+  echo "  FAIL: unselected opencode refused instead of skipping"; failures=$((failures + 1))
+fi
+rm -f "$MT_FIXTURE/state/config.toml"
+eval "$REAL_TENANT_WORKER_ENABLED_DEF"
 
 # 09-worker-config.sh (HH-4): prepare_pebble_workspace must refuse a symlinked
 # workspace and leave it in place — no root chown/chmod may follow it. The
