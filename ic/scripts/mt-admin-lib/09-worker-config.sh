@@ -1696,6 +1696,16 @@ reconcile_unselected_external_worker_config() {  # <tenant>
   local name="$1" lane config_path staged_in staged_out edit_status=0
   local -a stale=()
 
+  # An unreadable or absent registry makes tenant_worker_enabled answer false
+  # for EVERY lane (it defaults to off), and a destructive pass must never run
+  # on an unknown tenant state: that would strip every route the tenant has.
+  # Fail safe and leave the config alone — the write path is the one that must
+  # refuse, this one must not act.
+  if ! tenant_exists_in_registry "$name"; then
+    say "cannot confirm tenant '$name' in the ports registry; leaving its external-worker config untouched" >&2
+    return 1
+  fi
+
   for lane in pebble opencode kimi opencode2 lunardepth; do
     tenant_worker_enabled "$name" "$lane" && continue
     stale+=("$lane")
