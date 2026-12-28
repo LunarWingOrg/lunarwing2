@@ -895,6 +895,26 @@ PEM private key, PKCS#12 bundle, or generic API token in existing vendor
 content: review refresh-vendor diffs and `LUNARWING-PATCH.md` edits for those
 shapes.
 
+A pin is a fingerprint, never a rule or a path allowlist, so a pin that has
+drifted silently suppresses nothing while still reading like coverage. Two
+drift shapes turn that into a red release branch for a reason nobody can see
+from the diff: a line shift in a pinned file turns a live pin into a dead one,
+so the finding it suppressed comes back and fails `secret-detection`; and a pin
+naming an untracked file, or a line past the end of its file, can never match.
+`ci-config` runs `.gitlab/scripts/check_gitleaksignore.py` to refuse both
+shapes, plus globs, duplicates and malformed entries, on the change that
+drifted the pin instead of on the release branch.
+`.gitlab/tests/test_gitleaksignore_guard.py` covers the refusal paths and
+requires the committed pin set to satisfy the guard.
+
+The guard is deliberately structural: it reads the tree, not the scanner, so it
+needs no Gitleaks image and no network. Whether a *well-formed* pin still
+matches a live finding is a scanner question and stays with `secret-detection` —
+a pin can be in range and still dead if the finding moved within its file, so a
+green guard is not evidence that a scan would pass. To measure that, replay the
+pinned image over the tree with no ignore file present and diff the reported
+`path:rule:line` fingerprints against the pin set.
+
 `scan-secrets.sh` makes up to `SCAN_SECRETS_CLEANUP_ATTEMPTS` removal attempts
 per temporary root (1–5, default 3), waiting `SCAN_SECRETS_CLEANUP_DELAY`
 seconds between attempts (0–5, default 2). Each override must be a single
