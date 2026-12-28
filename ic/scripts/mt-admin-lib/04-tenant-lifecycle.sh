@@ -1057,6 +1057,11 @@ add_tenant() {
     || die "could not safely write the opencode2 external-worker config for tenant '$name'"
   ensure_external_worker_config "$name" "lunardepth" "lunardepth_wss" \
     || die "could not safely write the LunarDepth external-worker config for tenant '$name'"
+  # WI#1288: resume keeps prior selections even if --with-* flags are omitted.
+  # Clean up generated routes that predate selection gating, using the current
+  # registry selection. Customized or ambiguous entries need operator review.
+  reconcile_unselected_external_worker_config "$name" \
+    || die "could not safely reconcile the unselected external-worker entries for tenant '$name'"
   if [[ "$with_lunardepth" == "true" ]]; then
     configure_lunardepth "$name" "$lunardepth_model" "$lunardepth_base_url" "$lunardepth_api_key" \
       "$lunardepth_allow_insecure" "$lunardepth_allow_placeholder" \

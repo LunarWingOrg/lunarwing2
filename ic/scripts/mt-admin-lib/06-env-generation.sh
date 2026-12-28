@@ -3231,8 +3231,8 @@ tenant_cat() {  # <tenant> <file>
   fi
 }
 
-# WI#882: a bounded read of one tenant-owned regular file, for report-only
-# callers such as `status`. Root never resolves the tenant-writable path
+# WI#882: a bounded read of one tenant-owned regular file, used by `status`
+# and the worker config editor. Root never resolves the tenant-writable path
 # itself (WI#390): the type check and the read both run under the tenant
 # account, so a symbolic link, a named pipe, a device or a directory at the
 # path is refused there. The bounds are held on the caller's side as well: the
@@ -3240,11 +3240,11 @@ tenant_cat() {  # <tenant> <file>
 # `timeout`, and the reader stops at <max_bytes>, so neither a path that blocks
 # nor one that never ends can hold up or flood the caller.
 #
-# The content goes to stdout. Non-zero when the path is absent, is a link or
-# not a regular file, cannot be read as the tenant, or a bound was hit. A
-# caller that is neither the tenant nor able to become it without a password
-# gets the same non-zero answer (`sudo -n`): a report must not wait at a
-# prompt.
+# The content goes to stdout. A successful read may be a prefix: head -c
+# succeeds at the byte limit. Editors must request an extra byte and reject
+# oversized results. A missing, linked, non-regular or unreadable file or a
+# timeout returns non-zero. Callers must be the tenant or be able to switch
+# to that account without a prompt (`sudo -n`).
 tenant_read_regular_file_bounded() {  # <tenant> <file> [max_bytes=1048576] [timeout_secs=5]
   local name="$1" path="$2" max_bytes="${3:-1048576}" secs="${4:-5}"
   local -a drop=(sudo -n -u "$name") status
@@ -4004,6 +4004,10 @@ patch_tenant_env() {
     || die "could not safely write the opencode2 external-worker config for tenant '$name'"
   ensure_external_worker_config "$name" "lunardepth" "lunardepth_wss" \
     || die "could not safely write the LunarDepth external-worker config for tenant '$name'"
+  # WI#1288: patch-env and upgrade-tenant remove identifiable generated routes
+  # for unselected lanes and report preserved entries for operator review.
+  reconcile_unselected_external_worker_config "$name" \
+    || die "could not safely reconcile the unselected external-worker entries for tenant '$name'"
 }
 
 extract_host_from_url() {

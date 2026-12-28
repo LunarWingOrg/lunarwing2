@@ -13,7 +13,6 @@ tenant_env_dir() { printf '%s/env\n' "$fixture"; }
 tenant_worker_enabled() { return 0; }
 ports_get() { printf '20001\n'; }
 resolve_worker_auth_token() { printf 'synthetic-worker-token'; }
-tenant_cat() { cat -- "$2"; }
 write_tenant_file_atomic() {
   [[ "$3" == 600 && "$4" == owned-parent ]]
   cat >"$2"
@@ -23,9 +22,11 @@ sudo() { [[ "$1" != -u ]] || shift 2; command "$@"; }
 say() { :; }
 mkdir -p "$fixture/state" "$fixture/env"
 config="$fixture/state/config.toml"
+# Run the bounded config reader as the invoking account, without real sudo.
+tenant="$(id -un)"
 
 for worker in opencode opencode2 kimi pebble; do
-  ensure_external_worker_config fixture "$worker" "${worker}_wss"
+  ensure_external_worker_config "$tenant" "$worker" "${worker}_wss"
 done
 python3 - "$config" <<'PY'
 import sys, tomllib
@@ -61,7 +62,7 @@ auth_token = "synthetic-worker-token"
 TOML
 cp "$config" "$fixture/before.toml"
 for worker in opencode opencode2; do
-  ensure_external_worker_config fixture "$worker" "${worker}_wss"
+  ensure_external_worker_config "$tenant" "$worker" "${worker}_wss"
 done
 python3 - "$fixture/before.toml" "$config" <<'PY'
 import sys, tomllib
@@ -76,7 +77,7 @@ print('PASS: existing OpenCode entries converge without unrelated TOML changes')
 PY
 cp "$config" "$fixture/after.toml"
 for worker in opencode opencode2; do
-  ensure_external_worker_config fixture "$worker" "${worker}_wss"
+  ensure_external_worker_config "$tenant" "$worker" "${worker}_wss"
 done
 cmp "$config" "$fixture/after.toml"
 printf 'PASS: repeated migration is byte-idempotent\n'
@@ -91,7 +92,7 @@ for kind in malformed duplicate misleading-string; do
       ;;
   esac
   cp "$config" "$fixture/unsafe.toml"
-  if upgrade_external_worker_credentials fixture opencode "$config"; then
+  if upgrade_external_worker_credentials "$tenant" opencode "$config"; then
     printf 'FAIL: accepted %s config\n' "$kind" >&2
     exit 1
   fi
@@ -100,7 +101,7 @@ done
 printf 'PASS: malformed, duplicate and misleading headers cannot change config\n'
 
 cp "$fixture/before.toml" "$config"
-if (write_tenant_file_atomic() { return 1; }; upgrade_external_worker_credentials fixture opencode "$config"); then
+if (write_tenant_file_atomic() { return 1; }; upgrade_external_worker_credentials "$tenant" opencode "$config"); then
   printf 'FAIL: ignored tenant writer refusal\n' >&2
   exit 1
 fi
