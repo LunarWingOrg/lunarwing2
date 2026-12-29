@@ -560,4 +560,86 @@ data: test
             ]
         );
     }
+
+    // RUSTSEC-2026-0733: a valid stream may begin with a UTF-8 byte order
+    // mark. Slicing the first chunk at byte index 1 does not land on a char
+    // boundary, so these two cases panicked before the BOM_LEN fix.
+    #[tokio::test]
+    async fn leading_bom_is_skipped() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![Ok::<_, ()>(
+                "\u{feff}data: first event\nid: 1\n\ndata: second event\n\n"
+            )]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![
+                Event {
+                    event: "message".to_string(),
+                    id: "1".to_string(),
+                    data: "first event".to_string(),
+                    ..Default::default()
+                },
+                Event {
+                    event: "message".to_string(),
+                    id: "1".to_string(),
+                    data: "second event".to_string(),
+                    ..Default::default()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn leading_bom_split_across_chunks() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![
+                Ok::<_, ()>("\u{feff}"),
+                Ok::<_, ()>("data: first event\n"),
+                Ok::<_, ()>("\ndata: second event\n\n"),
+            ]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![
+                Event {
+                    event: "message".to_string(),
+                    data: "first event".to_string(),
+                    ..Default::default()
+                },
+                Event {
+                    event: "message".to_string(),
+                    data: "second event".to_string(),
+                    ..Default::default()
+                },
+            ]
+        );
+    }
+
+    // The BOM-free path must keep behaving exactly as it did before the fix.
+    #[tokio::test]
+    async fn no_leading_bom_is_unchanged() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![Ok::<_, ()>(
+                "data: first event\nid: 1\n\ndata: second event\n\n"
+            )]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![
+                Event {
+                    event: "message".to_string(),
+                    id: "1".to_string(),
+                    data: "first event".to_string(),
+                    ..Default::default()
+                },
+                Event {
+                    event: "message".to_string(),
+                    id: "1".to_string(),
+                    data: "second event".to_string(),
+                    ..Default::default()
+                },
+            ]
+        );
+    }
 }
