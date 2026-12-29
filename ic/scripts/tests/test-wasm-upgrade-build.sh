@@ -180,7 +180,8 @@ else
   fail 'upgrade-tenant does not enable strict WASM build mode'
 fi
 # shellcheck disable=SC2016
-if grep -Fq 'tenant_worker_enabled "$name" opencode' "$UPGRADE_LIB"; then
+if grep -Fq 'tenant_worker_selection "$name" upgrade_workers' "$UPGRADE_LIB" &&
+   grep -Fq '"${upgrade_workers[opencode]}"' "$UPGRADE_LIB"; then
   pass 'upgrade-tenant honours persisted OpenCode worker selection'
 else
   fail 'upgrade-tenant ignores persisted OpenCode worker selection'

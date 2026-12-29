@@ -85,3 +85,65 @@ threading the same flags through import's `add-tenant` call.
   the operator's choice, unchanged semantics).
 - Not tearing down already-running workers on disable (one-directional, like
   darkirc; teardown remains a manual op).
+
+## The gate is fail-closed on unknown registry state (WI#1293)
+
+The reader above has since become a three-state gate and gained a single
+definition. `tenant_worker_enabled <name> <worker>` returns:
+
+| rc | meaning |
+|----|---------|
+| 0 | selected |
+| 1 | unselected (an absent key is unselected) |
+| 2 | **unknown** — the registry could not be confirmed |
+
+A corrupt document, a multi-document file, an array-valued `tenants`, a
+missing tenant or a non-boolean flag (string `"true"`, explicit `null`) all
+return 2. Cleanup requires a confirmed decision.
+
+The single definition lives in `ic/scripts/mt-admin-lib/00-worker-selection.sh`.
+It is sourced by `mt-admin-lib/00-common.sh` (so every mt-admin call site has
+it) and directly by `ic/scripts/lunarwing-port-drift-preflight.sh`. **No caller
+may re-declare it** — the fail-open divergence WI#1293 fixed existed precisely
+because the drift preflight carried its own two-state copy.
+
+`tenant_worker_selection <name> <choices> <error> [init]` reads each lane in
+`LUNARWING_MANAGED_WORKER_LANES` once per pass. It fills the caller's
+associative array with `true` or `false`. A failed read clears the array,
+names every affected lane in `error` and returns 2. Use those choices for
+the entire pass. The wrapper's stop boundary and the post-promotion refresh
+each make a fresh decision because the registry may have changed since the
+candidate build.
+
+For OpenRC runtime decisions, `tenant_worker_decision` reads the selection
+and `worker_runtime.<lane>.desired_running` from the same document. A selected
+lane defaults to running when the field is absent. Only boolean `false`
+means `paused`. An invalid runtime entry makes the decision unknown. A pause
+preserves the lane's selection for image builds. Systemd ignores this field.
+
+Behavior on an unknown decision:
+
+- `lunarwing-port-drift-preflight.sh` — marks a FAIL per unconfirmable lane.
+- `upgrade_refresh_worker_containers` (`mt-admin refresh-worker-containers`) —
+  refuses before distributing any image or touching a container. If only
+  refresh fails and startup completes, both upgrade paths retain any rollback
+  record and report an incomplete upgrade. A persistent registry error can
+  trigger rollback or halt provisioning before database restore. Check the
+  last completed stage and rollback state, repair the registry and complete
+  provisioning and any required restore before starting the tenant. See the
+  [recovery instructions](../ops/WORKER-CONTAINERS.md#rebuilt-image-rollout-image-id-contract).
+- `build-worker-candidates --enabled` — refuses before taking the upgrade lock,
+  long before the tenant is stopped.
+- `upgrade_tenant_locked` (direct upgrade) — refuses before the checkout and
+  the build lock. The endpoint, OpenCode 2 and LunarDepth preflights use
+  exactly the flags passed to the candidate builder.
+- `stop-tenant-for-upgrade` — records `refused` for the current attempt and
+  returns 20 before stopping any service.
+- OpenRC startup leaves the lane's supervision and boot registration alone.
+  Worker startup reports a failed lane and continues with confirmed lanes.
+  Readiness fails, and an absent bridge with unknown intent is an unconfirmed
+  finding in `worker-listeners`.
+- `worker_failure_log` — prints `enabled: unknown` for an unreadable selection.
+
+Regression harnesses: `ic/scripts/tests/test-worker-selection-unknown.sh` and
+`ic/scripts/tests/test-mt-admin-upgrade-build-failure.sh`.

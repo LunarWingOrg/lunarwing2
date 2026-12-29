@@ -2509,8 +2509,10 @@ stop, build only the daemon/bridge/WASM, and promote the candidates to
   holds the lifecycle and applicable DarkIRC writer locks through recovery.
   It supplies an attempt ID to both commands so an initialization failure
   cannot reuse a previous run's marker.
-  - `start`: mt-admin began checking prerequisites (opencode2 builder floor,
-    LunarDepth preflight, DarkIRC scope ID and `migration-ready`).
+  - `start`: mt-admin began checking prerequisites (worker selection,
+    opencode2 builder floor, LunarDepth preflight, DarkIRC scope ID and
+    `migration-ready`). It checks every managed lane again at this boundary.
+    An unreadable selection after the candidate build causes a refusal.
   - `refused`: a prerequisite rejected the upgrade. mt-admin records this
     before releasing the writer lock and returning **20** (`EXIT_STOP_REFUSED`).
     If the command exits early or gets interrupted during cleanup, the
@@ -5296,12 +5298,31 @@ the current image is untouched), skips a deselected lane and an intentionally
 stopped OpenRC lane, and only warns when an image cannot be distributed. On
 OpenRC it stops each stale container's installed `-sup` supervisor before
 removing that container. A failed supervisor stop warns and skips that removal
-without changing boot registration or the lane's desired state. The standalone
-verb removes stale containers but does not start their replacements; follow
-it with `start-tenant <tenant>`:
+without changing boot registration or the lane's desired state.
+
+**Unconfirmed selection (WI#1293).** Refresh confirms every lane before the
+first image transfer. On OpenRC it also checks each selected lane's pause
+state. An unreadable flag refuses the entire refresh. Check the upgrade log
+for the last completed stage and the outcome of any rollback before restarting.
+
+**If startup did not complete**, a persistent registry error can also block
+worker configuration. The direct upgrade may roll back the images and remove
+the rollback record, then fail to patch the environment and leave the tenant
+stopped. The wrapper can exit during `add-tenant` (step 4), before the database
+restore (step 5) and startup (step 6). Repair the named registry entries and
+complete provisioning for the intended version. For rootless adoption, finish
+and verify any pending database restore **before starting the tenant**.
+`--keep-rootful` reuses the existing database.
+
+**If only refresh failed and startup completed**, both upgrade paths return
+nonzero and retain any promotion rollback record. Correct any invalid entries
+for the named lanes in the ports registry. Set `tenant` to the affected tenant's
+name and retry the refresh. After it succeeds, `start-tenant` recreates the
+containers the refresh removed:
 
 ```bash
-sudo ic/scripts/lunarwing-mt-admin.sh refresh-worker-containers <tenant>
+sudo ic/scripts/lunarwing-mt-admin.sh refresh-worker-containers "$tenant" &&
+  sudo ic/scripts/lunarwing-mt-admin.sh start-tenant "$tenant"
 ```
 
 Two related start-time refusals became loud in the same change. An enabled lane

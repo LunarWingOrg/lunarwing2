@@ -217,7 +217,16 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
   task_container="$(worker_task_container_name "$lane" "$name")"
 
   say "=== $lane worker for $name ==="
-  say "enabled: $(tenant_worker_enabled "$name" "$lane" && echo true || echo false)"
+  # WI#1293: a read that could not confirm the selection must never print
+  # "enabled: false" — that reads as an explicit operator choice.
+  local selection_rc=0 selection_label
+  tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+  case "$selection_rc" in
+    0) selection_label="true" ;;
+    1) selection_label="false" ;;
+    *) selection_label="unknown (registry read could not confirm the selection)" ;;
+  esac
+  say "enabled: $selection_label"
   # WI#1288: report both halves of a split lane. A running bridge proves
   # nothing about the published WSS port (the split launcher execs the bridge
   # only after the task runner socket appears), so the task container's own
@@ -236,14 +245,18 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
     say "$role container: $target_name running=$running status=$status image=${image:0:12}"
   done
 
-  local target
+  local target log_rc
   for target in "$container" "$task_container"; do
     # WI#1142: this loop decides whether there is a log to read; it must not be
     # able to end the process on a tenant whose account is gone.
     _ctr_inspect_probe "$name" "$target" || continue
     say "--- last $lines log lines: $target ---"
+    # WI#1294: a `||` operand makes the pipeline's status the last command's, so
+    # `set -euo pipefail` can never end the report on a half-read log.
+    log_rc=0
     _ctr "$name" logs --tail "$lines" "$target" 2>&1 \
-      | _worker_log_display '  ' \
+      | _worker_log_display '  ' || log_rc=$?
+    (( log_rc == 0 )) \
       || say "  (the log of $target could not be read or redacted completely)"
   done
 
@@ -281,8 +294,13 @@ _worker_unit_failure_evidence() {  # <tenant> <unit> <lines>
   fi
   # The tenant's persistent journal may outlive the user manager.
   say "  --- last $lines journal lines: $unit ---"
-  _worker_journal_tail "$name" "$unit" "$lines" \
-    || say "  (the journal of $unit could not be read or redacted completely)"
+  # WI#1294: the reader's nonzero return must reach `say`, and only then. As an
+  # `if` condition it is exempt from `set -e`, so an early abort inside the
+  # reader cannot end the report before this notice, the second unit and the
+  # trailing redaction advisory have printed.
+  if ! _worker_journal_tail "$name" "$unit" "$lines"; then
+    say "  (the journal of $unit could not be read or redacted completely)"
+  fi
 }
 
 # WI#1288: read one systemd user unit's journal as the tenant, bounded in
@@ -290,16 +308,26 @@ _worker_unit_failure_evidence() {  # <tenant> <unit> <lines>
 # --user` has no `systemctl` equivalent, so the tenant account and its
 # XDG_RUNTIME_DIR are resolved here; an unresolvable account is reported
 # rather than silently falling back to root's journal.
+#
+# WI#1294: the pipeline is captured, not allowed to end the function. Under
+# `set -euo pipefail` a `journalctl` that prints the records it managed to read
+# and then exits nonzero — a partially-readable journal, or one killed by the
+# 10s bound — used to abort this reader (and, before the caller became
+# errexit-safe, the whole report) before its own failure notice could print.
+# The tail is still printed and still redacted; the nonzero status is what
+# tells the caller the read was incomplete.
 _worker_journal_tail() {  # <tenant> <unit> <lines>
   local name="$1" unit="$2" lines="$3" uid
   uid="$(id -u "$name" 2>/dev/null || true)"
   [[ -n "$uid" ]] || { say "  (cannot resolve the uid of '$name'; journal not read)"; return 1; }
   local -a drop=(sudo -n -u "$name")
   [[ "$(id -un)" != "$name" ]] || drop=()
+  local rc=0
   timeout -k 2 10 "${drop[@]}" \
     env XDG_RUNTIME_DIR="/run/user/$uid" \
     journalctl --user -u "$unit" --no-pager -n "$lines" 2>&1 \
-    | _worker_log_display '    '
+    | _worker_log_display '    ' || rc=$?
+  return "$rc"
 }
 
 # WI#1288: report the init-system evidence for one lane. systemd reads the two
@@ -313,18 +341,29 @@ _worker_init_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_co
     return 0
   }
   say "--- init-system evidence (${INIT_SYSTEM}) ---"
+  # WI#1294: both units are evidence sources, so neither may end the report for
+  # the other. Each reader reports its own gaps and returns success, but a
+  # reader that still fails must not abort the second unit or the trailing
+  # redaction advisory; an `if` condition is exempt from `set -e`.
   case "$INIT_SYSTEM" in
     systemd)
-      _worker_unit_failure_evidence "$name" "${container}.service" "$lines"
-      _worker_unit_failure_evidence "$name" "${task_container}.service" "$lines"
+      if ! _worker_unit_failure_evidence "$name" "${container}.service" "$lines"; then
+        say "  (the evidence of ${container}.service could not be read completely)"
+      fi
+      if ! _worker_unit_failure_evidence "$name" "${task_container}.service" "$lines"; then
+        say "  (the evidence of ${task_container}.service could not be read completely)"
+      fi
       ;;
     openrc)
-      _worker_openrc_failure_evidence "$name" "$lane" "$container" "$task_container" "$lines"
+      if ! _worker_openrc_failure_evidence "$name" "$lane" "$container" "$task_container" "$lines"; then
+        say "  (the OpenRC unit evidence could not be read completely)"
+      fi
       ;;
     *)
       say "  (no unit evidence reader for init system '$INIT_SYSTEM')"
       ;;
   esac
+  return 0
 }
 
 # WI#1288: OpenRC half of the unit evidence. The babysitter unit writes to
@@ -337,7 +376,7 @@ _worker_init_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_co
 _worker_openrc_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_container> <lines>
   local name="$1" lane="$2" container="$3" task_container="$4" lines="$5"
   local initd="${OPENRC_INITD_DIR:-/etc/init.d}" unit log_dir base staged
-  local max_bytes=1048576 bytes
+  local max_bytes=1048576 bytes tail_rc
   for unit in "$container" "$task_container" "${container}-sup" "${task_container}-sup"; do
     if [[ -f "$initd/$unit" ]]; then
       say "  unit $unit: installed ($initd/$unit)"
@@ -360,11 +399,18 @@ _worker_openrc_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_
       continue
     fi
     say "  --- last $lines lines: $log_dir/$base ---"
+    # WI#1294: captured, not allowed to end the loop. A display stage that
+    # fails mid-stream (sed refusing a hostile or oversized line) used to
+    # abort under `set -euo pipefail` before this notice could print and
+    # before the second log file was read at all.
+    tail_rc=0
     tail -n "$lines" "$staged" \
-      | _worker_log_display '    ' \
+      | _worker_log_display '    ' || tail_rc=$?
+    (( tail_rc == 0 )) \
       || say "  ($base could not be read or redacted completely)"
   done
   rm -f -- "$staged"
+  return 0
 }
 
 # WI#882: the readiness pass `_start_tenant_workers` runs after every lane. A
@@ -435,16 +481,17 @@ _worker_lane_readiness() {  # <tenant> <lane> <wss slot>
 # WI#882: returns non-zero if an enabled lane has no WSS port allocated or
 # its port does not answer. Never stops or restarts a lane itself.
 check_tenant_worker_readiness() {  # <tenant>
-  local name="$1" wait_secs lane port verdict age remaining
+  local name="$1" wait_secs lane port verdict age remaining selection_error
   local -a pending=() reported=()
-  local -A lane_deadline=()
+  local -A lane_deadline=() ready_workers=()
   wait_secs="$(_worker_ready_wait_secs)"
 
-  for lane in pebble opencode kimi opencode2 lunardepth; do
-    tenant_worker_enabled "$name" "$lane" || continue
-    if [[ "${INIT_SYSTEM:-}" == "openrc" ]] && ! tenant_worker_desired_running "$name" "$lane"; then
-      continue
-    fi
+  if ! tenant_worker_selection "$name" ready_workers selection_error "${INIT_SYSTEM:-}"; then
+    warn_err "$selection_error; worker readiness is unknown"
+    return 1
+  fi
+  for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
+    [[ "${ready_workers[$lane]}" == true ]] || continue
     pending+=("$lane")
     # WI#994 review ASD-1: only the remainder of the lane's own start budget.
     # An old or undateable container gets deadline "now": one probe, no wait.
@@ -4064,7 +4111,7 @@ worker_listeners() {  # <tenant>
   require_cmd jq
 
   local findings=0 lane container wss_port bindings bad listeners report rc published
-  local inspect_out state pid bridge_running
+  local inspect_out state pid bridge_running decision
   local health_port role
   local -a lanes=(pebble opencode opencode2 kimi lunardepth)
   for lane in "${lanes[@]}"; do
@@ -4256,12 +4303,13 @@ worker_listeners() {  # <tenant>
     # WI#994 review ASM-3: an OpenRC lane whose desired state is stopped is
     # intentionally down (stop-worker), the same state the readiness pass
     # skips — not an unconfirmed bind.
-    if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane" \
-      && [[ "${INIT_SYSTEM:-}" == "openrc" ]] && ! tenant_worker_desired_running "$name" "$lane"; then
+    [[ "$bridge_running" != true ]] || continue
+    if ! tenant_worker_decision "$name" "$lane" "${INIT_SYSTEM:-}" decision; then
+      say "$lane: UNCONFIRMED: cannot determine whether the bridge should run for $name"
+      findings=$((findings + 1))
+    elif [[ "$decision" == paused ]]; then
       say "$lane: intentionally stopped (OpenRC desired_running=false) — skipped"
-      continue
-    fi
-    if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane"; then
+    elif [[ "$decision" == true ]]; then
       say "$lane: UNCONFIRMED: no running bridge container (lunarwing-${lane}-${name}) — cannot confirm the published WSS port is bound"
       findings=$((findings + 1))
     fi

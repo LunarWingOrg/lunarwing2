@@ -64,11 +64,14 @@ declare -A FIXTURE_STATE FIXTURE_BINDINGS FIXTURE_LISTENERS
 # Lanes the tenant has selected; the ASD-4 unconfirmed verdict is scoped to
 # those, so an unselected lane's absent container stays a plain skip.
 declare -A FIXTURE_ENABLED
-tenant_worker_enabled() { [[ -n "${FIXTURE_ENABLED[$2]:-}" ]]; }
 # WI#994 ASM-3: OpenRC lanes can be stopped on purpose (desired_running=false);
 # the audit must not report that state as an unconfirmed bind.
 declare -A FIXTURE_DESIRED_STOPPED
-tenant_worker_desired_running() { [[ -z "${FIXTURE_DESIRED_STOPPED[$2]:-}" ]]; }
+tenant_worker_enabled() {
+  [[ -n "${FIXTURE_ENABLED[$2]:-}" ]] || return 1
+  if [[ -n "${3:-}" && "${FIXTURE_DESIRED_STOPPED[$2]:-}" == unknown ]]; then return 2; fi
+  if [[ -n "${3:-}" && -n "${FIXTURE_DESIRED_STOPPED[$2]:-}" ]]; then printf -v "$3" paused; fi
+}
 INIT_SYSTEM=systemd
 NEXT_PID=41000
 
@@ -467,6 +470,12 @@ if [[ "$AUDIT_RC" -eq 0 && "$AUDIT_OUT" != *UNCONFIRMED* \
 else
   fail "an intentionally stopped OpenRC lane is skipped, not unconfirmed (rc=$AUDIT_RC, output: $AUDIT_OUT)"
 fi
+
+FIXTURE_DESIRED_STOPPED[pebble]=unknown
+run_audit
+expect_finding "an unknown OpenRC pause cannot excuse an absent bridge" \
+  "pebble: UNCONFIRMED: cannot determine whether the bridge should run"
+FIXTURE_DESIRED_STOPPED[pebble]=1
 
 # ... while the same stopped lane on systemd (no desired-state concept) stays
 # an unconfirmed finding. INIT_SYSTEM is read by the sourced worker_listeners.

@@ -75,6 +75,17 @@ OPENRC_INITD_DIR="${LUNARWING_MT_OPENRC_INITD_DIR:-/etc/init.d}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 2; }
 
+# WI#1293: the worker-selection gate is NOT re-declared here. This preflight used
+# to carry a two-state copy that read an unconfirmable registry as "not
+# selected", so a corrupt/array/string-flagged registry made the quadlet port
+# checks disappear and the tenant report clean. Source the single canonical
+# three-state gate (0 selected / 1 unselected / 2 unknown) instead.
+WORKER_SELECTION_LIB="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/mt-admin-lib/00-worker-selection.sh"
+[[ -r "$WORKER_SELECTION_LIB" ]] \
+  || die "worker-selection gate module not found: $WORKER_SELECTION_LIB"
+# shellcheck source=mt-admin-lib/00-worker-selection.sh
+source "$WORKER_SELECTION_LIB"
+
 # Colors only when stdout is a terminal.
 if [[ -t 1 ]]; then
   C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_FAIL=$'\033[31m'; C_DIM=$'\033[2m'; C_RST=$'\033[0m'
@@ -204,11 +215,6 @@ registry_port() { printf '%s' "${reg[$1]:-}"; }
 tenant_flag() { # <tenant> <field> — true when .tenants[$name].<field> == true
   [[ "$(jq -r --arg name "$1" --arg field "$2" \
       '.tenants[$name][$field] == true' "$PORTS_REGISTRY" 2>/dev/null || true)" == "true" ]]
-}
-
-tenant_worker_enabled() { # <tenant> <worker>
-  [[ "$(jq -r --arg name "$1" --arg w "$2" \
-      '.tenants[$name].workers[$w] == true' "$PORTS_REGISTRY" 2>/dev/null || true)" == "true" ]]
 }
 
 tenant_vision_external() { # <tenant>
@@ -507,7 +513,7 @@ check_darkirc_files() { # <tenant> <env_dir>
 }
 
 check_quadlets() { # <tenant>
-  local name="$1" qdir worker wss health
+  local name="$1" qdir worker wss health selection_rc
   qdir="$(tenant_quadlet_dir "$name")"
   check_quadlet_ports "$qdir/lunarwing-pg-${name}.container" "pg quadlet" \
     "$(registry_port postgres)"
@@ -520,8 +526,17 @@ check_quadlets() { # <tenant>
     check_quadlet_ports "$qdir/lunarwing-vision-${name}.container" "vision quadlet" \
       "$(registry_port vision_service)" "$(registry_port vision_health)"
   fi
-  for worker in pebble opencode kimi opencode2 lunardepth; do
-    tenant_worker_enabled "$name" "$worker" || continue
+  for worker in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
+    selection_rc=0
+    tenant_worker_enabled "$name" "$worker" || selection_rc=$?
+    if (( selection_rc == 2 )); then
+      # WI#1293: an unconfirmable selection must not read as "not selected",
+      # which used to skip the lane and leave the tenant looking clean.
+      mark FAIL "worker selection" \
+        "cannot confirm whether $worker is selected for '$name' in $PORTS_REGISTRY — its quadlet port checks are NOT verified"
+      continue
+    fi
+    (( selection_rc == 0 )) || continue
     wss="$(registry_port "${worker}_wss")"
     health="$(registry_port "${worker}_health")"
     [[ -n "$wss" ]] || continue

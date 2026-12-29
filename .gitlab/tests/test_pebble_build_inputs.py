@@ -327,7 +327,7 @@ class WorkerSourceProvenanceTests(unittest.TestCase):
         dispatcher = (ROOT / "ic/scripts/lunarwing-mt-admin.sh").read_text(encoding="utf-8")
         self.assertIn('_resolve_operator_upgrade_target "$target"', lifecycle)
         self.assertIn(
-            '"$with_opencode2" "$operator_release_ref" "$with_lunardepth" '
+            '"${upgrade_workers[opencode2]}" "$operator_release_ref" "${upgrade_workers[lunardepth]}" '
             '"$sandbox_policy" "$target_commit"',
             lifecycle,
         )
@@ -341,7 +341,7 @@ class WorkerSourceProvenanceTests(unittest.TestCase):
         self.assertIn('export LUNARWING_MT_UPGRADE_RELEASE_REF="$TARGET_REF"', wrapper)
         self.assertIn('export LUNARWING_MT_UPGRADE_SELECTED_COMMIT="$TARGET_COMMIT"', wrapper)
         self.assertIn('run mt report-sandbox-image "$TENANT"', wrapper)
-        self.assertIn('"$cand_pebble" "false" "$cand_target"', dispatcher)
+        self.assertIn('"${cand_workers[pebble]}" false "$cand_target"', dispatcher)
         self.assertIn('"$cand_sandbox_policy" "$cand_selected_commit"', dispatcher)
 
 
