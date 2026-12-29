@@ -45,11 +45,18 @@ executor.
 A non-default `lock` feature, which implies `event` and adds no dependency, gives `zruntime::lock`:
 an async `Mutex` and `RwLock` whose guards may be held across an await, moved here from zbus. They
 are built on `Event`, need no runtime and work under any executor. Each hands out guards that borrow
-it and, through `lock_arc`, `read_arc` and `write_arc` on an `Arc` of it, guards that hold a clone
-of that `Arc` instead, to be kept in a struct or moved into a spawned task. The module also gives a
+it and, through `lock_rc`, `read_rc` and `write_rc` on an `Rc` of it, guards that hold a clone of
+that `Rc` instead, to be kept in a struct or moved into a spawned task. The module also gives a
 `Semaphore`, a lock that up to a set number of tasks may hold at once, built the same way, with
-`acquire` and `acquire_arc`, a `Barrier` that tasks wait at for each other, and a `OnceCell` that is
+`acquire` and `acquire_rc`, a `Barrier` that tasks wait at for each other, and a `OnceCell` that is
 set once, by an initialiser that may await, and that tasks can wait for the value of.
+
+What these four features give is for the tasks of one thread, and uses no atomics of its own. Each
+of them also gives the flavour of it that threads can share, under the same names in the
+`zruntime::sync` module: `zruntime::sync::Event`, `zruntime::sync::broadcast`,
+`zruntime::sync::mpmc` and `zruntime::sync::lock`, whose guards of the second kind come from
+`lock_arc`, `read_arc`, `write_arc` and `acquire_arc` on an `Arc`. "Two flavours of the event, the
+channels and the locks" below describes how the two relate.
 
 A non-default `unblock` feature, which adds `futures-io` and `futures-core` dependencies, gives
 `zruntime::unblock`: a piece of blocking work run on a pool of threads kept for it, out of the way
@@ -75,15 +82,20 @@ A non-default `tcp` feature, which implies `runtime` and adds the `zocket` depen
 `zruntime::net` module's TCP sockets, `TcpListener` and `TcpStream`, as smol has in `smol::net`.
 They run on a `Runtime` of either flavour, connect without blocking the thread, take socket
 addresses rather than host names, and implement `futures-io`'s `AsyncRead` and `AsyncWrite`. Their
-streams connect through zocket's `connect_tcp_nonblocking`, which says whether it left the
-connection under way, and only such a connection is waited for. zbus keeps a socket layer of its
-own, which drives its sockets through whichever runtime a connection runs on. A non-default `udp`
-feature, which implies `runtime` and adds no dependency, gives the module's `UdpSocket`, likewise. A
-non-default `unix` feature, which implies `runtime` and adds the `zocket` dependency, gives the
+streams connect through zocket's `Connection::tcp`, which says whether it left the connection under
+way, and only such a connection is waited for. zbus keeps a socket layer of its own, which drives
+its sockets through whichever runtime a connection runs on. A non-default `udp` feature, which
+implies `runtime` and adds no dependency, gives the module's `UdpSocket`, likewise. A non-default
+`unix` feature, which implies `runtime` and adds the `zocket` dependency, gives the
 `zruntime::net::unix` module's `UnixListener`, `UnixStream` and `UnixDatagram`, on unix only: on
-Windows and WASI it builds nothing. Its streams connect through zocket's `connect_nonblocking`,
-which says whether it left the connection under way, and only such a connection is asked after: one
-that was made, and that its peer has closed since, has no peer, as one under way has none yet.
+Windows and WASI it builds nothing. Its streams connect through zocket's `Connection::unix`, which
+says whether it left the connection under way, and only such a connection is asked after: one that
+was made, and that its peer has closed since, has no peer, as one under way has none yet.
+
+The `tcp` and `udp` features imply `unblock` too, for `net::resolve`, which either of them gives: it
+looks up the addresses of a host name on a thread of `unblock`'s pool. `TcpStream::connect_host`
+tries those addresses in turn. `TcpStream::connect` takes no host name itself: a trait of addresses
+and of names in place of its `Into<SocketAddr>` would break the callers that are generic over that.
 
 A non-default `process` feature, which implies `runtime` and `unblock` and adds `windows-sys`'s
 `Win32_Foundation` and `Win32_System_Threading` features on Windows, gives `zruntime::process`:
@@ -104,7 +116,9 @@ process ID. Dropping a `Child` leaves the process running unless `kill_on_drop(t
 still-running child that is let go of is reaped from a thread of that same pool unless
 `reap_on_drop(false)`, so that the waits of a program that lets go of, or waits for, many
 long-running children never fill the pool that the rest of the blocking work shares. It builds
-nothing on WASI, which has no child processes.
+nothing on WASI, which has no child processes. Redox has neither a descriptor to watch for the exit
+nor a call that waits for it and leaves the child unreaped: a wait there looks at the status of the
+child every 10 ms, on a timer of the runtime.
 
 A non-default `signal` feature, which implies `runtime` and adds `errno` on unix, for the C
 library's `errno`, which a handler puts back as it found it, and `windows-sys`'s `Win32_Foundation`
@@ -134,7 +148,9 @@ impls there as on unix. `std::thread::park` returns at once on WASI, so nothing 
 wait in a park for another thread. The `tcp` and `udp` sockets work on preview 2; preview 1 cannot
 create a socket, so zocket builds nothing there, and the constructors that create one fail with
 `Unsupported` (a TCP socket's `from_std` takes one the host handed in). Preview 1 has no UDP at all:
-std fails every operation of its UDP socket there, so `UdpSocket::from_std` fails too. The `unix`,
+std fails every operation of its UDP socket there, so `UdpSocket::from_std` fails too.
+`net::resolve` looks a name up on the thread that polls it there. Preview 2 needs the host to grant
+that (`wasmtime run -S allow-ip-name-lookup`), and preview 1 fails with `Unsupported`. The `unix`,
 `process` and `signal` features build nothing on WASI. `ci/wasi` is a crate of its own that runs the
 runtime, the shared runtimes, the `fs` module and the sockets on both previews under wasmtime, with
 a host directory lent to it as `/data` for the files of the `fs` module.
@@ -167,7 +183,8 @@ RUSTFLAGS="--cfg zruntime_kqueue" cargo test --all-features
 # Format code (requires nightly)
 cargo +nightly fmt --all
 
-# Lint with clippy
+# Lint with clippy, with the default features and then with every feature on
+cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 
 # Lint the pollers no CI runner waits on by default, as CI does: `poll(2)` on the host and on
@@ -202,24 +219,25 @@ cargo check --no-default-features --features signal
 # filesystem, which Miri's isolation keeps it from
 cargo +nightly miri test --no-default-features --features lock,broadcast,mpmc,unblock
 
-# Run the locks' waiting paths on `wasm32-unknown-unknown`, which has no clock, in Node, as CI
-# does
+# Run the waiting paths of both flavours of the locks on `wasm32-unknown-unknown`, which has no
+# clock, in Node, as CI does
 cargo build --release --target wasm32-unknown-unknown --manifest-path ci/wasm/Cargo.toml
 node ci/wasm/run.mjs ci/wasm/target/wasm32-unknown-unknown/release/zruntime_wasm_check.wasm
 
-# Lint the builds for WASI, as CI does: with every feature on, and with each alone
+# Lint the builds for WASI, as CI does: with every feature on, and with each alone. CI also fails on
+# cargo's own warnings (`CARGO_BUILD_WARNINGS=deny`), such as that of an unused dependency
 cargo clippy --all-features --target wasm32-wasip1 -- -D warnings
 cargo clippy --all-features --target wasm32-wasip2 -- -D warnings
 cargo clippy --no-default-features --features tcp --target wasm32-wasip1 -- -D warnings
 
 # Run the runtime, the shared runtimes, the filesystem module and the sockets on WASI under
 # wasmtime, as CI does: the filesystem module works in a host directory that `--dir` lends as
-# `/data`, and the sockets need preview 2 and the network
+# `/data`, and the sockets need preview 2, the network and the lookup of host names
 cargo build --target wasm32-wasip1 --manifest-path ci/wasi/Cargo.toml
 cargo build --target wasm32-wasip2 --manifest-path ci/wasi/Cargo.toml
 data=$(mktemp -d)
 wasmtime run --dir "$data"::/data ci/wasi/target/wasm32-wasip1/debug/zruntime-wasi-check.wasm
-wasmtime run -S inherit-network --dir "$data"::/data \
+wasmtime run -S inherit-network,allow-ip-name-lookup --dir "$data"::/data \
     ci/wasi/target/wasm32-wasip2/debug/zruntime-wasi-check.wasm
 
 # Check cross-platform compatibility
@@ -227,7 +245,14 @@ cargo check --all-features --target x86_64-pc-windows-gnu
 cargo check --all-features --target x86_64-apple-darwin
 cargo check --all-features --target x86_64-unknown-freebsd
 cargo check --all-features --target x86_64-unknown-netbsd
+cargo check --all-features --target x86_64-unknown-redox
 cargo check --all-features --target aarch64-linux-android
+
+# Check the builds for the platforms that rustup has no std for, with one built from source, as CI
+# does (needs nightly, with its rust-src component)
+cargo +nightly check -Z build-std --all-targets --all-features --target x86_64-unknown-openbsd
+cargo +nightly check -Z build-std --all-targets --all-features --target x86_64-unknown-dragonfly
+cargo +nightly check -Z build-std --all-targets --all-features --target x86_64-unknown-haiku
 ```
 
 ### Documentation
@@ -268,43 +293,55 @@ a new one goes in the list of its job.
 src/
 ├── lib.rs        # Public API: Runtime, LocalRuntime, SharedRuntime, Registration, Readiness,
 │                 # Interest, AsyncIo, Source, Task, Sleep, Timeout, TimedOut, Interval,
-│                 # MissedTickBehavior, and the free spawn, spawn_local and unconstrained
-│                 # (runtime feature), Event, EventListener (event feature), and the free
-│                 # block_on (helper feature)
+│                 # MissedTickBehavior, and the free spawn, spawn_local, yield_now and
+│                 # unconstrained (runtime feature), Event, EventListener (event feature), and the
+│                 # free block_on (helper feature)
 ├── async_io.rs   # [runtime feature] AsyncIo<T, M>: the async handle of any source the reactor
 │                 # can watch
-├── event.rs      # [event feature] Event/EventListener: a notification tasks wait for, under
-│                 # any executor, with no use of the runtime
+├── event/        # [event feature] Event/EventListener: a notification that the tasks of one
+│                 # thread wait for, under any executor, with no use of the runtime (mod.rs), and
+│                 # the queue of listeners that sync::Event keeps too (list.rs)
 ├── event-only.md # The crate's documentation in a build with `event` but not `runtime`, whose
 │                 # README examples it cannot run
-├── broadcast.rs  # [broadcast feature] The async multi-producer multi-consumer broadcast channel,
-│                 # built on Event, with no use of the runtime
-├── mpmc.rs       # [mpmc feature] The async multi-producer multi-consumer channel, each
-│                 # message to one receiver, built on Event, with no use of the runtime
+├── broadcast/    # [broadcast feature] The async multi-producer multi-consumer broadcast channel
+│                 # of one thread, built on Event, with no use of the runtime (mod.rs), and what
+│                 # sync::broadcast shares with it: a channel's state (state.rs), the errors
+├── mpmc/         # [mpmc feature] The async multi-producer multi-consumer channel of one thread,
+│                 # each message to one receiver, and what sync::mpmc shares with it, likewise
 ├── fs/           # [fs feature] Async filesystem access, each operation run within the poll of
 │                 # its future, with no use of the runtime
-├── lock/         # [lock feature] Mutex, RwLock, Semaphore, Barrier and OnceCell, built on Event,
-│                 # with no use of the runtime
+├── id_map.rs     # [runtime feature] IdMap: a map keyed by ids from a counter, hashed as themselves
+├── lock/         # [lock feature] Mutex, RwLock, Semaphore, Barrier and OnceCell for the tasks of
+│                 # one thread, built on Event, with no use of the runtime, and what sync::lock
+│                 # shares with them: the states of the RwLock and the Barrier (state.rs in the
+│                 # directory of each), and how long a task waits before it holds newcomers back
+│                 # (patience.rs)
 ├── log.rs        # [runtime feature] Logging through `tracing`, or nothing without it
 ├── mode.rs       # [runtime feature] The sealed `Mode` trait: what Local/Shared build state from
 ├── net/          # [tcp, udp, unix features] Async sockets, each built on `AsyncIo<T, M>`:
-│                 # connect.rs, the non-blocking connect; tcp.rs; udp.rs; unix.rs, the
-│                 # `net::unix` module (unix only)
+│                 # connect.rs, the non-blocking connect; resolve.rs, the lookup of host names;
+│                 # tcp/, the TCP sockets (mod.rs) and the halves of a stream (split.rs); udp.rs;
+│                 # unix.rs, the `net::unix` module (unix only); vectored.rs, the streams' vectored
+│                 # I/O
 ├── process/      # [process feature, not on WASI] Async child processes: mod.rs, Command and
 │                 # Child, and the pool that the waits for children run on; stdio.rs, the pipes;
-│                 # exit/, the wait for a child's exit: kqueue.rs (Apple, the BSDs), pool.rs
-│                 # (elsewhere, behind a pidfd on Linux)
+│                 # exit/, the wait for a child's exit: kqueue.rs (Apple, the BSDs), timer.rs
+│                 # (Redox), pool.rs (elsewhere, behind a pidfd on Linux)
 ├── signal/       # [signal feature, not on WASI] Async signals: mod.rs, Signals, Signal and the
 │                 # registry of listeners that every runtime shares; unix.rs, the handler, the
 │                 # pipe it wakes the listeners through, and sigaction; windows.rs, the console's
 │                 # handler routine
+├── sync/         # [event feature] The event, the channels and the locks that threads can share,
+│                 # with no use of the runtime: event.rs, and, each with the feature that builds
+│                 # the module of its name above, broadcast.rs, mpmc.rs and lock/
 ├── runtime.rs    # [runtime feature] Core<M>: scheduler + reactor + driving state of a Runtime<M>
-├── scheduler.rs  # [runtime feature] Holds spawned tasks and hands them out to be polled
+├── scheduler/    # [runtime feature] Holds spawned tasks and hands them out to be polled (mod.rs),
+│                 # and the tests of that (tests.rs)
 ├── reactor.rs    # [runtime feature] Watches registered I/O sources and keeps timers, and spins
 │                 # before a wait where the runtime busy-polls (BusyPoll)
 ├── coop.rs       # [runtime, fs features] The budget of I/O operations one poll may complete
 │                 # before the next yields, kept in a thread-local, and unconstrained, which lifts
-│                 # it; fs spends it with no runtime
+│                 # it; fs spends it with no runtime; yield_now, the yield a task asks for itself
 ├── time.rs       # [runtime feature] The timers a runtime hands out: Sleep, Timeout and Interval
 ├── poll/         # [runtime feature] The OS pollers: epoll.rs (Linux, Android), kqueue.rs (the
 │                 # BSDs), select.rs (Apple), generic.rs (poll(2), any other unix, and WASI),
@@ -315,10 +352,15 @@ src/
 ├── driver.rs     # [helper feature] the seat/helper-thread machinery, per-thread registries
 ├── unblock/      # [unblock feature] Blocking work on a pool of threads (pool.rs), and the
 │                 # Unblock adapter of a blocking I/O handle (io.rs), with no use of the runtime
+├── unwind.rs     # [runtime, event, unblock features] Running somebody else's code, such as a waker
+│                 # or a destructor, so that a panic of it leaves nothing undone
+├── vectored.rs   # [runtime, fs features] The vectored reads and writes of std's handles, which
+│                 # pass over the empty buffers at their start
 └── tests/        # core.rs: Local + Shared, runtime feature; coop.rs: the I/O budget, runtime
                   # feature; event.rs: Event, event feature; broadcast.rs: the broadcast channel,
                   # broadcast feature; mpmc.rs: the MPMC channel, mpmc feature; lock/: the locks,
-                  # lock feature; helper.rs: helper feature; unblock/: unblock, its pool and
+                  # lock feature; flavours.rs: what runs the tests of these four in both flavours,
+                  # event feature; helper.rs: helper feature; unblock/: unblock, its pool and
                   # Unblock, unblock feature; fs.rs: fs, fs feature; net/: the sockets, each
                   # family under its own feature; process.rs: child processes, process feature;
                   # signal.rs: the handlers, called as the OS would, signal feature
@@ -332,15 +374,48 @@ would stall any other test that ran beside it, so no other test goes in that fil
 whose handling is set for the process as a whole, and so would reach the unit tests, some of which
 spawn children whose exits send `SIGCHLD`. Its own tests run side by side, so each sends signals
 that no other test of the file sends or listens for, and only while it listens for them.
+`tests/sigpipe.rs` is a binary of its own as well [tcp and unix features, on unix]. Its tests give
+`SIGPIPE` its default handling back, which ends the process, so a write that raises the signal ends
+them. The unit tests cannot tell such a write from one that only fails with `BrokenPipe`: the Rust
+runtime that starts a test binary has the signal ignored.
 
 ### Key Design Patterns
 
 **Two flavours over a sealed `Mode`**: `Runtime<M: Mode = Local>` is generic over how it shares
 its state. `Local` builds it from `Rc`/`RefCell`/`Cell`, stays on its thread, and runs any
 `'static` future; `Shared` builds it from `Arc`/`Mutex`, is `Send + Sync` by auto traits alone (the
-runtime has no `unsafe impl`: the crate's only ones are the `lock` module's `Send` and `Sync`
-impls), and runs `Send` futures. The sealed trait in `mode.rs` is the single place that names which:
-everything else in `scheduler.rs`, `reactor.rs` and `runtime.rs` is written once, generic over `M`.
+runtime has no `unsafe impl`: the library's only ones are the `Send` and `Sync` impls of
+`sync::lock` and, on Haiku, the `Send` impl of the actions that `signal` keeps), and runs `Send`
+futures. The sealed trait in `mode.rs` is the single place that names which: everything else in
+`scheduler/`, `reactor.rs` and `runtime.rs` is written once, generic over `M`.
+
+**Two flavours of the event, the channels and the locks**: `Event`, `broadcast`, `mpmc` and `lock`
+at the root of the crate are for the tasks of one thread, and keep their state in
+`Rc`/`RefCell`/`Cell`; those in `sync` are for threads to share, and keep it in
+`Arc`/`Mutex`/atomics. The two have the same API, but for the names of the calls and the guards that
+hold an `Rc` or an `Arc` of a lock, and keep the same promises. They are types of their own rather
+than one type that is generic over the sealed `Mode`: `Mode` comes with the `runtime` feature, which
+these build without, and the two differ in more than where the state is. Those in `sync` have to
+allow for what other threads do in the meantime: they try again after they `listen`, and order what
+they check and what they notify through the word of `sync::Event` (see the documentation of
+`src/sync/event.rs`). Those for one thread need neither, as nothing else runs on the thread between
+a try and a `listen`. The one exception is a reader of the `RwLock` that becomes starved: it tries
+again, as it goes ahead of the waiting writers that kept it out from then on.
+
+What the two have in common is written once, in the modules at the root, for `sync` to use: the
+queue of listeners (`event/list.rs`), the state of each channel, which decides what every operation
+on it does and whom it notifies (`state.rs` in `mpmc/` and `broadcast/`), the errors, the states of
+the `RwLock` and the `Barrier`, and `patience.rs`. The rest is written once per flavour, and so is
+its documentation: a change to one flavour mostly needs its like in the other. The tests hold the
+two to the same behaviour: each test of these modules that needs no second thread is written once,
+inside `in_both_flavours!` (`src/tests/flavours.rs`), which runs it on both.
+
+In both flavours, no waker is woken, cloned or dropped, and no message is dropped, while the state
+of the event, the channel or the lock is locked or borrowed. Each of these is somebody else's code,
+which may come straight back to the same event, channel or lock: it would deadlock in `sync`, and
+panic at the root. The only such code that does run meanwhile is that of the messages of a broadcast
+channel: the `clone` of one that other receivers have yet to get, and the `fmt` of those in the
+channel for the `Debug` of one of its ends.
 
 **The wake path is the only cross-thread part of a `Local` runtime**: a `Waker` must be
 `Send + Sync` even for a `Local` task, whose future is not, so a task's waker never holds the
@@ -364,17 +439,20 @@ without arranging a wake is not polled again, however busy the runtime.
 the free `block_on`) a seat: only one thread at a time runs its scheduler and reactor. A thread
 that calls `block_on` takes the seat for as long as the call lasts; when no thread is running
 `block_on` on the runtime, a helper thread takes the seat instead, so that spawned tasks, timers
-and registered I/O still make progress. The helper parks as soon as a thread calls `block_on` to
-take the seat back, and puts itself down once it finds nothing left to run, watch or time. A
-`Runtime::new()` runtime never has a seat or a helper: it runs only while some thread is running
-`block_on` on it. On WASI no helper is ever started, so a runtime with a seat runs that way too.
+and registered I/O still make progress. If a thread calls `block_on`, the helper gives the seat up
+and parks. It does so after the wait on the reactor that ends its round, which the call breaks, and
+not before that wait: `block_on` starts with a batch of its own, and the reactor has to have its
+turn between two batches. The helper puts itself down once it finds nothing left to run, watch or
+time. A `Runtime::new()` runtime never has a seat or a helper: it runs only while some thread is
+running `block_on` on it. On WASI no helper is ever started, so a runtime with a seat runs that way
+too.
 
 **Parallelism through several runtimes**: a runtime's scheduler and reactor are only ever run by
 one thread at a time, so all of its tasks share one core, and that stays so: several threads
 taking tasks from one runtime's scheduler, as smol's `Executor::run` does, was decided against.
-Work that needs more cores runs on several runtimes, one per thread, spread over them through an
-`mpmc` channel whose receiver each thread holds a clone of. The README's "Running on several
-threads" section and the `mpmc` module's "Spreading work over threads" example document this.
+Work that needs more cores runs on several runtimes, one per thread, spread over them through a
+`sync::mpmc` channel whose receiver each thread holds a clone of. The README's "Running on several
+threads" section and that module's "Spreading work over threads" example document this.
 
 **I/O integration**: `Runtime::register` erases the source into the mode's `SourcePtr` (`Rc<dyn
 AsFd>` / `Arc<dyn AsFd + Send + Sync>` on unix, `AsSocket` on Windows) and returns a
@@ -521,10 +599,11 @@ nothing; `poll_io` hands it back like any other result. The other sockets, the t
 and, on unix, the pipes to a child go through the first two. `readable`, `writable` and
 `Registration::ready` spend nothing, nor do the waits for a child's exit that use them, nor do the
 pipes on Windows, which are an `Unblock`. A yield puts the task at the back of the ready queue,
-behind the tasks queued before it, but the reactor is waited on only at the end of a batch
-(`Core::round`), and `Scheduler::run_batch` takes a task its own polls woke again within the same
-batch: a task alone in the queue runs up to `BATCH` times `BUDGET` operations before the reactor has
-its turn.
+behind the tasks queued before it. The reactor has its turn before the task goes on as well. It is
+waited on only at the end of a batch (`Core::round`), and `Scheduler::run_batch` takes a task its
+own polls woke again within the same batch. So `poll_proceed` notes in the `YIELDED` thread-local
+that a task yielded, and the batch then ends with the tasks in hand (`coop::take_yielded`). The
+future passed to `block_on` raises it as well, so each batch lowers it before its first poll.
 
 The budget is per thread, not per task: a poll runs on one thread from its start to its end, so an
 operation finds it without being handed it, and a thread inside no poll by a runtime of this crate
@@ -536,10 +615,10 @@ polls again at once, inside the same poll of the task, is turned away again, and
 it has to run its future inside `unconstrained`, public and re-exported at the crate root (tokio has
 the same as `tokio::task::unconstrained`): each poll it makes of its future sets `LEFT` to `None`
 and puts the old value back through `Restore`, so that the operations of that future neither wait on
-the budget nor spend it, and the poll around it goes on with what it had left. It is an `async fn`,
-where tokio's returns a type of its own, `Unconstrained`: such a type would have to pin the future
-it runs structurally, which takes `unsafe` code, a dependency such as `pin-project-lite`, or a box
-on every call. No rule in `poll_proceed` can let such an executor through by itself, because a waker
+the budget nor spend it, and the poll around it goes on with what it had left. It returns a private
+type, `Unconstrained`, that pins the future in a field, with an `unsafe` block, and drops it as it
+completes. An `async fn` would have room for it twice: in its argument, and in the local that pins
+it. No rule in `poll_proceed` can let such an executor through by itself, because a waker
 does not identify a future. `select_all` polls many leaf futures with one waker, the task's, within
 one poll; a blocking executor polls one leaf again and again with one waker, its own, within one
 poll; and `poll_proceed` sees the same in both: operations that ask inside one poll, one after
@@ -565,13 +644,24 @@ the documentation of `Registration::poll_io` and of the `fs` module, in the READ
 sections and here, so a change to `BUDGET` is a change in each.
 
 `coop.rs` is also built for `fs` without the runtime (`any(feature = "runtime", feature = "fs")`).
-That does not break "must not reach into the runtime": the module is a thread-local and four
-functions (`budgeted`, `unconstrained`, `poll_proceed` and `spend`), and names no type of the
-runtime, its scheduler or its reactor. `poll_proceed` and `spend`, the two that `fs` calls, are
-built for either feature; `budgeted`, `unconstrained`, `Restore` and `BUDGET`, which set a budget or
-lift it, for `runtime` alone. With no runtime nothing sets `LEFT`, so it is `None` on every thread,
+That does not break "must not reach into the runtime": the module keeps its state in thread-locals,
+and names no type of the runtime, its scheduler or its reactor. `poll_proceed` and `spend`, which
+`fs` calls, are built for either feature. The rest, such as what sets a budget or lifts it, is built
+for `runtime` alone. With no runtime nothing sets `LEFT`, so it is `None` on every thread,
 `poll_proceed` always proceeds and `spend` does nothing: every `fs` operation runs, whatever
 executor polls it.
+
+**Yielding**: `yield_now` (`coop.rs`) is for a task that something other than I/O keeps busy. It
+sends the task through the ready queue twice. The first time, it raises `YIELDED`, as `poll_proceed`
+does. So the batch ends with the tasks in hand, and the reactor has its turn, in a wait that does
+not sleep. The tasks that this wait woke are then behind the yielding one in the queue. The second
+time puts it behind them, and raises nothing. The task is woken at once both times, rather than once
+the reactor had its turn. So the future gets done under any executor. A blocking one that a task
+runs, such as `futures::executor::block_on`, keeps the reactor from its turn. It would never get a
+future done that waits for that turn. The future passed to `block_on` is not in the ready queue. It
+goes on after two batches, though more tasks may be ready. With `helper`, only a call that is in the
+seat runs batches. A call that waits for the seat polls its future as soon as that is woken
+(`driver::drive`), so there the future goes on at once.
 
 **Cooperative cancellation**: dropping a `Task` cancels it; `Task::detach` lets it run to
 completion unobserved; `Task::is_finished` tells, without polling it, whether it has ended.
@@ -607,9 +697,9 @@ neither kind of wait takes the place of the other. A stream implements `futures-
 `&Stream` as well, which is how a reader and a writer share it. No socket is `Clone`. The streams
 and the datagram sockets also hand their `AsyncIo`'s `read_with`, `write_with`, `poll_read_with`
 and `poll_write_with` on, for operations of the caller's on the std socket that none of their own
-methods make, such as passing descriptors with `recvmsg` and `sendmsg`. `UnixStream::into_split`
+methods make, such as passing descriptors with `recvmsg` and `sendmsg`. A stream's `into_split`
 hands out a `ReadHalf` and a `WriteHalf`, each with the traits and the operations of its direction,
-and each a `UnixStream` of its own, which shares the source and the registration of the stream
+and each with an `AsyncIo` of its own, which shares the source and the registration of the stream
 (`AsyncIo::split`, `Registration::split`): each of the two registrations holds the reactor's entry
 for the source in its own direction (`Registration::holds`), and the entry, which keeps the
 directions that are still held (`SourceState::held`), goes with the last of them. So splitting
@@ -619,7 +709,10 @@ stream, whose registration holds both directions again while the other goes hold
 takes no lock either, and give the halves back in a `ReuniteError` where they are of two different
 streams, or of two runtimes, whose keys can be the same. Dropping the write half shuts nothing
 down, unlike tokio's, and closing it shuts down the socket's write half, as closing the stream
-does.
+does. The write half of a TCP stream takes the stream's `write_shut` flag along, by which a second
+close shuts nothing down, and a reunion gives the flag back to the stream. On unix, a vectored write
+of a stream hands up to 1024 buffers to one call of zocket's `Socket::send` (`net/vectored.rs`).
+std's `write_vectored` does not do there: the one of the MSRV sends without `MSG_NOSIGNAL`.
 
 **Signals (the `signal` feature)**: what handles a signal is set for the process as a whole, so one
 registry serves every runtime and every listener: `REGISTRY` in `src/signal/mod.rs`, a `Mutex` of
@@ -658,23 +751,25 @@ which such a panic then drops, giving back what it took over.
 ## Development Guidelines
 
 - **MSRV**: 1.88.0
-- **Commit style**: Emoji prefix only, no package prefix — this is a single crate (e.g.,
-  "🐛 Fix timer rounding").
-- **Changelog**: `CHANGELOG.md` is managed by [release-plz] — do **not** hand-edit it. Write a
-  good commit message (conventional-commits-ish) and release-plz will generate the entry at
-  release time.
-- **Features**: `runtime` and `event` each build without the other. Nothing in `event.rs` may reach
-  into the runtime, and a test of the runtime that uses an `Event` is gated with
+- **Commit emoji**: copy the emoji that starts a commit message byte for byte from gimoji's
+  [`emojis.json`](https://raw.githubusercontent.com/zeenix/gimoji/refs/heads/main/emojis.json)
+  rather than typing it: some end with an invisible variation selector (U+FE0F), and commitlint
+  fails CI where the summary line doesn't start with one of them, byte for byte.
+- **Changelog**: `CHANGELOG.md` only changes in the commit of a release: do **not** edit it
+  otherwise. The entries of a release are written from the commit messages, so write good ones.
+- **Features**: `runtime` and `event` each build without the other. Nothing in `event/` and `sync/`
+  may reach into the runtime, and a test of the runtime that uses an `Event` is gated with
   `#[cfg(feature = "event")]` (`cargo test --no-default-features --features runtime` builds the
   tests without it). `broadcast`, `mpmc` and `lock` imply `event` and, like it, must not reach into
   the runtime; nor may `unblock` or `fs`, which need neither (`fs` spends the budget kept by `coop`,
   which is built without the runtime when only `fs` is on: see "Cooperative budget"). `unblock`
   builds nothing on WASI, and `fs` builds there. `tcp`, `udp` and `unix` imply `runtime`, and `unix`
-  builds nothing on Windows or WASI. `process` implies `runtime` and `unblock`, and builds nothing
-  on WASI. `signal` implies `runtime`, and builds nothing on WASI. CI builds and tests everything
-  with every feature on, tests `runtime` alone (for what `spawn` does without `helper`), and checks
-  `runtime`, `event`, `broadcast`, `mpmc`, `lock`, `unblock`, `fs`, `tcp`, `udp`, `unix`, `process`
-  and `signal` each alone, on the host and on both WASI targets.
+  builds nothing on Windows or WASI. `tcp` and `udp` imply `unblock` too. `process` implies
+  `runtime` and `unblock`, and builds nothing on WASI. `signal` implies `runtime`, and builds
+  nothing on WASI. CI builds and tests everything with every feature on, tests `runtime` alone (for
+  what `spawn` does without `helper`), and checks `runtime`, `event`, `broadcast`, `mpmc`, `lock`,
+  `unblock`, `fs`, `tcp`, `udp`, `unix`, `process` and `signal` each alone, on the host and on both
+  WASI targets.
 - **Testing**: The test suite needs no external services (no D-Bus, no network beyond loopback).
   Tests, doc examples and benchmarks take `block_on`, the combinators and the I/O extension traits
   from the `futures` dev-dependency (no default features; `std` and `executor`), the crate the
@@ -685,8 +780,6 @@ which such a panic then drops, giving back what it took over.
 - **Dependencies**: Keep this crate's own dependency footprint small; it is meant to be pulled in
   by other crates (such as zbus) that want an async runtime with no external deps of their own.
 
-[release-plz]: https://release-plz.ieni.dev/
-
 ## Key Files for Understanding
 
 - `src/lib.rs`: Public API and the `Runtime` handle
@@ -696,16 +789,18 @@ which such a panic then drops, giving back what it took over.
 - `src/reactor.rs`: I/O readiness and timers, and the busy polling before a wait (`BusyPoll`)
 - `src/async_io.rs`: `AsyncIo<T, M>`, the async handle of any source the reactor can watch, built on
   a `Registration` and the `Ptr<T>` of the source it shares with the reactor
-- `src/scheduler.rs`: Task storage and polling
+- `src/scheduler/mod.rs`: Task storage and polling
 - `src/coop.rs`: [runtime, fs features] The budget of I/O operations one poll may complete before
   the next yields, which the scheduler and the `block_on`s set, `poll_io`, `AsyncIo` and the `fs`
-  module spend, and `unconstrained` lifts
+  module spend, and `unconstrained` lifts, and `yield_now`, the yield that a task asks for itself
 - `src/time.rs`: The timers a runtime hands out, each built on a deadline its reactor keeps
-- `src/event.rs`: `Event`/`EventListener`, a queue of listeners in a slab behind one mutex, and an
-  atomic word beside it that lets a notification that would reach nobody skip the mutex
-- `src/lock/`: [lock feature] `Mutex`, `RwLock` and `Semaphore`, the async locks built on `Event`,
-  with guards that borrow the lock and guards that hold an `Arc` of it, and `Barrier` and
-  `OnceCell`, built on `Event` too
+- `src/event/`: `Event`/`EventListener` for the tasks of one thread (`mod.rs`), and the queue of
+  listeners in a slab that both flavours of it keep (`list.rs`)
+- `src/sync/event.rs`: `sync::Event`, that queue behind one mutex, and an atomic word beside it that
+  lets a notification that would reach nobody skip the mutex
+- `src/lock/`, `src/sync/lock/`: [lock feature] `Mutex`, `RwLock` and `Semaphore`, the async locks
+  built on the `Event` of their flavour, with guards that borrow the lock and guards that hold an
+  `Rc` or an `Arc` of it, and `Barrier` and `OnceCell`, built on `Event` too
 - `src/unblock/`: [unblock feature] `unblock`, blocking work on a pool of threads (`pool.rs`), and
   `Unblock`, the async adapter of a blocking I/O handle built on it (`io.rs`)
 - `src/fs/`: [fs feature] Async filesystem access: the free functions, and `inline`, which runs
@@ -717,7 +812,7 @@ which such a panic then drops, giving back what it took over.
   pool that the waits for children run on (`mod.rs`), the pipes to a child (`stdio.rs`), and the
   wait for a child's exit (`exit/`), which the reactor watches through a kqueue of the child's own
   on Apple's platforms and the BSDs (`kqueue.rs`) and a pidfd on Linux, and a thread of the `WAITS`
-  pool runs elsewhere (`pool.rs`)
+  pool runs elsewhere (`pool.rs`), but on Redox, whose wait is a pause on a timer (`timer.rs`)
 - `src/signal/`: [signal feature] Async signals: `Signals`, `Signal` and the registry of listeners
   that every runtime shares (`mod.rs`), the handler that marks a signal arrived, the pipe it wakes
   the listeners through and the `sigaction`s that take a signal over and give it back on unix

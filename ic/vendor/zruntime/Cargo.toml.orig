@@ -1,10 +1,10 @@
 [package]
 name = "zruntime"
-version = "0.2.5"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-authors = ["Zeeshan Ali Khan <zeeshanak@gnome.org>"]
+authors = ["Zeeshan Ali Khan <zeenix@z-gala.xyz>"]
 description = "A simple single-threaded Rust async runtime"
 repository = "https://github.com/z-galaxy/zruntime"
 keywords = ["async", "runtime", "reactor", "single-threaded"]
@@ -26,7 +26,9 @@ default = ["runtime", "event", "tracing"]
 # `AsyncIo`, the async counterpart of a non-blocking I/O handle; `futures-core` gives an interval
 # timer its `Stream` impl, and `futures-io` gives `AsyncIo` its `AsyncRead` and `AsyncWrite` impls.
 runtime = ["dep:libc", "dep:windows-sys", "dep:futures-core", "dep:futures-io"]
-# `Event` and `EventListener`, which need no runtime.
+# `Event` and `EventListener`, which need no runtime. This feature, `broadcast`, `mpmc` and `lock`
+# each give two flavours: one for the tasks of one thread, at the root of the crate, and one that
+# threads can share, in the `sync` module.
 event = []
 # Logs through `tracing`; a build without it emits no log events.
 tracing = ["dep:tracing"]
@@ -51,18 +53,19 @@ unblock = ["dep:futures-io", "dep:futures-core"]
 # the directories that the host lends the program.
 fs = ["dep:futures-io", "dep:futures-core"]
 # The `net` module's TCP sockets: `TcpListener` and `TcpStream`. On `wasm32-wasip1`, which cannot
-# create a socket, they can only be made from a std socket that the host handed in.
-tcp = ["runtime", "dep:zocket"]
+# create a socket, they can only be made from a std socket that the host handed in. It needs
+# `unblock` for the lookup of host names, which blocks.
+tcp = ["runtime", "unblock", "dep:zocket"]
 # The `net` module's UDP socket: `UdpSocket`. It builds on `wasm32-wasip1`, but does not work
-# there: that target has no UDP.
-udp = ["runtime"]
+# there: that target has no UDP. It needs `unblock` as `tcp` does.
+udp = ["runtime", "unblock"]
 # The `net::unix` module's unix-domain sockets, `UnixListener`, `UnixStream` and `UnixDatagram`;
 # unix only: it builds nothing on Windows or WASI.
 unix = ["runtime", "dep:zocket"]
 # The `process` module: async child processes, as `Command`, `Child` and the pipes to a child; it
-# needs `unblock` for the pipes on Windows, and for the pool of threads that waits for a child where
-# the runtime cannot watch for its exit and collects one that is dropped while it runs on unix. It
-# builds nothing on WASI, which has no child processes.
+# needs `unblock` for the pipes on Windows, and for a pool of threads. On some platforms, such as
+# Windows, a thread of that pool waits for a child to exit. On unix, one collects a child that is
+# dropped while it runs. The feature builds nothing on WASI, which has no child processes.
 process = [
     "runtime",
     "unblock",
@@ -84,6 +87,10 @@ signal = [
 # on kqueue on Apple's platforms, so that CI can run the tests on those pollers.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(zruntime_poll)", "cfg(zruntime_kqueue)"] }
 
+[lints.clippy]
+# Use `<module>/mod.rs` when a module has submodules in separate files.
+self_named_module_files = "warn"
+
 [dependencies]
 futures-core = { version = "0.3.34", default-features = false, optional = true }
 futures-io = { version = "0.3.34", optional = true }
@@ -93,13 +100,14 @@ futures-io = { version = "0.3.34", optional = true }
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 
 # Connects the TCP streams of the `net` module and the streams of the `net::unix` module without
-# blocking, and writes to the sockets of `net::unix` with `MSG_NOSIGNAL`, where the platform has it.
-# Left out on `wasm32-wasip1`, which cannot create a socket and which zocket builds nothing for. A
-# feature can still name it as `dep:zocket`; on that target it then pulls in nothing. On Windows and
-# WASI's preview 2, the `unix` feature alone pulls it in unused: the `tcp` feature needs it there,
-# and a feature cannot name a dependency for some platforms alone.
+# blocking. On unix, it also makes the writes to the sockets of `net::unix` and the vectored writes
+# to the TCP streams, with `MSG_NOSIGNAL` where the platform has it. Left out on `wasm32-wasip1`,
+# which cannot create a socket and which zocket builds nothing for. A feature can still name it as
+# `dep:zocket`; on that target it then pulls in nothing. On Windows and WASI's preview 2, the `unix`
+# feature alone pulls it in unused: the `tcp` feature needs it there, and a feature cannot name a
+# dependency for some platforms alone. An import in `src/lib.rs` keeps cargo from warning of that.
 [target.'cfg(not(all(target_os = "wasi", target_env = "p1")))'.dependencies]
-zocket = { version = "0.2.1", optional = true }
+zocket = { version = "0.3.0", optional = true }
 
 # The calls that the runtime makes to the OS on unix and on WASI.
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
@@ -111,7 +119,7 @@ libc = { version = "0.2.191", optional = true }
 errno = { version = "0.3.14", default-features = false, optional = true }
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = "0.61.2"
+version = "0.101.0"
 features = ["Win32_Networking_WinSock"]
 optional = true
 
@@ -121,7 +129,7 @@ uds_windows = "1.2.1"
 [dev-dependencies]
 criterion = { version = "6.0.0", package = "codspeed-criterion-compat", features = ["async"] }
 futures = { version = "0.3.34", default-features = false, features = ["std", "executor"] }
-ntest = "0.9.5"
+ntest = "0.10.0"
 
 # A single codegen unit, so that how the compiler splits a crate into units, and so what it
 # inlines, cannot shift the numbers when unrelated code changes.

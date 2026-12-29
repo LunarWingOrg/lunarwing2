@@ -22,18 +22,18 @@ use futures::{executor::block_on, future::poll_immediate};
 use ntest::timeout;
 
 use super::{
-    async_io::{BUDGET, READS, note_progress, tcp_pair_holding},
+    async_io::{BUDGET, READS, note_progress, tcp_pair, tcp_pair_holding},
     core::{address, pair},
     yield_now,
 };
+#[cfg(feature = "event")]
+use crate::sync::{Event, EventListener};
 use crate::{
     AsyncIo, Interest, Interval, LocalRuntime, Registration, Shared, SharedRuntime, Sleep, Task,
     Timeout, driver,
     mode::sealed::Sealed as _,
-    runtime::{BATCH, Core, lock},
+    runtime::{BATCH, Core},
 };
-#[cfg(feature = "event")]
-use crate::{Event, EventListener};
 
 /// What a handle is shared as: a task handle and a registration live in state that several threads
 /// reach, a runtime handle is cloned into the tasks it spawns, and a timer, a timeout or an
@@ -841,26 +841,29 @@ fn a_wake_from_another_thread_ends_the_wait_block_on_is_in() {
     let runtime = runtime();
     // Nothing to watch and no deadline, so the wait below is bounded by nothing but a
     // notification.
-    let wakers = Arc::new(Mutex::new(None::<Waker>));
+    let (send_waker, receive_waker) = mpsc::channel::<Waker>();
+    let done = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
     let waker_thread = {
-        let wakers = wakers.clone();
+        let done = done.clone();
         thread::spawn(move || {
+            let waker = receive_waker.recv().unwrap();
             thread::sleep(Duration::from_millis(50));
-            if let Some(waker) = lock(&wakers).take() {
-                waker.wake();
-            }
+            done.store(true, Ordering::Release);
+            waker.wake();
         })
     };
-    let started = Instant::now();
+    let mut polls = 0;
 
     drive(&runtime, async {
-        let mut polled = false;
         poll_fn(|cx| {
-            if polled {
+            polls += 1;
+            if done.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
-            polled = true;
-            *lock(&wakers) = Some(cx.waker().clone());
+            if polls == 1 {
+                send_waker.send(cx.waker().clone()).unwrap();
+            }
 
             Poll::Pending
         })
@@ -870,6 +873,8 @@ fn a_wake_from_another_thread_ends_the_wait_block_on_is_in() {
     assert!(started.elapsed() >= Duration::from_millis(50));
     assert!(started.elapsed() < Duration::from_secs(5));
     waker_thread.join().unwrap();
+    // Once to hand the waker over, and once more as it was woken.
+    assert_eq!(polls, 2);
 }
 
 /// The future of a `block_on` that sits in the seat is polled again only once it has been woken,
@@ -955,26 +960,29 @@ fn a_block_on_with_no_runtime_polls_its_future_only_once_woken() {
 fn a_wake_from_another_thread_ends_the_busy_wait_block_on_is_in() {
     let runtime = runtime();
     busy_polling(&runtime);
-    let wakers = Arc::new(Mutex::new(None::<Waker>));
+    let (send_waker, receive_waker) = mpsc::channel::<Waker>();
+    let done = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let waker_thread = {
-        let wakers = wakers.clone();
+        let done = done.clone();
         thread::spawn(move || {
+            let waker = receive_waker.recv().unwrap();
             thread::sleep(Duration::from_millis(50));
-            if let Some(waker) = lock(&wakers).take() {
-                waker.wake();
-            }
+            done.store(true, Ordering::Release);
+            waker.wake();
         })
     };
+    let mut polls = 0;
 
     drive(&runtime, async {
-        let mut polled = false;
         poll_fn(|cx| {
-            if polled {
+            polls += 1;
+            if done.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
-            polled = true;
-            *lock(&wakers) = Some(cx.waker().clone());
+            if polls == 1 {
+                send_waker.send(cx.waker().clone()).unwrap();
+            }
 
             Poll::Pending
         })
@@ -984,6 +992,8 @@ fn a_wake_from_another_thread_ends_the_busy_wait_block_on_is_in() {
     assert!(started.elapsed() >= Duration::from_millis(50));
     assert!(started.elapsed() < Duration::from_secs(1));
     waker_thread.join().unwrap();
+    // Once to hand the waker over, and once more as it was woken.
+    assert_eq!(polls, 2);
 }
 
 #[test]
@@ -1103,9 +1113,7 @@ fn a_block_on_takes_the_seat_from_a_helper_that_busy_polls() {
     thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
 
-    // Which thread runs the task is for the two to settle between them: the helper may still run
-    // the batch it woke for before it gives the seat up. What the call cannot do without the
-    // helper's spin ending is get the task run at all.
+    // The task has no turn until the helper's spin ends.
     let answer = drive(&runtime, async {
         runtime.spawn("an answer", async { 42 }).await
     })
@@ -1117,6 +1125,59 @@ fn a_block_on_takes_the_seat_from_a_helper_that_busy_polls() {
     // what tells it that it has nothing left to wait for.
     drop(held);
     assert!(helper_gone(&runtime));
+}
+
+/// The reactor has its turn after each batch of the helper, also if a `block_on` waits for the seat
+/// by then. So a task that is always ready has one batch of polls before the runtime looks at its
+/// I/O, and not one on each of the two threads.
+#[test]
+#[timeout(15000)]
+fn the_reactor_has_its_turn_before_the_helper_gives_the_seat_up() {
+    let runtime = runtime();
+    let (near, mut far) = tcp_pair();
+    let near = Arc::new(AsyncIo::new(&runtime, near).unwrap());
+    let found = Arc::new(AtomicBool::new(false));
+    let reader = runtime.spawn("a reader", {
+        let (near, found) = (near.clone(), found.clone());
+        async move {
+            near.readable().await.unwrap();
+            found.store(true, Ordering::Release);
+        }
+    });
+    let (announce, announced) = mpsc::channel();
+    let busy = runtime.spawn("a task that is always ready", {
+        let runtime = runtime.clone();
+        let mut num_polls = 0;
+        poll_fn(move |cx| {
+            if num_polls == 0 {
+                // The helper is in the seat, and the reader waits by now, as it was spawned first.
+                announce.send(()).unwrap();
+                while waiting(&runtime) == 0 {
+                    thread::yield_now();
+                }
+                far.write_all(b"!").unwrap();
+                // The byte can take a moment to get there.
+                while near.get_ref().peek(&mut [0]).is_err() {
+                    thread::yield_now();
+                }
+            }
+            if found.load(Ordering::Acquire) {
+                return Poll::Ready(num_polls);
+            }
+            num_polls += 1;
+            cx.waker().wake_by_ref();
+
+            Poll::Pending
+        })
+    });
+    // Otherwise the call could take the seat before the helper polls the task.
+    announced.recv().unwrap();
+
+    let num_polls = drive(&runtime, busy).unwrap();
+
+    // The task is in the queue before the reader once the reactor wakes that.
+    assert!(num_polls <= BATCH + 1, "{num_polls} polls");
+    drive(&runtime, reader).unwrap();
 }
 
 #[cfg(feature = "event")]
@@ -2050,7 +2111,6 @@ fn the_helper_parked_or_nobody_waiting(runtime: &SharedRuntime) -> bool {
 }
 
 /// How many threads are down as waiting for `runtime`'s seat.
-#[cfg(feature = "event")]
 fn waiting(runtime: &SharedRuntime) -> usize {
     driver::seat(runtime.inner()).waiting()
 }

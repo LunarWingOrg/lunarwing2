@@ -117,7 +117,7 @@ pub(crate) use self::unix::{fill_pipe, handle};
 pub(crate) use self::windows::handle;
 #[cfg(windows)]
 use self::windows::{Handlers, Watch, arrived};
-use crate::{Local, Mode, Runtime, scheduler::dispose};
+use crate::{Local, Mode, Runtime, unwind::dispose};
 
 /// A stream of the signals of a set, which it hands out as they arrive.
 ///

@@ -13,8 +13,8 @@
 edition = "2024"
 rust-version = "1.88"
 name = "zruntime"
-version = "0.2.5"
-authors = ["Zeeshan Ali Khan <zeeshanak@gnome.org>"]
+version = "0.3.1"
+authors = ["Zeeshan Ali Khan <zeenix@z-gala.xyz>"]
 build = false
 autolib = false
 autobins = false
@@ -83,10 +83,14 @@ signal = [
 ]
 tcp = [
     "runtime",
+    "unblock",
     "dep:zocket",
 ]
 tracing = ["dep:tracing"]
-udp = ["runtime"]
+udp = [
+    "runtime",
+    "unblock",
+]
 unblock = [
     "dep:futures-io",
     "dep:futures-core",
@@ -108,6 +112,10 @@ path = "tests/process.rs"
 [[test]]
 name = "signal"
 path = "tests/signal.rs"
+
+[[test]]
+name = "sigpipe"
+path = "tests/sigpipe.rs"
 
 [[bench]]
 name = "broadcast"
@@ -193,14 +201,14 @@ features = [
 default-features = false
 
 [dev-dependencies.ntest]
-version = "0.9.5"
+version = "0.10.0"
 
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies.libc]
 version = "0.2.191"
 optional = true
 
 [target.'cfg(not(all(target_os = "wasi", target_env = "p1")))'.dependencies.zocket]
-version = "0.2.1"
+version = "0.3.0"
 optional = true
 
 [target."cfg(unix)".dependencies.errno]
@@ -209,12 +217,15 @@ optional = true
 default-features = false
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = "0.61.2"
+version = "0.101.0"
 features = ["Win32_Networking_WinSock"]
 optional = true
 
 [target."cfg(windows)".dev-dependencies.uds_windows]
 version = "1.2.1"
+
+[lints.clippy]
+self_named_module_files = "warn"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

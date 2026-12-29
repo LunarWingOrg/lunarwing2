@@ -25,15 +25,15 @@
 //! runtime reports the socket ready, and other tasks run on the thread in the meantime. Connecting
 //! is such an operation too, so `connect` never blocks the thread.
 //!
-//! TCP and UDP sockets are bound or connected to a socket address, never to a host name. Looking up
-//! a name, for example with std's `ToSocketAddrs`, blocks the thread until the resolver answers,
-//! and a task must not do that. To connect to a host name, look it up on another thread (for
-//! example with `unblock`), then try the addresses it returns in turn.
+//! TCP and UDP sockets take socket addresses. `resolve` looks up the addresses of a host name. A
+//! lookup blocks until the resolver of the system answers, so it runs on another thread.
+//! `TcpStream::connect_host` looks a host name up, then tries its addresses in turn.
 //!
 //! `TcpStream` and `UnixStream` implement the `AsyncRead` and `AsyncWrite` traits of
 //! [`futures-io`], so the extension traits of [`futures`] work on them. A shared reference to a
-//! stream implements the traits too, so a reader and a writer can share one stream. Closing a
-//! stream shuts down its write half, and the peer then reads the end of the stream.
+//! stream implements the traits too, so a reader and a writer can share one stream. To move the two
+//! to tasks of their own, split the stream with its `into_split` method, which gives each a half of
+//! it. Closing a stream shuts down its write half, and the peer then reads the end of the stream.
 //!
 //! The streams and the datagram sockets can also run an operation of the caller's on the std
 //! socket, for what their own methods do not do, such as passing file descriptors over a
@@ -68,7 +68,10 @@
 //! that need it fail with the host's refusal.
 //!
 //! On `wasm32-wasip2`, the sockets work as they do on unix. The runtime watches them with
-//! `poll(2)`, and a connect does not block the thread.
+//! `poll(2)`, and a connect does not block the thread. The lookup of a host name does block it,
+//! because WASI cannot start another thread for the lookup. The host has to grant lookups too.
+//!
+//! A vectored read or write there uses only the first of its buffers that is not empty.
 //!
 //! `wasm32-wasip1` cannot create a socket: `TcpStream::connect` and `TcpListener::bind` fail there
 //! with [`Unsupported`](std::io::ErrorKind::Unsupported). What the TCP sockets can do there is run
@@ -102,25 +105,34 @@ use std::os::windows::io::AsSocket as AsSource;
     all(feature = "unix", unix)
 ))]
 mod connect;
+#[cfg(any(feature = "tcp", feature = "udp"))]
+mod resolve;
 #[cfg(feature = "tcp")]
 mod tcp;
 #[cfg(feature = "udp")]
 mod udp;
 #[cfg(all(feature = "unix", unix))]
 pub mod unix;
+#[cfg(any(feature = "tcp", all(feature = "unix", unix)))]
+mod vectored;
 
+#[cfg(any(feature = "tcp", feature = "udp"))]
+pub use resolve::resolve;
 #[cfg(feature = "tcp")]
-pub use tcp::{Incoming, TcpListener, TcpStream};
+pub use tcp::{Incoming, ReadHalf, ReuniteError, TcpListener, TcpStream, WriteHalf};
 #[cfg(feature = "udp")]
 pub use udp::UdpSocket;
 
 /// Makes a write to `socket`, once its peer has gone, fail rather than raise `SIGPIPE`, on
 /// Apple's platforms, and does nothing elsewhere.
 ///
-/// Those platforms have no `MSG_NOSIGNAL` for a write to ask for that with, so the socket sees to
-/// it itself, through its `SO_NOSIGPIPE` option. std and zocket set the option on the sockets they
-/// make, but std's `pair` sets it on neither socket, and a socket handed to a `from_std` may come
-/// from elsewhere.
+/// Apple added `MSG_NOSIGNAL` in macOS 11 and iOS 14. Since std does not pass that flag on Apple's
+/// platforms, we set `SO_NOSIGPIPE` on the socket. std and zocket set the option on the sockets
+/// they make, but std's `pair` sets it on neither socket, and a socket handed to a `from_std` may
+/// come from elsewhere. A listener passes the option on to the connections made to it.
+///
+/// By default, those platforms let no option of a socket be set once both its directions are shut,
+/// as they are when its peer has gone, so this sets the option only on a socket that lacks it.
 #[cfg(any(feature = "tcp", all(feature = "unix", unix)))]
 pub(crate) fn set_nosigpipe<S>(socket: &S) -> io::Result<()>
 where
@@ -135,6 +147,10 @@ where
     ))]
     {
         use std::os::fd::AsRawFd;
+
+        if nosigpipe(socket)? {
+            return Ok(());
+        }
 
         let on: libc::c_int = 1;
         // SAFETY: `SO_NOSIGPIPE` reads an `int` from the value that the call points to, which `on`
@@ -165,4 +181,40 @@ where
 
         Ok(())
     }
+}
+
+/// Whether `socket` has the `SO_NOSIGPIPE` option, which [`set_nosigpipe`] sets.
+#[cfg(all(
+    any(feature = "tcp", feature = "unix"),
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos",
+        target_os = "watchos"
+    )
+))]
+pub(crate) fn nosigpipe<S>(socket: &S) -> io::Result<bool>
+where
+    S: AsSource,
+{
+    use std::os::fd::AsRawFd;
+
+    let mut on: libc::c_int = 0;
+    let mut len = size_of_val(&on) as libc::socklen_t;
+    // SAFETY: `SO_NOSIGPIPE` writes an `int` to where the call points, which `on` is, and the
+    // length of it to `len`, which holds the size of `on` until then. Both live across the call,
+    // and the descriptor that `socket` lends is open for as long as the borrow lasts.
+    let got = unsafe {
+        libc::getsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw mut on).cast(),
+            &raw mut len,
+        )
+    };
+    crate::sys::cvt(got)?;
+
+    Ok(on != 0)
 }

@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use super::dispose;
+use crate::unwind::dispose;
 
 /// A pool of threads that run the jobs handed to it, one at a time on each thread.
 ///

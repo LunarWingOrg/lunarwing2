@@ -1,4 +1,5 @@
-//! Tests of [`Barrier`], which makes tasks wait for each other.
+//! Tests of `Barrier`, which makes tasks wait for each other, in both flavours:
+//! [`crate::lock::Barrier`] and [`crate::sync::lock::Barrier`].
 //!
 //! Most of these drive the `wait` futures of a barrier by hand, polling each with a waker that goes
 //! nowhere, so that every test says exactly who a trip releases and who still waits. They come
@@ -8,15 +9,18 @@
 //! barrier made for no tasks or for one does; and that a `wait` future arrives when it is first
 //! polled, not when it is made. Then come what giving up a wait leaves behind, which is the
 //! arrival taken back unless its round was completed already, what a trip does to the wakers of the
-//! tasks that wait, and how a barrier and its results print.
+//! tasks that wait, one that comes back into the barrier included, and how a barrier and its
+//! results print.
 //!
-//! The last two drive one barrier from threads. The first has several threads meet over many
-//! rounds, and checks that each round has exactly one leader and that no thread leaves a round
+//! The last two drive one barrier of `sync` from threads. The first has several threads meet over
+//! many rounds, and checks that each round has exactly one leader and that no thread leaves a round
 //! before the last has arrived, nor gets more than a round ahead of the others; the second that a
 //! trip racing the start of a wait is not missed. Both are shrunk under Miri, which runs them far
 //! more slowly.
 
 use std::{
+    cell::Cell,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -29,244 +33,293 @@ use futures::executor::block_on;
 use ntest::timeout;
 
 use super::{counting_waker, handoff, poll_once, poll_with, ready};
-use crate::lock::Barrier;
+use crate::{
+    sync::lock::Barrier,
+    tests::flavours::{in_both_flavours, waker_running},
+};
 
-/// The tasks of a round wait until the last of them has arrived, and are all released by that
-/// arrival. A task that is polled again while it waits does not count a second time.
-#[test]
-fn waiters_wait_until_the_last_task_arrives() {
-    let barrier = Barrier::new(3);
-    let mut first = Box::pin(barrier.wait());
-    let mut second = Box::pin(barrier.wait());
-    assert!(poll_once(&mut first).is_pending());
-    assert!(poll_once(&mut second).is_pending());
-    // Two tasks have arrived, however often they are polled: the third is still to come.
-    assert!(poll_once(&mut first).is_pending());
-    assert!(poll_once(&mut second).is_pending());
-
-    let mut third = Box::pin(barrier.wait());
-    assert!(poll_once(&mut third).is_ready());
-    assert!(poll_once(&mut first).is_ready());
-    assert!(poll_once(&mut second).is_ready());
+/// What the tests in the flavour for the tasks of one thread run with.
+mod local {
+    pub(super) use crate::lock::Barrier;
 }
 
-/// The task whose arrival completes the round is its leader, whichever task that is, and no other
-/// task of the round is.
-#[test]
-fn the_task_that_completes_the_round_is_its_leader() {
-    let barrier = Barrier::new(3);
-    let mut first = Box::pin(barrier.wait());
-    let mut second = Box::pin(barrier.wait());
-    let mut third = Box::pin(barrier.wait());
-    // The tasks arrive in another order than they were made in, so that the leader is not the one
-    // made last.
-    assert!(poll_once(&mut third).is_pending());
-    assert!(poll_once(&mut first).is_pending());
-    let Poll::Ready(leader) = poll_once(&mut second) else {
-        panic!("the last task to arrive completes the round");
-    };
-    let Poll::Ready(third) = poll_once(&mut third) else {
-        panic!("the arrival that completes the round releases the tasks waiting");
-    };
-    let Poll::Ready(first) = poll_once(&mut first) else {
-        panic!("the arrival that completes the round releases the tasks waiting");
-    };
-
-    assert!(leader.is_leader());
-    assert!(!third.is_leader());
-    assert!(!first.is_leader());
+/// What the tests in the flavour that threads share run with.
+mod sync {
+    pub(super) use crate::sync::lock::Barrier;
 }
 
-/// A barrier serves round after round: once a round is complete, the next `n` arrivals complete
-/// the next, each with a leader of its own.
-#[test]
-fn a_barrier_is_reusable_for_further_rounds() {
-    let barrier = Barrier::new(2);
-
-    for _ in 0..3 {
+in_both_flavours! {
+    /// The tasks of a round wait until the last of them has arrived, and are all released by that
+    /// arrival. A task that is polled again while it waits does not count a second time.
+    fn waiters_wait_until_the_last_task_arrives() {
+        let barrier = Barrier::new(3);
         let mut first = Box::pin(barrier.wait());
         let mut second = Box::pin(barrier.wait());
         assert!(poll_once(&mut first).is_pending());
-        let Poll::Ready(leader) = poll_once(&mut second) else {
-            panic!("the second arrival completes a round of two");
-        };
-        let Poll::Ready(follower) = poll_once(&mut first) else {
-            panic!("the second arrival releases the first");
-        };
+        assert!(poll_once(&mut second).is_pending());
+        // Two tasks have arrived, however often they are polled: the third is still to come.
+        assert!(poll_once(&mut first).is_pending());
+        assert!(poll_once(&mut second).is_pending());
 
-        assert!(leader.is_leader());
-        assert!(!follower.is_leader());
+        let mut third = Box::pin(barrier.wait());
+        assert!(poll_once(&mut third).is_ready());
+        assert!(poll_once(&mut first).is_ready());
+        assert!(poll_once(&mut second).is_ready());
     }
 }
 
-/// A task released by a round is released whatever has happened at the barrier since: where tasks
-/// of the next round have arrived already by the time it is polled, it still completes, as a
-/// follower, and does not count towards the round they are in.
-#[test]
-fn a_task_released_by_a_round_is_not_held_by_the_next() {
-    let barrier = Barrier::new(2);
-    let mut slow = Box::pin(barrier.wait());
-    assert!(poll_once(&mut slow).is_pending());
-    assert!(ready(barrier.wait()).is_leader());
+in_both_flavours! {
+    /// The task whose arrival completes the round is its leader, whichever task that is, and no
+    /// other task of the round is.
+    fn the_task_that_completes_the_round_is_its_leader() {
+        let barrier = Barrier::new(3);
+        let mut first = Box::pin(barrier.wait());
+        let mut second = Box::pin(barrier.wait());
+        let mut third = Box::pin(barrier.wait());
+        // The tasks arrive in another order than they were made in, so that the leader is not the
+        // one made last.
+        assert!(poll_once(&mut third).is_pending());
+        assert!(poll_once(&mut first).is_pending());
+        let Poll::Ready(leader) = poll_once(&mut second) else {
+            panic!("the last task to arrive completes the round");
+        };
+        let Poll::Ready(third) = poll_once(&mut third) else {
+            panic!("the arrival that completes the round releases the tasks waiting");
+        };
+        let Poll::Ready(first) = poll_once(&mut first) else {
+            panic!("the arrival that completes the round releases the tasks waiting");
+        };
 
-    // The next round has begun before `slow` has noticed that its own is over.
-    let mut early = Box::pin(barrier.wait());
-    assert!(poll_once(&mut early).is_pending());
-
-    let Poll::Ready(slow) = poll_once(&mut slow) else {
-        panic!("a task whose round is complete is released");
-    };
-    assert!(!slow.is_leader());
-    // The next round is still one arrival short, and `slow` is not the one it needs.
-    assert!(poll_once(&mut early).is_pending());
-    let Poll::Ready(leader) = poll_once(&mut Box::pin(barrier.wait())) else {
-        panic!("the arrival of the second task completes the next round");
-    };
-    assert!(leader.is_leader());
-    assert!(poll_once(&mut early).is_ready());
+        assert!(leader.is_leader());
+        assert!(!third.is_leader());
+        assert!(!first.is_leader());
+    }
 }
 
-/// A barrier for no tasks behaves as one for a single task, as `std::sync::Barrier` does: every
-/// `wait` completes at once, as the leader of a round of its own, however often it is called.
-#[test]
-fn a_barrier_for_zero_or_one_task_completes_every_wait_at_once() {
-    for n in [0, 1] {
-        let barrier = Barrier::new(n);
+in_both_flavours! {
+    /// A barrier serves round after round: once a round is complete, the next `n` arrivals complete
+    /// the next, each with a leader of its own.
+    fn a_barrier_is_reusable_for_further_rounds() {
+        let barrier = Barrier::new(2);
 
         for _ in 0..3 {
-            assert!(ready(barrier.wait()).is_leader());
+            let mut first = Box::pin(barrier.wait());
+            let mut second = Box::pin(barrier.wait());
+            assert!(poll_once(&mut first).is_pending());
+            let Poll::Ready(leader) = poll_once(&mut second) else {
+                panic!("the second arrival completes a round of two");
+            };
+            let Poll::Ready(follower) = poll_once(&mut first) else {
+                panic!("the second arrival releases the first");
+            };
+
+            assert!(leader.is_leader());
+            assert!(!follower.is_leader());
         }
     }
 }
 
-/// A `wait` future counts when it is first polled and not when it is made: of two tasks that a
-/// barrier is for, one that has only made its future has not arrived, so the other waits.
-#[test]
-fn a_wait_that_was_never_polled_does_not_count() {
-    let barrier = Barrier::new(2);
-    let mut unpolled = Box::pin(barrier.wait());
-    let mut waiting = Box::pin(barrier.wait());
+in_both_flavours! {
+    /// A task released by a round is released whatever has happened at the barrier since: where
+    /// tasks of the next round have arrived already by the time it is polled, it still completes,
+    /// as a follower, and does not count towards the round they are in.
+    fn a_task_released_by_a_round_is_not_held_by_the_next() {
+        let barrier = Barrier::new(2);
+        let mut slow = Box::pin(barrier.wait());
+        assert!(poll_once(&mut slow).is_pending());
+        assert!(ready(barrier.wait()).is_leader());
 
-    assert!(poll_once(&mut waiting).is_pending());
-    let Poll::Ready(leader) = poll_once(&mut unpolled) else {
-        panic!("the arrival of the second task completes the round");
-    };
-    assert!(leader.is_leader());
-    assert!(poll_once(&mut waiting).is_ready());
+        // The next round has begun before `slow` has noticed that its own is over.
+        let mut early = Box::pin(barrier.wait());
+        assert!(poll_once(&mut early).is_pending());
+
+        let Poll::Ready(slow) = poll_once(&mut slow) else {
+            panic!("a task whose round is complete is released");
+        };
+        assert!(!slow.is_leader());
+        // The next round is still one arrival short, and `slow` is not the one it needs.
+        assert!(poll_once(&mut early).is_pending());
+        let Poll::Ready(leader) = poll_once(&mut Box::pin(barrier.wait())) else {
+            panic!("the arrival of the second task completes the next round");
+        };
+        assert!(leader.is_leader());
+        assert!(poll_once(&mut early).is_ready());
+    }
 }
 
-/// A `wait` dropped before its round is complete takes its arrival back. The barrier needs `n`
-/// arrivals again: those of the others, and one more for the task that left, so nobody is released
-/// early, and nobody is left waiting for a task that is not coming either.
-#[test]
-fn a_wait_dropped_before_the_trip_takes_its_arrival_back() {
-    let barrier = Barrier::new(3);
-    let mut leaving = Box::pin(barrier.wait());
-    let mut first = Box::pin(barrier.wait());
-    assert!(poll_once(&mut leaving).is_pending());
-    assert!(poll_once(&mut first).is_pending());
+in_both_flavours! {
+    /// A barrier for no tasks behaves as one for a single task, as `std::sync::Barrier` does: every
+    /// `wait` completes at once, as the leader of a round of its own, however often it is called.
+    fn a_barrier_for_zero_or_one_task_completes_every_wait_at_once() {
+        for n in [0, 1] {
+            let barrier = Barrier::new(n);
 
-    drop(leaving);
-
-    // Had the arrival of the task that left stayed counted, this one would complete the round.
-    let mut second = Box::pin(barrier.wait());
-    assert!(poll_once(&mut second).is_pending());
-    assert!(poll_once(&mut first).is_pending());
-    let Poll::Ready(leader) = poll_once(&mut Box::pin(barrier.wait())) else {
-        panic!("the third arrival completes the round");
-    };
-    assert!(leader.is_leader());
-    assert!(poll_once(&mut first).is_ready());
-    assert!(poll_once(&mut second).is_ready());
+            for _ in 0..3 {
+                assert!(ready(barrier.wait()).is_leader());
+            }
+        }
+    }
 }
 
-/// A `wait` whose round was completed before it was dropped changes nothing: its arrival was
-/// counted into that round, and does not count towards the next, which still needs all `n` of its
-/// own arrivals.
-#[test]
-fn a_wait_dropped_after_its_round_is_complete_does_not_count_towards_the_next() {
-    let barrier = Barrier::new(2);
-    let mut released = Box::pin(barrier.wait());
-    assert!(poll_once(&mut released).is_pending());
-    assert!(ready(barrier.wait()).is_leader());
+in_both_flavours! {
+    /// A `wait` future counts when it is first polled and not when it is made: of two tasks that a
+    /// barrier is for, one that has only made its future has not arrived, so the other waits.
+    fn a_wait_that_was_never_polled_does_not_count() {
+        let barrier = Barrier::new(2);
+        let mut unpolled = Box::pin(barrier.wait());
+        let mut waiting = Box::pin(barrier.wait());
 
-    drop(released);
-
-    // The drop took nothing back from the next round: this task is the only one that has arrived
-    // in it, and a second is needed.
-    let mut first = Box::pin(barrier.wait());
-    assert!(poll_once(&mut first).is_pending());
-    assert!(ready(barrier.wait()).is_leader());
-    assert!(poll_once(&mut first).is_ready());
+        assert!(poll_once(&mut waiting).is_pending());
+        let Poll::Ready(leader) = poll_once(&mut unpolled) else {
+            panic!("the arrival of the second task completes the round");
+        };
+        assert!(leader.is_leader());
+        assert!(poll_once(&mut waiting).is_ready());
+    }
 }
 
-/// Dropping every `wait` of a round leaves the barrier as it was before any task arrived: the next
-/// round needs `n` arrivals of its own.
-#[test]
-fn a_barrier_whose_waiters_all_gave_up_starts_again() {
-    let barrier = Barrier::new(2);
-    let mut first = Box::pin(barrier.wait());
-    assert!(poll_once(&mut first).is_pending());
-    drop(first);
+in_both_flavours! {
+    /// A `wait` dropped before its round is complete takes its arrival back. The barrier needs `n`
+    /// arrivals again: those of the others, and one more for the task that left, so nobody is
+    /// released early, and nobody is left waiting for a task that is not coming either.
+    fn a_wait_dropped_before_the_trip_takes_its_arrival_back() {
+        let barrier = Barrier::new(3);
+        let mut leaving = Box::pin(barrier.wait());
+        let mut first = Box::pin(barrier.wait());
+        assert!(poll_once(&mut leaving).is_pending());
+        assert!(poll_once(&mut first).is_pending());
 
-    let mut second = Box::pin(barrier.wait());
-    assert!(poll_once(&mut second).is_pending());
-    assert!(ready(barrier.wait()).is_leader());
-    assert!(poll_once(&mut second).is_ready());
+        drop(leaving);
+
+        // Had the arrival of the task that left stayed counted, this one would complete the round.
+        let mut second = Box::pin(barrier.wait());
+        assert!(poll_once(&mut second).is_pending());
+        assert!(poll_once(&mut first).is_pending());
+        let Poll::Ready(leader) = poll_once(&mut Box::pin(barrier.wait())) else {
+            panic!("the third arrival completes the round");
+        };
+        assert!(leader.is_leader());
+        assert!(poll_once(&mut first).is_ready());
+        assert!(poll_once(&mut second).is_ready());
+    }
 }
 
-/// Completing a round wakes the task of every `wait` that waits at the barrier, once each, and
-/// not the task of a `wait` that was dropped, nor anyone before then.
-#[test]
-fn a_trip_wakes_every_task_that_waits() {
-    let barrier = Barrier::new(3);
-    let (first_woken, first_waker) = counting_waker();
-    let (second_woken, second_waker) = counting_waker();
-    let (dropped_woken, dropped_waker) = counting_waker();
-    let mut first = Box::pin(barrier.wait());
-    let mut dropped = Box::pin(barrier.wait());
-    let mut second = Box::pin(barrier.wait());
-    assert!(poll_with(&mut first, &first_waker).is_pending());
-    assert!(poll_with(&mut dropped, &dropped_waker).is_pending());
-    drop(dropped);
-    assert!(poll_with(&mut second, &second_waker).is_pending());
-    // Two tasks wait, one short of a round: nobody is woken.
-    assert_eq!(first_woken.load(Ordering::SeqCst), 0);
-    assert_eq!(second_woken.load(Ordering::SeqCst), 0);
+in_both_flavours! {
+    /// A `wait` whose round was completed before it was dropped changes nothing: its arrival was
+    /// counted into that round, and does not count towards the next, which still needs all `n` of
+    /// its own arrivals.
+    fn a_wait_dropped_after_its_round_is_complete_does_not_count_towards_the_next() {
+        let barrier = Barrier::new(2);
+        let mut released = Box::pin(barrier.wait());
+        assert!(poll_once(&mut released).is_pending());
+        assert!(ready(barrier.wait()).is_leader());
 
-    assert!(ready(barrier.wait()).is_leader());
+        drop(released);
 
-    assert_eq!(first_woken.load(Ordering::SeqCst), 1);
-    assert_eq!(second_woken.load(Ordering::SeqCst), 1);
-    assert_eq!(dropped_woken.load(Ordering::SeqCst), 0);
-    assert!(poll_with(&mut first, &first_waker).is_ready());
-    assert!(poll_with(&mut second, &second_waker).is_ready());
+        // The drop took nothing back from the next round: this task is the only one that has
+        // arrived in it, and a second is needed.
+        let mut first = Box::pin(barrier.wait());
+        assert!(poll_once(&mut first).is_pending());
+        assert!(ready(barrier.wait()).is_leader());
+        assert!(poll_once(&mut first).is_ready());
+    }
 }
 
-/// A barrier prints how many tasks make a round and how many of them wait, and a result prints
-/// whether it led.
-#[test]
-fn a_barrier_and_its_result_print() {
-    let barrier = Barrier::new(2);
-    assert_eq!(format!("{barrier:?}"), "Barrier { n: 2, waiting: 0 }");
+in_both_flavours! {
+    /// Dropping every `wait` of a round leaves the barrier as it was before any task arrived: the
+    /// next round needs `n` arrivals of its own.
+    fn a_barrier_whose_waiters_all_gave_up_starts_again() {
+        let barrier = Barrier::new(2);
+        let mut first = Box::pin(barrier.wait());
+        assert!(poll_once(&mut first).is_pending());
+        drop(first);
 
-    let mut waiting = Box::pin(barrier.wait());
-    assert!(poll_once(&mut waiting).is_pending());
-    assert_eq!(format!("{barrier:?}"), "Barrier { n: 2, waiting: 1 }");
+        let mut second = Box::pin(barrier.wait());
+        assert!(poll_once(&mut second).is_pending());
+        assert!(ready(barrier.wait()).is_leader());
+        assert!(poll_once(&mut second).is_ready());
+    }
+}
 
-    let leader = ready(barrier.wait());
-    assert_eq!(format!("{barrier:?}"), "Barrier { n: 2, waiting: 0 }");
-    assert_eq!(
-        format!("{leader:?}"),
-        "BarrierWaitResult { is_leader: true }"
-    );
-    let Poll::Ready(follower) = poll_once(&mut waiting) else {
-        panic!("the arrival that completes the round releases the tasks waiting");
-    };
-    assert_eq!(
-        format!("{follower:?}"),
-        "BarrierWaitResult { is_leader: false }"
-    );
+in_both_flavours! {
+    /// Completing a round wakes the task of every `wait` that waits at the barrier, once each, and
+    /// not the task of a `wait` that was dropped, nor anyone before then.
+    fn a_trip_wakes_every_task_that_waits() {
+        let barrier = Barrier::new(3);
+        let (first_woken, first_waker) = counting_waker();
+        let (second_woken, second_waker) = counting_waker();
+        let (dropped_woken, dropped_waker) = counting_waker();
+        let mut first = Box::pin(barrier.wait());
+        let mut dropped = Box::pin(barrier.wait());
+        let mut second = Box::pin(barrier.wait());
+        assert!(poll_with(&mut first, &first_waker).is_pending());
+        assert!(poll_with(&mut dropped, &dropped_waker).is_pending());
+        drop(dropped);
+        assert!(poll_with(&mut second, &second_waker).is_pending());
+        // Two tasks wait, one short of a round: nobody is woken.
+        assert_eq!(first_woken.load(Ordering::SeqCst), 0);
+        assert_eq!(second_woken.load(Ordering::SeqCst), 0);
+
+        assert!(ready(barrier.wait()).is_leader());
+
+        assert_eq!(first_woken.load(Ordering::SeqCst), 1);
+        assert_eq!(second_woken.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped_woken.load(Ordering::SeqCst), 0);
+        assert!(poll_with(&mut first, &first_waker).is_ready());
+        assert!(poll_with(&mut second, &second_waker).is_ready());
+    }
+}
+
+in_both_flavours! {
+    /// A waker may come back into the barrier that wakes it, and finds the round over: a task that
+    /// arrives from that wake is the first of the next round, and may leave it again.
+    fn a_waker_that_uses_the_barrier_as_it_is_woken_finds_the_round_over() {
+        let barrier = Rc::new(Barrier::new(2));
+        let woken = Rc::new(Cell::new(0));
+        let waker = waker_running({
+            let (barrier, woken) = (barrier.clone(), woken.clone());
+            move || {
+                assert!(poll_once(&mut Box::pin(barrier.wait())).is_pending());
+                woken.set(woken.get() + 1);
+            }
+        });
+        let mut waiting = Box::pin(barrier.wait());
+        assert!(poll_with(&mut waiting, &waker).is_pending());
+
+        assert!(ready(barrier.wait()).is_leader());
+
+        assert_eq!(woken.get(), 1);
+        assert!(poll_once(&mut waiting).is_ready());
+        // The arrival from the wake was taken back, so the next round needs two again.
+        assert!(poll_once(&mut Box::pin(barrier.wait())).is_pending());
+    }
+}
+
+in_both_flavours! {
+    /// A barrier prints how many tasks make a round and how many of them wait, and a result prints
+    /// whether it led.
+    fn a_barrier_and_its_result_print() {
+        let barrier = Barrier::new(2);
+        assert_eq!(format!("{barrier:?}"), "Barrier { n: 2, waiting: 0 }");
+
+        let mut waiting = Box::pin(barrier.wait());
+        assert!(poll_once(&mut waiting).is_pending());
+        assert_eq!(format!("{barrier:?}"), "Barrier { n: 2, waiting: 1 }");
+
+        let leader = ready(barrier.wait());
+        assert_eq!(format!("{barrier:?}"), "Barrier { n: 2, waiting: 0 }");
+        assert_eq!(
+            format!("{leader:?}"),
+            "BarrierWaitResult { is_leader: true }"
+        );
+        let Poll::Ready(follower) = poll_once(&mut waiting) else {
+            panic!("the arrival that completes the round releases the tasks waiting");
+        };
+        assert_eq!(
+            format!("{follower:?}"),
+            "BarrierWaitResult { is_leader: false }"
+        );
+    }
 }
 
 /// Threads that meet at a barrier over and over: every round has exactly one leader, and no thread

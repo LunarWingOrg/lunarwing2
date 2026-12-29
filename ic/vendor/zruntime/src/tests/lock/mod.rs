@@ -1,42 +1,45 @@
-//! Tests of the locks of [`crate::lock`]: [`Mutex`] and [`RwLock`]. Those of
-//! [`Semaphore`](crate::lock::Semaphore) are in the `semaphore` module, and those of the module's
-//! [`Barrier`](crate::lock::Barrier) and [`OnceCell`](crate::lock::OnceCell) in the `barrier` and
-//! `once_cell` modules, which share the helpers at the end of this one.
+//! Tests of the locks, in both flavours: those of [`crate::lock`], for the tasks of one thread, and
+//! those of [`crate::sync::lock`], which threads share. The tests of `Mutex` and `RwLock` are here,
+//! those of `Semaphore` in the `semaphore` module, and those of `Barrier` and `OnceCell` in the
+//! `barrier` and `once_cell` modules, which share the helpers at the end of this one.
 //!
-//! Most of these drive the futures of a lock by hand, polling each with a waker that goes nowhere,
-//! so that every test says exactly who a release lets in and who still waits. The mutex comes
-//! first, with who it admits and who it keeps out, how a taker that has waited for long holds
-//! newcomers back and whom it does not hold back, what giving up a wait leaves behind, and what
-//! `try_lock` does, then the guards that hold an `Arc` of the mutex: that one goes where a borrow
-//! cannot, and that the calls handing them out admit, keep out and hold back as the borrowing ones
-//! do. The readers-writer lock follows, with who it admits and who it keeps out, what a waiting
-//! writer does to the readers behind it, what giving up a wait leaves behind, what the calls that
-//! never wait do and do not look at, how a writer that has waited for long holds newcomer writers
-//! back, and how a reader that has waited for long is let in ahead of the writers, starved or not,
-//! and holds every one of them back until it is in, then its `Arc` guards, as the mutex's. Then
-//! come the tests that cover both locks: that a panic while a guard is held releases it, the
-//! smaller conveniences (borrowing the value, taking it back, making a lock, printing it), that an
-//! `Arc` guard holds its `Arc`, reaches an unsized value and prints as its value, and that a lock
-//! may be a trait object.
+//! Most of these run in both flavours, through `in_both_flavours`, and drive the futures of a lock
+//! by hand, polling each with a waker that goes nowhere, so that every test says exactly who a
+//! release lets in and who still waits. The mutex comes first, with who it admits and who it keeps
+//! out, how a taker that has waited for long holds newcomers back and whom it does not hold back,
+//! what giving up a wait leaves behind, and what `try_lock` does, then the owned guards, which hold
+//! an `Rc` or an `Arc` of the mutex, by the flavour: that one goes where a borrow cannot, and that
+//! the calls handing them out admit, keep out and hold back as the borrowing ones do. The
+//! readers-writer lock follows, with who it admits and who it keeps out, what a waiting writer does
+//! to the readers behind it, what giving up a wait leaves behind, what the calls that never wait do
+//! and do not look at, how a writer that has waited for long holds newcomer writers back, and how a
+//! reader that has waited for long is let in ahead of the writers, starved or not, and holds every
+//! one of them back until it is in, then its owned guards, as the mutex's. Then come the tests that
+//! cover both locks: that a panic while a guard is held releases it, the smaller conveniences
+//! (borrowing the value, taking it back, making a lock, printing it), that an owned guard holds its
+//! pointer, reaches an unsized value and prints as its value, that a lock may be a trait object,
+//! and that a waker may use the lock as it is woken.
 //!
 //! A task has waited for long once it has waited for `PATIENCE`, so the tests that need one sleep
 //! for that long after its first poll, which is all the time they take.
 //!
-//! The last ten drive one lock from many threads at once. The first two check that it never lets a
-//! holder in beside one it should keep out and that nothing deadlocks on the way, the next two that
-//! a thread that waits for a lock is let in however steadily two others keep taking it, the next
-//! three that a release racing the start of a wait is not missed, the next two that a starved taker
-//! of a mutex, or a starved writer, giving up as a newcomer starts to wait does not strand it, and
-//! the last that a mutex whose waiters' wakers come back into it from their wake still admits one
-//! holder at a time and deadlocks nothing. All but the two that end once the waiter is let in are
-//! shrunk under Miri, which runs them far more slowly.
+//! The last ten drive one lock of `sync` from many threads at once. The first two check that it
+//! never lets a holder in beside one it should keep out and that nothing deadlocks on the way, the
+//! next two that a thread that waits for a lock is let in however steadily two others keep taking
+//! it, the next three that a release racing the start of a wait is not missed, the next two that a
+//! starved taker of a mutex, or a starved writer, giving up as a newcomer starts to wait does not
+//! strand it, and the last that a mutex whose waiters' wakers come back into it from their wake
+//! still admits one holder at a time and deadlocks nothing. All but the two that end once the
+//! waiter is let in are shrunk under Miri, which runs them far more slowly.
 
 use std::{
+    cell::Cell,
     fmt,
     future::Future,
     hint,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
+    rc::Rc,
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -48,182 +51,272 @@ use std::{
 use futures::executor::block_on;
 use ntest::timeout;
 
-use crate::lock::{Mutex, MutexGuard, PATIENCE, RwLock, RwLockWriteGuard};
+use super::flavours::{in_both_flavours, waker_running};
+use crate::{
+    lock::patience::PATIENCE,
+    sync::lock::{Mutex, MutexGuard, RwLock, RwLockWriteGuard},
+};
 
 mod barrier;
 mod once_cell;
 mod semaphore;
 
-/// A second taker waits while the first holds the mutex, and is let in once the first lets go.
-#[test]
-fn a_mutex_admits_one_holder_at_a_time() {
-    let mutex = Mutex::new(0);
-    let guard = ready(mutex.lock());
-    let mut second = Box::pin(mutex.lock());
-    assert!(poll_once(&mut second).is_pending());
-    drop(guard);
-    assert!(poll_once(&mut second).is_ready());
+/// What the tests in the flavour for the tasks of one thread run with.
+mod local {
+    pub(super) use std::rc::Rc as Ptr;
+
+    pub(super) use crate::lock::{Mutex, RwLock};
+
+    /// A call of a lock whose guard owns an `Rc` of the lock, by the name of the call whose guard
+    /// borrows it.
+    macro_rules! owned {
+        ($lock:ident.lock()) => {
+            $lock.lock_rc()
+        };
+        ($lock:ident.try_lock()) => {
+            $lock.try_lock_rc()
+        };
+        ($lock:ident.read()) => {
+            $lock.read_rc()
+        };
+        ($lock:ident.try_read()) => {
+            $lock.try_read_rc()
+        };
+        ($lock:ident.write()) => {
+            $lock.write_rc()
+        };
+        ($lock:ident.try_write()) => {
+            $lock.try_write_rc()
+        };
+        ($lock:ident.acquire()) => {
+            $lock.acquire_rc()
+        };
+        ($lock:ident.try_acquire()) => {
+            $lock.try_acquire_rc()
+        };
+    }
+
+    pub(super) use owned;
 }
 
-/// A newcomer takes a mutex that is free ahead of a taker that has been waiting for it, but not for
-/// long: the release woke that taker, which had not run yet when the newcomer came. The waiter
-/// finds the mutex taken again and goes back to waiting, and is let in only by the newcomer's
-/// release. A waiter that has waited for long is let in before newcomers once it has lost such a
-/// race: see the tests that follow.
-#[test]
-fn a_newcomer_takes_a_free_mutex_ahead_of_a_waiter() {
-    let mutex = Mutex::new(());
-    let guard = ready(mutex.lock());
-    let mut waiter = Box::pin(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(guard);
+/// What the tests in the flavour that threads share run with.
+mod sync {
+    pub(super) use std::sync::Arc as Ptr;
 
-    let mut newcomer = Box::pin(mutex.lock());
-    let Poll::Ready(newcomer) = poll_once(&mut newcomer) else {
-        panic!("a free mutex is taken at once, whoever waits for it");
-    };
+    pub(super) use crate::sync::lock::{Mutex, RwLock};
 
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(newcomer);
-    assert!(poll_once(&mut waiter).is_ready());
+    /// A call of a lock whose guard owns an `Arc` of the lock, by the name of the call whose guard
+    /// borrows it.
+    macro_rules! owned {
+        ($lock:ident.lock()) => {
+            $lock.lock_arc()
+        };
+        ($lock:ident.try_lock()) => {
+            $lock.try_lock_arc()
+        };
+        ($lock:ident.read()) => {
+            $lock.read_arc()
+        };
+        ($lock:ident.try_read()) => {
+            $lock.try_read_arc()
+        };
+        ($lock:ident.write()) => {
+            $lock.write_arc()
+        };
+        ($lock:ident.try_write()) => {
+            $lock.try_write_arc()
+        };
+        ($lock:ident.acquire()) => {
+            $lock.acquire_arc()
+        };
+        ($lock:ident.try_acquire()) => {
+            $lock.try_acquire_arc()
+        };
+    }
+
+    pub(super) use owned;
 }
 
-/// A `lock` future dropped after the release woke it, before it took the mutex, passes the wake-up
-/// on, so the taker behind it is let in and not left waiting for a release that never comes.
-#[test]
-fn a_dropped_lock_future_does_not_strand_the_next_waiter() {
-    let mutex = Mutex::new(());
-    let guard = ready(mutex.lock());
-    let mut first = Box::pin(mutex.lock());
-    assert!(poll_once(&mut first).is_pending());
-    let mut second = Box::pin(mutex.lock());
-    assert!(poll_once(&mut second).is_pending());
-    // The release notifies `first`, which is then dropped without ever polling that
-    // notification: it has to reach `second` instead.
-    drop(guard);
-    drop(first);
-    assert!(poll_once(&mut second).is_ready());
+in_both_flavours! {
+    /// A second taker waits while the first holds the mutex, and is let in once the first lets go.
+    fn a_mutex_admits_one_holder_at_a_time() {
+        let mutex = Mutex::new(0);
+        let guard = ready(mutex.lock());
+        let mut second = Box::pin(mutex.lock());
+        assert!(poll_once(&mut second).is_pending());
+        drop(guard);
+        assert!(poll_once(&mut second).is_ready());
+    }
 }
 
-/// A taker that has waited for long holds newcomers back once it has lost a race for the mutex. The
-/// release that wakes it is not enough: the first newcomer still takes the free mutex ahead of it,
-/// however long it has waited, and it is by finding the mutex taken again that it starts to hold
-/// newcomers back. From then on a free mutex is not taken by `try_lock`, nor by a `lock` that has
-/// not waited yet, which waits behind the taker; the taker itself takes the free mutex, and
-/// newcomers may take it again once it has.
-#[test]
-fn a_waiter_that_waited_long_holds_newcomers_back_from_a_mutex() {
-    let mutex = Mutex::new(());
-    let holder = ready(mutex.lock());
-    let mut waiter = Box::pin(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    thread::sleep(PATIENCE);
-    // The release wakes the waiter, which has not run yet when the first newcomer comes.
-    drop(holder);
-    let barging = ready(mutex.lock());
+in_both_flavours! {
+    /// A newcomer takes a mutex that is free ahead of a taker that has been waiting for it, but not
+    /// for long: the release woke that taker, which had not run yet when the newcomer came. The
+    /// waiter finds the mutex taken again and goes back to waiting, and is let in only by the
+    /// newcomer's release. A waiter that has waited for long is let in before newcomers once it has
+    /// lost such a race: see the tests that follow.
+    fn a_newcomer_takes_a_free_mutex_ahead_of_a_waiter() {
+        let mutex = Mutex::new(());
+        let guard = ready(mutex.lock());
+        let mut waiter = Box::pin(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(guard);
 
-    // The waiter finds the mutex taken, having waited for long: it holds newcomers back from now
-    // on.
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(barging);
-    assert!(mutex.try_lock().is_none());
-    let mut newcomer = Box::pin(mutex.lock());
-    assert!(poll_once(&mut newcomer).is_pending());
+        let mut newcomer = Box::pin(mutex.lock());
+        let Poll::Ready(newcomer) = poll_once(&mut newcomer) else {
+            panic!("a free mutex is taken at once, whoever waits for it");
+        };
 
-    let Poll::Ready(guard) = poll_once(&mut waiter) else {
-        panic!("the release of the barging guard lets the starved waiter in");
-    };
-    drop(guard);
-    assert!(poll_once(&mut newcomer).is_ready());
-    assert!(mutex.try_lock().is_some());
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(newcomer);
+        assert!(poll_once(&mut waiter).is_ready());
+    }
 }
 
-/// A taker that holds newcomers back stops doing so when its `lock` future is dropped: the mutex
-/// that was free, and yet not taken by a newcomer, is taken by one again, with no release needed.
-#[test]
-fn a_starved_lock_future_dropped_lets_newcomers_take_the_mutex_again() {
-    let mutex = Mutex::new(());
-    let holder = ready(mutex.lock());
-    let mut waiter = Box::pin(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    thread::sleep(PATIENCE);
-    drop(holder);
-    let barging = ready(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(barging);
-    assert!(mutex.try_lock().is_none());
-
-    drop(waiter);
-
-    assert!(mutex.try_lock().is_some());
+in_both_flavours! {
+    /// A `lock` future dropped after the release woke it, before it took the mutex, passes the
+    /// wake-up on, so the taker behind it is let in and not left waiting for a release that never
+    /// comes.
+    fn a_dropped_lock_future_does_not_strand_the_next_waiter() {
+        let mutex = Mutex::new(());
+        let guard = ready(mutex.lock());
+        let mut first = Box::pin(mutex.lock());
+        assert!(poll_once(&mut first).is_pending());
+        let mut second = Box::pin(mutex.lock());
+        assert!(poll_once(&mut second).is_pending());
+        // The release notifies `first`, which is then dropped without ever polling that
+        // notification: it has to reach `second` instead.
+        drop(guard);
+        drop(first);
+        assert!(poll_once(&mut second).is_ready());
+    }
 }
 
-/// A taker that holds newcomers back, dropped after the release woke it, passes the wake-up on to
-/// the newcomer it held back, which waits behind it: that release is the only one there will be, so
-/// the newcomer would otherwise wait for good for a mutex that nobody holds.
-#[test]
-fn a_starved_lock_future_dropped_after_its_wake_wakes_the_newcomer_behind_it() {
-    let mutex = Mutex::new(());
-    let holder = ready(mutex.lock());
-    let mut waiter = Box::pin(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    thread::sleep(PATIENCE);
-    drop(holder);
-    let barging = ready(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    let mut newcomer = Box::pin(mutex.lock());
-    assert!(poll_once(&mut newcomer).is_pending());
+in_both_flavours! {
+    /// A taker that has waited for long holds newcomers back once it has lost a race for the mutex.
+    /// The release that wakes it is not enough: the first newcomer still takes the free mutex ahead
+    /// of it, however long it has waited, and it is by finding the mutex taken again that it starts
+    /// to hold newcomers back. From then on a free mutex is not taken by `try_lock`, nor by a
+    /// `lock` that has not waited yet, which waits behind the taker; the taker itself takes the
+    /// free mutex, and newcomers may take it again once it has.
+    fn a_waiter_that_waited_long_holds_newcomers_back_from_a_mutex() {
+        let mutex = Mutex::new(());
+        let holder = ready(mutex.lock());
+        let mut waiter = Box::pin(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        thread::sleep(PATIENCE);
+        // The release wakes the waiter, which has not run yet when the first newcomer comes.
+        drop(holder);
+        let barging = ready(mutex.lock());
 
-    // The release notifies the waiter, which is then dropped without ever polling that
-    // notification: it has to reach the newcomer instead.
-    drop(barging);
-    drop(waiter);
-    assert!(poll_once(&mut newcomer).is_ready());
+        // The waiter finds the mutex taken, having waited for long: it holds newcomers back from
+        // now on.
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(barging);
+        assert!(mutex.try_lock().is_none());
+        let mut newcomer = Box::pin(mutex.lock());
+        assert!(poll_once(&mut newcomer).is_pending());
+
+        let Poll::Ready(guard) = poll_once(&mut waiter) else {
+            panic!("the release of the barging guard lets the starved waiter in");
+        };
+        drop(guard);
+        assert!(poll_once(&mut newcomer).is_ready());
+        assert!(mutex.try_lock().is_some());
+    }
 }
 
-/// A taker that holds newcomers back does not hold back those that were waiting already: one that
-/// waited from before it lost its race is notified ahead of it, as the starved taker listened
-/// again behind it, and takes the free mutex, which `try_lock` still cannot. The starved taker gets
-/// the mutex at the release that follows.
-#[test]
-fn a_taker_waiting_already_takes_the_mutex_ahead_of_a_starved_one() {
-    let mutex = Mutex::new(());
-    let holder = ready(mutex.lock());
-    let mut starved = Box::pin(mutex.lock());
-    assert!(poll_once(&mut starved).is_pending());
-    let mut waiting = Box::pin(mutex.lock());
-    assert!(poll_once(&mut waiting).is_pending());
-    thread::sleep(PATIENCE);
-    drop(holder);
-    let barging = ready(mutex.lock());
-    assert!(poll_once(&mut starved).is_pending());
+in_both_flavours! {
+    /// A taker that holds newcomers back stops doing so when its `lock` future is dropped: the
+    /// mutex that was free, and yet not taken by a newcomer, is taken by one again, with no release
+    /// needed.
+    fn a_starved_lock_future_dropped_lets_newcomers_take_the_mutex_again() {
+        let mutex = Mutex::new(());
+        let holder = ready(mutex.lock());
+        let mut waiter = Box::pin(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        thread::sleep(PATIENCE);
+        drop(holder);
+        let barging = ready(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(barging);
+        assert!(mutex.try_lock().is_none());
 
-    drop(barging);
-    assert!(mutex.try_lock().is_none());
-    let Poll::Ready(guard) = poll_once(&mut waiting) else {
-        panic!("a taker that was waiting already takes the free mutex");
-    };
-    assert!(poll_once(&mut starved).is_pending());
-    drop(guard);
-    assert!(poll_once(&mut starved).is_ready());
+        drop(waiter);
+
+        assert!(mutex.try_lock().is_some());
+    }
 }
 
-/// `try_lock` takes a mutex that is free and fails, without waiting, on one that is held, whether
-/// a `try_lock` or a `lock` holds it; it takes the mutex again once that guard is gone.
-#[test]
-fn try_lock_takes_a_free_mutex_and_fails_on_a_held_one() {
-    let mutex = Mutex::new(1);
+in_both_flavours! {
+    /// A taker that holds newcomers back, dropped after the release woke it, passes the wake-up on
+    /// to the newcomer it held back, which waits behind it: that release is the only one there will
+    /// be, so the newcomer would otherwise wait for good for a mutex that nobody holds.
+    fn a_starved_lock_future_dropped_after_its_wake_wakes_the_newcomer_behind_it() {
+        let mutex = Mutex::new(());
+        let holder = ready(mutex.lock());
+        let mut waiter = Box::pin(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        thread::sleep(PATIENCE);
+        drop(holder);
+        let barging = ready(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        let mut newcomer = Box::pin(mutex.lock());
+        assert!(poll_once(&mut newcomer).is_pending());
 
-    let mut guard = mutex.try_lock().expect("a new mutex is free");
-    *guard = 2;
-    assert!(mutex.try_lock().is_none());
-    drop(guard);
+        // The release notifies the waiter, which is then dropped without ever polling that
+        // notification: it has to reach the newcomer instead.
+        drop(barging);
+        drop(waiter);
+        assert!(poll_once(&mut newcomer).is_ready());
+    }
+}
 
-    let guard = ready(mutex.lock());
-    assert!(mutex.try_lock().is_none());
-    drop(guard);
+in_both_flavours! {
+    /// A taker that holds newcomers back does not hold back those that were waiting already: one
+    /// that waited from before it lost its race is notified ahead of it, as the starved taker
+    /// listened again behind it, and takes the free mutex, which `try_lock` still cannot. The
+    /// starved taker gets the mutex at the release that follows.
+    fn a_taker_waiting_already_takes_the_mutex_ahead_of_a_starved_one() {
+        let mutex = Mutex::new(());
+        let holder = ready(mutex.lock());
+        let mut starved = Box::pin(mutex.lock());
+        assert!(poll_once(&mut starved).is_pending());
+        let mut waiting = Box::pin(mutex.lock());
+        assert!(poll_once(&mut waiting).is_pending());
+        thread::sleep(PATIENCE);
+        drop(holder);
+        let barging = ready(mutex.lock());
+        assert!(poll_once(&mut starved).is_pending());
 
-    assert_eq!(*mutex.try_lock().expect("a released mutex is free"), 2);
+        drop(barging);
+        assert!(mutex.try_lock().is_none());
+        let Poll::Ready(guard) = poll_once(&mut waiting) else {
+            panic!("a taker that was waiting already takes the free mutex");
+        };
+        assert!(poll_once(&mut starved).is_pending());
+        drop(guard);
+        assert!(poll_once(&mut starved).is_ready());
+    }
+}
+
+in_both_flavours! {
+    /// `try_lock` takes a mutex that is free and fails, without waiting, on one that is held,
+    /// whether a `try_lock` or a `lock` holds it; it takes the mutex again once that guard is gone.
+    fn try_lock_takes_a_free_mutex_and_fails_on_a_held_one() {
+        let mutex = Mutex::new(1);
+
+        let mut guard = mutex.try_lock().expect("a new mutex is free");
+        *guard = 2;
+        assert!(mutex.try_lock().is_none());
+        drop(guard);
+
+        let guard = ready(mutex.lock());
+        assert!(mutex.try_lock().is_none());
+        drop(guard);
+
+        assert_eq!(*mutex.try_lock().expect("a released mutex is free"), 2);
+    }
 }
 
 /// A guard of `lock_arc` holds the mutex through an `Arc` of its own rather than a borrow, so it
@@ -245,431 +338,459 @@ fn a_mutex_arc_guard_outlives_its_borrow_and_goes_to_another_thread() {
     );
 }
 
-/// `try_lock_arc` fails, without waiting, on a mutex that is held, whether a borrowed guard or an
-/// `Arc` guard holds it, and takes it once that guard is gone; a borrowed `try_lock` fails while
-/// the `Arc` guard holds it in turn.
-#[test]
-fn try_lock_arc_fails_on_a_held_mutex_and_takes_a_free_one() {
-    let mutex = Arc::new(Mutex::new(1));
+in_both_flavours! {
+    /// A `try_lock` whose guard is owned, and holds a pointer to the mutex, fails, without waiting,
+    /// on a mutex that is held, whether a borrowed guard or an owned one holds it, and takes it
+    /// once that guard is gone; a borrowed `try_lock` fails while the owned guard holds it in turn.
+    fn an_owned_try_lock_fails_on_a_held_mutex_and_takes_a_free_one() {
+        let mutex = Ptr::new(Mutex::new(1));
 
-    let guard = ready(mutex.lock());
-    assert!(mutex.try_lock_arc().is_none());
-    drop(guard);
+        let guard = ready(mutex.lock());
+        assert!(owned!(mutex.try_lock()).is_none());
+        drop(guard);
 
-    let mut guard = mutex.try_lock_arc().expect("a released mutex is free");
-    *guard = 2;
-    assert!(mutex.try_lock_arc().is_none());
-    assert!(mutex.try_lock().is_none());
-    drop(guard);
+        let mut guard = owned!(mutex.try_lock()).expect("a released mutex is free");
+        *guard = 2;
+        assert!(owned!(mutex.try_lock()).is_none());
+        assert!(mutex.try_lock().is_none());
+        drop(guard);
 
-    assert_eq!(*mutex.try_lock_arc().expect("a released mutex is free"), 2);
+        assert_eq!(
+            *owned!(mutex.try_lock()).expect("a released mutex is free"),
+            2
+        );
+    }
 }
 
-/// Dropping an `Arc` guard releases the mutex and wakes a task waiting for it, as dropping a
-/// borrowed guard does: a `lock` and a `lock_arc` that wait while it is held each get in, the
-/// first at its release and the second at the release of the guard the first took.
-#[test]
-fn dropping_a_mutex_arc_guard_lets_a_waiter_in() {
-    let mutex = Arc::new(Mutex::new(()));
-    let guard = ready(mutex.lock_arc());
-    let mut borrowing = Box::pin(mutex.lock());
-    assert!(poll_once(&mut borrowing).is_pending());
-    let mut owning = Box::pin(mutex.lock_arc());
-    assert!(poll_once(&mut owning).is_pending());
+in_both_flavours! {
+    /// Dropping an owned guard releases the mutex and wakes a task waiting for it, as dropping a
+    /// borrowed guard does: a borrowed `lock` and an owned one that wait while it is held each get
+    /// in, the first at its release and the second at the release of the guard the first took.
+    fn dropping_an_owned_mutex_guard_lets_a_waiter_in() {
+        let mutex = Ptr::new(Mutex::new(()));
+        let guard = ready(owned!(mutex.lock()));
+        let mut borrowing = Box::pin(mutex.lock());
+        assert!(poll_once(&mut borrowing).is_pending());
+        let mut owning = Box::pin(owned!(mutex.lock()));
+        assert!(poll_once(&mut owning).is_pending());
 
-    drop(guard);
-    let Poll::Ready(guard) = poll_once(&mut borrowing) else {
-        panic!("the release of the Arc guard lets the first waiter in");
-    };
-    assert!(poll_once(&mut owning).is_pending());
-    drop(guard);
+        drop(guard);
+        let Poll::Ready(guard) = poll_once(&mut borrowing) else {
+            panic!("the release of the owned guard lets the first waiter in");
+        };
+        assert!(poll_once(&mut owning).is_pending());
+        drop(guard);
 
-    assert!(poll_once(&mut owning).is_ready());
+        assert!(poll_once(&mut owning).is_ready());
+    }
 }
 
-/// The calls that hand out `Arc` guards are served as the borrowing ones are: a `lock_arc`
-/// newcomer takes a free mutex ahead of a waiter that has not waited for long, and a `lock_arc`
-/// that has waited for long, once it has lost such a race, holds newcomers back, `try_lock_arc`
-/// and a `lock_arc` that has not waited yet alike, until it has had its turn.
-#[test]
-fn a_lock_arc_that_waited_long_holds_newcomers_back() {
-    let mutex = Arc::new(Mutex::new(()));
-    let holder = ready(mutex.lock_arc());
-    let mut waiter = Box::pin(mutex.lock_arc());
-    assert!(poll_once(&mut waiter).is_pending());
-    thread::sleep(PATIENCE);
-    // The release wakes the waiter, which has not run yet when the first newcomer comes.
-    drop(holder);
-    let barging = mutex
-        .try_lock_arc()
-        .expect("a free mutex is taken, whoever waits for it");
+in_both_flavours! {
+    /// The calls that hand out owned guards are served as the borrowing ones are: an owned
+    /// `try_lock` takes a free mutex ahead of a waiter that has not lost a race yet, and an owned
+    /// `lock` that has waited for long, once it has lost such a race, holds newcomers back, an
+    /// owned `try_lock` and an owned `lock` that has not waited yet alike, until it has had its
+    /// turn.
+    fn an_owned_lock_that_waited_long_holds_newcomers_back() {
+        let mutex = Ptr::new(Mutex::new(()));
+        let holder = ready(owned!(mutex.lock()));
+        let mut waiter = Box::pin(owned!(mutex.lock()));
+        assert!(poll_once(&mut waiter).is_pending());
+        thread::sleep(PATIENCE);
+        // The release wakes the waiter, which has not run yet when the first newcomer comes.
+        drop(holder);
+        let barging =
+            owned!(mutex.try_lock()).expect("a free mutex is taken, whoever waits for it");
 
-    // The waiter finds the mutex taken, having waited for long: it holds newcomers back from now
-    // on.
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(barging);
-    assert!(mutex.try_lock_arc().is_none());
-    let mut newcomer = Box::pin(mutex.lock_arc());
-    assert!(poll_once(&mut newcomer).is_pending());
+        // The waiter finds the mutex taken, having waited for long: it holds newcomers back from
+        // now on.
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(barging);
+        assert!(owned!(mutex.try_lock()).is_none());
+        let mut newcomer = Box::pin(owned!(mutex.lock()));
+        assert!(poll_once(&mut newcomer).is_pending());
 
-    let Poll::Ready(guard) = poll_once(&mut waiter) else {
-        panic!("the release of the barging guard lets the starved waiter in");
-    };
-    drop(guard);
-    assert!(poll_once(&mut newcomer).is_ready());
+        let Poll::Ready(guard) = poll_once(&mut waiter) else {
+            panic!("the release of the barging guard lets the starved waiter in");
+        };
+        drop(guard);
+        assert!(poll_once(&mut newcomer).is_ready());
+    }
 }
 
-/// Readers share the lock and keep a writer waiting until the last of them is gone; a writer in
-/// turn keeps readers out until it lets go, and the readers then see what it wrote.
-#[test]
-fn readers_share_and_a_writer_excludes() {
-    let lock = RwLock::new(1);
-    let first = ready(lock.read());
-    let second = ready(lock.read());
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
-    drop(first);
-    drop(second);
-    let Poll::Ready(mut guard) = poll_once(&mut writer) else {
-        panic!("the last reader lets the writer in");
-    };
-    *guard = 2;
-    let mut reader = Box::pin(lock.read());
-    assert!(poll_once(&mut reader).is_pending());
-    drop(guard);
-    let Poll::Ready(guard) = poll_once(&mut reader) else {
-        panic!("the writer's release lets readers in");
-    };
-    assert_eq!(*guard, 2);
+in_both_flavours! {
+    /// Readers share the lock and keep a writer waiting until the last of them is gone; a writer in
+    /// turn keeps readers out until it lets go, and the readers then see what it wrote.
+    fn readers_share_and_a_writer_excludes() {
+        let lock = RwLock::new(1);
+        let first = ready(lock.read());
+        let second = ready(lock.read());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        drop(first);
+        drop(second);
+        let Poll::Ready(mut guard) = poll_once(&mut writer) else {
+            panic!("the last reader lets the writer in");
+        };
+        *guard = 2;
+        let mut reader = Box::pin(lock.read());
+        assert!(poll_once(&mut reader).is_pending());
+        drop(guard);
+        let Poll::Ready(guard) = poll_once(&mut reader) else {
+            panic!("the writer's release lets readers in");
+        };
+        assert_eq!(*guard, 2);
+    }
 }
 
-/// A writer's release lets in every reader that waits for it, not just the first: readers share the
-/// lock, so once the writer is gone nothing keeps any of them out.
-#[test]
-fn a_writer_release_lets_every_waiting_reader_in() {
-    let lock = RwLock::new(());
-    let writer = lock.try_write().expect("a new lock is free to write");
-    let mut first = Box::pin(lock.read());
-    let mut second = Box::pin(lock.read());
-    assert!(poll_once(&mut first).is_pending());
-    assert!(poll_once(&mut second).is_pending());
+in_both_flavours! {
+    /// A writer's release lets in every reader that waits for it, not just the first: readers share
+    /// the lock, so once the writer is gone nothing keeps any of them out.
+    fn a_writer_release_lets_every_waiting_reader_in() {
+        let lock = RwLock::new(());
+        let writer = lock.try_write().expect("a new lock is free to write");
+        let mut first = Box::pin(lock.read());
+        let mut second = Box::pin(lock.read());
+        assert!(poll_once(&mut first).is_pending());
+        assert!(poll_once(&mut second).is_pending());
 
-    drop(writer);
+        drop(writer);
 
-    assert!(poll_once(&mut first).is_ready());
-    assert!(poll_once(&mut second).is_ready());
+        assert!(poll_once(&mut first).is_ready());
+        assert!(poll_once(&mut second).is_ready());
+    }
 }
 
-/// A writer waiting for readers to leave holds new readers back, so that readers coming one after
-/// the other cannot keep it out for good. It is also why a task holding a read guard must not ask
-/// for another: the second `read` waits behind the writer, which waits for the first guard.
-#[test]
-fn a_waiting_writer_holds_new_readers_back() {
-    let lock = RwLock::new(());
-    let reader = ready(lock.read());
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
-    let mut late_reader = Box::pin(lock.read());
-    assert!(poll_once(&mut late_reader).is_pending());
-    drop(reader);
-    assert!(poll_once(&mut writer).is_ready());
+in_both_flavours! {
+    /// A writer waiting for readers to leave holds new readers back, so that readers coming one
+    /// after the other cannot keep it out for good. It is also why a task holding a read guard must
+    /// not ask for another: the second `read` waits behind the writer, which waits for the first
+    /// guard.
+    fn a_waiting_writer_holds_new_readers_back() {
+        let lock = RwLock::new(());
+        let reader = ready(lock.read());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        let mut late_reader = Box::pin(lock.read());
+        assert!(poll_once(&mut late_reader).is_pending());
+        drop(reader);
+        assert!(poll_once(&mut writer).is_ready());
+    }
 }
 
-/// A `write` future dropped after the release woke it, before it took the lock, passes the wake-up
-/// on, so the writer behind it is let in and not left waiting for a release that never comes.
-#[test]
-fn a_dropped_write_future_does_not_strand_the_next_writer() {
-    let lock = RwLock::new(());
-    let guard = ready(lock.write());
-    let mut first = Box::pin(lock.write());
-    assert!(poll_once(&mut first).is_pending());
-    let mut second = Box::pin(lock.write());
-    assert!(poll_once(&mut second).is_pending());
-    // The release notifies `first`, which is then dropped without ever polling that
-    // notification: it has to reach `second` instead.
-    drop(guard);
-    drop(first);
-    assert!(poll_once(&mut second).is_ready());
+in_both_flavours! {
+    /// A `write` future dropped after the release woke it, before it took the lock, passes the
+    /// wake-up on, so the writer behind it is let in and not left waiting for a release that never
+    /// comes.
+    fn a_dropped_write_future_does_not_strand_the_next_writer() {
+        let lock = RwLock::new(());
+        let guard = ready(lock.write());
+        let mut first = Box::pin(lock.write());
+        assert!(poll_once(&mut first).is_pending());
+        let mut second = Box::pin(lock.write());
+        assert!(poll_once(&mut second).is_pending());
+        // The release notifies `first`, which is then dropped without ever polling that
+        // notification: it has to reach `second` instead.
+        drop(guard);
+        drop(first);
+        assert!(poll_once(&mut second).is_ready());
+    }
 }
 
-/// A writer given up stops holding readers back: one that asks afterwards is let in.
-#[test]
-fn a_cancelled_writer_lets_readers_in_again() {
-    let lock = RwLock::new(());
-    let reader = ready(lock.read());
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
-    drop(writer);
-    assert!(poll_once(&mut Box::pin(lock.read())).is_ready());
-    drop(reader);
+in_both_flavours! {
+    /// A writer given up stops holding readers back: one that asks afterwards is let in.
+    fn a_cancelled_writer_lets_readers_in_again() {
+        let lock = RwLock::new(());
+        let reader = ready(lock.read());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        drop(writer);
+        assert!(poll_once(&mut Box::pin(lock.read())).is_ready());
+        drop(reader);
+    }
 }
 
-/// A writer given up while readers already wait behind it wakes every one of them, not just the
-/// first: they wait only for that writer, and the readers holding the lock would wake a writer, not
-/// them, when they go.
-#[test]
-fn a_cancelled_writer_wakes_every_reader_it_held_back() {
-    let lock = RwLock::new(());
-    let reader = ready(lock.read());
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
-    let mut first = Box::pin(lock.read());
-    let mut second = Box::pin(lock.read());
-    assert!(poll_once(&mut first).is_pending());
-    assert!(poll_once(&mut second).is_pending());
+in_both_flavours! {
+    /// A writer given up while readers already wait behind it wakes every one of them, not just the
+    /// first: they wait only for that writer, and the readers holding the lock would wake a writer,
+    /// not them, when they go.
+    fn a_cancelled_writer_wakes_every_reader_it_held_back() {
+        let lock = RwLock::new(());
+        let reader = ready(lock.read());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        let mut first = Box::pin(lock.read());
+        let mut second = Box::pin(lock.read());
+        assert!(poll_once(&mut first).is_pending());
+        assert!(poll_once(&mut second).is_pending());
 
-    drop(writer);
+        drop(writer);
 
-    assert!(poll_once(&mut first).is_ready());
-    assert!(poll_once(&mut second).is_ready());
-    drop(reader);
+        assert!(poll_once(&mut first).is_ready());
+        assert!(poll_once(&mut second).is_ready());
+        drop(reader);
+    }
 }
 
-/// `try_read` and `try_write` each take a lock that is free. Readers let other readers in and keep
-/// every writer out, and a writer keeps everyone out; none of them waits, and the lock is free for
-/// both again once the guards are gone.
-#[test]
-fn try_read_and_try_write_take_a_free_lock_and_fail_on_a_held_one() {
-    let lock = RwLock::new(1);
+in_both_flavours! {
+    /// `try_read` and `try_write` each take a lock that is free. Readers let other readers in and
+    /// keep every writer out, and a writer keeps everyone out; none of them waits, and the lock is
+    /// free for both again once the guards are gone.
+    fn try_read_and_try_write_take_a_free_lock_and_fail_on_a_held_one() {
+        let lock = RwLock::new(1);
 
-    drop(lock.try_read().expect("a new lock is free to read"));
-    drop(lock.try_write().expect("a new lock is free to write"));
+        drop(lock.try_read().expect("a new lock is free to read"));
+        drop(lock.try_write().expect("a new lock is free to write"));
 
-    let first = lock.try_read().expect("a free lock is read");
-    let second = lock.try_read().expect("readers share the lock");
-    assert!(lock.try_write().is_none());
-    drop(first);
-    assert!(lock.try_write().is_none());
-    drop(second);
+        let first = lock.try_read().expect("a free lock is read");
+        let second = lock.try_read().expect("readers share the lock");
+        assert!(lock.try_write().is_none());
+        drop(first);
+        assert!(lock.try_write().is_none());
+        drop(second);
 
-    let mut writer = lock.try_write().expect("the readers are gone");
-    *writer = 2;
-    assert!(lock.try_read().is_none());
-    assert!(lock.try_write().is_none());
-    drop(writer);
+        let mut writer = lock.try_write().expect("the readers are gone");
+        *writer = 2;
+        assert!(lock.try_read().is_none());
+        assert!(lock.try_write().is_none());
+        drop(writer);
 
-    assert_eq!(*lock.try_read().expect("the writer is gone"), 2);
+        assert_eq!(*lock.try_read().expect("the writer is gone"), 2);
+    }
 }
 
-/// `try_read` fails while a writer waits for the lock, whether readers hold it or nobody does yet:
-/// a waiting writer holds readers back from `try_read` as it does from `read`, until it has had its
-/// turn.
-#[test]
-fn try_read_fails_while_a_writer_waits() {
-    let lock = RwLock::new(());
-    let reader = lock.try_read().expect("a new lock is free to read");
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
+in_both_flavours! {
+    /// `try_read` fails while a writer waits for the lock, whether readers hold it or nobody does
+    /// yet: a waiting writer holds readers back from `try_read` as it does from `read`, until it
+    /// has had its turn.
+    fn try_read_fails_while_a_writer_waits() {
+        let lock = RwLock::new(());
+        let reader = lock.try_read().expect("a new lock is free to read");
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
 
-    assert!(lock.try_read().is_none());
-    drop(reader);
-    // Free now, but the writer it woke has not taken the lock yet.
-    assert!(lock.try_read().is_none());
-    let Poll::Ready(guard) = poll_once(&mut writer) else {
-        panic!("the last reader lets the writer in");
-    };
-    drop(guard);
+        assert!(lock.try_read().is_none());
+        drop(reader);
+        // Free now, but the writer it woke has not taken the lock yet.
+        assert!(lock.try_read().is_none());
+        let Poll::Ready(guard) = poll_once(&mut writer) else {
+            panic!("the last reader lets the writer in");
+        };
+        drop(guard);
 
-    assert!(lock.try_read().is_some());
+        assert!(lock.try_read().is_some());
+    }
 }
 
-/// `try_write` looks at who holds the lock and not at who waits for it, unless a writer has waited
-/// for long (see the tests that follow): where the lock is free and a writer that has not waited
-/// for long waits, it takes the lock ahead of that writer. The writer finds the lock taken and goes
-/// back to waiting, and gets it once the guard `try_write` gave is dropped.
-#[test]
-fn try_write_takes_a_free_lock_while_a_writer_waits() {
-    let lock = RwLock::new(1);
-    let holder = ready(lock.write());
-    let mut waiting = Box::pin(lock.write());
-    assert!(poll_once(&mut waiting).is_pending());
-    // The release wakes the waiting writer, which has not run yet when `try_write` comes in.
-    drop(holder);
+in_both_flavours! {
+    /// `try_write` looks at who holds the lock and not at who waits for it, unless a writer has
+    /// waited for long (see the tests that follow): where the lock is free and a writer that has
+    /// not waited for long waits, it takes the lock ahead of that writer. The writer finds the lock
+    /// taken and goes back to waiting, and gets it once the guard `try_write` gave is dropped.
+    fn try_write_takes_a_free_lock_while_a_writer_waits() {
+        let lock = RwLock::new(1);
+        let holder = ready(lock.write());
+        let mut waiting = Box::pin(lock.write());
+        assert!(poll_once(&mut waiting).is_pending());
+        // The release wakes the waiting writer, which has not run yet when `try_write` comes in.
+        drop(holder);
 
-    let mut barging = lock
-        .try_write()
-        .expect("a free lock is taken, whoever waits for it");
-    *barging = 2;
+        let mut barging = lock
+            .try_write()
+            .expect("a free lock is taken, whoever waits for it");
+        *barging = 2;
 
-    assert!(poll_once(&mut waiting).is_pending());
-    drop(barging);
-    let Poll::Ready(guard) = poll_once(&mut waiting) else {
-        panic!("the release of the barging guard lets the waiting writer in");
-    };
-    assert_eq!(*guard, 2);
+        assert!(poll_once(&mut waiting).is_pending());
+        drop(barging);
+        let Poll::Ready(guard) = poll_once(&mut waiting) else {
+            panic!("the release of the barging guard lets the waiting writer in");
+        };
+        assert_eq!(*guard, 2);
+    }
 }
 
-/// A writer that has waited for long holds newcomer writers back once it has lost a race for the
-/// lock, as a taker of a mutex does. The release that wakes it is not enough: the first newcomer
-/// still takes the free lock ahead of it, and it is by finding the lock taken again that it starts
-/// to hold newcomers back. From then on a free lock is not taken by `try_write`, nor by a `write`
-/// that has not waited yet, which waits behind the writer; the writer itself takes the free lock,
-/// and newcomers may take it again once it has.
-#[test]
-fn a_writer_that_waited_long_holds_newcomer_writers_back() {
-    let lock = RwLock::new(());
-    let holder = ready(lock.write());
-    let mut waiter = Box::pin(lock.write());
-    assert!(poll_once(&mut waiter).is_pending());
-    thread::sleep(PATIENCE);
-    // The release wakes the waiter, which has not run yet when the first newcomer comes.
-    drop(holder);
-    let barging = ready(lock.write());
+in_both_flavours! {
+    /// A writer that has waited for long holds newcomer writers back once it has lost a race for
+    /// the lock, as a taker of a mutex does. The release that wakes it is not enough: the first
+    /// newcomer still takes the free lock ahead of it, and it is by finding the lock taken again
+    /// that it starts to hold newcomers back. From then on a free lock is not taken by `try_write`,
+    /// nor by a `write` that has not waited yet, which waits behind the writer; the writer itself
+    /// takes the free lock, and newcomers may take it again once it has.
+    fn a_writer_that_waited_long_holds_newcomer_writers_back() {
+        let lock = RwLock::new(());
+        let holder = ready(lock.write());
+        let mut waiter = Box::pin(lock.write());
+        assert!(poll_once(&mut waiter).is_pending());
+        thread::sleep(PATIENCE);
+        // The release wakes the waiter, which has not run yet when the first newcomer comes.
+        drop(holder);
+        let barging = ready(lock.write());
 
-    // The waiter finds the lock taken, having waited for long: it holds newcomers back from now on.
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(barging);
-    assert!(lock.try_write().is_none());
-    let mut newcomer = Box::pin(lock.write());
-    assert!(poll_once(&mut newcomer).is_pending());
+        // The waiter finds the lock taken, having waited for long: it holds newcomers back from now
+        // on.
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(barging);
+        assert!(lock.try_write().is_none());
+        let mut newcomer = Box::pin(lock.write());
+        assert!(poll_once(&mut newcomer).is_pending());
 
-    let Poll::Ready(guard) = poll_once(&mut waiter) else {
-        panic!("the release of the barging guard lets the starved writer in");
-    };
-    drop(guard);
-    assert!(poll_once(&mut newcomer).is_ready());
-    assert!(lock.try_write().is_some());
+        let Poll::Ready(guard) = poll_once(&mut waiter) else {
+            panic!("the release of the barging guard lets the starved writer in");
+        };
+        drop(guard);
+        assert!(poll_once(&mut newcomer).is_ready());
+        assert!(lock.try_write().is_some());
+    }
 }
 
-/// A writer that holds newcomer writers back stops doing so when its `write` future is dropped:
-/// the lock that was free, and yet not taken by a newcomer, is taken by one again, with no release
-/// needed.
-#[test]
-fn a_starved_write_future_dropped_lets_newcomer_writers_in_again() {
-    let lock = RwLock::new(());
-    let holder = ready(lock.write());
-    let mut waiter = Box::pin(lock.write());
-    assert!(poll_once(&mut waiter).is_pending());
-    thread::sleep(PATIENCE);
-    drop(holder);
-    let barging = ready(lock.write());
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(barging);
-    assert!(lock.try_write().is_none());
+in_both_flavours! {
+    /// A writer that holds newcomer writers back stops doing so when its `write` future is dropped:
+    /// the lock that was free, and yet not taken by a newcomer, is taken by one again, with no
+    /// release needed.
+    fn a_starved_write_future_dropped_lets_newcomer_writers_in_again() {
+        let lock = RwLock::new(());
+        let holder = ready(lock.write());
+        let mut waiter = Box::pin(lock.write());
+        assert!(poll_once(&mut waiter).is_pending());
+        thread::sleep(PATIENCE);
+        drop(holder);
+        let barging = ready(lock.write());
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(barging);
+        assert!(lock.try_write().is_none());
 
-    drop(waiter);
+        drop(waiter);
 
-    assert!(lock.try_write().is_some());
+        assert!(lock.try_write().is_some());
+    }
 }
 
-/// A reader that has waited for long is let in ahead of a writer that waits for the lock, which
-/// holds back every reader that has not waited. The release of the writer that holds the lock wakes
-/// the reader and the waiting writer; the reader, which runs first, finds the writer waiting and
-/// has waited for long, so it enters, as no writer holds the lock. The writer waits until the
-/// reader lets go, holding back the readers that come after, as it did before.
-#[test]
-fn a_reader_that_waited_long_enters_ahead_of_a_waiting_writer() {
-    let lock = RwLock::new(());
-    let first = ready(lock.write());
-    let mut reader = Box::pin(lock.read());
-    assert!(poll_once(&mut reader).is_pending());
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
-    thread::sleep(PATIENCE);
+in_both_flavours! {
+    /// A reader that has waited for long is let in ahead of a writer that waits for the lock, which
+    /// holds back every reader that has not waited. The release of the writer that holds the lock
+    /// wakes the reader and the waiting writer; the reader, which runs first, finds the writer
+    /// waiting and has waited for long, so it enters, as no writer holds the lock. The writer waits
+    /// until the reader lets go, holding back the readers that come after, as it did before.
+    fn a_reader_that_waited_long_enters_ahead_of_a_waiting_writer() {
+        let lock = RwLock::new(());
+        let first = ready(lock.write());
+        let mut reader = Box::pin(lock.read());
+        assert!(poll_once(&mut reader).is_pending());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        thread::sleep(PATIENCE);
 
-    drop(first);
+        drop(first);
 
-    let Poll::Ready(guard) = poll_once(&mut reader) else {
-        panic!("a reader that waited for long enters, though a writer waits for the lock");
-    };
-    assert!(poll_once(&mut writer).is_pending());
-    assert!(lock.try_read().is_none());
-    drop(guard);
-    assert!(poll_once(&mut writer).is_ready());
+        let Poll::Ready(guard) = poll_once(&mut reader) else {
+            panic!("a reader that waited for long enters, though a writer waits for the lock");
+        };
+        assert!(poll_once(&mut writer).is_pending());
+        assert!(lock.try_read().is_none());
+        drop(guard);
+        assert!(poll_once(&mut writer).is_ready());
+    }
 }
 
-/// A reader that has waited for long holds every writer back until it is in. The writer woken
-/// beside it takes the lock first, as the reader has not found it taken yet; the reader then does,
-/// and from then on no writer takes the lock once it is free, neither one that waits for it nor
-/// `try_write`, until the reader has entered.
-#[test]
-fn a_starved_reader_holds_every_writer_back_until_it_is_in() {
-    let lock = RwLock::new(());
-    let first = ready(lock.write());
-    let mut reader = Box::pin(lock.read());
-    assert!(poll_once(&mut reader).is_pending());
-    let mut second = Box::pin(lock.write());
-    assert!(poll_once(&mut second).is_pending());
-    thread::sleep(PATIENCE);
-    drop(first);
+in_both_flavours! {
+    /// A reader that has waited for long holds every writer back until it is in. The writer woken
+    /// beside it takes the lock first, as the reader has not found it taken yet; the reader then
+    /// does, and from then on no writer takes the lock once it is free, neither one that waits for
+    /// it nor `try_write`, until the reader has entered.
+    fn a_starved_reader_holds_every_writer_back_until_it_is_in() {
+        let lock = RwLock::new(());
+        let first = ready(lock.write());
+        let mut reader = Box::pin(lock.read());
+        assert!(poll_once(&mut reader).is_pending());
+        let mut second = Box::pin(lock.write());
+        assert!(poll_once(&mut second).is_pending());
+        thread::sleep(PATIENCE);
+        drop(first);
 
-    // The writer runs first, and takes the lock before the reader has found it taken.
-    let Poll::Ready(second) = poll_once(&mut second) else {
-        panic!("the release of the first writer lets the second in");
-    };
-    // The reader finds the lock taken, having waited for long: it holds the writers back from now
-    // on.
-    assert!(poll_once(&mut reader).is_pending());
-    let mut third = Box::pin(lock.write());
-    assert!(poll_once(&mut third).is_pending());
-    drop(second);
-    assert!(poll_once(&mut third).is_pending());
-    assert!(lock.try_write().is_none());
+        // The writer runs first, and takes the lock before the reader has found it taken.
+        let Poll::Ready(second) = poll_once(&mut second) else {
+            panic!("the release of the first writer lets the second in");
+        };
+        // The reader finds the lock taken, having waited for long: it holds the writers back from
+        // now on.
+        assert!(poll_once(&mut reader).is_pending());
+        let mut third = Box::pin(lock.write());
+        assert!(poll_once(&mut third).is_pending());
+        drop(second);
+        assert!(poll_once(&mut third).is_pending());
+        assert!(lock.try_write().is_none());
 
-    let Poll::Ready(guard) = poll_once(&mut reader) else {
-        panic!("the release of the second writer lets the starved reader in");
-    };
-    drop(guard);
-    assert!(poll_once(&mut third).is_ready());
+        let Poll::Ready(guard) = poll_once(&mut reader) else {
+            panic!("the release of the second writer lets the starved reader in");
+        };
+        drop(guard);
+        assert!(poll_once(&mut third).is_ready());
+    }
 }
 
-/// A reader that holds every writer back stops doing so when its `read` future is dropped: the
-/// writer it kept out of a free lock is woken and takes it. No reader took the lock, so none will
-/// release it and wake a writer: the dropped future has to.
-#[test]
-fn a_starved_read_future_dropped_lets_the_writers_in() {
-    let lock = RwLock::new(());
-    let first = ready(lock.write());
-    let mut reader = Box::pin(lock.read());
-    assert!(poll_once(&mut reader).is_pending());
-    let mut second = Box::pin(lock.write());
-    assert!(poll_once(&mut second).is_pending());
-    thread::sleep(PATIENCE);
-    drop(first);
-    let Poll::Ready(second) = poll_once(&mut second) else {
-        panic!("the release of the first writer lets the second in");
-    };
-    assert!(poll_once(&mut reader).is_pending());
-    let mut third = Box::pin(lock.write());
-    assert!(poll_once(&mut third).is_pending());
-    drop(second);
-    assert!(poll_once(&mut third).is_pending());
+in_both_flavours! {
+    /// A reader that holds every writer back stops doing so when its `read` future is dropped: the
+    /// writer it kept out of a free lock is woken and takes it. No reader took the lock, so none
+    /// will release it and wake a writer: the dropped future has to.
+    fn a_starved_read_future_dropped_lets_the_writers_in() {
+        let lock = RwLock::new(());
+        let first = ready(lock.write());
+        let mut reader = Box::pin(lock.read());
+        assert!(poll_once(&mut reader).is_pending());
+        let mut second = Box::pin(lock.write());
+        assert!(poll_once(&mut second).is_pending());
+        thread::sleep(PATIENCE);
+        drop(first);
+        let Poll::Ready(second) = poll_once(&mut second) else {
+            panic!("the release of the first writer lets the second in");
+        };
+        assert!(poll_once(&mut reader).is_pending());
+        let mut third = Box::pin(lock.write());
+        assert!(poll_once(&mut third).is_pending());
+        drop(second);
+        assert!(poll_once(&mut third).is_pending());
 
-    drop(reader);
+        drop(reader);
 
-    assert!(poll_once(&mut third).is_ready());
+        assert!(poll_once(&mut third).is_ready());
+    }
 }
 
-/// A starved reader goes ahead of a starved writer: the writer holds newcomer writers back, but
-/// the reader holds every writer back, starved or not, until it is in. Readers that are not
-/// starved are held back by the waiting writer as before, and the writer gets the lock once the
-/// reader lets go.
-#[test]
-fn a_starved_reader_goes_ahead_of_a_starved_writer() {
-    let lock = RwLock::new(());
-    let first = ready(lock.write());
-    let mut reader = Box::pin(lock.read());
-    assert!(poll_once(&mut reader).is_pending());
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
-    thread::sleep(PATIENCE);
-    drop(first);
-    let barging = lock
-        .try_write()
-        .expect("a free lock is taken, whoever waits for it");
-    // Both find the lock taken, having waited for long: both starve.
-    assert!(poll_once(&mut writer).is_pending());
-    assert!(poll_once(&mut reader).is_pending());
+in_both_flavours! {
+    /// A starved reader goes ahead of a starved writer: the writer holds newcomer writers back, but
+    /// the reader holds every writer back, starved or not, until it is in. Readers that are not
+    /// starved are held back by the waiting writer as before, and the writer gets the lock once the
+    /// reader lets go.
+    fn a_starved_reader_goes_ahead_of_a_starved_writer() {
+        let lock = RwLock::new(());
+        let first = ready(lock.write());
+        let mut reader = Box::pin(lock.read());
+        assert!(poll_once(&mut reader).is_pending());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        thread::sleep(PATIENCE);
+        drop(first);
+        let barging = lock
+            .try_write()
+            .expect("a free lock is taken, whoever waits for it");
+        // Both find the lock taken, having waited for long: both starve.
+        assert!(poll_once(&mut writer).is_pending());
+        assert!(poll_once(&mut reader).is_pending());
 
-    drop(barging);
-    assert!(lock.try_write().is_none());
-    assert!(poll_once(&mut writer).is_pending());
-    let Poll::Ready(guard) = poll_once(&mut reader) else {
-        panic!("the starved reader enters ahead of the starved writer");
-    };
-    assert!(lock.try_read().is_none());
-    drop(guard);
-    assert!(poll_once(&mut writer).is_ready());
+        drop(barging);
+        assert!(lock.try_write().is_none());
+        assert!(poll_once(&mut writer).is_pending());
+        let Poll::Ready(guard) = poll_once(&mut reader) else {
+            panic!("the starved reader enters ahead of the starved writer");
+        };
+        assert!(lock.try_read().is_none());
+        drop(guard);
+        assert!(poll_once(&mut writer).is_ready());
+
+        // The writer was starved already as the reader kept it from the free lock, and counts as
+        // starved only once: with the count back at zero, it holds nobody back any more.
+        assert!(lock.try_write().is_some());
+    }
 }
 
 /// Guards of `read_arc` and `write_arc` hold the lock through an `Arc` of their own rather than a
@@ -696,335 +817,421 @@ fn rwlock_arc_guards_outlive_their_borrow_and_go_to_other_threads() {
     assert!(lock.try_write().is_some());
 }
 
-/// `read_arc` guards share the lock, with each other and with borrowed read guards, and keep a
-/// `write_arc` waiting until the last of them is gone; the write guard in turn keeps readers of
-/// either kind out until it lets go, and they then see what it wrote.
-#[test]
-fn read_arc_guards_share_and_a_write_arc_guard_excludes() {
-    let lock = Arc::new(RwLock::new(1));
-    let first = ready(lock.read_arc());
-    let second = ready(lock.read());
-    let third = ready(lock.read_arc());
-    let mut writer = Box::pin(lock.write_arc());
-    assert!(poll_once(&mut writer).is_pending());
-    drop(first);
-    drop(second);
-    assert!(poll_once(&mut writer).is_pending());
-    drop(third);
-    let Poll::Ready(mut guard) = poll_once(&mut writer) else {
-        panic!("the last reader lets the writer in");
-    };
-    *guard = 2;
-
-    let mut owning = Box::pin(lock.read_arc());
-    assert!(poll_once(&mut owning).is_pending());
-    let mut borrowing = Box::pin(lock.read());
-    assert!(poll_once(&mut borrowing).is_pending());
-    drop(guard);
-    let Poll::Ready(owning) = poll_once(&mut owning) else {
-        panic!("the writer's release lets readers in");
-    };
-    let Poll::Ready(borrowing) = poll_once(&mut borrowing) else {
-        panic!("the writer's release lets every reader in");
-    };
-    assert_eq!((*owning, *borrowing), (2, 2));
-}
-
-/// `try_read_arc` and `try_write_arc` each take a lock that is free, and fail, without waiting,
-/// wherever `try_read` and `try_write` would: readers let other readers in and keep every writer
-/// out, a writer keeps everyone out, and a waiting writer keeps new readers out.
-#[test]
-fn try_read_arc_and_try_write_arc_take_a_free_lock_and_fail_on_a_held_one() {
-    let lock = Arc::new(RwLock::new(1));
-
-    let first = lock.try_read_arc().expect("a new lock is free to read");
-    let second = lock.try_read_arc().expect("readers share the lock");
-    assert!(lock.try_write_arc().is_none());
-    let mut writer = Box::pin(lock.write());
-    assert!(poll_once(&mut writer).is_pending());
-    assert!(lock.try_read_arc().is_none());
-    drop(writer);
-    drop(first);
-    assert!(lock.try_write_arc().is_none());
-    drop(second);
-
-    let mut writer = lock.try_write_arc().expect("the readers are gone");
-    *writer = 2;
-    assert!(lock.try_read_arc().is_none());
-    assert!(lock.try_write_arc().is_none());
-    assert!(lock.try_read().is_none());
-    drop(writer);
-
-    assert_eq!(*lock.try_read_arc().expect("the writer is gone"), 2);
-}
-
-/// A waiting `write_arc` holds new readers back, `read_arc` among them, as a waiting `write` does,
-/// and once it has waited for long and lost a race for the lock, it holds newcomer writers back
-/// too, `try_write_arc` and a `write_arc` that has not waited yet alike, until it has had its turn.
-#[test]
-fn a_write_arc_holds_readers_back_and_once_it_waited_long_newcomer_writers() {
-    let lock = Arc::new(RwLock::new(()));
-    let reader = ready(lock.read_arc());
-    let mut waiter = Box::pin(lock.write_arc());
-    assert!(poll_once(&mut waiter).is_pending());
-    let mut late_reader = Box::pin(lock.read_arc());
-    assert!(poll_once(&mut late_reader).is_pending());
-    assert!(lock.try_read_arc().is_none());
-    // Given up before it has waited for long, so that no reader is let in ahead of the writers.
-    drop(late_reader);
-    thread::sleep(PATIENCE);
-    // The release wakes the waiter, which has not run yet when the first newcomer comes.
-    drop(reader);
-    let barging = lock
-        .try_write_arc()
-        .expect("a free lock is taken, whoever waits for it");
-
-    // The waiter finds the lock taken, having waited for long: it holds newcomers back from now on.
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(barging);
-    assert!(lock.try_write_arc().is_none());
-    let mut newcomer = Box::pin(lock.write_arc());
-    assert!(poll_once(&mut newcomer).is_pending());
-
-    let Poll::Ready(guard) = poll_once(&mut waiter) else {
-        panic!("the release of the barging guard lets the starved writer in");
-    };
-    drop(guard);
-    assert!(poll_once(&mut newcomer).is_ready());
-}
-
-/// A panic while a guard of a mutex is held drops the guard on the way out, which releases the
-/// mutex: nothing poisons it, and the next holder finds the value as the panicking code left it.
-#[test]
-fn a_panic_while_a_mutex_guard_is_held_releases_the_mutex() {
-    let mutex = Mutex::new(1);
-
-    // The guard is taken outside the closure, which then owns it: a `ready` that panicked inside
-    // would be caught along with the panic this test is after.
-    let mut guard = ready(mutex.lock());
-    let panicked = catch_unwind(AssertUnwindSafe(move || {
+in_both_flavours! {
+    /// Owned read guards share the lock, with each other and with borrowed read guards, and keep an
+    /// owned `write` waiting until the last of them is gone; the write guard in turn keeps readers
+    /// of either kind out until it lets go, and they then see what it wrote.
+    fn owned_read_guards_share_and_an_owned_write_guard_excludes() {
+        let lock = Ptr::new(RwLock::new(1));
+        let first = ready(owned!(lock.read()));
+        let second = ready(lock.read());
+        let third = ready(owned!(lock.read()));
+        let mut writer = Box::pin(owned!(lock.write()));
+        assert!(poll_once(&mut writer).is_pending());
+        drop(first);
+        drop(second);
+        assert!(poll_once(&mut writer).is_pending());
+        drop(third);
+        let Poll::Ready(mut guard) = poll_once(&mut writer) else {
+            panic!("the last reader lets the writer in");
+        };
         *guard = 2;
-        panic!("a panic while the guard is held");
-    }));
 
-    assert!(panicked.is_err());
-    assert_eq!(*mutex.try_lock().expect("the panic released the mutex"), 2);
+        let mut owning = Box::pin(owned!(lock.read()));
+        assert!(poll_once(&mut owning).is_pending());
+        let mut borrowing = Box::pin(lock.read());
+        assert!(poll_once(&mut borrowing).is_pending());
+        drop(guard);
+        let Poll::Ready(owning) = poll_once(&mut owning) else {
+            panic!("the writer's release lets readers in");
+        };
+        let Poll::Ready(borrowing) = poll_once(&mut borrowing) else {
+            panic!("the writer's release lets every reader in");
+        };
+        assert_eq!((*owning, *borrowing), (2, 2));
+    }
 }
 
-/// A panic while a write guard or a read guard is held drops the guard on the way out, which
-/// releases the lock: nothing poisons it, the next holder finds the value as the panicking code
-/// left it, and the reader that panicked is not left counted among the readers keeping writers out.
-#[test]
-fn a_panic_while_an_rwlock_guard_is_held_releases_the_lock() {
-    let lock = RwLock::new(1);
+in_both_flavours! {
+    /// An owned `try_read` and an owned `try_write` each take a lock that is free, and fail,
+    /// without waiting, wherever `try_read` and `try_write` would: readers let other readers in and
+    /// keep every writer out, a writer keeps everyone out, and a waiting writer keeps new readers
+    /// out.
+    fn owned_tries_take_a_free_lock_and_fail_on_a_held_one() {
+        let lock = Ptr::new(RwLock::new(1));
 
-    // Each guard is taken outside its closure, which then owns it, as in the mutex's test above.
-    let mut guard = ready(lock.write());
-    let panicked = catch_unwind(AssertUnwindSafe(move || {
-        *guard = 2;
-        panic!("a panic while the write guard is held");
-    }));
-    assert!(panicked.is_err());
-    assert_eq!(*lock.try_read().expect("the panic released the lock"), 2);
+        let first = owned!(lock.try_read()).expect("a new lock is free to read");
+        let second = owned!(lock.try_read()).expect("readers share the lock");
+        assert!(owned!(lock.try_write()).is_none());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        assert!(owned!(lock.try_read()).is_none());
+        drop(writer);
+        drop(first);
+        assert!(owned!(lock.try_write()).is_none());
+        drop(second);
 
-    let guard = ready(lock.read());
-    let panicked = catch_unwind(AssertUnwindSafe(move || {
-        let _guard = guard;
-        panic!("a panic while a read guard is held");
-    }));
-    assert!(panicked.is_err());
-    *lock.try_write().expect("the panic released the lock") = 3;
-    assert_eq!(*lock.try_read().expect("the writer is gone"), 3);
+        let mut writer = owned!(lock.try_write()).expect("the readers are gone");
+        *writer = 2;
+        assert!(owned!(lock.try_read()).is_none());
+        assert!(owned!(lock.try_write()).is_none());
+        assert!(lock.try_read().is_none());
+        drop(writer);
+
+        assert_eq!(*owned!(lock.try_read()).expect("the writer is gone"), 2);
+    }
 }
 
-/// A lock borrowed mutably has no guard to wait for, so `get_mut` reaches the value without a wait,
-/// and what it changes is what the next guard sees.
-#[test]
-fn get_mut_reaches_the_value_without_a_guard() {
-    let mut mutex = Mutex::new(vec![1]);
-    mutex.get_mut().push(2);
-    assert_eq!(*ready(mutex.lock()), [1, 2]);
+in_both_flavours! {
+    /// An owned `write` that waits holds new readers back, those that ask for an owned guard among
+    /// them, as a borrowed `write` does, and once it has waited for long and lost a race for the
+    /// lock, it holds newcomer writers back too, an owned `try_write` and an owned `write` that has
+    /// not waited yet alike, until it has had its turn.
+    fn an_owned_write_holds_readers_back_and_once_it_waited_long_newcomer_writers() {
+        let lock = Ptr::new(RwLock::new(()));
+        let reader = ready(owned!(lock.read()));
+        let mut waiter = Box::pin(owned!(lock.write()));
+        assert!(poll_once(&mut waiter).is_pending());
+        let mut late_reader = Box::pin(owned!(lock.read()));
+        assert!(poll_once(&mut late_reader).is_pending());
+        assert!(owned!(lock.try_read()).is_none());
+        // Given up before it has waited for long, so that no reader is let in ahead of the writers.
+        drop(late_reader);
+        thread::sleep(PATIENCE);
+        // The release wakes the waiter, which has not run yet when the first newcomer comes.
+        drop(reader);
+        let barging = owned!(lock.try_write()).expect("a free lock is taken, whoever waits for it");
 
-    let mut lock = RwLock::new(vec![1]);
-    lock.get_mut().push(2);
-    assert_eq!(*ready(lock.read()), [1, 2]);
+        // The waiter finds the lock taken, having waited for long: it holds newcomers back from now
+        // on.
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(barging);
+        assert!(owned!(lock.try_write()).is_none());
+        let mut newcomer = Box::pin(owned!(lock.write()));
+        assert!(poll_once(&mut newcomer).is_pending());
+
+        let Poll::Ready(guard) = poll_once(&mut waiter) else {
+            panic!("the release of the barging guard lets the starved writer in");
+        };
+        drop(guard);
+        assert!(poll_once(&mut newcomer).is_ready());
+    }
 }
 
-/// `into_inner` hands back the value as the guards left it, with no wait: the lock is moved, so
-/// none is left to hold it.
-#[test]
-fn into_inner_hands_back_the_value() {
-    let mutex = Mutex::new(vec![1]);
-    ready(mutex.lock()).push(2);
-    assert_eq!(mutex.into_inner(), [1, 2]);
+in_both_flavours! {
+    /// A panic while a guard of a mutex is held drops the guard on the way out, which releases the
+    /// mutex: nothing poisons it, and the next holder finds the value as the panicking code left
+    /// it.
+    fn a_panic_while_a_mutex_guard_is_held_releases_the_mutex() {
+        let mutex = Mutex::new(1);
 
-    let lock = RwLock::new(vec![1]);
-    ready(lock.write()).push(2);
-    assert_eq!(lock.into_inner(), [1, 2]);
+        // The guard is taken outside the closure, which then owns it: a `ready` that panicked
+        // inside would be caught along with the panic this test is after.
+        let mut guard = ready(mutex.lock());
+        let panicked = catch_unwind(AssertUnwindSafe(move || {
+            *guard = 2;
+            panic!("a panic while the guard is held");
+        }));
+
+        assert!(panicked.is_err());
+        assert_eq!(*mutex.try_lock().expect("the panic released the mutex"), 2);
+    }
 }
 
-/// A lock made by `default` holds the default of its value type, and one made by `from` holds the
-/// value it is given; a lock made either way is free.
-#[test]
-fn a_lock_is_made_from_a_default_or_from_a_value() {
-    let mutex = Mutex::<Vec<u8>>::default();
-    assert!(mutex.try_lock().expect("a new mutex is free").is_empty());
-    let mutex = Mutex::from(7);
-    assert_eq!(*mutex.try_lock().expect("a new mutex is free"), 7);
+in_both_flavours! {
+    /// A panic while a write guard or a read guard is held drops the guard on the way out, which
+    /// releases the lock: nothing poisons it, the next holder finds the value as the panicking code
+    /// left it, and the reader that panicked is not left counted among the readers keeping writers
+    /// out.
+    fn a_panic_while_an_rwlock_guard_is_held_releases_the_lock() {
+        let lock = RwLock::new(1);
 
-    let lock = RwLock::<Vec<u8>>::default();
-    assert!(lock.try_write().expect("a new lock is free").is_empty());
-    let lock = RwLock::from(7);
-    assert_eq!(*lock.try_write().expect("a new lock is free"), 7);
+        // Each guard is taken outside its closure, which then owns it, as in the mutex's test
+        // above.
+        let mut guard = ready(lock.write());
+        let panicked = catch_unwind(AssertUnwindSafe(move || {
+            *guard = 2;
+            panic!("a panic while the write guard is held");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*lock.try_read().expect("the panic released the lock"), 2);
+
+        let guard = ready(lock.read());
+        let panicked = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("a panic while a read guard is held");
+        }));
+        assert!(panicked.is_err());
+        *lock.try_write().expect("the panic released the lock") = 3;
+        assert_eq!(*lock.try_read().expect("the writer is gone"), 3);
+    }
 }
 
-/// A lock prints its value while that can be read at once, and `<locked>` while it cannot: for a
-/// mutex, while it is held and also while it is free but a taker that has waited for long holds
-/// newcomers back, which holds the printing back as it holds `try_lock` back; for an `RwLock`,
-/// while a writer holds it and also while a writer only waits for it, which holds the printing back
-/// as it holds any reader back. Readers holding the `RwLock` do not keep it from printing its
-/// value.
-#[test]
-fn a_lock_prints_its_value_while_free_and_a_placeholder_while_held() {
-    let mutex = Mutex::new(1);
-    assert_eq!(format!("{mutex:?}"), "Mutex { value: 1 }");
-    let guard = ready(mutex.lock());
-    assert_eq!(format!("{mutex:?}"), "Mutex { value: <locked> }");
-    drop(guard);
-    assert_eq!(format!("{mutex:?}"), "Mutex { value: 1 }");
-    let holder = ready(mutex.lock());
-    let mut waiter = Box::pin(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    thread::sleep(PATIENCE);
-    drop(holder);
-    // The waiter finds the mutex taken by a newcomer, having waited for long, and then the mutex
-    // is free but not for newcomers.
-    let barging = ready(mutex.lock());
-    assert!(poll_once(&mut waiter).is_pending());
-    drop(barging);
-    assert_eq!(format!("{mutex:?}"), "Mutex { value: <locked> }");
-    drop(waiter);
-    assert_eq!(format!("{mutex:?}"), "Mutex { value: 1 }");
+in_both_flavours! {
+    /// A lock borrowed mutably has no guard to wait for, so `get_mut` reaches the value without a
+    /// wait, and what it changes is what the next guard sees.
+    fn get_mut_reaches_the_value_without_a_guard() {
+        let mut mutex = Mutex::new(vec![1]);
+        mutex.get_mut().push(2);
+        assert_eq!(*ready(mutex.lock()), [1, 2]);
 
-    let lock = RwLock::new(1);
-    assert_eq!(format!("{lock:?}"), "RwLock { value: 1 }");
-    let writer = ready(lock.write());
-    assert_eq!(format!("{lock:?}"), "RwLock { value: <locked> }");
-    drop(writer);
-    let reader = ready(lock.read());
-    assert_eq!(format!("{lock:?}"), "RwLock { value: 1 }");
-    let mut waiting = Box::pin(lock.write());
-    assert!(poll_once(&mut waiting).is_pending());
-    assert_eq!(format!("{lock:?}"), "RwLock { value: <locked> }");
-    drop(waiting);
-    assert_eq!(format!("{lock:?}"), "RwLock { value: 1 }");
-    drop(reader);
+        let mut lock = RwLock::new(vec![1]);
+        lock.get_mut().push(2);
+        assert_eq!(*ready(lock.read()), [1, 2]);
+    }
 }
 
-/// Each guard prints as the value it stands for, with the options of the format it is printed
-/// with passed on to the value: a width, or the pretty form.
-#[test]
-fn a_guard_prints_as_its_value() {
-    let mutex = Mutex::new(1);
-    let guard = ready(mutex.lock());
-    assert_eq!(format!("{guard:?}"), "1");
-    assert_eq!(format!("{guard:>3?}"), "  1");
-    drop(guard);
+in_both_flavours! {
+    /// `into_inner` hands back the value as the guards left it, with no wait: the lock is moved, so
+    /// none is left to hold it.
+    fn into_inner_hands_back_the_value() {
+        let mutex = Mutex::new(vec![1]);
+        ready(mutex.lock()).push(2);
+        assert_eq!(mutex.into_inner(), [1, 2]);
 
-    let lock = RwLock::new(vec![1, 2]);
-    let reader = ready(lock.read());
-    assert_eq!(format!("{reader:?}"), "[1, 2]");
-    assert_eq!(format!("{reader:#?}"), "[\n    1,\n    2,\n]");
-    drop(reader);
-    let writer = ready(lock.write());
-    assert_eq!(format!("{writer:?}"), "[1, 2]");
-    assert_eq!(format!("{writer:#?}"), "[\n    1,\n    2,\n]");
+        let lock = RwLock::new(vec![1]);
+        ready(lock.write()).push(2);
+        assert_eq!(lock.into_inner(), [1, 2]);
+    }
 }
 
-/// An `Arc` guard holds a clone of the `Arc` it was taken through, whichever call made it, and
-/// lets go of that clone as it is dropped: the lock lives on in its guard once every other handle
-/// to it is gone, and the guard still reaches the value.
-#[test]
-fn an_arc_guard_holds_a_clone_of_the_arc_until_dropped() {
-    let mutex = Arc::new(Mutex::new(vec![1]));
-    let guard = ready(mutex.lock_arc());
-    assert_eq!(Arc::strong_count(&mutex), 2);
-    drop(guard);
-    assert_eq!(Arc::strong_count(&mutex), 1);
-    let mut guard = mutex.try_lock_arc().expect("a released mutex is free");
-    assert_eq!(Arc::strong_count(&mutex), 2);
-    drop(mutex);
-    guard.push(2);
-    assert_eq!(*guard, [1, 2]);
+in_both_flavours! {
+    /// A lock made by `default` holds the default of its value type, and one made by `from` holds
+    /// the value it is given; a lock made either way is free.
+    fn a_lock_is_made_from_a_default_or_from_a_value() {
+        let mutex = Mutex::<Vec<u8>>::default();
+        assert!(mutex.try_lock().expect("a new mutex is free").is_empty());
+        let mutex = Mutex::from(7);
+        assert_eq!(*mutex.try_lock().expect("a new mutex is free"), 7);
 
-    let lock = Arc::new(RwLock::new(vec![1]));
-    let first = ready(lock.read_arc());
-    let second = lock.try_read_arc().expect("readers share the lock");
-    assert_eq!(Arc::strong_count(&lock), 3);
-    drop(first);
-    drop(second);
-    assert_eq!(Arc::strong_count(&lock), 1);
-    let writer = ready(lock.write_arc());
-    assert_eq!(Arc::strong_count(&lock), 2);
-    drop(writer);
-    let mut writer = lock.try_write_arc().expect("the writer is gone");
-    assert_eq!(Arc::strong_count(&lock), 2);
-    drop(lock);
-    writer.push(2);
-    assert_eq!(*writer, [1, 2]);
+        let lock = RwLock::<Vec<u8>>::default();
+        assert!(lock.try_write().expect("a new lock is free").is_empty());
+        let lock = RwLock::from(7);
+        assert_eq!(*lock.try_write().expect("a new lock is free"), 7);
+    }
 }
 
-/// A lock of an unsized value, behind an `Arc`, hands out `Arc` guards of that value: of a slice
-/// for a mutex, and of a trait object for a readers-writer lock.
-#[test]
-fn arc_guards_reach_an_unsized_value() {
-    let mutex: Arc<Mutex<[u8]>> = Arc::new(Mutex::new([1, 2, 3]));
-    ready(mutex.lock_arc())[0] = 4;
-    assert_eq!(
-        *mutex.try_lock_arc().expect("a released mutex is free"),
-        [4, 2, 3]
-    );
+in_both_flavours! {
+    /// A lock prints its value while that can be read at once, and `<locked>` while it cannot: for
+    /// a mutex, while it is held and also while it is free but a taker that has waited for long
+    /// holds newcomers back, which holds the printing back as it holds `try_lock` back; for an
+    /// `RwLock`, while a writer holds it and also while a writer only waits for it, which holds the
+    /// printing back as it holds any reader back. Readers holding the `RwLock` do not keep it from
+    /// printing its value.
+    fn a_lock_prints_its_value_while_free_and_a_placeholder_while_held() {
+        let mutex = Mutex::new(1);
+        assert_eq!(format!("{mutex:?}"), "Mutex { value: 1 }");
+        let guard = ready(mutex.lock());
+        assert_eq!(format!("{mutex:?}"), "Mutex { value: <locked> }");
+        drop(guard);
+        assert_eq!(format!("{mutex:?}"), "Mutex { value: 1 }");
+        let holder = ready(mutex.lock());
+        let mut waiter = Box::pin(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        thread::sleep(PATIENCE);
+        drop(holder);
+        // The waiter finds the mutex taken by a newcomer, having waited for long, and then the
+        // mutex is free but not for newcomers.
+        let barging = ready(mutex.lock());
+        assert!(poll_once(&mut waiter).is_pending());
+        drop(barging);
+        assert_eq!(format!("{mutex:?}"), "Mutex { value: <locked> }");
+        drop(waiter);
+        assert_eq!(format!("{mutex:?}"), "Mutex { value: 1 }");
 
-    let lock: Arc<RwLock<dyn fmt::Debug + Send + Sync>> = Arc::new(RwLock::new(5u8));
-    assert_eq!(format!("{:?}", &*ready(lock.read_arc())), "5");
-    assert_eq!(format!("{:?}", &*ready(lock.write_arc())), "5");
+        let lock = RwLock::new(1);
+        assert_eq!(format!("{lock:?}"), "RwLock { value: 1 }");
+        let writer = ready(lock.write());
+        assert_eq!(format!("{lock:?}"), "RwLock { value: <locked> }");
+        drop(writer);
+        let reader = ready(lock.read());
+        assert_eq!(format!("{lock:?}"), "RwLock { value: 1 }");
+        let mut waiting = Box::pin(lock.write());
+        assert!(poll_once(&mut waiting).is_pending());
+        assert_eq!(format!("{lock:?}"), "RwLock { value: <locked> }");
+        drop(waiting);
+        assert_eq!(format!("{lock:?}"), "RwLock { value: 1 }");
+        drop(reader);
+    }
 }
 
-/// Each `Arc` guard prints as the value it stands for, as a borrowed guard does, with the options
-/// of the format it is printed with passed on to the value.
-#[test]
-fn an_arc_guard_prints_as_its_value() {
-    let mutex = Arc::new(Mutex::new(1));
-    let guard = ready(mutex.lock_arc());
-    assert_eq!(format!("{guard:?}"), "1");
-    assert_eq!(format!("{guard:>3?}"), "  1");
-    drop(guard);
+in_both_flavours! {
+    /// Each guard prints as the value it stands for, with the options of the format it is printed
+    /// with passed on to the value: a width, or the pretty form.
+    fn a_guard_prints_as_its_value() {
+        let mutex = Mutex::new(1);
+        let guard = ready(mutex.lock());
+        assert_eq!(format!("{guard:?}"), "1");
+        assert_eq!(format!("{guard:>3?}"), "  1");
+        drop(guard);
 
-    let lock = Arc::new(RwLock::new(vec![1, 2]));
-    let reader = ready(lock.read_arc());
-    assert_eq!(format!("{reader:?}"), "[1, 2]");
-    assert_eq!(format!("{reader:#?}"), "[\n    1,\n    2,\n]");
-    drop(reader);
-    let writer = ready(lock.write_arc());
-    assert_eq!(format!("{writer:?}"), "[1, 2]");
-    assert_eq!(format!("{writer:#?}"), "[\n    1,\n    2,\n]");
+        let lock = RwLock::new(vec![1, 2]);
+        let reader = ready(lock.read());
+        assert_eq!(format!("{reader:?}"), "[1, 2]");
+        assert_eq!(format!("{reader:#?}"), "[\n    1,\n    2,\n]");
+        drop(reader);
+        let writer = ready(lock.write());
+        assert_eq!(format!("{writer:?}"), "[1, 2]");
+        assert_eq!(format!("{writer:#?}"), "[\n    1,\n    2,\n]");
+    }
 }
 
-/// A mutex behind an `Arc` coerces to one of a trait object, which is what the value being the
-/// last field of the lock lets it do.
-#[test]
-fn a_mutex_coerces_to_an_unsized_value() {
-    let mutex: Arc<Mutex<dyn fmt::Debug + Send>> = Arc::new(Mutex::new(5u8));
-    let guard = ready(mutex.lock());
-    assert_eq!(format!("{:?}", &*guard), "5");
+in_both_flavours! {
+    /// An owned guard holds a clone of the `Rc` or the `Arc` it was taken through, whichever call
+    /// made it, and lets go of that clone as it is dropped: the lock lives on in its guard once
+    /// every other handle to it is gone, and the guard still reaches the value.
+    fn an_owned_guard_holds_a_clone_of_the_pointer_until_dropped() {
+        let mutex = Ptr::new(Mutex::new(vec![1]));
+        let guard = ready(owned!(mutex.lock()));
+        assert_eq!(Ptr::strong_count(&mutex), 2);
+        drop(guard);
+        assert_eq!(Ptr::strong_count(&mutex), 1);
+        let mut guard = owned!(mutex.try_lock()).expect("a released mutex is free");
+        assert_eq!(Ptr::strong_count(&mutex), 2);
+        drop(mutex);
+        guard.push(2);
+        assert_eq!(*guard, [1, 2]);
+
+        let lock = Ptr::new(RwLock::new(vec![1]));
+        let first = ready(owned!(lock.read()));
+        let second = owned!(lock.try_read()).expect("readers share the lock");
+        assert_eq!(Ptr::strong_count(&lock), 3);
+        drop(first);
+        drop(second);
+        assert_eq!(Ptr::strong_count(&lock), 1);
+        let writer = ready(owned!(lock.write()));
+        assert_eq!(Ptr::strong_count(&lock), 2);
+        drop(writer);
+        let mut writer = owned!(lock.try_write()).expect("the writer is gone");
+        assert_eq!(Ptr::strong_count(&lock), 2);
+        drop(lock);
+        writer.push(2);
+        assert_eq!(*writer, [1, 2]);
+    }
 }
 
-/// A readers-writer lock behind an `Arc` coerces to one of a trait object, as a mutex does.
-#[test]
-fn a_rwlock_coerces_to_an_unsized_value() {
-    let lock: Arc<RwLock<dyn fmt::Debug + Send + Sync>> = Arc::new(RwLock::new(5u8));
-    let guard = ready(lock.read());
-    assert_eq!(format!("{:?}", &*guard), "5");
+in_both_flavours! {
+    /// A lock of an unsized value, behind an `Rc` or an `Arc`, hands out owned guards of that
+    /// value: of a slice for a mutex, and of a trait object for a readers-writer lock.
+    fn owned_guards_reach_an_unsized_value() {
+        let mutex: Ptr<Mutex<[u8]>> = Ptr::new(Mutex::new([1, 2, 3]));
+        ready(owned!(mutex.lock()))[0] = 4;
+        assert_eq!(
+            *owned!(mutex.try_lock()).expect("a released mutex is free"),
+            [4, 2, 3]
+        );
+
+        let lock: Ptr<RwLock<dyn fmt::Debug + Send + Sync>> = Ptr::new(RwLock::new(5u8));
+        assert_eq!(format!("{:?}", &*ready(owned!(lock.read()))), "5");
+        assert_eq!(format!("{:?}", &*ready(owned!(lock.write()))), "5");
+    }
+}
+
+in_both_flavours! {
+    /// Each owned guard prints as the value it stands for, as a borrowed guard does, with the
+    /// options of the format it is printed with passed on to the value.
+    fn an_owned_guard_prints_as_its_value() {
+        let mutex = Ptr::new(Mutex::new(1));
+        let guard = ready(owned!(mutex.lock()));
+        assert_eq!(format!("{guard:?}"), "1");
+        assert_eq!(format!("{guard:>3?}"), "  1");
+        drop(guard);
+
+        let lock = Ptr::new(RwLock::new(vec![1, 2]));
+        let reader = ready(owned!(lock.read()));
+        assert_eq!(format!("{reader:?}"), "[1, 2]");
+        assert_eq!(format!("{reader:#?}"), "[\n    1,\n    2,\n]");
+        drop(reader);
+        let writer = ready(owned!(lock.write()));
+        assert_eq!(format!("{writer:?}"), "[1, 2]");
+        assert_eq!(format!("{writer:#?}"), "[\n    1,\n    2,\n]");
+    }
+}
+
+in_both_flavours! {
+    /// A mutex behind an `Rc` or an `Arc` coerces to one of a trait object, which is what the value
+    /// being the last field of the lock lets it do.
+    fn a_mutex_coerces_to_an_unsized_value() {
+        let mutex: Ptr<Mutex<dyn fmt::Debug + Send>> = Ptr::new(Mutex::new(5u8));
+        let guard = ready(mutex.lock());
+        assert_eq!(format!("{:?}", &*guard), "5");
+    }
+}
+
+in_both_flavours! {
+    /// A readers-writer lock behind an `Rc` or an `Arc` coerces to one of a trait object, as a
+    /// mutex does.
+    fn a_rwlock_coerces_to_an_unsized_value() {
+        let lock: Ptr<RwLock<dyn fmt::Debug + Send + Sync>> = Ptr::new(RwLock::new(5u8));
+        let guard = ready(lock.read());
+        assert_eq!(format!("{:?}", &*guard), "5");
+    }
+}
+
+in_both_flavours! {
+    /// A waker may come back into the lock that wakes it, and finds the release that it is woken
+    /// for done: the mutex free, the readers-writer lock free of the writer or of the last reader,
+    /// and free to read once the writer that held readers back gives up.
+    fn a_waker_that_uses_the_lock_as_it_is_woken_finds_it_released() {
+        let mutex = Ptr::new(Mutex::new(()));
+        let woken = Rc::new(Cell::new(0));
+        let waker = waker_running({
+            let (mutex, woken) = (mutex.clone(), woken.clone());
+            move || {
+                drop(
+                    mutex
+                        .try_lock()
+                        .expect("the mutex is free once it is released"),
+                );
+                woken.set(woken.get() + 1);
+            }
+        });
+        let guard = ready(mutex.lock());
+        let mut waiter = Box::pin(mutex.lock());
+        assert!(poll_with(&mut waiter, &waker).is_pending());
+        drop(guard);
+        assert_eq!(woken.replace(0), 1);
+        drop(waiter);
+
+        let lock = Ptr::new(RwLock::new(()));
+        let reading = waker_running({
+            let (lock, woken) = (lock.clone(), woken.clone());
+            move || {
+                drop(lock.try_read().expect("the writer is gone"));
+                woken.set(woken.get() + 1);
+            }
+        });
+        let writing = waker_running({
+            let (lock, woken) = (lock.clone(), woken.clone());
+            move || {
+                drop(lock.try_write().expect("everyone is gone"));
+                woken.set(woken.get() + 1);
+            }
+        });
+        // A writer that lets go wakes a reader.
+        let guard = ready(lock.write());
+        let mut reader = Box::pin(lock.read());
+        assert!(poll_with(&mut reader, &reading).is_pending());
+        drop(guard);
+        assert_eq!(woken.replace(0), 1);
+        drop(reader);
+        // The last reader that lets go wakes a writer.
+        let guard = ready(lock.read());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_with(&mut writer, &writing).is_pending());
+        drop(guard);
+        assert_eq!(woken.replace(0), 1);
+        drop(writer);
+        // A writer that gives up wakes the reader it held back.
+        let guard = ready(lock.read());
+        let mut writer = Box::pin(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        let mut reader = Box::pin(lock.read());
+        assert!(poll_with(&mut reader, &reading).is_pending());
+        drop(writer);
+        assert_eq!(woken.replace(0), 1);
+        drop(guard);
+    }
 }
 
 /// Threads that take a mutex over and over, each adding one to a count that it reads and writes

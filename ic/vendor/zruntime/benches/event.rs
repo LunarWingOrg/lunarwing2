@@ -3,8 +3,11 @@
 //! `lock::Mutex` and `lock::Semaphore`, built on an event, taken by one thread alone. `Event` needs
 //! no runtime, so no id here goes through `zruntime::block_on`: they poll listeners by hand or take
 //! the mutex with `try_lock` and a permit with `try_acquire`, all on one thread.
-//! `mutex/4-threads`, the mutex taken by four contending threads, is in `contention.rs`, as only
-//! the clock can measure it.
+//! `mutex/4-threads` and `mutex/4-tasks`, the mutex taken by four contending threads and by four
+//! contending tasks, are in `contention.rs`, as only the clock can measure them.
+//!
+//! The ids of the `event` group time the event and the locks of `zruntime::sync`, which threads can
+//! share, and those of the `event-local` group the ones for the tasks of one thread.
 //!
 //! Each id but `wake-all/100` repeats what it times within one timed call, [`OPS`] times or, for
 //! `listen` and `wake-one`, [`LISTENERS_PER_BATCH`] times, and its throughput is in those
@@ -55,130 +58,145 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use zruntime::{
-    Event, EventListener,
-    lock::{Mutex, Semaphore},
+use criterion::{
+    BatchSize, BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
 };
+use flavours::in_both_flavours;
 
-/// Times `listen`, `notify` and the poll that resolves a listener, all on a single thread.
+#[path = "common/flavours.rs"]
+mod flavours;
+
+/// Times every id on the event, the mutex and the semaphore that threads can share.
 fn event_benches(c: &mut Criterion) {
-    let mut group = c.benchmark_group("event");
-
-    let listen = Event::new();
-    // Allocates the event's shared state up front, so the timed batches below never pay for that.
-    listen.notify(0);
-    group.throughput(Throughput::Elements(LISTENERS_PER_BATCH as u64));
-    group.bench_function("listen", |b| {
-        // The listeners each call takes are handed back, to be dropped once it has been timed.
-        b.iter_batched(
-            || Vec::with_capacity(LISTENERS_PER_BATCH),
-            |mut listeners| {
-                for _ in 0..LISTENERS_PER_BATCH {
-                    listeners.push(listen.listen());
-                }
-
-                listeners
-            },
-            BatchSize::PerIteration,
-        );
-    });
-
-    let listen_drop = Event::new();
-    // Allocates the event's shared state up front, so the timed loop below never pays for that.
-    listen_drop.notify(0);
-    // For `listen-drop` and the three ids after it, which repeat what they time as many times.
-    group.throughput(Throughput::Elements(OPS));
-    group.bench_function("listen-drop", |b| {
-        b.iter(|| {
-            for _ in 0..OPS {
-                drop(black_box(listen_drop.listen()));
-            }
-        });
-    });
-
-    let notify_none = Event::new();
-    notify_none.notify(0);
-    group.bench_function("notify-none", |b| {
-        b.iter(|| {
-            for _ in 0..OPS {
-                black_box(notify_none.notify(1));
-            }
-        });
-    });
-
-    let uncontended = Mutex::new(());
-    group.bench_function("mutex/uncontended", |b| {
-        // The guard is dropped at once: the mutex is taken and released.
-        b.iter(|| {
-            for _ in 0..OPS {
-                drop(black_box(uncontended.try_lock()));
-            }
-        });
-    });
-
-    let semaphore = Semaphore::new(1);
-    group.bench_function("semaphore/uncontended", |b| {
-        // The guard is dropped at once: the permit is taken and given back.
-        b.iter(|| {
-            for _ in 0..OPS {
-                drop(black_box(semaphore.try_acquire()));
-            }
-        });
-    });
-
-    group.throughput(Throughput::Elements(LISTENERS_PER_BATCH as u64));
-    group.bench_function("wake-one", |b| {
-        // The events and their listeners are handed back, to be dropped once the call has been
-        // timed.
-        b.iter_batched(
-            || {
-                (0..LISTENERS_PER_BATCH)
-                    .map(|_| listened_to(1))
-                    .collect::<Vec<_>>()
-            },
-            |mut events| {
-                for (event, listeners) in &mut events {
-                    assert_eq!(event.notify(1), 1);
-                    assert!(poll_once(&mut listeners[0]).is_ready());
-                }
-
-                events
-            },
-            BatchSize::PerIteration,
-        );
-    });
-
-    group.throughput(Throughput::Elements(100));
-    group.bench_function("wake-all/100", |b| {
-        b.iter_batched(
-            || listened_to(100),
-            |(event, mut listeners)| {
-                assert_eq!(event.notify(usize::MAX), 100);
-                for listener in &mut listeners {
-                    assert!(poll_once(listener).is_ready());
-                }
-
-                (event, listeners)
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    group.finish();
+    sync::time_all(c.benchmark_group("event"));
 }
 
-/// A new event, and `count` listeners taken on it, the oldest first.
-fn listened_to(count: usize) -> (Event, Vec<EventListener>) {
-    let event = Event::new();
-    let listeners = (0..count).map(|_| event.listen()).collect();
-
-    (event, listeners)
+/// Times every id on the event, the mutex and the semaphore for the tasks of one thread.
+fn local_event_benches(c: &mut Criterion) {
+    local::time_all(c.benchmark_group("event-local"));
 }
 
-/// Polls `listener` once, with a waker that goes nowhere, and hands back what the poll found.
-fn poll_once(listener: &mut EventListener) -> Poll<()> {
-    Pin::new(listener).poll(&mut Context::from_waker(Waker::noop()))
+in_both_flavours! {
+    /// Times `listen`, `notify` and the poll that resolves a listener, all on a single thread.
+    pub fn time_all(mut group: BenchmarkGroup<'_, WallTime>) {
+        let listen = flavour::Event::new();
+        // The first listener has the event allocate its shared state, so the timed batches below
+        // never pay for that.
+        drop(listen.listen());
+        group.throughput(Throughput::Elements(LISTENERS_PER_BATCH as u64));
+        group.bench_function("listen", |b| {
+            // The listeners each call takes are handed back, to be dropped once it has been timed.
+            b.iter_batched(
+                || Vec::with_capacity(LISTENERS_PER_BATCH),
+                |mut listeners| {
+                    for _ in 0..LISTENERS_PER_BATCH {
+                        listeners.push(listen.listen());
+                    }
+
+                    listeners
+                },
+                BatchSize::PerIteration,
+            );
+        });
+
+        let listen_drop = flavour::Event::new();
+        // As for `listen`.
+        drop(listen_drop.listen());
+        // For `listen-drop` and the three ids after it, which repeat what they time as many times.
+        group.throughput(Throughput::Elements(OPS));
+        group.bench_function("listen-drop", |b| {
+            b.iter(|| {
+                for _ in 0..OPS {
+                    drop(black_box(listen_drop.listen()));
+                }
+            });
+        });
+
+        let notify_none = flavour::Event::new();
+        // As for `listen`: an event that nobody has ever listened to has no state to look at.
+        drop(notify_none.listen());
+        group.bench_function("notify-none", |b| {
+            b.iter(|| {
+                for _ in 0..OPS {
+                    black_box(notify_none.notify(1));
+                }
+            });
+        });
+
+        let uncontended = flavour::lock::Mutex::new(());
+        group.bench_function("mutex/uncontended", |b| {
+            // The guard is dropped at once: the mutex is taken and released.
+            b.iter(|| {
+                for _ in 0..OPS {
+                    drop(black_box(uncontended.try_lock()));
+                }
+            });
+        });
+
+        let semaphore = flavour::lock::Semaphore::new(1);
+        group.bench_function("semaphore/uncontended", |b| {
+            // The guard is dropped at once: the permit is taken and given back.
+            b.iter(|| {
+                for _ in 0..OPS {
+                    drop(black_box(semaphore.try_acquire()));
+                }
+            });
+        });
+
+        group.throughput(Throughput::Elements(LISTENERS_PER_BATCH as u64));
+        group.bench_function("wake-one", |b| {
+            // The events and their listeners are handed back, to be dropped once the call has been
+            // timed.
+            b.iter_batched(
+                || {
+                    (0..LISTENERS_PER_BATCH)
+                        .map(|_| listened_to(1))
+                        .collect::<Vec<_>>()
+                },
+                |mut events| {
+                    for (event, listeners) in &mut events {
+                        assert_eq!(event.notify(1), 1);
+                        assert!(poll_once(&mut listeners[0]).is_ready());
+                    }
+
+                    events
+                },
+                BatchSize::PerIteration,
+            );
+        });
+
+        group.throughput(Throughput::Elements(100));
+        group.bench_function("wake-all/100", |b| {
+            b.iter_batched(
+                || listened_to(100),
+                |(event, mut listeners)| {
+                    assert_eq!(event.notify(usize::MAX), 100);
+                    for listener in &mut listeners {
+                        assert!(poll_once(listener).is_ready());
+                    }
+
+                    (event, listeners)
+                },
+                BatchSize::SmallInput,
+            );
+        });
+
+        group.finish();
+    }
+
+    /// A new event, and `count` listeners taken on it, the oldest first.
+    fn listened_to(count: usize) -> (flavour::Event, Vec<flavour::EventListener>) {
+        let event = flavour::Event::new();
+        let listeners = (0..count).map(|_| event.listen()).collect();
+
+        (event, listeners)
+    }
+
+    /// Polls `listener` once, with a waker that goes nowhere, and hands back what the poll found.
+    fn poll_once(listener: &mut flavour::EventListener) -> Poll<()> {
+        Pin::new(listener).poll(&mut Context::from_waker(Waker::noop()))
+    }
 }
 
 /// How many times a timed call of `listen-drop`, `notify-none`, `mutex/uncontended` and
@@ -192,5 +210,5 @@ const OPS: u64 = 1000;
 /// the clock once a call costs little next to them.
 const LISTENERS_PER_BATCH: usize = 64;
 
-criterion_group!(benches, event_benches);
+criterion_group!(benches, event_benches, local_event_benches);
 criterion_main!(benches);

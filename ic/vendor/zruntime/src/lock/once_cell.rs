@@ -1,38 +1,39 @@
-//! A cell that is set once, to a value that tasks can wait for.
+//! A cell that is set once, to a value that the tasks of one thread can wait for.
 //!
 //! [`OnceCell`] holds a value that is set once, by an initialiser that may be asynchronous. Every
 //! task then gets a reference to it. The [module documentation](super) describes what all the
 //! primitives of this module promise.
 
 use std::{
+    cell,
     convert::Infallible,
     fmt,
     future::{Future, poll_fn},
     pin::{Pin, pin},
-    sync::OnceLock,
     task::Poll,
 };
 
 use super::{Mutex, MutexGuard};
-use crate::Event;
+use crate::event::Event;
 
-/// A cell that is set once, by an initialiser that may await, and whose value tasks can wait for.
+/// A cell for the tasks of one thread that is set once, by an initialiser that may await, and whose
+/// value tasks can wait for.
 ///
 /// A cell starts empty. The first value that reaches it stays for as long as the cell lives, and
-/// every task gets a reference to that one value. It is like [`std::sync::OnceLock`], but for
+/// every task gets a reference to that one value. It is like [`std::cell::OnceCell`], but for
 /// tasks. [`get_or_init`](OnceCell::get_or_init) and [`get_or_try_init`](OnceCell::get_or_try_init)
 /// take an initialiser that makes a future, which may await. [`wait`](OnceCell::wait) suspends the
 /// task until another task sets the value.
 ///
-/// The cell needs no runtime and works under any executor. It is `Send` when `T` is `Send`, and
-/// `Sync` when `T` is `Send` and `Sync`. Its futures can move between threads when `T` is `Send`
-/// and `Sync` and the initialiser and the future it makes can move too.
+/// The cell needs no runtime and works under any executor. It stays on the thread that created it:
+/// it is neither [`Send`] nor [`Sync`]. Threads can share a
+/// [`sync::lock::OnceCell`](crate::sync::lock::OnceCell).
 ///
 /// # Initialisation
 ///
 /// A task that finds the cell empty initialises it. Tasks that find it empty meanwhile wait for the
 /// initialiser to end. One initialiser runs at a time, and the others take their turns in the order
-/// an async [`Mutex`] serves its waiters (see [fairness](crate::lock#fairness)).
+/// an async [`Mutex`] serves its waiters (see [fairness](super#fairness)).
 ///
 /// When the initialiser finishes, the value is set and every waiting task is woken. These are the
 /// tasks in [`wait`](OnceCell::wait), and the tasks waiting for their turn to initialise the cell
@@ -49,13 +50,13 @@ use crate::Event;
 ///
 /// The future that an initialiser makes must not call [`get_or_init`](OnceCell::get_or_init),
 /// [`get_or_try_init`](OnceCell::get_or_try_init) or [`set`](OnceCell::set) on its own cell, or
-/// [`wait`](OnceCell::wait) for its value. It would wait for itself and never complete, as when a
-/// [`std::sync::OnceLock`] is initialised from inside its own initialiser.
+/// [`wait`](OnceCell::wait) for its value. It would wait for itself and never complete, where a
+/// [`std::cell::OnceCell`] that is initialised from inside its own initialiser panics.
 ///
 /// # No poisoning
 ///
 /// A panic in an initialiser does not poison the cell. The cell stays empty and the next
-/// initialiser runs. See the [module documentation](crate::lock#no-poisoning).
+/// initialiser runs. See the [module documentation](super#no-poisoning).
 ///
 /// # Example
 ///
@@ -87,22 +88,20 @@ use crate::Event;
 pub struct OnceCell<T> {
     /// The value, once set. Only the holder of `initializing` sets it, so the cell is never found
     /// full by a task that has just checked it empty under that lock.
-    value: OnceLock<T>,
+    value: cell::OnceCell<T>,
     /// Held by the one task that initialises the cell, for as long as its initialiser runs, so
     /// that the initialisers wait for each other. It is let go of as the initialiser's future is
     /// dropped, and so by one that finishes, fails, panics or is given up alike.
     initializing: Mutex<()>,
     /// Where the tasks that wait for the value listen, those that wait for their turn to
-    /// initialise the cell or to set it among them, notified once it is set. It is listened to and
-    /// notified with the fences of `Event::listen` and `Event::notify`: the value is read with an
-    /// `Acquire` load, which does not order it against the event the way a lock would.
+    /// initialise the cell or to set it among them, notified once it is set.
     ready: Event,
 }
 
 impl<T> OnceCell<T> {
     /// Creates an empty cell.
     ///
-    /// This is a `const fn`, so a cell can be a `static`.
+    /// This is a `const fn`, so a `thread_local!` can create a cell at compile time.
     ///
     /// # Example
     ///
@@ -110,14 +109,18 @@ impl<T> OnceCell<T> {
     /// use futures::executor::block_on;
     /// use zruntime::lock::OnceCell;
     ///
-    /// static NAME: OnceCell<&str> = OnceCell::new();
+    /// thread_local! {
+    ///     static NAME: OnceCell<&'static str> = const { OnceCell::new() };
+    /// }
     ///
-    /// assert_eq!(NAME.get(), None);
-    /// assert_eq!(block_on(NAME.get_or_init(|| async { "zruntime" })), &"zruntime");
+    /// NAME.with(|name| {
+    ///     assert_eq!(name.get(), None);
+    ///     assert_eq!(block_on(name.get_or_init(|| async { "zruntime" })), &"zruntime");
+    /// });
     /// ```
     pub const fn new() -> Self {
         Self {
-            value: OnceLock::new(),
+            value: cell::OnceCell::new(),
             initializing: Mutex::new(()),
             ready: Event::new(),
         }
@@ -207,35 +210,26 @@ impl<T> OnceCell<T> {
     ///
     /// # Example
     ///
-    /// A thread waits for a value that this thread sets:
+    /// One future waits for a value that another sets:
     ///
     /// ```
-    /// use std::{sync::Arc, thread};
-    ///
-    /// use futures::executor::block_on;
+    /// use futures::{executor::block_on, future::join};
     /// use zruntime::lock::OnceCell;
     ///
-    /// let cell = Arc::new(OnceCell::new());
-    /// let waiter = thread::spawn({
-    ///     let cell = cell.clone();
-    ///     move || *block_on(cell.wait())
-    /// });
+    /// let cell = OnceCell::new();
     ///
-    /// block_on(cell.set(5)).expect("nobody set a new cell");
+    /// let (value, set) = block_on(join(cell.wait(), cell.set(5)));
     ///
-    /// assert_eq!(waiter.join().expect("the other thread did not panic"), 5);
+    /// assert_eq!(value, &5);
+    /// assert_eq!(set, Ok(&5));
     /// ```
     pub async fn wait(&self) -> &T {
-        if let Some(value) = self.value.get() {
-            return value;
-        }
         loop {
-            // Listen before re-checking so a value set between the check and the wait is seen.
-            let listener = self.ready.listen();
             if let Some(value) = self.value.get() {
                 return value;
             }
-            listener.await;
+            // Nothing else runs on this thread between the check and this, so no value is missed.
+            self.ready.listen().await;
         }
     }
 
@@ -391,11 +385,11 @@ impl<T> OnceCell<T> {
         // Polled until it completes, and never after: the loop below ends as soon as it does.
         let mut lock = pin!(self.initializing.lock());
         loop {
-            // Listen before checking so a value set in between is heard of.
-            let mut set = self.ready.listen();
             if let Some(value) = self.value.get() {
                 return Err(value);
             }
+            // Nothing else runs on this thread between the check and this, so no value is missed.
+            let mut set = self.ready.listen();
             let guard = poll_fn(|cx| {
                 if let Poll::Ready(guard) = lock.as_mut().poll(cx) {
                     return Poll::Ready(Some(guard));
@@ -439,7 +433,7 @@ impl<T> From<T> for OnceCell<T> {
     /// Creates a cell that already holds `value`.
     fn from(value: T) -> Self {
         Self {
-            value: OnceLock::from(value),
+            value: cell::OnceCell::from(value),
             initializing: Mutex::new(()),
             ready: Event::new(),
         }

@@ -1,4 +1,5 @@
-//! The budget of I/O operations that one poll may complete before the next one yields.
+//! The budget of I/O operations that one poll may complete before the next one yields, and the
+//! yield that a task asks for itself.
 //!
 //! The scheduler is fair between tasks only as long as each task's poll returns. An operation
 //! that is always ready, such as a read from a socket that already holds the bytes, never makes a
@@ -12,6 +13,12 @@
 //! however many futures of the task ask and however often, which puts the task at the back of the
 //! ready queue, behind the tasks that were there already. The poll that follows starts with a full
 //! budget again.
+//!
+//! The scheduler polls the ready tasks a batch at a time, and the reactor has its turn between two
+//! batches. A batch takes in the tasks that its own polls wake, but not once a task has yielded: it
+//! ends with the tasks that it has in hand then (see [`take_yielded`]). So the reactor has its turn
+//! before the task that yielded goes on, also where no other task is ready. `yield_now` lets a task
+//! yield that same way where it is not I/O that keeps it busy.
 //!
 //! The budget is kept per thread, not per task: a poll runs on one thread from its start to its
 //! end, and the operations it completes find the budget without being handed it. A thread that is
@@ -44,7 +51,7 @@ use std::{
     task::{Context, Poll},
 };
 #[cfg(feature = "runtime")]
-use std::{future::poll_fn, pin::pin};
+use std::{future::poll_fn, mem, pin::Pin};
 
 /// Runs `future` free of the budget of I/O operations that a runtime gives each poll of a task.
 ///
@@ -115,20 +122,67 @@ use std::{future::poll_fn, pin::pin};
 /// # fn main() {}
 /// ```
 #[cfg(feature = "runtime")]
-pub async fn unconstrained<F>(future: F) -> F::Output
+pub fn unconstrained<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    let mut future = pin!(future);
+    Unconstrained {
+        future: Some(future),
+    }
+}
 
-    poll_fn(|cx| {
-        // Lifted for this poll of `future` alone, and put back as it returns or unwinds, so that
-        // the poll this is awaited in goes on with what it had left.
-        let _restore = Restore(LEFT.replace(None));
-
-        future.as_mut().poll(cx)
-    })
-    .await
+/// Gives the other tasks, and the timers and I/O of the runtime, their turn before the calling task
+/// goes on.
+///
+/// A task keeps the thread until its poll returns. So a task that spends a long time computing
+/// holds up every other task, and the runtime does not look at its timers and I/O. Such a task can
+/// await this between two parts of its work.
+///
+/// The calling task goes on once the tasks that were ready have had their turn, the runtime has
+/// looked at its timers and I/O, and the tasks that it woke for these have had their turn as well.
+///
+/// The future passed to `block_on` can await this too. If that call runs the runtime, the runtime
+/// looks at its timers and I/O before the future goes on. But if many tasks are ready, the future
+/// goes on before all of them have had their turn. With the `helper` feature, another thread may
+/// run the runtime while the call waits for its turn. The future then goes on at once.
+///
+/// Nothing else has its turn before the poll of the calling task returns. Some futures that run
+/// others side by side, such as that of `for_each_concurrent` from the `futures` crate, may poll
+/// one that awaits this again within the same poll of the task. That one then goes on before
+/// anything else has had its turn.
+///
+/// Under an executor of another crate, what has its turn is up to that executor.
+///
+/// # Example
+///
+/// ```
+/// use zruntime::LocalRuntime;
+///
+/// let runtime = LocalRuntime::new()?;
+/// let numbers: Vec<u64> = (0..100_000).collect();
+///
+/// let sum = runtime.block_on(async {
+///     let mut sum = 0;
+///     for chunk in numbers.chunks(1000) {
+///         sum += chunk.iter().sum::<u64>();
+///         // The other tasks have their turn after each chunk.
+///         zruntime::yield_now().await;
+///     }
+///
+///     sum
+/// });
+///
+/// assert_eq!(sum, 4_999_950_000);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[cfg(feature = "runtime")]
+pub async fn yield_now() {
+    // The reactor has its turn before the task is polled again.
+    YIELDED.set(true);
+    queue_again().await;
+    // The tasks that the reactor woke are in the queue behind this one, so this one goes behind
+    // them once more.
+    queue_again().await;
 }
 
 /// Runs `poll`, which polls a future on behalf of a runtime, with a full budget, and puts back the
@@ -155,6 +209,7 @@ pub(crate) fn poll_proceed(cx: &mut Context<'_>) -> Poll<()> {
     if LEFT.get() != Some(0) {
         return Poll::Ready(());
     }
+    YIELDED.set(true);
     // Woken rather than left to wait for something: nothing else will wake the task, which is
     // ready to go on as soon as the others have had their turn.
     cx.waker().wake_by_ref();
@@ -175,6 +230,28 @@ pub(crate) fn spend() {
     LEFT.set(Some(left.saturating_sub(1)));
 }
 
+/// Whether a task yielded on this thread since the last time this was asked.
+#[cfg(feature = "runtime")]
+pub(crate) fn take_yielded() -> bool {
+    YIELDED.take()
+}
+
+/// Puts the calling task at the back of the queue of its executor.
+#[cfg(feature = "runtime")]
+async fn queue_again() {
+    let mut queued = false;
+
+    poll_fn(|cx| {
+        if mem::replace(&mut queued, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+
+        Poll::Pending
+    })
+    .await
+}
+
 /// How many I/O operations one poll may complete before the next one yields.
 ///
 /// Enough that the check costs next to nothing beside the operations it counts, and few enough that
@@ -185,6 +262,51 @@ pub(crate) fn spend() {
 /// there too.
 #[cfg(feature = "runtime")]
 pub(crate) const BUDGET: u8 = 128;
+
+/// The future of [`unconstrained`].
+///
+/// This is a type of its own so that it has room for `future` once. An `async fn` would have room
+/// for it twice: in its argument, and in the local that it pins the argument in.
+#[cfg(feature = "runtime")]
+struct Unconstrained<F> {
+    /// `None` once the future has completed.
+    future: Option<F>,
+}
+
+#[cfg(feature = "runtime")]
+impl<F> Future for Unconstrained<F>
+where
+    F: Future,
+{
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `future` is pinned structurally, and nothing moves it out of a pinned
+        // `Unconstrained`. `Unconstrained` has no `Drop` impl, which could move it in `drop`. It
+        // has no `Unpin` impl of its own, so it is `Unpin` only where `F` is. It is not
+        // `#[repr(packed)]`, so the field is never moved to be aligned. No other code reaches the
+        // field.
+        let mut future = unsafe { self.map_unchecked_mut(|this| &mut this.future) };
+        let Some(unfinished) = future.as_mut().as_pin_mut() else {
+            panic!("`unconstrained` polled after it completed");
+        };
+        let polled = {
+            // Lifted for this poll of `future` alone, and put back as it returns or unwinds, so
+            // that the poll this is awaited in goes on with what it had left.
+            let _restore = Restore(LEFT.replace(None));
+
+            unfinished.poll(cx)
+        };
+        if polled.is_ready() {
+            // Dropped here, as an `async fn` drops what it awaited, rather than with this future.
+            // The caller may keep this one, and wait for something that `future` holds, such as
+            // the guard of a lock.
+            future.set(None);
+        }
+
+        polled
+    }
+}
 
 /// Puts back the budget a thread had before a poll, when it is dropped: at the end of the poll, or
 /// as a panic unwinds out of it.
@@ -210,4 +332,8 @@ thread_local! {
     /// so that it can always be reached: a thread whose locals are being destroyed can run a
     /// `block_on` from the destructor of one of them, and that is budgeted like any other.
     static LEFT: Cell<Option<u8>> = const { Cell::new(None) };
+
+    /// Whether a task yielded on this thread, or the future passed to `block_on` did, since the
+    /// scheduler last asked. It has no destructor, as [`LEFT`] has none.
+    static YIELDED: Cell<bool> = const { Cell::new(false) };
 }

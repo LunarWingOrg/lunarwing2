@@ -12,6 +12,7 @@ use std::{
     cell::{Cell, RefCell},
     future::{Future, Pending, pending, poll_fn},
     io::{self, Read, Write},
+    mem,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     rc::Rc,
@@ -30,7 +31,7 @@ use ntest::timeout;
 
 use super::{or, yield_now};
 #[cfg(feature = "event")]
-use crate::Event;
+use crate::sync::Event;
 use crate::{
     AsSource, Interest, Interval, Local, LocalRuntime, MissedTickBehavior, Mode, Registration,
     Runtime, Shared, SharedRuntime, Sleep, Task, TimedOut, Timeout, runtime::BATCH,
@@ -635,27 +636,29 @@ in_both_modes! {
     /// the wake writes.
     fn a_wake_from_another_thread_ends_the_wait<M>() {
         let runtime = Runtime::<M>::new().unwrap();
-        let wakers = Arc::new(Mutex::new(None::<Waker>));
+        let (send_waker, receive_waker) = mpsc::channel::<Waker>();
+        let done = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
         let waker_thread = {
-            let wakers = wakers.clone();
+            let done = done.clone();
             thread::spawn(move || {
+                let waker = receive_waker.recv().unwrap();
                 thread::sleep(Duration::from_millis(50));
-                let waker = wakers.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
+                done.store(true, Ordering::Release);
+                waker.wake();
             })
         };
-        let started = Instant::now();
+        let mut polls = 0;
 
         runtime.block_on(async {
-            let mut polled = false;
             poll_fn(|cx| {
-                if polled {
+                polls += 1;
+                if done.load(Ordering::Acquire) {
                     return Poll::Ready(());
                 }
-                polled = true;
-                *wakers.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+                if polls == 1 {
+                    send_waker.send(cx.waker().clone()).unwrap();
+                }
 
                 Poll::Pending
             })
@@ -665,6 +668,8 @@ in_both_modes! {
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(5));
         waker_thread.join().unwrap();
+        // Once to hand the waker over, and once more as it was woken.
+        assert_eq!(polls, 2);
     }
 }
 
@@ -695,6 +700,120 @@ in_both_modes! {
 
         // Once to start waiting for the task, and once more as its end woke the call.
         assert_eq!(polls, 2);
+    }
+}
+
+in_both_modes! {
+    /// The runtime looks at its timers and I/O each time that a task yields, though no other task
+    /// is ready, rather than once the task has been through a batch of polls.
+    fn a_task_that_yields_lets_the_runtime_look_at_its_timers<M>() {
+        let runtime = Runtime::<M>::new().unwrap();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let task = M::spawn(&runtime, "a task that yields", {
+            let turns = turns.clone();
+            async move {
+                for _ in 0..BATCH * 2 {
+                    turns.fetch_add(1, Ordering::AcqRel);
+                    crate::yield_now().await;
+                }
+            }
+        });
+
+        let turns = runtime.block_on(async {
+            next_look_at_timers(&runtime).await;
+
+            turns.load(Ordering::Acquire)
+        });
+
+        assert_eq!(turns, 1);
+        assert!(!task.is_finished());
+    }
+}
+
+in_both_modes! {
+    /// A task that yields goes behind every task that is ready, also if those take more than one
+    /// batch.
+    fn a_task_that_yields_goes_behind_those_that_are_ready<M>() {
+        const TASKS: usize = BATCH * 2;
+
+        let runtime = Runtime::<M>::new().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let yielder = M::spawn(&runtime, "a task that yields", {
+            let ran = ran.clone();
+            async move {
+                assert_eq!(ran.load(Ordering::Acquire), 0);
+                crate::yield_now().await;
+
+                ran.load(Ordering::Acquire)
+            }
+        });
+        for _ in 0..TASKS {
+            let ran = ran.clone();
+            M::spawn(&runtime, "a task that counts", async move {
+                ran.fetch_add(1, Ordering::AcqRel);
+            })
+            .detach();
+        }
+
+        assert_eq!(runtime.block_on(yielder).unwrap(), TASKS);
+    }
+}
+
+in_both_modes! {
+    /// The future passed to `block_on` lets the tasks have their turn as it yields. The wait of the
+    /// runtime after that does not sleep, because the future has yet to go on.
+    fn the_future_of_block_on_yields_to_the_tasks<M>() {
+        let runtime = Runtime::<M>::new().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let task = M::spawn(&runtime, "a task that sets a flag", {
+            let ran = ran.clone();
+            async move { ran.store(true, Ordering::Release) }
+        });
+
+        runtime.block_on(async {
+            crate::yield_now().await;
+            assert!(ran.load(Ordering::Acquire));
+            // Nothing else would end a wait from here on.
+            crate::yield_now().await;
+        });
+
+        assert!(task.is_finished());
+    }
+}
+
+in_both_modes! {
+    /// The future passed to `block_on` is not in the queue of the tasks. So it goes on after two
+    /// batches of them, though one more is ready.
+    fn the_future_of_block_on_goes_on_before_the_last_of_many_tasks<M>() {
+        const TASKS: usize = BATCH * 2 + 1;
+
+        let runtime = Runtime::<M>::new().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..TASKS {
+            let ran = ran.clone();
+            M::spawn(&runtime, "a task that counts", async move {
+                ran.fetch_add(1, Ordering::AcqRel);
+            })
+            .detach();
+        }
+
+        runtime.block_on(crate::yield_now());
+
+        assert_eq!(ran.load(Ordering::Acquire), TASKS - 1);
+    }
+}
+
+in_both_modes! {
+    /// A blocking executor that a task runs gets a future that yields done, though the runtime has
+    /// no turn as long as the executor blocks the thread.
+    fn a_yield_does_not_hold_a_blocking_executor_up<M>() {
+        let runtime = Runtime::<M>::new().unwrap();
+
+        let task = M::spawn(&runtime, "a task that blocks", async {
+            block_on(crate::yield_now());
+        });
+        runtime.block_on(task).unwrap();
+        runtime.block_on(async { block_on(crate::yield_now()) });
     }
 }
 
@@ -1482,27 +1601,29 @@ in_both_modes! {
     fn a_wake_from_another_thread_ends_a_busy_wait<M>() {
         let runtime = Runtime::<M>::new().unwrap();
         busy_polling(&runtime);
-        let wakers = Arc::new(Mutex::new(None::<Waker>));
+        let (send_waker, receive_waker) = mpsc::channel::<Waker>();
+        let done = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
         let waker_thread = {
-            let wakers = wakers.clone();
+            let done = done.clone();
             thread::spawn(move || {
+                let waker = receive_waker.recv().unwrap();
                 thread::sleep(Duration::from_millis(50));
-                let waker = wakers.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
+                done.store(true, Ordering::Release);
+                waker.wake();
             })
         };
+        let mut polls = 0;
 
         runtime.block_on(async {
-            let mut polled = false;
             poll_fn(|cx| {
-                if polled {
+                polls += 1;
+                if done.load(Ordering::Acquire) {
                     return Poll::Ready(());
                 }
-                polled = true;
-                *wakers.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+                if polls == 1 {
+                    send_waker.send(cx.waker().clone()).unwrap();
+                }
 
                 Poll::Pending
             })
@@ -1512,6 +1633,8 @@ in_both_modes! {
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(1));
         waker_thread.join().unwrap();
+        // Once to hand the waker over, and once more as it was woken.
+        assert_eq!(polls, 2);
     }
 }
 
@@ -1718,11 +1841,11 @@ fn a_thread_wakes_a_local_task() {
         listener.await;
         *local
     });
+    let started = Instant::now();
     let notifier = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
         event.notify(1);
     });
-    let started = Instant::now();
 
     assert_eq!(runtime.block_on(task).unwrap(), 7);
 
@@ -2373,6 +2496,28 @@ where
     announced.recv().unwrap();
 
     (task, release, driver)
+}
+
+/// Waits until `runtime` looks at its timers.
+///
+/// The timer that this waits for is due only from its first poll on. If it was due earlier, that
+/// poll would complete, and the runtime would not have to look at all.
+pub(super) async fn next_look_at_timers<M>(runtime: &Runtime<M>)
+where
+    M: Mode,
+{
+    let mut sleep = runtime.sleep(Duration::from_secs(60));
+    let mut is_due = false;
+
+    poll_fn(|cx| {
+        let polled = Pin::new(&mut sleep).poll(cx);
+        if !mem::replace(&mut is_due, true) {
+            sleep.reset_after(Duration::ZERO);
+        }
+
+        polled
+    })
+    .await
 }
 
 /// A counter and the waker that counts into it.
