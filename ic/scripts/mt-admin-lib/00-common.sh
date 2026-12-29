@@ -843,32 +843,18 @@ tenant_weechat_enabled() {
   [[ "$val" != "false" ]]
 }
 
-# Whether a supported external worker is selected for this tenant.
-# The selection is persisted at add-tenant into
-# .tenants[<name>].workers.<worker> and gates start_tenant_<worker> — otherwise a
-# tenant would start every worker whose SHARED host image happens to exist,
-# regardless of what was chosen (see docs/proposals/PER_TENANT_WORKER_GATING.md).
-# Absent key = false (OFF): a tenant provisioned before this flag existed does not
-# auto-start workers until re-selected via `add-tenant <name> --with-<worker>`.
-# Return 0 for selected, 1 for unselected, 2 for unknown. Only 1 permits cleanup.
-tenant_worker_enabled() {
-  local name="$1" worker="$2" val
-  # Require one registry document and an existing tenant on this very read.
-  # Default only absent keys; explicit nulls and strings are invalid flags.
-  val="$(jq -s --arg name "$name" --arg worker "$worker" '
-    select(length == 1)
-    | .[0].tenants[$name] | select(type == "object")
-    | if has("workers") then .workers else {} end
-    | select(type == "object")
-    | if has($worker) then .[$worker] else false end
-    | select(type == "boolean")
-  ' "$PORTS_REGISTRY" 2>/dev/null)" || return 2
-  case "$val" in
-    true) return 0 ;;
-    false) return 1 ;;
-    *) return 2 ;;
-  esac
-}
+# WI#1293: tenant_worker_enabled (and its unconfirmed-lane helpers) is defined
+# once in 00-worker-selection.sh, which the standalone port-drift preflight also
+# sources. It must not be re-declared here or anywhere else — a second copy is
+# how the fail-open divergence this item fixed came to exist.
+_MT_WORKER_SELECTION_LIB="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/00-worker-selection.sh"
+if [[ ! -r "$_MT_WORKER_SELECTION_LIB" ]]; then
+  printf 'error: worker-selection gate module not found: %s\n' "$_MT_WORKER_SELECTION_LIB" >&2
+  exit 1
+fi
+# shellcheck source=00-worker-selection.sh
+source "$_MT_WORKER_SELECTION_LIB"
+unset _MT_WORKER_SELECTION_LIB
 
 # OpenRC worker pause state. Existing enabled workers default to running when
 # this optional field is absent; stop-worker/kill-worker persist false and
