@@ -64,8 +64,10 @@ ensure_init_system() { :; }
 ensure_container_runtime() { CONTAINER_RT=podman; MT_ROOTLESS=true; }
 podman_supports_quadlet() { [[ "$failure_mode" == none || -n "$quadlet_start_refused" ]]; }
 _wait_user_manager() { :; }
-tenant_worker_enabled() { [[ " $selected " == *" $2 "* ]]; }
-tenant_worker_desired_running() { [[ "$2" != "$intentionally_stopped" ]]; }
+tenant_worker_enabled() {
+  [[ " $selected " == *" $2 "* ]] || return 1
+  if [[ -n "${3:-}" && "$2" == "$intentionally_stopped" ]]; then printf -v "$3" paused; fi
+}
 ports_get() {
   [[ "$2" != "${unallocated}_wss" ]] || return 1
   printf '19091\n'

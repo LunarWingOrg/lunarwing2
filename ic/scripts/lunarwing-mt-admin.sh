@@ -1407,16 +1407,14 @@ main() {
       # stopping the tenant. The upgrade wrapper (ic/scripts/upgrade-tenant.sh)
       # calls this before its stop so a lane build failure cannot strand it.
       require_root
-      local cand_name="" cand_pebble="false" cand_oc="false" cand_kimi="false" cand_oc2="false" cand_lunardepth="false"
+      local cand_name="" cand_error
+      local -A cand_workers=([pebble]=false [opencode]=false [kimi]=false [opencode2]=false [lunardepth]=false)
       local cand_all_enabled="false" cand_target="" cand_selected_commit="" cand_sandbox_policy="$SANDBOX_IMAGE_POLICY"
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --enabled)        cand_all_enabled="true"; shift ;;
-          --with-pebble)    cand_pebble="true"; shift ;;
-          --with-opencode)  cand_oc="true"; shift ;;
-          --with-kimi)      cand_kimi="true"; shift ;;
-          --with-opencode2) cand_oc2="true"; shift ;;
-          --with-lunardepth) cand_lunardepth="true"; shift ;;
+          --with-pebble|--with-opencode|--with-kimi|--with-opencode2|--with-lunardepth)
+            cand_workers[${1#--with-}]=true; shift ;;
           --target)         need_value "$@"; cand_target="$2"; shift 2 ;;
           --target=*)       cand_target="${1#*=}"; shift ;;
           --selected-commit) need_value "$@"; cand_selected_commit="$2"; shift 2 ;;
@@ -1440,18 +1438,16 @@ main() {
       # the wrapper rebuilds exactly the lanes the mt-admin path does instead of
       # claiming skew protection while it only rebuilt pebble.
       if [[ "$cand_all_enabled" == true ]]; then
-        cand_pebble="false" cand_oc="false" cand_kimi="false" cand_oc2="false" cand_lunardepth="false"
-        tenant_worker_enabled "$cand_name" pebble    && cand_pebble="true"
-        tenant_worker_enabled "$cand_name" opencode  && cand_oc="true"
-        tenant_worker_enabled "$cand_name" kimi      && cand_kimi="true"
-        tenant_worker_enabled "$cand_name" opencode2 && cand_oc2="true"
-        tenant_worker_enabled "$cand_name" lunardepth && cand_lunardepth="true"
+        tenant_worker_selection "$cand_name" cand_workers cand_error \
+          || die "$cand_error; refusing to build worker candidates for '$cand_name'"
       fi
       # run-294 TJ-5: a candidate build may not race a running upgrade of the
       # same tenant (they share the candidate tag). run-300 TO-1: inside the
       # upgrade wrapper that run's inherited lock is used, not re-acquired.
       with_tenant_upgrade_lock "$cand_name" \
-        build_candidate_workers "$cand_name" "$cand_oc" "$cand_kimi" "$cand_oc2" "$cand_pebble" "false" "$cand_target" "$cand_lunardepth" "$cand_sandbox_policy" "$cand_selected_commit"
+        build_candidate_workers "$cand_name" "${cand_workers[opencode]}" "${cand_workers[kimi]}" \
+          "${cand_workers[opencode2]}" "${cand_workers[pebble]}" false "$cand_target" \
+          "${cand_workers[lunardepth]}" "$cand_sandbox_policy" "$cand_selected_commit"
       ;;
 
     last-build-stage)
@@ -1677,7 +1673,8 @@ main() {
     stop-tenant-for-upgrade)
       require_root
       [[ $# -eq 1 ]] || die "usage: stop-tenant-for-upgrade <name>"
-      ports_registry_init
+      # upgrade-wrapper-boundary already initialized the registry. A fresh
+      # read failure belongs inside this attempt's stop-phase marker.
       _lifecycle_name="$(sanitize_name "$1")"
       with_tenant_lifecycle_lock "$_lifecycle_name" stop_tenant_for_upgrade "$_lifecycle_name"
       ;;

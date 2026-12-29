@@ -42,8 +42,16 @@ ensure_container_runtime() {
 }
 ensure_init_system() { :; }
 podman_supports_quadlet() { [[ "${QUADLET:-true}" == true ]]; }
-tenant_worker_enabled() { [[ " $ENABLED_LANES " == *" $2 "* ]]; }
-tenant_worker_desired_running() { [[ " $STOPPED_LANES " != *" $2 "* ]]; }
+tenant_worker_enabled() {
+  [[ " $ENABLED_LANES " == *" $2 "* ]] || return 1
+  if [[ -n "${3:-}" ]]; then
+    if [[ " $STOPPED_LANES " == *" $2 "* ]]; then
+      printf -v "$3" 'paused'
+    else
+      printf -v "$3" 'running'
+    fi
+  fi
+}
 _ensure_tenant_image() {  # <name> <image>
   CALLS+=("distribute:$2")
   [[ "$2" != "lunarwing-worker-${ABSENT_IMAGE}:latest" ]]

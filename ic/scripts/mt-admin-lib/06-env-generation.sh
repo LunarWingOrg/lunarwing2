@@ -3794,7 +3794,7 @@ patch_tenant_coordination_env() {
 # it. Dies when an enabled worker's URL cannot be derived: rebuilding worker
 # images onto a tenant that cannot start them must fail here, not at the
 # worker's first LLM call. Idempotent; existing values are never touched.
-backfill_tenant_worker_base_urls() {  # <tenant>
+backfill_tenant_worker_base_urls() {  # <tenant> [checked selection array]
   local name="$1"
   local env_path proxy_env llm_base_url tensorzero_url derived
   env_path="$(tenant_env_dir "$name")/lunarwing.env"
@@ -3814,10 +3814,20 @@ backfill_tenant_worker_base_urls() {  # <tenant>
     tensorzero_url="$(_read_env_value "$proxy_snapshot" TENSORZERO_URL)"
   fi
   derived="$(derive_worker_llm_base_url "$llm_base_url" "$tensorzero_url" || true)"
-  local worker key
+  # Keep the tenant-side snapshot checks above on every path. Direct upgrades
+  # already confirmed the lanes; independent patches can run after promotion
+  # and must leave an unknown lane alone without blocking recovery.
+  local worker key decision
+  if [[ -n "${2:-}" ]]; then local -n _backfill_workers="$2"; fi
   for worker in opencode kimi opencode2; do
+    if [[ -n "${2:-}" ]]; then
+      decision="${_backfill_workers[$worker]}"
+    elif ! tenant_worker_decision "$name" "$worker" "" decision; then
+      say "WARNING: cannot confirm $worker selection for '$name'; leaving its endpoint unchanged" >&2
+      continue
+    fi
+    [[ "$decision" == true ]] || continue
     key="$(printf '%s_BASE_URL' "${worker^^}")"
-    tenant_worker_enabled "$name" "$worker" || continue
     [[ -z "$(_read_env_value "$env_snapshot" "$key")" ]] || continue
     [[ -n "$derived" ]] \
       || { rm -f -- "$env_snapshot" ${proxy_snapshot:+"$proxy_snapshot"}; die "tenant '$name' has the $worker worker enabled but no container-reachable LLM endpoint to inherit (LLM_BASE_URL is unset/loopback and proxy.env has no usable TENSORZERO_URL). Set one explicitly: $0 configure-$worker $name --base-url <url>"; }

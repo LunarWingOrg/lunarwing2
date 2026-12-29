@@ -340,6 +340,9 @@ assert_call "rc:lunarwing-kimi-alice stop"
 
 # Destructive reconciliation requires explicit registry evidence. Unknown or
 # malformed state must not authorize stopping a live worker.
+# Restore the canonical gate after the unconditional selection stub above.
+# shellcheck source=../mt-admin-lib/00-worker-selection.sh
+source "${MT_ADMIN%/*}/mt-admin-lib/00-worker-selection.sh"
 PORTS_REGISTRY="$fixture/ports.json"
 jq -n '{tenants:{alice:{workers:{pebble:true,opencode:true,kimi:false},worker_runtime:{opencode:{desired_running:false}}}}}' >"$PORTS_REGISTRY"
 if tenant_worker_openrc_stop_requested alice opencode; then
