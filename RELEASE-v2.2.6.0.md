@@ -24,18 +24,22 @@ not a verified claim.
 
 ## What this draft is pinned to
 
-Checked against **`0c0ca46ff05a4cac0aea5eb6a3c706d7123d25ca`** (2026-12-27,
+Checked against **`aa277cb32d25442e57868a0767db4eec7875e87c`** (2026-12-29,
 `Merge branch 'master' into 'aragents/kimil00p/v2.2.6.0'`), the head of the
 release branch `aragents/kimil00p/v2.2.6.0` when this draft was re-pinned. The
-release branch and `master` (`9e844a6b6`) share tree `1c0a6c706`; the two
-histories differ by one commit (696 against 695). The cycle covers changes
-reachable since the `v2.2.5.1` tag (`bee7c73b4`, 2026-12-19): **696 commits**.
-Since the crate audit point `effa8d933`: **563 commits**, **71 changed
+release branch and `master` (`04adf1572`) share tree `c525c1205`; the two
+histories differ by one commit (752 against 751). The cycle covers changes
+reachable since the `v2.2.5.1` tag (`bee7c73b4`, 2026-12-19): **752 commits**.
+Since the crate audit point `effa8d933`: **619 commits**, **72 changed
 non-vendor `.rs` paths** and **30 changed `ic/vendor/` directories**.
 
 This draft was first pinned to `93c788f09` (293 commits), then to `b9caf071d`
-(639) and to `b1e7517ea` (658). Every count, attribution and behavioural claim
-below has been re-measured at the current head rather than carried forward.
+(639), to `b1e7517ea` (658) and to `0c0ca46ff` (696). Every count, attribution
+and behavioural claim below has been re-measured at the current head rather than
+carried forward. `aa277cb32` is **56 commits** beyond the previous pin
+`0c0ca46ff`; no Cargo manifest, lockfile or `ic/vendor/` path changed across
+that window, so both dependency comparisons below are unchanged from the
+previous pin.
 
 Nothing re-pins this automatically. The v2.2.4.0 draft went stale three times
 in one cycle because the tree moved under it. If the head has moved, re-run
