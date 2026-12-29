@@ -1808,22 +1808,29 @@ Enforced controls (opencode2 lane unless noted):
     user parts, strings with a known secret prefix); it is a pattern filter,
     not a guarantee, so read the output before pasting it anywhere public.
 
-    It reports the **task** container's state as well as the bridge's. On a
-    split lane a running bridge proves nothing about the published WSS port —
-    the launcher execs the bridge only after the task runner socket appears —
-    so the task half's state is what separates "never started" from "started,
-    then died".
+    The report shows the current state and short image ID of both containers.
+    On a split lane, the bridge container can be running while its launcher
+    waits for the task runner socket. Check the task state and startup records
+    to investigate a missing listener. Current state alone cannot establish
+    which image ran during an earlier boot.
 
-    It also prints the **init-system** evidence, which no container log
-    carries: on systemd the bridge and task Quadlet units' active state, their
-    `Result` / `ExecMainStatus` / `NRestarts` / `ActiveEnterTimestamp`
-    properties and a bounded tail of each unit's user journal; on OpenRC the
-    presence of all four units plus the lane's
-    `<lane>-babysitter.{log,err}` tails (read as the tenant through the bounded
-    regular-file reader, so a symlink or FIFO reads as unreadable rather than
-    empty). This is the babysitter/Quadlet start record a lane leaves when its
-    unit never started and `podman logs` therefore has nothing to show. The
-    verb stays read-only: it never starts, stops or restarts a unit.
+    The command also collects **init-system** evidence without starting,
+    stopping or restarting any unit:
+
+    - **systemd:** For each bridge and task Quadlet unit, the report shows
+      active state, `Result`, `ExecMainStatus`, `NRestarts` and
+      `ActiveEnterTimestamp`. If the tenant's user manager is unreachable,
+      live state is unknown. The command still tries to read the requested
+      lines from each unit's journal as the tenant.
+    - **OpenRC:** The report shows whether the bridge, task and both supervisor
+      units are installed. It reads `<lane>-babysitter.log` and
+      `<lane>-babysitter.err` as the tenant, with a **1 MiB limit per file**.
+      For a larger file it reports `tail unavailable` and skips that file.
+      Symlinks and FIFOs are reported as unreadable. The other log is checked
+      independently.
+
+    A final message without a newline goes through the same redaction and
+    display checks as every other log line.
 
     Start and upgrade log a readiness warning for a dead lane but stay green
     (the container start already succeeded); the strict gate is the separate

@@ -183,6 +183,16 @@ _worker_log_redact() {
     -e 's/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/[redacted-jwt]/g'
 }
 
+# Redact before the display length limit cuts a value. A process that died
+# mid-message may have left its last log line without a newline.
+_worker_log_display() {  # <indent>
+  local indent="$1" line
+  _worker_log_redact |
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      printf '%s%s\n' "$indent" "$(sanitize_display_value "$line" 300)"
+    done
+}
+
 # WI#882: the first failure log for one worker lane, read host-side. The item
 # reports both configured workers unreachable after an upgrade, and the
 # agent-visible daemon log had no worker-liveness lines for their ports, so
@@ -202,7 +212,7 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
   ensure_container_runtime
 
-  local container task_container state
+  local container task_container state pair
   container="lunarwing-${lane}-${name}"
   task_container="$(worker_task_container_name "$lane" "$name")"
 
@@ -232,14 +242,8 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
     # able to end the process on a tenant whose account is gone.
     _ctr_inspect_probe "$name" "$target" || continue
     say "--- last $lines log lines: $target ---"
-    # Redact before the sanitizer cuts the line, so a value that straddles
-    # the cut cannot escape the patterns. A failed read or a failed filter is
-    # said, never replaced by unredacted output.
     _ctr "$name" logs --tail "$lines" "$target" 2>&1 \
-      | _worker_log_redact \
-      | while IFS= read -r line; do
-          printf '  %s\n' "$(sanitize_display_value "$line" 300)"
-        done \
+      | _worker_log_display '  ' \
       || say "  (the log of $target could not be read or redacted completely)"
   done
 
@@ -261,21 +265,21 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
 # healthy and never probed on the system bus.
 _worker_unit_failure_evidence() {  # <tenant> <unit> <lines>
   local name="$1" unit="$2" lines="$3" active props line
-  _user_manager_usable "$name" || {
+  if _user_manager_usable "$name"; then
+    active="$(_systemctl_user "$name" is-active "$unit" 2>/dev/null || true)"
+    [[ -n "$active" ]] || active="unknown"
+    say "  unit $unit: active=$active"
+    # Keep property names so each value has a label.
+    props="$(_systemctl_user "$name" show "$unit" \
+      -p Result -p ExecMainStatus -p NRestarts -p ActiveEnterTimestamp 2>/dev/null || true)"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      printf '    %s\n' "$(sanitize_display_value "$line" 300)"
+    done <<<"$props"
+  else
     say "  (the user manager of '$name' is not reachable; $unit state unknown)"
-    return 0
-  }
-  active="$(_systemctl_user "$name" is-active "$unit" 2>/dev/null || true)"
-  [[ -n "$active" ]] || active="unknown"
-  say "  unit $unit: active=$active"
-  # Kept as `Key=Value` lines: `--value` would drop the property names and
-  # leave an unlabeled blob an operator cannot read.
-  props="$(_systemctl_user "$name" show "$unit" \
-    -p Result -p ExecMainStatus -p NRestarts -p ActiveEnterTimestamp 2>/dev/null || true)"
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    printf '    %s\n' "$(sanitize_display_value "$line" 300)"
-  done <<<"$props"
+  fi
+  # The tenant's persistent journal may outlive the user manager.
   say "  --- last $lines journal lines: $unit ---"
   _worker_journal_tail "$name" "$unit" "$lines" \
     || say "  (the journal of $unit could not be read or redacted completely)"
@@ -295,10 +299,7 @@ _worker_journal_tail() {  # <tenant> <unit> <lines>
   timeout -k 2 10 "${drop[@]}" \
     env XDG_RUNTIME_DIR="/run/user/$uid" \
     journalctl --user -u "$unit" --no-pager -n "$lines" 2>&1 \
-    | _worker_log_redact \
-    | while IFS= read -r line; do
-        printf '    %s\n' "$(sanitize_display_value "$line" 300)"
-      done
+    | _worker_log_display '    '
 }
 
 # WI#1288: report the init-system evidence for one lane. systemd reads the two
@@ -336,6 +337,7 @@ _worker_init_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_co
 _worker_openrc_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_container> <lines>
   local name="$1" lane="$2" container="$3" task_container="$4" lines="$5"
   local initd="${OPENRC_INITD_DIR:-/etc/init.d}" unit log_dir base staged
+  local max_bytes=1048576 bytes
   for unit in "$container" "$task_container" "${container}-sup" "${task_container}-sup"; do
     if [[ -f "$initd/$unit" ]]; then
       say "  unit $unit: installed ($initd/$unit)"
@@ -346,16 +348,20 @@ _worker_openrc_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_
   log_dir="$(tenant_log_dir "$name")"
   staged="$(mktemp)" || return 0
   for base in "${lane}-babysitter.log" "${lane}-babysitter.err"; do
-    if ! tenant_read_regular_file_bounded "$name" "$log_dir/$base" 1048576 5 >"$staged" 2>/dev/null; then
+    # A bounded read can succeed with only a prefix. Probe one byte past
+    # the limit before presenting any lines as the end of this log.
+    if ! tenant_read_regular_file_bounded "$name" "$log_dir/$base" "$((max_bytes + 1))" 5 >"$staged" 2>/dev/null ||
+       ! bytes="$(stat -c %s -- "$staged")"; then
       say "  (no readable $base in $log_dir)"
+      continue
+    fi
+    if (( bytes > max_bytes )); then
+      say "  ($base exceeds 1 MiB; tail unavailable)"
       continue
     fi
     say "  --- last $lines lines: $log_dir/$base ---"
     tail -n "$lines" "$staged" \
-      | _worker_log_redact \
-      | while IFS= read -r line; do
-          printf '    %s\n' "$(sanitize_display_value "$line" 300)"
-        done \
+      | _worker_log_display '    ' \
       || say "  ($base could not be read or redacted completely)"
   done
   rm -f -- "$staged"
