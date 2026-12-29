@@ -36,6 +36,10 @@ wasmtime-internal-cache = { path = "../../patches/wasmtime-internal-cache" }
 # patches/reqwest/LUNARWING-PATCH.md).
 reqwest = { path = "../../patches/reqwest" }
 
+# WI#1301: eventsource-stream 0.2.3 with the upstream PR #10 fix for
+# RUSTSEC-2026-0733 (see patches/eventsource-stream/LUNARWING-PATCH.md).
+eventsource-stream = { path = "../../patches/eventsource-stream" }
+
 # WI#934: Monty with postcard's default features off (see
 # patches/monty/LUNARWING-PATCH.md). Keep the git pin in lunarwing_engine.
 [patch."https://github.com/pydantic/monty.git"]

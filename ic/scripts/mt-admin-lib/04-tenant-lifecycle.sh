@@ -232,10 +232,36 @@ _set_tenant_weechat_enabled_locked() {
   weechat_lifecycle_enable_start "$name" || return 1
 }
 
-# Stop only services that can mutate a migration snapshot. PostgreSQL remains
+# WI#1300: resolve every worker lane ONCE and hand the decisions to the writer
+# consumers, so one pass cannot read the registry twice and act on two different
+# answers (a first read that confirms and a second that cannot). This is the
+# canonical WI#1293 all-lane resolver — the same contract, the same refusal
+# message and the same no-partial-choices rule — read for the INIT_SYSTEM this
+# host actually runs, so the writer pass never re-implements the gate. The
+# status is the canonical gate's: 0 confirmed, 2 unconfirmable.
+tenant_writer_selection() {  # <tenant> <associative array> <error_out>
+  tenant_worker_selection "$1" "$2" "$3" "${INIT_SYSTEM:-}"
+}
+
+# List services that can mutate a migration snapshot. PostgreSQL remains
 # running so export can take a consistent pg_dump after quiescence.
-tenant_writer_services() {
+#
+# WI#1300: if selection is unknown, list all potential worker units and
+# return 2. Callers that already checked selection use the helper below.
+tenant_writer_services() {  # <tenant>
+  local name="$1" error
+  local -A choices=()
+  local status=0
+  tenant_writer_selection "$name" choices error || status=$?
+  _tenant_writer_services_with "$name" choices
+  return "$status"
+}
+
+# List selected and paused workers. A missing decision includes the lane
+# because the resolver clears the entire array on an unknown selection.
+_tenant_writer_services_with() {  # <tenant> <selection array name>
   local name="$1"
+  local -n _writer_lanes="$2"
   printf '%s\n' "lunarwing-${name}" "xmpp-bridge-${name}"
   tenant_proxy_enabled "$name" && printf '%s\n' "lunarwing-proxy-${name}"
   if tenant_weechat_enabled "$name"; then
@@ -249,9 +275,9 @@ tenant_writer_services() {
     printf '%s\n' "lunarwing-vision-${name}"
   fi
   local worker task_container
-  for worker in pebble opencode kimi opencode2 lunardepth; do
+  for worker in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
     task_container="$(worker_task_container_name "$worker" "$name")"
-    if tenant_worker_enabled "$name" "$worker"; then
+    if [[ "${_writer_lanes[$worker]:-true}" != false ]]; then
       printf '%s\n' "lunarwing-${worker}-${name}" "$task_container"
       [[ "$INIT_SYSTEM" != openrc ]] || printf '%s\n' "lunarwing-${worker}-${name}-sup" "${task_container}-sup"
     elif [[ "$INIT_SYSTEM" == openrc ]]; then
@@ -284,11 +310,39 @@ container_name_list_has() {
   return 1
 }
 
+# Stop selected workers, including paused ones. On OpenRC, also stop stale
+# supervisors for deselected workers with executable init scripts.
+_stop_tenant_writer_lanes() {  # <tenant> <selection array name>
+  local name="$1" worker container
+  local -n _stop_lanes="$2"
+  for worker in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
+    container="$(worker_task_container_name "$worker" "$name")"
+    if [[ "${_stop_lanes[$worker]:-true}" != false ]] \
+        || { [[ "$INIT_SYSTEM" == openrc ]] \
+          && { [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}" ]] \
+            || [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}-sup" ]] \
+            || [[ -x "$OPENRC_INITD_DIR/${container}" ]] \
+            || [[ -x "$OPENRC_INITD_DIR/${container}-sup" ]]; }; }; then
+      stop_worker "$name" "$worker"
+    fi
+  done
+}
+
+# WI#1300: the unit list and worker stop loop used separate selection reads.
+# An unknown result could omit systemd units or skip a worker stop even
+# though the container sweep still covered every lane. OpenRC also checked
+# for executable init scripts and could still stop an installed supervisor.
+# Confirm every lane before the first stop and reuse those decisions.
 stop_tenant_writers() {
-  local name="$1" service state rc worker container names running writer_rc
+  local name="$1" service state rc container names running writer_rc
+  local selection_error
+  local -A writer_lanes=()
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
   ensure_init_system
+  if ! tenant_writer_selection "$name" writer_lanes selection_error; then
+    die "$selection_error; refusing to stop writers for tenant '$name' (repair the ports registry, then retry)"
+  fi
   if [[ "$INIT_SYSTEM" == systemd ]]; then
     # WI#731: a dead user manager owns no running unit (systemd tears the user
     # slice down with it), and its bus cannot answer is-active. Skip the unit
@@ -306,7 +360,7 @@ stop_tenant_writers() {
           unknown) [[ "$rc" -eq 4 ]] || die "could not inspect writer ${service}.service" ;;
           *) [[ "$rc" -eq 4 ]] || die "could not classify writer ${service}.service state '$state'" ;;
         esac
-      done < <(tenant_writer_services "$name")
+      done < <(_tenant_writer_services_with "$name" writer_lanes)
     fi
   else
     while IFS= read -r service; do
@@ -327,20 +381,10 @@ stop_tenant_writers() {
       _openrc_service "$service" stop >/dev/null 2>&1 \
         || _openrc_service "$service" status 2>&1 | grep -Eqi 'stopped|inactive|dead' \
         || die "failed to stop writer $service"
-    done < <(tenant_writer_services "$name")
+    done < <(_tenant_writer_services_with "$name" writer_lanes)
   fi
 
-  for worker in pebble opencode kimi opencode2 lunardepth; do
-    container="$(worker_task_container_name "$worker" "$name")"
-    if tenant_worker_enabled "$name" "$worker" \
-        || { [[ "$INIT_SYSTEM" == openrc ]] \
-          && { [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}" ]] \
-            || [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}-sup" ]] \
-            || [[ -x "$OPENRC_INITD_DIR/${container}" ]] \
-            || [[ -x "$OPENRC_INITD_DIR/${container}-sup" ]]; }; }; then
-      stop_worker "$name" "$worker"
-    fi
-  done
+  _stop_tenant_writer_lanes "$name" writer_lanes
   stop_tenant_vision "$name"
 
   ensure_container_runtime
@@ -372,9 +416,19 @@ stop_tenant_writers() {
 # when state cannot be classified safely.
 tenant_writers_active() {
   local name="$1" service state rc container running names
+  local selection_error
+  local -A writer_lanes=()
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || return 2
   ensure_init_system || return 2
+  # WI#1300: an unconfirmable selection makes this probe UNKNOWN (2), never
+  # "stopped". The writer list now includes an unconfirmable lane, but a
+  # selection nobody can confirm cannot prove that list is complete, and
+  # "stopped" is the verdict export-tenant acts on. Resolve once, refuse here.
+  if ! tenant_writer_selection "$name" writer_lanes selection_error; then
+    say "$selection_error; cannot classify tenant writers for '$name'" >&2
+    return 2
+  fi
   if [[ "$INIT_SYSTEM" == systemd ]]; then
     # WI#731: a dead user manager's units are gone with it, so the unit half
     # has nothing active to report; the container half below decides.
@@ -388,7 +442,7 @@ tenant_writers_active() {
           unknown) [[ "$rc" -eq 4 ]] || return 2 ;;
           *) [[ "$rc" -eq 4 ]] || return 2 ;;
         esac
-      done < <(tenant_writer_services "$name")
+      done < <(_tenant_writer_services_with "$name" writer_lanes)
     fi
   else
     while IFS= read -r service; do
@@ -414,7 +468,7 @@ tenant_writers_active() {
         *started*|*running*|*active*|*starting*|*stopping*) return 0 ;;
         *) [[ "$rc" -eq 3 ]] || return 2 ;;
       esac
-    done < <(tenant_writer_services "$name")
+    done < <(_tenant_writer_services_with "$name" writer_lanes)
   fi
 
   # WI#133/#134 follow-up: the respawn defect this check defends against needs a
@@ -3117,10 +3171,20 @@ status_tenant() {
   # WI#882: a present image also reports its revision, so an upgrade that left
   # a lane on the previous worker build is visible without inspecting by hand.
   say "Worker images:"
-  local img_lane img_ref
+  # WI#1300: "not selected for tenant" is an operator choice, so it may only be
+  # printed for a CONFIRMED unselected lane. An unconfirmable read (rc=2) used
+  # to collapse into the same branch, which reported a merely-unreadable
+  # registry as a deliberate deselection on the operator's primary audit
+  # command — while worker_config_consistency below said "cannot confirm" for
+  # the very same lane. Report the truth and keep printing the report.
+  local img_lane img_ref img_selection_rc=0
   while read -r img_lane img_ref; do
-    if ! tenant_worker_enabled "$name" "$img_lane"; then
+    img_selection_rc=0
+    tenant_worker_enabled "$name" "$img_lane" || img_selection_rc=$?
+    if (( img_selection_rc == 1 )); then
       say "  $img_ref: not selected for tenant"
+    elif (( img_selection_rc != 0 )); then
+      say "  $img_ref: cannot confirm whether this lane is selected (ports registry read failed)"
     elif _ctr_probe "$name" image inspect "$img_ref"; then
       say "  $img_ref: present (revision $(worker_image_revision "$name" "$img_ref"))"
     else
