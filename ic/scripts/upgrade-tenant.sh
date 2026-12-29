@@ -518,8 +518,19 @@ else
     || converge_after_failed_upgrade "worker image promotion failed"
   # WI#796: rebuild the worker containers onto the promoted images before the
   # start; the start re-creates whatever this removes.
-  run mt refresh-worker-containers "$TENANT" \
-    || say "WARNING: could not refresh every worker container; check 'podman ps -a' for '$TENANT'" >&2
+  # WI#1293: mt-admin refuses this pass with a named refusal when it cannot
+  # confirm a lane's selection (rc=2). That refusal is a real failure and must
+  # not be flattened into the advisory warning below — the lane is still on its
+  # pre-upgrade image and the operator has to know. Recovery is deliberately NOT
+  # blocked: the promotion already happened and the start below still runs.
+  refresh_rc=0
+  set +e
+  run mt refresh-worker-containers "$TENANT"
+  refresh_rc=$?
+  set -e
+  if [[ "$refresh_rc" -ne 0 ]]; then
+    say "ERROR: mt-admin refused or could not complete the worker-container refresh for '$TENANT' (exit $refresh_rc) — one or more lanes may still run the pre-upgrade image; check 'podman ps -a' for '$TENANT' and the selection in /etc/lunarwing/ports.json" >&2
+  fi
 fi
 
 # ---- 4. PROVISION rootless + render units + bring up EMPTY PG (NO daemon) -----
