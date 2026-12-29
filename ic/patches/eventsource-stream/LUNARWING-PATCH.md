@@ -73,14 +73,24 @@ the crate differs from the crates.io archive.
 
 ```sh
 cd ic/patches/eventsource-stream
-taskset -c 0-17 cargo test --offline
+taskset -c 0-17 cargo test
 ```
 
-Note the patched crate has no committed `Cargo.lock` of its own (a path
-dependency does not use one); `cargo test` inside this directory resolves
-`futures`/`tokio`/`nom` from the network or a warm registry cache, so run it
-from a scratch copy, not inside `ic/` where `.cargo/config.toml` source
-replaces crates.io with `ic/vendor/`.
+The patched crate has no committed `Cargo.lock` of its own (a path dependency
+does not use one), so run the tests from a scratch copy **outside** `ic/`:
+`ic/.cargo/config.toml` source-replaces crates.io with `ic/vendor/`, which
+holds no `futures`/`tokio` dev-dependencies. A scratch copy resolves them from
+the network or a warm registry cache, and `cargo test --offline` works there
+once that cache is warm.
+
+Verified: 7 lib tests pass on the patched crate; the same three cases run
+against the pristine 0.2.3 archive fail with
+`start byte index 1 is not a char boundary; it is inside '\u{feff}'`.
+
+`ic`'s own jobs do not exercise these tests — `cargo clippy --all` /
+`cargo test --workspace` cover workspace members only, and a `[patch]` path
+dependency is not one — so this is a manual gate until upstream ships a
+release and the patch is dropped.
 
 ## Refreshing
 
