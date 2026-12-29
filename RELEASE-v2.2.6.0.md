@@ -529,8 +529,9 @@ final publication gates.
   the earlier Sunburst boots could not reach Pebble at `loopback:10008`, and
   the host-side upgrade, image-revision and listener questions remain
   unanswered.
-- **Kimi Code stays on 2.9.0** for this release; the Node 24 floor is a shared
-  maintainer decision, not a lane-local bump.
+- **Kimi Code stays on 2.9.0** for this release; the Node `>=24.15.0` floor
+  declared by 2.10.0, 2.11.0 and 2.11.1 is a shared maintainer decision, not a
+  lane-local bump, and the 2.11.1 bundle has no reviewed entry.
 - **Wingtip is the desktop client, not a third worker lane.** The mobile and
   desktop companion betas are tracked separately in
   [WI#465](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/465)
