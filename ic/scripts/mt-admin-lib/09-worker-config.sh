@@ -217,7 +217,16 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
   task_container="$(worker_task_container_name "$lane" "$name")"
 
   say "=== $lane worker for $name ==="
-  say "enabled: $(tenant_worker_enabled "$name" "$lane" && echo true || echo false)"
+  # WI#1293: a read that could not confirm the selection must never print
+  # "enabled: false" — that reads as an explicit operator choice.
+  local selection_rc=0 selection_label
+  tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+  case "$selection_rc" in
+    0) selection_label="true" ;;
+    1) selection_label="false" ;;
+    *) selection_label="unknown (registry read could not confirm the selection)" ;;
+  esac
+  say "enabled: $selection_label"
   # WI#1288: report both halves of a split lane. A running bridge proves
   # nothing about the published WSS port (the split launcher execs the bridge
   # only after the task runner socket appears), so the task container's own
