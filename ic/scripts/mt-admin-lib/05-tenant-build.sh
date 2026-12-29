@@ -1683,22 +1683,19 @@ restore_promoted_workers() {  # <name> — re-tag only tags this run still owns
 # start below rebuilds them from the new one. Idempotent: a lane already on the
 # current image is left alone, and advisory failures never abort an upgrade.
 upgrade_refresh_worker_containers() {  # <name>
-  local name="$1" lane image current container running_image unconfirmed
-  # WI#1293: a read this pass cannot confirm must NOT read as "not selected".
-  # Skipping those lanes used to leave their containers on the pre-upgrade
-  # image while the upgrade reported success. Refuse the whole pass instead, so
-  # the wrapper reports a real failure (it runs this after promotion and only
-  # warns on a non-zero status).
-  unconfirmed="$(tenant_worker_unconfirmed_lanes "$name" || true)"
-  if [[ -n "$unconfirmed" ]]; then
-    say "REFUSED: $(tenant_worker_selection_refusal "$name" "$unconfirmed"); no worker container was refreshed for '$name'" >&2
+  local name="$1" lane image current container running_image selection_error
+  local -A refresh_workers=()
+  # This is a new pass after promotion. Confirm every selection and OpenRC
+  # pause before distributing the first image or stopping any supervisor.
+  ensure_init_system || return 1
+  if ! tenant_worker_selection "$name" refresh_workers selection_error "$INIT_SYSTEM"; then
+    say "REFUSED: $selection_error; no worker container was refreshed for '$name'" >&2
     return 1
   fi
-  ensure_container_runtime
-  ensure_init_system
+  ensure_container_runtime || return 1
   for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
-    tenant_worker_enabled "$name" "$lane" || continue
-    if [[ "$INIT_SYSTEM" == openrc ]] && ! tenant_worker_desired_running "$name" "$lane"; then
+    [[ "${refresh_workers[$lane]}" != false ]] || continue
+    if [[ "${refresh_workers[$lane]}" == paused ]]; then
       say "$lane worker is intentionally stopped for $name; leaving its containers alone"
       continue
     fi

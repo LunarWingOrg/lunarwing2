@@ -843,7 +843,7 @@ tenant_weechat_enabled() {
   [[ "$val" != "false" ]]
 }
 
-# WI#1293: tenant_worker_enabled (and its unconfirmed-lane helpers) is defined
+# WI#1293: tenant_worker_enabled (and the all-lane selection helper) is defined
 # once in 00-worker-selection.sh, which the standalone port-drift preflight also
 # sources. It must not be re-declared here or anywhere else — a second copy is
 # how the fail-open divergence this item fixed came to exist.
@@ -856,31 +856,16 @@ fi
 source "$_MT_WORKER_SELECTION_LIB"
 unset _MT_WORKER_SELECTION_LIB
 
-# OpenRC worker pause state. Existing enabled workers default to running when
-# this optional field is absent; stop-worker/kill-worker persist false and
-# start-worker restores true. Kept separate from .workers because selection and
-# operator-requested runtime state are different concerns.
-tenant_worker_desired_running() {
-  local name="$1" worker="$2" val
-  tenant_worker_enabled "$name" "$worker" || return 1
-  val="$(jq -r --arg name "$name" --arg worker "$worker" '
-    if .tenants[$name].worker_runtime[$worker].desired_running == false
-    then "false" else "true" end
-  ' "$PORTS_REGISTRY" 2>/dev/null || true)"
-  [[ "$val" == "true" ]]
-}
-
 # Cleanup may stop live services, so unknown registry state must fail safe. Only
-# an explicit unselected worker or desired_running=false authorizes OpenRC stop.
+# confirmed unselection or the explicit pause set by stop-worker/kill-worker
+# (desired_running=false) authorizes OpenRC stop.
 tenant_worker_openrc_stop_requested() {
-  local name="$1" worker="$2" val
-  val="$(jq -r --arg name "$name" --arg worker "$worker" '
-    if .tenants[$name] == null then "unknown"
-    elif .tenants[$name].workers[$worker] != true then "stopped"
-    elif .tenants[$name].worker_runtime[$worker].desired_running == false then "stopped"
-    else "running" end
-  ' "$PORTS_REGISTRY" 2>/dev/null)" || return 1
-  [[ "$val" == "stopped" ]]
+  local decision
+  if ! tenant_worker_decision "$1" "$2" openrc decision; then
+    say "WARNING: cannot confirm $2 selection or OpenRC runtime intent for '$1'; leaving supervision unchanged" >&2
+    return 1
+  fi
+  [[ "$decision" == false || "$decision" == paused ]]
 }
 
 # Per-tenant PostgreSQL password. The source of truth is a 0600, tenant-owned

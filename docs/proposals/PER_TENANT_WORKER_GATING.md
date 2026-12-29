@@ -97,10 +97,9 @@ definition. `tenant_worker_enabled <name> <worker>` returns:
 | 1 | unselected (an absent key is unselected) |
 | 2 | **unknown** — the registry could not be confirmed |
 
-Unknown is not unselected. A corrupt document, a multi-document file, an
-array-valued `tenants`, or a non-boolean flag (string `"true"`, explicit `null`)
-all return 2, so a read that cannot confirm the operator's choice never
-authorizes a cleanup or a silent skip.
+A corrupt document, a multi-document file, an array-valued `tenants`, a
+missing tenant or a non-boolean flag (string `"true"`, explicit `null`) all
+return 2. Cleanup requires a confirmed decision.
 
 The single definition lives in `ic/scripts/mt-admin-lib/00-worker-selection.sh`.
 It is sourced by `mt-admin-lib/00-common.sh` (so every mt-admin call site has
@@ -108,25 +107,39 @@ it) and directly by `ic/scripts/lunarwing-port-drift-preflight.sh`. **No caller
 may re-declare it** — the fail-open divergence WI#1293 fixed existed precisely
 because the drift preflight carried its own two-state copy.
 
-Helpers in the same module:
+`tenant_worker_selection <name> <choices> <error> [init]` reads each lane in
+`LUNARWING_MANAGED_WORKER_LANES` once per pass. It fills the caller's
+associative array with `true` or `false`. A failed read clears the array,
+names every affected lane in `error` and returns 2. Use those choices for
+the entire pass. The wrapper's stop boundary and the post-promotion refresh
+each make a fresh decision because the registry may have changed since the
+candidate build.
 
-- `LUNARWING_MANAGED_WORKER_LANES` — the lanes every call site iterates.
-- `tenant_worker_unconfirmed_lanes <name>` — prints every lane whose read
-  returned 2, and returns 0 when at least one did. Callers that act on a subset
-  of lanes must run this **first**: a clean read on one lane must never hide an
-  indeterminate neighbour inside a pass that reports success.
-- `tenant_worker_selection_refusal <name> <lanes>` — the named refusal text.
+For OpenRC runtime decisions, `tenant_worker_decision` reads the selection
+and `worker_runtime.<lane>.desired_running` from the same document. A selected
+lane defaults to running when the field is absent. Only boolean `false`
+means `paused`. An invalid runtime entry makes the decision unknown. A pause
+preserves the lane's selection for image builds. Systemd ignores this field.
 
-Call sites that must refuse on rc=2 rather than skip lanes:
+Behavior on an unknown decision:
 
-- `lunarwing-port-drift-preflight.sh` — marks a FAIL per unconfirmable lane
-  instead of skipping its Quadlet port checks.
+- `lunarwing-port-drift-preflight.sh` — marks a FAIL per unconfirmable lane.
 - `upgrade_refresh_worker_containers` (`mt-admin refresh-worker-containers`) —
-  refuses the whole pass before touching a container.
+  refuses before distributing any image or touching a container. After
+  promotion, both upgrade paths still attempt startup, retain the rollback
+  record and report an incomplete upgrade.
 - `build-worker-candidates --enabled` — refuses before taking the upgrade lock,
   long before the tenant is stopped.
 - `upgrade_tenant_locked` (direct upgrade) — refuses before the checkout and
-  the build lock, while the tenant still runs.
-- `worker_failure_log` — prints `enabled: unknown` rather than `enabled: false`.
+  the build lock. The endpoint, OpenCode 2 and LunarDepth preflights use
+  exactly the flags passed to the candidate builder.
+- `stop-tenant-for-upgrade` — records `refused` for the current attempt and
+  returns 20 before stopping any service.
+- OpenRC startup leaves the lane's supervision and boot registration alone.
+  Worker startup reports a failed lane and continues with confirmed lanes.
+  Readiness fails, and an absent bridge with unknown intent is an unconfirmed
+  finding in `worker-listeners`.
+- `worker_failure_log` — prints `enabled: unknown` for an unreadable selection.
 
-Regression harness: `ic/scripts/tests/test-worker-selection-unknown.sh`.
+Regression harnesses: `ic/scripts/tests/test-worker-selection-unknown.sh` and
+`ic/scripts/tests/test-mt-admin-upgrade-build-failure.sh`.

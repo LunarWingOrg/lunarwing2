@@ -29,22 +29,31 @@
 # regardless of what was chosen (see docs/proposals/PER_TENANT_WORKER_GATING.md).
 # Absent key = false (OFF): a tenant provisioned before this flag existed does not
 # auto-start workers until re-selected via `add-tenant <name> --with-<worker>`.
-# Return 0 for selected, 1 for unselected, 2 for unknown. Only 1 permits cleanup.
-tenant_worker_enabled() {
+# Return 0 for selected, 1 for unselected, 2 for unknown. OpenRC callers can
+# request the selected lane's runtime intent (running/paused) from the SAME
+# document. An absent intent defaults to running; malformed intent is unknown.
+tenant_worker_enabled() {  # <tenant> <worker> [intent_out]
   local name="$1" worker="$2" val
-  # Require one registry document and an existing tenant on this very read.
-  # Default only absent keys; explicit nulls and strings are invalid flags.
-  val="$(jq -s --arg name "$name" --arg worker "$worker" '
+  val="$(jq -rs --arg name "$name" --arg worker "$worker" --arg intent "${3:+yes}" '
+    def field($key; $default):
+      select(type == "object") | if has($key) then .[$key] else $default end;
     select(length == 1)
     | .[0].tenants[$name] | select(type == "object")
-    | if has("workers") then .workers else {} end
-    | select(type == "object")
-    | if has($worker) then .[$worker] else false end
-    | select(type == "boolean")
+    | . as $tenant
+    | field("workers"; {}) | field($worker; false) | select(type == "boolean")
+    | if . and $intent == "yes" then
+        $tenant | field("worker_runtime"; {}) | field($worker; {})
+        | field("desired_running"; true) | select(type == "boolean")
+        | if . then "running" else "paused" end
+      else . end
   ' "$PORTS_REGISTRY" 2>/dev/null)" || return 2
   case "$val" in
     true) return 0 ;;
     false) return 1 ;;
+    running|paused)
+      local -n _intent_out="$3"
+      _intent_out="$val"
+      return 0 ;;
     *) return 2 ;;
   esac
 }
@@ -54,30 +63,44 @@ tenant_worker_enabled() {
 # and forgotten by another.
 LUNARWING_MANAGED_WORKER_LANES=(pebble opencode kimi opencode2 lunardepth)
 
-# Print every managed lane whose selection this read could NOT confirm, one per
-# line. Returns 0 when at least one lane is unconfirmable, 1 when every lane read
-# as a definite selected/unselected.
-#
-# A caller that acts on a subset of lanes must run this FIRST: confirming kimi
-# must never let an indeterminate pebble selection ride along inside a pass that
-# reports success (WI#1293 mixed-lane regression).
-tenant_worker_unconfirmed_lanes() {  # <name>
-  local name="$1" lane rc found=1
-  for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
-    rc=0
-    tenant_worker_enabled "$name" "$lane" || rc=$?
-    if (( rc == 2 )); then
-      printf '%s\n' "$lane"
-      found=0
-    fi
-  done
-  return "$found"
+# Translate the gate into a build flag, or a runtime decision when an init
+# system is supplied. Paused workers still need candidate images.
+tenant_worker_decision() {  # <tenant> <worker> <init system or empty> <decision_out>
+  local -n _decision="$4"
+  local rc=0 intent=running
+  if [[ "$3" == openrc ]]; then
+    tenant_worker_enabled "$1" "$2" intent || rc=$?
+  else
+    tenant_worker_enabled "$1" "$2" || rc=$?
+  fi
+  case "$rc:$intent" in
+    0:running) _decision=true ;;
+    0:paused)  _decision=paused ;;
+    1:*)       _decision=false ;;
+    *)         _decision=unknown; return 2 ;;
+  esac
 }
 
-# The refusal text for an unconfirmable selection. Takes the lane list produced
-# by tenant_worker_unconfirmed_lanes and names the lanes, so the operator sees
-# which read failed instead of a generic failure.
-tenant_worker_selection_refusal() {  # <name> <lanes>
-  printf 'cannot confirm the external-worker selection for tenant %s in the ports registry (unconfirmable lane(s): %s); refusing to treat an unconfirmable registry as "no workers selected"' \
-    "$1" "$(tr '\n' ' ' <<<"$2" | sed 's/[[:space:]]*$//')"
+# Resolve every lane before taking action. Consumers use the resulting flags
+# directly; a second query can fail even after a successful first one.
+tenant_worker_selection() {  # <tenant> <associative array> <error_out> [init system]
+  local name="$1" lane decision subject="external-worker selection"
+  local -n _choices="$2" _error="$3"
+  local -a unknown=()
+  _choices=()
+  _error=""
+  for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
+    if tenant_worker_decision "$name" "$lane" "${4:-}" decision; then
+      _choices[$lane]="$decision"
+    else
+      unknown+=("$lane")
+    fi
+  done
+  if (( ${#unknown[@]} )); then
+    _choices=()
+    if [[ "${4:-}" == openrc ]]; then subject+=" or OpenRC runtime intent"; fi
+    _error="cannot confirm the $subject for tenant '$name' in the ports registry (unconfirmable lane(s): ${unknown[*]})"
+    return 2
+  fi
+  return 0
 }

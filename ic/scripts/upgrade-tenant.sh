@@ -439,6 +439,7 @@ note "stop deferred until after the pre-stop worker candidate build (WI#527)"
 
 # ---- 3. UPDATE the tenant clone + REBUILD (mt-admin does NOT auto-update) -----
 banner "3/8  Update clone + build"
+refresh_rc=0
 if $SKIP_BUILD; then
   note "--skip-build: assuming $LWROOT is already at $TARGET_REF and built"
   stop_and_rebuild
@@ -518,16 +519,8 @@ else
     || converge_after_failed_upgrade "worker image promotion failed"
   # WI#796: rebuild the worker containers onto the promoted images before the
   # start; the start re-creates whatever this removes.
-  # WI#1293: mt-admin refuses this pass with a named refusal when it cannot
-  # confirm a lane's selection (rc=2). That refusal is a real failure and must
-  # not be flattened into the advisory warning below — the lane is still on its
-  # pre-upgrade image and the operator has to know. Recovery is deliberately NOT
-  # blocked: the promotion already happened and the start below still runs.
-  refresh_rc=0
-  set +e
-  run mt refresh-worker-containers "$TENANT"
-  refresh_rc=$?
-  set -e
+  # WI#1293: finish startup and verification before returning a refresh failure.
+  run mt refresh-worker-containers "$TENANT" || refresh_rc=$?
   if [[ "$refresh_rc" -ne 0 ]]; then
     say "ERROR: mt-admin refused or could not complete the worker-container refresh for '$TENANT' (exit $refresh_rc) — one or more lanes may still run the pre-upgrade image; check 'podman ps -a' for '$TENANT' and the selection in /etc/lunarwing/ports.json" >&2
   fi
@@ -586,8 +579,10 @@ run mt start-tenant "$TENANT"
 # run-300 TO-2: the promotion is only final once the tenant runs on the new
 # build; until then a failure must still be able to re-tag the old worker
 # images, so the pre-promotion record lives until here.
-run mt clear-promote-rollback "$TENANT" \
-  || say "WARNING: could not clear the worker promotion rollback record for '$TENANT'" >&2
+if [[ "$refresh_rc" -eq 0 ]]; then
+  run mt clear-promote-rollback "$TENANT" \
+    || say "WARNING: could not clear the worker promotion rollback record for '$TENANT'" >&2
+fi
 
 # ---- 7. VERIFY ---------------------------------------------------------------
 banner "7/8  Verify"
@@ -601,7 +596,11 @@ note "Now smoke-test: message round-trips, conversation history present, routine
 note "Run the infra health check once: ic-infrastructure-health-check/infrastructure-health-check.sh"
 
 # ---- DONE + rollback notes ---------------------------------------------------
-banner "Done — '$TENANT' upgraded to $TARGET_REF ($MODE)"
+if [[ "$refresh_rc" -ne 0 ]]; then
+  banner "Upgrade incomplete — '$TENANT' started but worker-container refresh failed (exit $refresh_rc)"
+else
+  banner "Done — '$TENANT' upgraded to $TARGET_REF ($MODE)"
+fi
 run mt report-sandbox-image "$TENANT"
 say ""
 say "IMPORTANT:"
@@ -626,3 +625,4 @@ say "    sudo LUNARWING_MT_ROOTLESS=false $MT restart-tenant $TENANT"
 fi
 say "    # env backup: $BACKUP_DIR/${TENANT}-env.$STAMP   ports: $BACKUP_DIR/ports.json.$STAMP"
 [[ -n "$DUMP" ]] && say "    # DB dump:  $DUMP"
+exit "$refresh_rc"

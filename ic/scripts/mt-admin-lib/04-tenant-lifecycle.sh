@@ -1942,15 +1942,16 @@ start_tenant() {
 }
 
 _record_not_attempted_workers() {
-  local name="$1" failed="$2" _w after_failed=false
+  local name="$1" failed="$2" _w after_failed=false decision
   TENANT_START_NOT_ATTEMPTED_WORKERS=()
   for _w in pebble opencode kimi opencode2 lunardepth; do
     if [[ "$after_failed" == false ]]; then
       [[ "$_w" != "$failed" ]] || after_failed=true
       continue
     fi
-    if tenant_worker_enabled "$name" "$_w" \
-        && { [[ "$INIT_SYSTEM" != "openrc" ]] || tenant_worker_desired_running "$name" "$_w"; }; then
+    if ! tenant_worker_decision "$name" "$_w" "$INIT_SYSTEM" decision; then
+      warn_err "cannot confirm whether $_w should run for $name; startup was not attempted"
+    elif [[ "$decision" == true ]]; then
       TENANT_START_NOT_ATTEMPTED_WORKERS+=("$_w")
     fi
   done
@@ -1967,7 +1968,7 @@ _tenant_worker_start_failure_summary() {
 # (3), lane-local config (4), and bridge Quadlet start (5) failures continue;
 # shared failures abort and name the selected lanes not attempted.
 _start_tenant_workers() {
-  local name="$1" _w worker_rc
+  local name="$1" _w worker_rc decision
   # Shared with upgrade_tenant_locked's degraded summary; reset on every pass.
   TENANT_START_FAILED_WORKERS=()
   TENANT_START_NOT_ATTEMPTED_WORKERS=()
@@ -1978,8 +1979,12 @@ _start_tenant_workers() {
   # its only guards are "port allocated" (always true) and "image present"
   # (host-wide). See tenant_worker_enabled / PER_TENANT_WORKER_GATING.md.
   for _w in pebble opencode kimi opencode2 lunardepth; do
-    if tenant_worker_enabled "$name" "$_w" \
-        && { [[ "$INIT_SYSTEM" != "openrc" ]] || tenant_worker_desired_running "$name" "$_w"; }; then
+    if ! tenant_worker_decision "$name" "$_w" "$INIT_SYSTEM" decision; then
+      TENANT_START_FAILED_WORKERS+=("$_w")
+      warn_err "cannot confirm whether $_w should run for $name; leaving the lane unchanged"
+      continue
+    fi
+    if [[ "$decision" == true ]]; then
       ( set -e; "start_tenant_${_w}" "$name" )
       worker_rc=$?
       if [[ "$worker_rc" -ne 0 ]]; then
@@ -2001,7 +2006,7 @@ _start_tenant_workers() {
           say "WARNING: $_w worker configuration refused for $name; continuing with later selected lanes" >&2
         fi
       fi
-    elif [[ "$INIT_SYSTEM" == "openrc" ]] && tenant_worker_enabled "$name" "$_w"; then
+    elif [[ "$decision" == paused ]]; then
       say "$_w worker intentionally stopped for $name (skipping; use 'start-worker $name $_w')"
     else
       say "$_w worker not selected for $name (skipping; enable with 'add-tenant $name --with-$_w')"
@@ -2107,11 +2112,20 @@ _refuse_stop_for_upgrade() {  # <name> <reason>
 stop_tenant_for_upgrade() {
   local name="$1" scope_id result=0 writer_lock_owned=false
   name="$(sanitize_name "$name")"
-  tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
   # Initialize this attempt before any prerequisite can exit early.
   _ensure_marker_dir || die "could not prepare the stop-phase marker directory for tenant '$name'"
   _reset_stop_phase_file "$name" \
     || die "could not record the stop phase for tenant '$name'; refusing to stop"
+
+  # The wrapper built candidates in an earlier invocation. Confirm the tenant
+  # and all lanes again here, while a refusal can still leave services alone.
+  local -A stop_workers=()
+  local selection_error
+  if ! tenant_worker_selection "$name" stop_workers selection_error; then
+    _refuse_stop_for_upgrade "$name" "$selection_error; tenant '$name' was not stopped" \
+      || die "could not record the stop phase for tenant '$name'; refusing to stop"
+    return "$EXIT_STOP_REFUSED"
+  fi
 
   # WI#456 review SR-1: this is the stop boundary the external upgrade wrapper
   # (ic/scripts/upgrade-tenant.sh) uses — it runs upgrade-preflight.sh, then
@@ -2119,7 +2133,7 @@ stop_tenant_for_upgrade() {
   # upgrade_tenant_locked's own preflight. Check the opencode2 builder floor
   # here too, or a below-floor host strands the tenant on that path exactly as
   # before. Runs root-side and read-only; nothing has been stopped yet.
-  if tenant_worker_enabled "$name" opencode2; then
+  if [[ "${stop_workers[opencode2]}" == true ]]; then
     if ! opencode2_builder_supported; then
       _refuse_stop_for_upgrade "$name" \
         "$OPENCODE2_BUILDER_FLOOR_PROBLEM; tenant '$name' was not stopped" \
@@ -2127,7 +2141,7 @@ stop_tenant_for_upgrade() {
       return "$EXIT_STOP_REFUSED"
     fi
   fi
-  if tenant_worker_enabled "$name" lunardepth; then
+  if [[ "${stop_workers[lunardepth]}" == true ]]; then
     if ! lunardepth_preflight "$name"; then
       _refuse_stop_for_upgrade "$name" \
         "LunarDepth preflight failed; tenant '$name' was not stopped" \
@@ -2747,16 +2761,11 @@ upgrade_tenant_locked() {
   fi
 
   local build_lock_fd migrations_type previous_commit
-  # WI#1293: resolve the whole worker selection BEFORE the checkout, the build
-  # lock and the pre-stop lane flags, and refuse while the tenant still runs.
-  # The `if tenant_worker_enabled` gates below collapsed an unconfirmable read
-  # into "lane not selected", so a registry this path could not read prepared
-  # zero lane flags and stopped the tenant for an upgrade that silently dropped
-  # every worker lane. An unconfirmable registry is refused before any of that.
-  local upgrade_unconfirmed_lanes
-  upgrade_unconfirmed_lanes="$(tenant_worker_unconfirmed_lanes "$name" || true)"
-  [[ -z "$upgrade_unconfirmed_lanes" ]] \
-    || die "$(tenant_worker_selection_refusal "$name" "$upgrade_unconfirmed_lanes"); tenant '$name' was not stopped"
+  # WI#1293: use the same checked selection for prerequisites and candidates.
+  local -A upgrade_workers=()
+  local selection_error
+  tenant_worker_selection "$name" upgrade_workers selection_error \
+    || die "$selection_error; tenant '$name' was not stopped"
 
   say "acquiring build lock for checkout ..."
   # run-294 TJ-12: fail fast instead of blocking silently on an inherited build
@@ -2773,7 +2782,7 @@ upgrade_tenant_locked() {
   # WI#330: validate/backfill enabled worker endpoints before stopping the
   # working tenant, not just before rebuilding placeholder-refusing images.
   # An unresolvable endpoint is an operator-fixable preflight failure.
-  backfill_tenant_worker_base_urls "$name"
+  backfill_tenant_worker_base_urls "$name" upgrade_workers
 
   previous_commit="$("${tgit[@]}" rev-parse --verify HEAD)" \
     || die "failed to record current tenant commit"
@@ -2784,33 +2793,12 @@ upgrade_tenant_locked() {
   # WI#456: preflight the opencode2 builder floor while the tenant still runs.
   # build_opencode2_worker refuses a below-floor builder; the pre-stop candidate
   # build below would otherwise surface it after every lane was built.
-  if tenant_worker_enabled "$name" opencode2; then
+  if [[ "${upgrade_workers[opencode2]}" == true ]]; then
     opencode2_builder_supported \
       || die "$OPENCODE2_BUILDER_FLOOR_PROBLEM; tenant '$name' was not stopped"
   fi
-  if tenant_worker_enabled "$name" lunardepth; then
+  if [[ "${upgrade_workers[lunardepth]}" == true ]]; then
     lunardepth_preflight "$name" || die "LunarDepth preflight failed; tenant '$name' was not stopped"
-  fi
-
-  local with_opencode="false"
-  if tenant_worker_enabled "$name" opencode; then
-    with_opencode="true"
-  fi
-  local with_kimi="false"
-  if tenant_worker_enabled "$name" kimi; then
-    with_kimi="true"
-  fi
-  local with_opencode2="false"
-  if tenant_worker_enabled "$name" opencode2; then
-    with_opencode2="true"
-  fi
-  local with_pebble="false"
-  if tenant_worker_enabled "$name" pebble; then
-    with_pebble="true"
-  fi
-  local with_lunardepth="false"
-  if tenant_worker_enabled "$name" lunardepth; then
-    with_lunardepth="true"
   fi
 
   # WI#527 (run-287 SX-2): check out the target and build every selected worker
@@ -2834,7 +2822,8 @@ upgrade_tenant_locked() {
   say "  now at: $("${tgit[@]}" describe --tags --always 2>/dev/null)"
 
   upgrade_build_candidates_prestop "$name" "$lw_root" "$previous_commit" \
-    "$with_pebble" "$with_opencode" "$with_kimi" "$with_opencode2" "$operator_release_ref" "$with_lunardepth" "$sandbox_policy" "$target_commit" \
+    "${upgrade_workers[pebble]}" "${upgrade_workers[opencode]}" "${upgrade_workers[kimi]}" \
+    "${upgrade_workers[opencode2]}" "$operator_release_ref" "${upgrade_workers[lunardepth]}" "$sandbox_policy" "$target_commit" \
     || die "worker image candidate build failed; tenant '$name' was not stopped and is unchanged"
 
   # Candidate builds read the tenant revision as its owner and build from
@@ -2882,9 +2871,10 @@ upgrade_tenant_locked() {
       "worker/sandbox image promotion failed (exit $promote_rc)"
   fi
 
-  # WI#796: rebuild the enabled worker containers onto the promoted images. The
-  # start below re-creates whatever this step removes; advisory only.
-  upgrade_refresh_worker_containers "$name"
+  # Promotion already happened. A refused refresh must be reported, but the
+  # tenant still needs its render, env patch and start (also under errexit).
+  local refresh_rc=0
+  ( upgrade_refresh_worker_containers "$name" ) || refresh_rc=$?
 
   local post_rc=0
   set +e
@@ -2940,6 +2930,10 @@ upgrade_tenant_locked() {
     warn_err "tenant '$name' upgrade incomplete: $before -> $("${tgit[@]}" describe --tags --always 2>/dev/null); startup failed (status $startup_rc); $(_tenant_worker_start_failure_summary)"
     say "target is installed; repair the failed lanes and re-run start-tenant $name; verify with: $0 status $name"
     return "$startup_rc"
+  fi
+  if [[ "$refresh_rc" -ne 0 ]]; then
+    warn_err "tenant '$name' upgrade incomplete: startup succeeded but worker-container refresh failed (status $refresh_rc); verify worker selection and images before retrying refresh-worker-containers and start-tenant"
+    return "$refresh_rc"
   fi
   say "tenant '$name' upgraded: $before -> $("${tgit[@]}" describe --tags --always 2>/dev/null)"
   # run-300 TO-2: only now is the promotion final. Removing the rollback record

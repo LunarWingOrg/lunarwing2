@@ -2509,8 +2509,10 @@ stop, build only the daemon/bridge/WASM, and promote the candidates to
   holds the lifecycle and applicable DarkIRC writer locks through recovery.
   It supplies an attempt ID to both commands so an initialization failure
   cannot reuse a previous run's marker.
-  - `start`: mt-admin began checking prerequisites (opencode2 builder floor,
-    LunarDepth preflight, DarkIRC scope ID and `migration-ready`).
+  - `start`: mt-admin began checking prerequisites (worker selection,
+    opencode2 builder floor, LunarDepth preflight, DarkIRC scope ID and
+    `migration-ready`). It checks every managed lane again at this boundary.
+    An unreadable selection after the candidate build causes a refusal.
   - `refused`: a prerequisite rejected the upgrade. mt-admin records this
     before releasing the writer lock and returning **20** (`EXIT_STOP_REFUSED`).
     If the command exits early or gets interrupted during cleanup, the
@@ -5296,9 +5298,15 @@ the current image is untouched), skips a deselected lane and an intentionally
 stopped OpenRC lane, and only warns when an image cannot be distributed. On
 OpenRC it stops each stale container's installed `-sup` supervisor before
 removing that container. A failed supervisor stop warns and skips that removal
-without changing boot registration or the lane's desired state. The standalone
-verb removes stale containers but does not start their replacements; follow
-it with `start-tenant <tenant>`:
+without changing boot registration or the lane's desired state.
+
+**Unconfirmed selection (WI#1293).** Refresh confirms every lane before the
+first image transfer. On OpenRC it also checks each selected lane's pause
+state. An unreadable flag refuses the entire refresh. Both upgrade paths
+still attempt startup after promotion, retain the promotion rollback record
+and return a nonzero status. Check the named lanes in the ports registry,
+correct the invalid entries, then repeat the refresh and start. The standalone
+refresh removes stale containers; `start-tenant` starts their replacements:
 
 ```bash
 sudo ic/scripts/lunarwing-mt-admin.sh refresh-worker-containers <tenant>

@@ -418,7 +418,9 @@ assert_not_contains "a missing slot is not reported as a dead socket" "not liste
 
 # OpenRC: the same missing slot is ignored for an intentionally stopped lane.
 INIT_SYSTEM=openrc
-tenant_worker_desired_running() { [[ "$2" != lunardepth ]]; }
+tenant_worker_enabled() {
+  if [[ -n "${3:-}" && "$2" == lunardepth ]]; then printf -v "$3" paused; fi
+}
 if check_tenant_worker_readiness alice >/dev/null 2>&1; then
   pass "an intentionally stopped OpenRC lane is not required to have a slot"
 else
@@ -519,7 +521,6 @@ fi
 LANE_STATE=([pebble]=true [opencode]="" [opencode2]="" [lunardepth]="" [kimi]=true)
 LANE_START_AGE=([pebble]=1 [lunardepth]=1)
 tenant_worker_enabled() { return 0; }
-tenant_worker_desired_running() { return 0; }
 INIT_SYSTEM=systemd
 LUNARWING_MT_WORKER_READY_WAIT_SECS=30
 start="$(date +%s)"

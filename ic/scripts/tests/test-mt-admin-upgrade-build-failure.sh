@@ -232,6 +232,26 @@ else
   pass 'candidates build pre-stop and promotion runs after the daemon build'
 fi
 
+# WI#1293: a fresh selection failure after promotion refuses the refresh but
+# must still reach startup, including when this caller has errexit enabled.
+refresh_refusal() (
+  set -e
+  tenant_worker_enabled() {
+    [[ ! -s "$promote_events" || "$2" != kimi ]] || return 2
+    [[ "$2" == kimi ]]
+  }
+  clear_promote_rollback() { printf 'clear\n' >>"$events"; }
+  run_upgrade
+)
+: >"$events"; : >"$promote_events"; : >"$say_log"
+capture refresh_refusal
+if [[ "$rc" != 0 && "$output" == *'upgrade incomplete'* && "$(<"$events")" == $'stop\nbuild\nstart' ]] &&
+   grep -q 'REFUSED: .*kimi' "$say_log"; then
+  pass 'a refused post-promotion refresh preserves startup and reports an incomplete upgrade'
+else
+  fail "post-promotion refresh refusal: rc=$rc events=$(cat "$events") output=$output"
+fi
+
 # ── 2b. managed sandbox candidates share the pre-stop/post-build train ──────
 REAL_TENANT_USES_SANDBOX="$(declare -f tenant_uses_managed_sandbox_image)"
 REAL_SANDBOX_BUILD_REQUIRED="$(declare -f sandbox_image_build_required)"
@@ -567,18 +587,25 @@ git -C "$wrapper_status_home" init -q lunarwing
 git -C "$wrapper_status_home/lunarwing" add .
 git -C "$wrapper_status_home/lunarwing" -c user.name=fixture -c user.email=fixture@example.invalid \
   commit -qm 'Wrapper status fixture'
-_record_sandbox_image_status fixture previous
-(
+run_wrapper_status() (
   id() {
     if [[ "${1:-}" == -u && $# -eq 1 ]]; then printf '0\n'; else printf '1000\n'; fi
   }
   getent() { printf 'fixture:x:1000:1000::%s:/bin/bash\n' "$wrapper_status_home"; }
   jq() { return 0; }
   stat() { command stat "$@"; }
-  sudo() { [[ "${1:-}" == "-u" ]] || return 64; shift 2; "$@"; }
+  sudo() {
+    [[ "${1:-}" == "-u" ]] || return 64
+    shift 2
+    [[ "$*" == *' fetch --tags --prune' ]] || "$@"
+  }
+  chown() { :; }
   mock() {
+    printf '%s\n' "$1" >>"$fixture/wrapper-status.events"
     case "${1:-}" in
       validate-upgrade-wrapper-boundary) DRY_RUN=false ;;
+      resolve-upgrade-target) printf 'HEAD\n' ;;
+      refresh-worker-containers) return 1 ;;
       backup-tenant)
         mkdir -p "$BACKUP_DIR/$TENANT"
         printf 'PGDMP-fixture-data\n' >"$BACKUP_DIR/$TENANT/fixture.dump"
@@ -593,14 +620,25 @@ _record_sandbox_image_status fixture previous
   LUNARWING_PORTS_REGISTRY="$wrapper_status_dir/ports.json"
   LUNARWING_MT_BACKUP_DIR="$wrapper_status_dir/backups"
   cd "$wrapper_status_dir"
-  source ./upgrade-tenant.sh fixture --skip-build --dry-run --yes --keep-rootful
-) >"$fixture/wrapper-status.out" 2>&1 && wrapper_status_rc=0 || wrapper_status_rc=$?
+  source ./upgrade-tenant.sh fixture --yes --keep-rootful "$@"
+)
+_record_sandbox_image_status fixture previous
+run_wrapper_status --skip-build --dry-run >"$fixture/wrapper-status.out" 2>&1 && wrapper_status_rc=0 || wrapper_status_rc=$?
 if [[ "$wrapper_status_rc" -eq 0 \
     && ! -e "$(tenant_sandbox_image_status_file fixture)" ]] \
     && ! grep -Fq 'remains on the previous lunarwing-sandbox:latest' "$fixture/wrapper-status.out"; then
   pass 'wrapper skip-build discards an aborted run retained-image mark'
 else
   fail "wrapper skip-build leaked a stale retained-image mark (rc=$wrapper_status_rc): $(cat "$fixture/wrapper-status.out")"
+fi
+
+: >"$fixture/wrapper-status.events"
+capture run_wrapper_status
+if [[ "$rc" != 0 && "$output" == *'Upgrade incomplete'* && "$output" != *'Done —'* ]] &&
+   [[ "$(grep -E '^(refresh-worker-containers|start-tenant|status|clear-promote-rollback)$' "$fixture/wrapper-status.events")" == $'refresh-worker-containers\nstart-tenant\nstatus' ]]; then
+  pass 'wrapper completes startup and verification before returning a refresh refusal'
+else
+  fail "wrapper swallowed a refresh refusal or skipped recovery: rc=$rc events=$(cat "$fixture/wrapper-status.events") output=$output"
 fi
 
 # ── 6. the REAL promote path (run-294 TJ-7) ──────────────────────────────────

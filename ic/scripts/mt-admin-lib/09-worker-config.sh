@@ -444,16 +444,17 @@ _worker_lane_readiness() {  # <tenant> <lane> <wss slot>
 # WI#882: returns non-zero if an enabled lane has no WSS port allocated or
 # its port does not answer. Never stops or restarts a lane itself.
 check_tenant_worker_readiness() {  # <tenant>
-  local name="$1" wait_secs lane port verdict age remaining
+  local name="$1" wait_secs lane port verdict age remaining selection_error
   local -a pending=() reported=()
-  local -A lane_deadline=()
+  local -A lane_deadline=() ready_workers=()
   wait_secs="$(_worker_ready_wait_secs)"
 
-  for lane in pebble opencode kimi opencode2 lunardepth; do
-    tenant_worker_enabled "$name" "$lane" || continue
-    if [[ "${INIT_SYSTEM:-}" == "openrc" ]] && ! tenant_worker_desired_running "$name" "$lane"; then
-      continue
-    fi
+  if ! tenant_worker_selection "$name" ready_workers selection_error "${INIT_SYSTEM:-}"; then
+    warn_err "$selection_error; worker readiness is unknown"
+    return 1
+  fi
+  for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
+    [[ "${ready_workers[$lane]}" == true ]] || continue
     pending+=("$lane")
     # WI#994 review ASD-1: only the remainder of the lane's own start budget.
     # An old or undateable container gets deadline "now": one probe, no wait.
@@ -4073,7 +4074,7 @@ worker_listeners() {  # <tenant>
   require_cmd jq
 
   local findings=0 lane container wss_port bindings bad listeners report rc published
-  local inspect_out state pid bridge_running
+  local inspect_out state pid bridge_running decision
   local health_port role
   local -a lanes=(pebble opencode opencode2 kimi lunardepth)
   for lane in "${lanes[@]}"; do
@@ -4265,12 +4266,13 @@ worker_listeners() {  # <tenant>
     # WI#994 review ASM-3: an OpenRC lane whose desired state is stopped is
     # intentionally down (stop-worker), the same state the readiness pass
     # skips — not an unconfirmed bind.
-    if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane" \
-      && [[ "${INIT_SYSTEM:-}" == "openrc" ]] && ! tenant_worker_desired_running "$name" "$lane"; then
+    [[ "$bridge_running" != true ]] || continue
+    if ! tenant_worker_decision "$name" "$lane" "${INIT_SYSTEM:-}" decision; then
+      say "$lane: UNCONFIRMED: cannot determine whether the bridge should run for $name"
+      findings=$((findings + 1))
+    elif [[ "$decision" == paused ]]; then
       say "$lane: intentionally stopped (OpenRC desired_running=false) — skipped"
-      continue
-    fi
-    if [[ "$bridge_running" != true ]] && tenant_worker_enabled "$name" "$lane"; then
+    elif [[ "$decision" == true ]]; then
       say "$lane: UNCONFIRMED: no running bridge container (lunarwing-${lane}-${name}) — cannot confirm the published WSS port is bound"
       findings=$((findings + 1))
     fi
