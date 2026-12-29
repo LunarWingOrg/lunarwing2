@@ -208,15 +208,23 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
 
   say "=== $lane worker for $name ==="
   say "enabled: $(tenant_worker_enabled "$name" "$lane" && echo true || echo false)"
-  state="$(_ctr_inspect "$name" -f '{{.State.Running}} {{.State.Status}} {{.Image}}' "$container" 2>/dev/null || true)"
-  if [[ -z "$state" ]]; then
-    say "bridge container: absent ($container)"
-  else
+  # WI#1288: report both halves of a split lane. A running bridge proves
+  # nothing about the published WSS port (the split launcher execs the bridge
+  # only after the task runner socket appears), so the task container's own
+  # state is the evidence that tells "never started" from "started, then
+  # died" — the distinction the #994 late-bind hypothesis turns on.
+  for pair in "bridge:$container" "task:$task_container"; do
+    local role="${pair%%:*}" target_name="${pair#*:}"
+    state="$(_ctr_inspect "$name" -f '{{.State.Running}} {{.State.Status}} {{.Image}}' "$target_name" 2>/dev/null || true)"
+    if [[ -z "$state" ]]; then
+      say "$role container: absent ($target_name)"
+      continue
+    fi
     # Short image id: the full digest is 64 hex chars and drowns the line.
     local running status image
     read -r running status image <<<"$state"
-    say "bridge container: $container running=$running status=$status image=${image:0:12}"
-  fi
+    say "$role container: $target_name running=$running status=$status image=${image:0:12}"
+  done
 
   local target
   for target in "$container" "$task_container"; do
@@ -234,8 +242,116 @@ worker_failure_log() {  # <tenant> <lane> [lines=40]
         done \
       || say "  (the log of $target could not be read or redacted completely)"
   done
+
+  # WI#1288: the babysitter/Quadlet start evidence the item asks for lives in
+  # the init system, not in a container log. A Quadlet lane whose unit never
+  # started (or whose start was refused) leaves nothing for `podman logs` to
+  # show, so without this the operator has no host-side record of the boot at
+  # all. Both init shapes are reported through their own abstractions.
+  _worker_init_failure_evidence "$name" "$lane" "$container" "$task_container" "$lines"
+
   say "Redaction is best effort: read this output before pasting it anywhere public."
   return 0
+}
+
+# WI#1288: print one init-system unit's state plus a bounded, redacted journal
+# tail for a worker lane. Read-only; never starts, stops or restarts a unit.
+# The caller names both the bridge and the task unit, because a split lane can
+# fail on either half. A manager that cannot be reached is said, never assumed
+# healthy and never probed on the system bus.
+_worker_unit_failure_evidence() {  # <tenant> <unit> <lines>
+  local name="$1" unit="$2" lines="$3" active props line
+  _user_manager_usable "$name" || {
+    say "  (the user manager of '$name' is not reachable; $unit state unknown)"
+    return 0
+  }
+  active="$(_systemctl_user "$name" is-active "$unit" 2>/dev/null || true)"
+  [[ -n "$active" ]] || active="unknown"
+  say "  unit $unit: active=$active"
+  # Kept as `Key=Value` lines: `--value` would drop the property names and
+  # leave an unlabeled blob an operator cannot read.
+  props="$(_systemctl_user "$name" show "$unit" \
+    -p Result -p ExecMainStatus -p NRestarts -p ActiveEnterTimestamp 2>/dev/null || true)"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    printf '    %s\n' "$(sanitize_display_value "$line" 300)"
+  done <<<"$props"
+  say "  --- last $lines journal lines: $unit ---"
+  _worker_journal_tail "$name" "$unit" "$lines" \
+    || say "  (the journal of $unit could not be read or redacted completely)"
+}
+
+# WI#1288: read one systemd user unit's journal as the tenant, bounded in
+# time and line count, and redact it exactly like a container log. `journalctl
+# --user` has no `systemctl` equivalent, so the tenant account and its
+# XDG_RUNTIME_DIR are resolved here; an unresolvable account is reported
+# rather than silently falling back to root's journal.
+_worker_journal_tail() {  # <tenant> <unit> <lines>
+  local name="$1" unit="$2" lines="$3" uid
+  uid="$(id -u "$name" 2>/dev/null || true)"
+  [[ -n "$uid" ]] || { say "  (cannot resolve the uid of '$name'; journal not read)"; return 1; }
+  local -a drop=(sudo -n -u "$name")
+  [[ "$(id -un)" != "$name" ]] || drop=()
+  timeout -k 2 10 "${drop[@]}" \
+    env XDG_RUNTIME_DIR="/run/user/$uid" \
+    journalctl --user -u "$unit" --no-pager -n "$lines" 2>&1 \
+    | _worker_log_redact \
+    | while IFS= read -r line; do
+        printf '    %s\n' "$(sanitize_display_value "$line" 300)"
+      done
+}
+
+# WI#1288: report the init-system evidence for one lane. systemd reads the two
+# Quadlet units' state and journal; OpenRC reads the installed unit and
+# babysitter logs, which live in the tenant's own log dir and are therefore
+# read as the tenant through the bounded regular-file reader.
+_worker_init_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_container> <lines>
+  local name="$1" lane="$2" container="$3" task_container="$4" lines="$5"
+  ensure_init_system || {
+    say "init system could not be detected; skipping unit evidence"
+    return 0
+  }
+  say "--- init-system evidence (${INIT_SYSTEM}) ---"
+  case "$INIT_SYSTEM" in
+    systemd)
+      _worker_unit_failure_evidence "$name" "${container}.service" "$lines"
+      _worker_unit_failure_evidence "$name" "${task_container}.service" "$lines"
+      ;;
+    openrc)
+      _worker_openrc_failure_evidence "$name" "$lane" "$container" "$task_container" "$lines"
+      ;;
+    *)
+      say "  (no unit evidence reader for init system '$INIT_SYSTEM')"
+      ;;
+  esac
+}
+
+# WI#1288: OpenRC half of the unit evidence. The babysitter unit writes to
+# <tenant>/lunarwing/logs/<lane>-babysitter.{log,err}; the container units
+# themselves have no separate log file, so their state is read from the
+# installed init script's presence.
+_worker_openrc_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_container> <lines>
+  local name="$1" lane="$2" container="$3" task_container="$4" lines="$5"
+  local initd="${OPENRC_INITD_DIR:-/etc/init.d}" unit log_dir base
+  for unit in "$container" "$task_container" "${container}-sup" "${task_container}-sup"; do
+    if [[ -f "$initd/$unit" ]]; then
+      say "  unit $unit: installed ($initd/$unit)"
+    else
+      say "  unit $unit: absent ($initd/$unit)"
+    fi
+  done
+  log_dir="$(tenant_log_dir "$name")"
+  for base in "${lane}-babysitter.log" "${lane}-babysitter.err"; do
+    [[ -f "$log_dir/$base" ]] || { say "  (no $base in $log_dir)"; continue; }
+    say "  --- last $lines lines: $log_dir/$base ---"
+    tenant_read_regular_file_bounded "$name" "$log_dir/$base" 1048576 5 2>/dev/null \
+      | tail -n "$lines" \
+      | _worker_log_redact \
+      | while IFS= read -r line; do
+          printf '    %s\n' "$(sanitize_display_value "$line" 300)"
+        done \
+      || say "  ($base could not be read or redacted completely)"
+  done
 }
 
 # WI#882: the readiness pass `_start_tenant_workers` runs after every lane. A
