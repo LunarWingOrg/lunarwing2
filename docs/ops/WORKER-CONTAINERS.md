@@ -1808,6 +1808,23 @@ Enforced controls (opencode2 lane unless noted):
     user parts, strings with a known secret prefix); it is a pattern filter,
     not a guarantee, so read the output before pasting it anywhere public.
 
+    It reports the **task** container's state as well as the bridge's. On a
+    split lane a running bridge proves nothing about the published WSS port —
+    the launcher execs the bridge only after the task runner socket appears —
+    so the task half's state is what separates "never started" from "started,
+    then died".
+
+    It also prints the **init-system** evidence, which no container log
+    carries: on systemd the bridge and task Quadlet units' active state, their
+    `Result` / `ExecMainStatus` / `NRestarts` / `ActiveEnterTimestamp`
+    properties and a bounded tail of each unit's user journal; on OpenRC the
+    presence of all four units plus the lane's
+    `<lane>-babysitter.{log,err}` tails (read as the tenant through the bounded
+    regular-file reader, so a symlink or FIFO reads as unreadable rather than
+    empty). This is the babysitter/Quadlet start record a lane leaves when its
+    unit never started and `podman logs` therefore has nothing to show. The
+    verb stays read-only: it never starts, stops or restarts a unit.
+
     Start and upgrade log a readiness warning for a dead lane but stay green
     (the container start already succeeded); the strict gate is the separate
     verb. A dial to `127.0.0.1` from inside a sandbox container reaches the
