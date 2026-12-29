@@ -344,7 +344,7 @@ _stop_tenant_writer_lanes() {  # <tenant> <selection array name>
 # before ANY stop, and reuse that resolution for the unit list and the lane
 # stops.
 stop_tenant_writers() {
-  local name="$1" service state rc worker container names running writer_rc
+  local name="$1" service state rc container names running writer_rc
   local selection_error
   local -A writer_lanes=()
   name="$(sanitize_name "$name")"
