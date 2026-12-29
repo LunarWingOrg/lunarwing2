@@ -330,11 +330,44 @@ container_name_list_has() {
   return 1
 }
 
+# Stop every lane the resolved selection names, or — on OpenRC — whose init
+# scripts still exist, so a confirmed-deselected lane keeps its stale-supervisor
+# cleanup (goal-12 writer-quiescence hardening). Decisions come from the
+# caller's single resolution; this pass never re-reads the registry.
+_stop_tenant_writer_lanes() {  # <tenant> <selection array name>
+  local name="$1" worker container
+  local -n _stop_lanes="$2"
+  for worker in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
+    container="$(worker_task_container_name "$worker" "$name")"
+    if [[ "${_stop_lanes[$worker]:-true}" != false ]] \
+        || { [[ "$INIT_SYSTEM" == openrc ]] \
+          && { [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}" ]] \
+            || [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}-sup" ]] \
+            || [[ -x "$OPENRC_INITD_DIR/${container}" ]] \
+            || [[ -x "$OPENRC_INITD_DIR/${container}-sup" ]]; }; }; then
+      stop_worker "$name" "$worker"
+    fi
+  done
+}
+
+# WI#1300: an unconfirmable selection must never reach the stop. The pass used
+# to resolve the registry twice — once for the unit list and once per lane for
+# stop_worker — and an unknown answer on either read skipped stop_worker (no
+# unit stop, no desired_running=false, no runlevel removal) while the
+# unconditional container sweep below still killed the container out from under
+# a supervisor that could respawn it. Resolve every lane ONCE here and refuse
+# before ANY stop, and reuse that resolution for the unit list and the lane
+# stops.
 stop_tenant_writers() {
   local name="$1" service state rc worker container names running writer_rc
+  local selection_error
+  local -A writer_lanes=()
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
   ensure_init_system
+  if ! tenant_writer_selection "$name" writer_lanes selection_error; then
+    die "$selection_error; refusing to stop writers for tenant '$name' (repair the ports registry, then retry)"
+  fi
   if [[ "$INIT_SYSTEM" == systemd ]]; then
     # WI#731: a dead user manager owns no running unit (systemd tears the user
     # slice down with it), and its bus cannot answer is-active. Skip the unit
@@ -352,7 +385,7 @@ stop_tenant_writers() {
           unknown) [[ "$rc" -eq 4 ]] || die "could not inspect writer ${service}.service" ;;
           *) [[ "$rc" -eq 4 ]] || die "could not classify writer ${service}.service state '$state'" ;;
         esac
-      done < <(tenant_writer_services "$name")
+      done < <(_tenant_writer_services_with "$name" writer_lanes)
     fi
   else
     while IFS= read -r service; do
@@ -373,20 +406,10 @@ stop_tenant_writers() {
       _openrc_service "$service" stop >/dev/null 2>&1 \
         || _openrc_service "$service" status 2>&1 | grep -Eqi 'stopped|inactive|dead' \
         || die "failed to stop writer $service"
-    done < <(tenant_writer_services "$name")
+    done < <(_tenant_writer_services_with "$name" writer_lanes)
   fi
 
-  for worker in pebble opencode kimi opencode2 lunardepth; do
-    container="$(worker_task_container_name "$worker" "$name")"
-    if tenant_worker_enabled "$name" "$worker" \
-        || { [[ "$INIT_SYSTEM" == openrc ]] \
-          && { [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}" ]] \
-            || [[ -x "$OPENRC_INITD_DIR/lunarwing-${worker}-${name}-sup" ]] \
-            || [[ -x "$OPENRC_INITD_DIR/${container}" ]] \
-            || [[ -x "$OPENRC_INITD_DIR/${container}-sup" ]]; }; }; then
-      stop_worker "$name" "$worker"
-    fi
-  done
+  _stop_tenant_writer_lanes "$name" writer_lanes
   stop_tenant_vision "$name"
 
   ensure_container_runtime
