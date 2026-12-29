@@ -329,10 +329,13 @@ _worker_init_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_co
 # WI#1288: OpenRC half of the unit evidence. The babysitter unit writes to
 # <tenant>/lunarwing/logs/<lane>-babysitter.{log,err}; the container units
 # themselves have no separate log file, so their state is read from the
-# installed init script's presence.
+# installed init script's presence. The log lives in the tenant's own
+# directory, so it is read as the tenant into a root-private staged copy
+# (WI#390) and only that copy is filtered and printed — a symlink or a FIFO
+# reads as unreadable and is reported, never printed and never silently empty.
 _worker_openrc_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_container> <lines>
   local name="$1" lane="$2" container="$3" task_container="$4" lines="$5"
-  local initd="${OPENRC_INITD_DIR:-/etc/init.d}" unit log_dir base
+  local initd="${OPENRC_INITD_DIR:-/etc/init.d}" unit log_dir base staged
   for unit in "$container" "$task_container" "${container}-sup" "${task_container}-sup"; do
     if [[ -f "$initd/$unit" ]]; then
       say "  unit $unit: installed ($initd/$unit)"
@@ -341,17 +344,21 @@ _worker_openrc_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_
     fi
   done
   log_dir="$(tenant_log_dir "$name")"
+  staged="$(mktemp)" || return 0
   for base in "${lane}-babysitter.log" "${lane}-babysitter.err"; do
-    [[ -f "$log_dir/$base" ]] || { say "  (no $base in $log_dir)"; continue; }
+    if ! tenant_read_regular_file_bounded "$name" "$log_dir/$base" 1048576 5 >"$staged" 2>/dev/null; then
+      say "  (no readable $base in $log_dir)"
+      continue
+    fi
     say "  --- last $lines lines: $log_dir/$base ---"
-    tenant_read_regular_file_bounded "$name" "$log_dir/$base" 1048576 5 2>/dev/null \
-      | tail -n "$lines" \
+    tail -n "$lines" "$staged" \
       | _worker_log_redact \
       | while IFS= read -r line; do
           printf '    %s\n' "$(sanitize_display_value "$line" 300)"
         done \
       || say "  ($base could not be read or redacted completely)"
   done
+  rm -f -- "$staged"
 }
 
 # WI#882: the readiness pass `_start_tenant_workers` runs after every lane. A
