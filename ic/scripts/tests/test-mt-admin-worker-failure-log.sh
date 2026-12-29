@@ -37,6 +37,32 @@ tenant_exists_in_registry() { [[ "$1" == alice ]]; }
 ensure_container_runtime() { CONTAINER_RT=podman; MT_ROOTLESS=false; }
 tenant_worker_enabled() { [[ "$2" == pebble ]]; }
 
+# WI#1288: the init-system evidence. The fixture models a systemd host whose
+# Quadlet task unit never started — the shape that leaves `podman logs` empty
+# and made the original report undiagnosable from host-side output alone.
+INIT_SYSTEM=systemd
+ensure_init_system() { :; }
+tenant_log_dir() { printf '/home/%s/lunarwing/logs' "$1"; }
+_user_manager_usable() { return 0; }
+_systemctl_user() {  # <tenant> <verb> [args...]
+  local verb="$2"
+  case "$verb" in
+    is-active) [[ "${3:-}" == "lunarwing-pebble-task-alice.service" ]] && { echo failed; return 3; }
+                echo active; return 0 ;;
+    show)       printf 'Result=exit-code\nExecMainStatus=125\nNRestarts=4\nActiveEnterTimestamp=n/a\n'; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# The journal carries the babysitter-side refusal and a credential-shaped value
+# that must not reach the output.
+_worker_journal_tail() {  # <tenant> <unit> <lines>
+  printf '%s\n' \
+    'lunarwing-pebble-task-alice: Failed to start task container' \
+    'unit configured with AGENT_AUTH_TOKEN=journalTOKENvalue987' \
+    'task runner did not create /run/lunarwing-shared/runner/task-runner.sock after 120s' \
+    | _worker_log_redact
+}
+
 # Fixture runtime: pebble bridge exists and is running; its task container
 # exists; every other lane is absent. The bridge log carries four
 # credential-shaped values, none of which may reach the output, and one
@@ -86,6 +112,38 @@ else fail "reads the bridge container log"; fi
 if contains x "--- last 10 log lines: lunarwing-pebble-task-alice ---"; then
   pass "reads the task container log too"
 else fail "reads the task container log too"; fi
+
+# WI#1288: the split-lane task container's own state is the evidence that
+# separates "never started" from "started, then died" — a running bridge proves
+# nothing about the published WSS port.
+if contains x "task container: lunarwing-pebble-task-alice running=true status=running image=sha256:abc"; then
+  pass "reports the task container state and image"
+else fail "reports the task container state and image"; printf '%s\n' "$out" >&2; fi
+
+# WI#1288: the init-system evidence. A Quadlet unit that never started leaves
+# nothing in a container log, so the unit state and journal are the only
+# host-side record of the boot.
+if contains x "--- init-system evidence (systemd) ---"; then
+  pass "reports the init-system evidence section"
+else fail "reports the init-system evidence section"; printf '%s\n' "$out" >&2; fi
+if contains x "unit lunarwing-pebble-alice.service: active=active"; then
+  pass "reports the bridge unit's active state"
+else fail "reports the bridge unit's active state"; printf '%s\n' "$out" >&2; fi
+if contains x "unit lunarwing-pebble-task-alice.service: active=failed"; then
+  pass "reports a failed task unit's active state"
+else fail "reports a failed task unit's active state"; printf '%s\n' "$out" >&2; fi
+if contains x "Result=exit-code" && contains x "ExecMainStatus=125" && contains x "NRestarts=4"; then
+  pass "reports the unit's failure properties with their names"
+else fail "reports the unit's failure properties with their names"; printf '%s\n' "$out" >&2; fi
+if contains x "--- last 10 journal lines: lunarwing-pebble-task-alice.service ---"; then
+  pass "reads the task unit's journal"
+else fail "reads the task unit's journal"; printf '%s\n' "$out" >&2; fi
+if contains x "task runner did not create /run/lunarwing-shared/runner/task-runner.sock after 120s"; then
+  pass "prints the journal's split-lane refusal line"
+else fail "prints the journal's split-lane refusal line"; printf '%s\n' "$out" >&2; fi
+if contains x "AGENT_AUTH_TOKEN=[redacted]" && ! contains x "journalTOKENvalue987"; then
+  pass "a credential in the journal is redacted"
+else fail "a credential in the journal is redacted"; printf '%s\n' "$out" >&2; fi
 # WI#882 (review AMJ-3): the key stays, the value does not.
 expect_redacted() {  # <label> <text that must be there> <secret that must not>
   if contains x "$2" && ! contains x "$3"; then
