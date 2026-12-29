@@ -125,9 +125,13 @@ Behavior on an unknown decision:
 
 - `lunarwing-port-drift-preflight.sh` — marks a FAIL per unconfirmable lane.
 - `upgrade_refresh_worker_containers` (`mt-admin refresh-worker-containers`) —
-  refuses before distributing any image or touching a container. After
-  promotion, both upgrade paths still attempt startup, retain the rollback
-  record and report an incomplete upgrade.
+  refuses before distributing any image or touching a container. If only
+  refresh fails and startup completes, both upgrade paths retain any rollback
+  record and report an incomplete upgrade. A persistent registry error can
+  trigger rollback or halt provisioning before database restore. Check the
+  last completed stage and rollback state, repair the registry and complete
+  provisioning and any required restore before starting the tenant. See the
+  [recovery instructions](../ops/WORKER-CONTAINERS.md#rebuilt-image-rollout-image-id-contract).
 - `build-worker-candidates --enabled` — refuses before taking the upgrade lock,
   long before the tenant is stopped.
 - `upgrade_tenant_locked` (direct upgrade) — refuses before the checkout and

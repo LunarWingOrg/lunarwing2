@@ -5302,14 +5302,27 @@ without changing boot registration or the lane's desired state.
 
 **Unconfirmed selection (WI#1293).** Refresh confirms every lane before the
 first image transfer. On OpenRC it also checks each selected lane's pause
-state. An unreadable flag refuses the entire refresh. Both upgrade paths
-still attempt startup after promotion, retain the promotion rollback record
-and return a nonzero status. Check the named lanes in the ports registry,
-correct the invalid entries, then repeat the refresh and start. The standalone
-refresh removes stale containers; `start-tenant` starts their replacements:
+state. An unreadable flag refuses the entire refresh. Check the upgrade log
+for the last completed stage and the outcome of any rollback before restarting.
+
+**If startup did not complete**, a persistent registry error can also block
+worker configuration. The direct upgrade may roll back the images and remove
+the rollback record, then fail to patch the environment and leave the tenant
+stopped. The wrapper can exit during `add-tenant` (step 4), before the database
+restore (step 5) and startup (step 6). Repair the named registry entries and
+complete provisioning for the intended version. For rootless adoption, finish
+and verify any pending database restore **before starting the tenant**.
+`--keep-rootful` reuses the existing database.
+
+**If only refresh failed and startup completed**, both upgrade paths return
+nonzero and retain any promotion rollback record. Correct any invalid entries
+for the named lanes in the ports registry. Set `tenant` to the affected tenant's
+name and retry the refresh. After it succeeds, `start-tenant` recreates the
+containers the refresh removed:
 
 ```bash
-sudo ic/scripts/lunarwing-mt-admin.sh refresh-worker-containers <tenant>
+sudo ic/scripts/lunarwing-mt-admin.sh refresh-worker-containers "$tenant" &&
+  sudo ic/scripts/lunarwing-mt-admin.sh start-tenant "$tenant"
 ```
 
 Two related start-time refusals became loud in the same change. An enabled lane

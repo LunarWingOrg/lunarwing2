@@ -616,6 +616,9 @@ run_wrapper_status() (
     esac
   }
   LUNARWING_MT_ADMIN=mock
+  # The wrapper selects a runtime before calling the mock, even on CI hosts
+  # with neither runtime installed.
+  LUNARWING_CONTAINER_RUNTIME=podman
   LUNARWING_MT_UPGRADE_BOUNDARY_TENANT=fixture
   LUNARWING_PORTS_REGISTRY="$wrapper_status_dir/ports.json"
   LUNARWING_MT_BACKUP_DIR="$wrapper_status_dir/backups"
