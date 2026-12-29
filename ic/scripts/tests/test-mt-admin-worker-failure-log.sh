@@ -20,6 +20,18 @@
 #  - systemd journals are read independently of live manager state
 #  - OpenRC shows only complete bounded tails, including unterminated lines
 #  - an unknown tenant is refused
+#
+# WI#1294: `worker-failure-log` is the evidence collector run precisely when a
+# lane is failing, so an incomplete read must still produce a complete report.
+# The root runs with `set -euo pipefail`, and the init-evidence stages used to
+# end on bare pipelines whose status pipefail could decide. These rows drive
+# the whole command with a source that prints records and THEN fails:
+#  - a journal that prints and exits nonzero (partially-readable journal, or
+#    one killed by the 10s bound) yields an incomplete-read notice per unit,
+#    the second unit's evidence, the trailing advisory and exit 0
+#  - a display/redaction stage that fails on one OpenRC log yields that log's
+#    notice, the other log's tail, the trailing advisory and exit 0
+#  - a failing redaction stage never prints an unredacted line
 # shellcheck disable=SC2034  # fixture globals are consumed by sourced helpers.
 set -euo pipefail
 
@@ -84,6 +96,10 @@ cat >"$fixture/bin/journalctl" <<'SH'
 printf '%s %s\n' "$3" "$6" >>"${0%/*}/journal.calls"
 printf '%s\n' 'unit configured with AGENT_AUTH_TOKEN=journalTOKENvalue987'
 printf 'task runner did not create /run/lunarwing-shared/runner/task-runner.sock after 120s trace=\001'
+# WI#1294: a partially-readable journal — and one killed by the 10s bound —
+# prints the records it managed to read and then exits nonzero. The fixture
+# selects that shape per run; an empty value keeps the healthy journal.
+exit "${FIXTURE_JOURNAL_RC:-0}"
 SH
 chmod +x "$fixture/bin/sudo" "$fixture/bin/journalctl"
 export PATH="$fixture/bin:$PATH"
@@ -245,6 +261,36 @@ if [[ ! -s "$fixture/bin/journal.calls" ]] && contains x "cannot resolve the uid
   pass "a missing tenant account never falls back to the caller's journal"
 else fail "a missing tenant account never falls back to the caller's journal"; fi
 
+# WI#1294: a journal that prints the records it managed to read and THEN exits
+# nonzero is the normal shape of a partially-readable journal, and of one killed
+# by the 10s bound. It must yield a complete report, not a truncated one.
+expect_complete_report() {  # <label> <expected incomplete-read notices> <output> <exit status>
+  local label="$1" want="$2" text="$3" status="$4" got
+  got="$(grep -c 'could not be read or redacted completely' <<<"$text" || true)"
+  if (( status == 0 )) && [[ "$got" == "$want" ]] &&
+     [[ "$text" == *'--- last 2 journal lines: lunarwing-pebble-task-alice.service ---'* ]] &&
+     [[ "$text" == *'Redaction is best effort'* ]]; then
+    pass "$label"
+  else
+    fail "$label (exit=$status, notices=$got, want=$want)"; printf '%s\n' "$text" >&2
+  fi
+}
+
+for journal_rc in 1 124; do
+  export FIXTURE_JOURNAL_RC="$journal_rc"
+  report_status=0
+  report="$(worker_failure_log alice pebble 2)" || report_status=$?
+  unset FIXTURE_JOURNAL_RC
+  expect_complete_report \
+    "a journal that prints then exits $journal_rc still yields a complete report" \
+    2 "$report" "$report_status"
+  if [[ "$report" == *'journalTOKENvalue987'* ]]; then
+    fail "a journal that exits $journal_rc never prints an unredacted value"
+  else
+    pass "a journal that exits $journal_rc never prints an unredacted value"
+  fi
+done
+
 INIT_SYSTEM=openrc
 : >"$OPENRC_INITD_DIR/lunarwing-pebble-alice"
 : >"$OPENRC_INITD_DIR/lunarwing-pebble-task-alice-sup"
@@ -283,6 +329,34 @@ if contains x "no readable pebble-babysitter.log" && contains x "no readable peb
    ! contains x "symlink target"; then
   pass "OpenRC refuses symlinks and FIFOs"
 else fail "OpenRC refuses symlinks and FIFOs"; fi
+
+# WI#1294: a display/redaction stage that fails must report the affected log as
+# incomplete and still read the other one — the report is evidence, so a failing
+# stage cannot be allowed to end it under `set -euo pipefail`. Run in a subshell
+# with the redactor's `sed` made to fail, so both the log section and the notice
+# for every file are checked in one report.
+# The case above left `$log` a symlink and `$err` a FIFO; replace both before
+# writing, or the write itself blocks on a FIFO with no reader.
+rm -f -- "$log" "$err"
+printf 'boot ok AGENT_AUTH_TOKEN=openrcTOKENvalue555\n' >"$log"
+printf 'supervisor gave up after 5 tries\n' >"$err"
+openrc_report_status=0
+out="$(
+  sed() { return 2; }
+  worker_failure_log alice pebble 2
+)" || openrc_report_status=$?
+if (( openrc_report_status == 0 )) &&
+   contains x "(pebble-babysitter.log could not be read or redacted completely)" &&
+   contains x "(pebble-babysitter.err could not be read or redacted completely)" &&
+   contains x "--- last 2 lines: $log ---" && contains x "--- last 2 lines: $err ---" &&
+   ! contains x "openrcTOKENvalue555" && ! contains x "boot ok" &&
+   ! contains x "supervisor gave up" &&
+   contains x "Redaction is best effort"; then
+  pass "a failing display stage reports every gap and still completes the report"
+else
+  fail "a failing display stage reports every gap and still completes the report (exit=$openrc_report_status)"
+  printf '%s\n' "$out" >&2
+fi
 
 # Argument validation happens before any runtime call.
 _CALLS=""

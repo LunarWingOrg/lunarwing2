@@ -285,13 +285,13 @@ _worker_unit_failure_evidence() {  # <tenant> <unit> <lines>
   fi
   # The tenant's persistent journal may outlive the user manager.
   say "  --- last $lines journal lines: $unit ---"
-  # WI#1294: the reader's nonzero return must reach `say`, and only then; as the
-  # operand of `||` the whole `&&` list carries the reader's own failure instead
-  # of an early `set -e` abort inside the reader, so the second unit and the
-  # trailing redaction advisory still print.
-  _worker_journal_tail "$name" "$unit" "$lines" \
-    && : \
-    || say "  (the journal of $unit could not be read or redacted completely)"
+  # WI#1294: the reader's nonzero return must reach `say`, and only then. As an
+  # `if` condition it is exempt from `set -e`, so an early abort inside the
+  # reader cannot end the report before this notice, the second unit and the
+  # trailing redaction advisory have printed.
+  if ! _worker_journal_tail "$name" "$unit" "$lines"; then
+    say "  (the journal of $unit could not be read or redacted completely)"
+  fi
 }
 
 # WI#1288: read one systemd user unit's journal as the tenant, bounded in
@@ -332,17 +332,23 @@ _worker_init_failure_evidence() {  # <tenant> <lane> <bridge_container> <task_co
     return 0
   }
   say "--- init-system evidence (${INIT_SYSTEM}) ---"
+  # WI#1294: both units are evidence sources, so neither may end the report for
+  # the other. Each reader reports its own gaps and returns success, but a
+  # reader that still fails must not abort the second unit or the trailing
+  # redaction advisory; an `if` condition is exempt from `set -e`.
   case "$INIT_SYSTEM" in
     systemd)
-      # WI#1294: both units are evidence sources, so neither may end the report
-      # for the other. Each reader reports its own gaps and returns success,
-      # but a reader that still fails must not abort the second unit or the
-      # trailing redaction advisory; `&& :` keeps that explicit.
-      _worker_unit_failure_evidence "$name" "${container}.service" "$lines" && :
-      _worker_unit_failure_evidence "$name" "${task_container}.service" "$lines" && :
+      if ! _worker_unit_failure_evidence "$name" "${container}.service" "$lines"; then
+        say "  (the evidence of ${container}.service could not be read completely)"
+      fi
+      if ! _worker_unit_failure_evidence "$name" "${task_container}.service" "$lines"; then
+        say "  (the evidence of ${task_container}.service could not be read completely)"
+      fi
       ;;
     openrc)
-      _worker_openrc_failure_evidence "$name" "$lane" "$container" "$task_container" "$lines" && :
+      if ! _worker_openrc_failure_evidence "$name" "$lane" "$container" "$task_container" "$lines"; then
+        say "  (the OpenRC unit evidence could not be read completely)"
+      fi
       ;;
     *)
       say "  (no unit evidence reader for init system '$INIT_SYSTEM')"
