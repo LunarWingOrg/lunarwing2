@@ -3117,10 +3117,20 @@ status_tenant() {
   # WI#882: a present image also reports its revision, so an upgrade that left
   # a lane on the previous worker build is visible without inspecting by hand.
   say "Worker images:"
-  local img_lane img_ref
+  # WI#1300: "not selected for tenant" is an operator choice, so it may only be
+  # printed for a CONFIRMED unselected lane. An unconfirmable read (rc=2) used
+  # to collapse into the same branch, which reported a merely-unreadable
+  # registry as a deliberate deselection on the operator's primary audit
+  # command — while worker_config_consistency below said "cannot confirm" for
+  # the very same lane. Report the truth and keep printing the report.
+  local img_lane img_ref img_selection_rc=0
   while read -r img_lane img_ref; do
-    if ! tenant_worker_enabled "$name" "$img_lane"; then
+    img_selection_rc=0
+    tenant_worker_enabled "$name" "$img_lane" || img_selection_rc=$?
+    if (( img_selection_rc == 1 )); then
       say "  $img_ref: not selected for tenant"
+    elif (( img_selection_rc != 0 )); then
+      say "  $img_ref: cannot confirm whether this lane is selected (ports registry read failed)"
     elif _ctr_probe "$name" image inspect "$img_ref"; then
       say "  $img_ref: present (revision $(worker_image_revision "$name" "$img_ref"))"
     else
