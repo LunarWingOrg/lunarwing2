@@ -441,9 +441,19 @@ stop_tenant_writers() {
 # when state cannot be classified safely.
 tenant_writers_active() {
   local name="$1" service state rc container running names
+  local selection_error
+  local -A writer_lanes=()
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || return 2
   ensure_init_system || return 2
+  # WI#1300: an unconfirmable selection makes this probe UNKNOWN (2), never
+  # "stopped". The writer list now includes an unconfirmable lane, but a
+  # selection nobody can confirm cannot prove that list is complete, and
+  # "stopped" is the verdict export-tenant acts on. Resolve once, refuse here.
+  if ! tenant_writer_selection "$name" writer_lanes selection_error; then
+    say "$selection_error; cannot classify tenant writers for '$name'" >&2
+    return 2
+  fi
   if [[ "$INIT_SYSTEM" == systemd ]]; then
     # WI#731: a dead user manager's units are gone with it, so the unit half
     # has nothing active to report; the container half below decides.
@@ -457,7 +467,7 @@ tenant_writers_active() {
           unknown) [[ "$rc" -eq 4 ]] || return 2 ;;
           *) [[ "$rc" -eq 4 ]] || return 2 ;;
         esac
-      done < <(tenant_writer_services "$name")
+      done < <(_tenant_writer_services_with "$name" writer_lanes)
     fi
   else
     while IFS= read -r service; do
@@ -483,7 +493,7 @@ tenant_writers_active() {
         *started*|*running*|*active*|*starting*|*stopping*) return 0 ;;
         *) [[ "$rc" -eq 3 ]] || return 2 ;;
       esac
-    done < <(tenant_writer_services "$name")
+    done < <(_tenant_writer_services_with "$name" writer_lanes)
   fi
 
   # WI#133/#134 follow-up: the respawn defect this check defends against needs a
