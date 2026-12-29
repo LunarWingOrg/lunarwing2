@@ -232,10 +232,56 @@ _set_tenant_weechat_enabled_locked() {
   weechat_lifecycle_enable_start "$name" || return 1
 }
 
+# WI#1300: resolve every worker lane ONCE and hand the decisions to the writer
+# consumers, so one stop pass cannot read the registry twice and act on two
+# different answers (a first read that confirms and a second that cannot). The
+# status is the canonical gate's: 0 confirmed, 2 unconfirmable.
+tenant_writer_selection() {  # <tenant> <associative array> <error_out>
+  local name="$1" lane decision subject="external-worker selection"
+  local -n _writer_choices="$2" _writer_error="$3"
+  local -a unknown=()
+  _writer_choices=()
+  _writer_error=""
+  for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
+    if tenant_worker_decision "$name" "$lane" "${INIT_SYSTEM:-}" decision; then
+      _writer_choices[$lane]="$decision"
+    else
+      unknown+=("$lane")
+    fi
+  done
+  if (( ${#unknown[@]} )); then
+    _writer_choices=()
+    if [[ "${INIT_SYSTEM:-}" == openrc ]]; then subject+=" or OpenRC runtime intent"; fi
+    _writer_error="cannot confirm the $subject for tenant '$name' in the ports registry (unconfirmable lane(s): ${unknown[*]})"
+    return 2
+  fi
+  return 0
+}
+
 # Stop only services that can mutate a migration snapshot. PostgreSQL remains
 # running so export can take a consistent pg_dump after quiescence.
-tenant_writer_services() {
+#
+# WI#1300: a lane whose selection cannot be confirmed is INCLUDED, because a
+# writer that may be running must be visible to the stop pass — silently
+# omitting it from the writer list is how an unconfirmable registry quiesced a
+# respawn-capable worker unit out from under its supervisor. Use
+# _tenant_writer_services_with <name> <selection> when the caller already
+# resolved the lanes; this wrapper resolves them itself and returns the
+# selection status.
+tenant_writer_services() {  # <tenant>
+  local name="$1" error
+  local -A choices=()
+  local status=0
+  tenant_writer_selection "$name" choices error || status=$?
+  _tenant_writer_services_with "$name" choices
+  return "$status"
+}
+
+# <selection> is a name of an associative array holding one confirmed decision
+# per lane (true / false / paused). Every lane the selection names is emitted.
+_tenant_writer_services_with() {  # <tenant> <selection array name>
   local name="$1"
+  local -n _writer_lanes="$2"
   printf '%s\n' "lunarwing-${name}" "xmpp-bridge-${name}"
   tenant_proxy_enabled "$name" && printf '%s\n' "lunarwing-proxy-${name}"
   if tenant_weechat_enabled "$name"; then
@@ -249,9 +295,9 @@ tenant_writer_services() {
     printf '%s\n' "lunarwing-vision-${name}"
   fi
   local worker task_container
-  for worker in pebble opencode kimi opencode2 lunardepth; do
+  for worker in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
     task_container="$(worker_task_container_name "$worker" "$name")"
-    if tenant_worker_enabled "$name" "$worker"; then
+    if [[ "${_writer_lanes[$worker]:-true}" != false ]]; then
       printf '%s\n' "lunarwing-${worker}-${name}" "$task_container"
       [[ "$INIT_SYSTEM" != openrc ]] || printf '%s\n' "lunarwing-${worker}-${name}-sup" "${task_container}-sup"
     elif [[ "$INIT_SYSTEM" == openrc ]]; then
