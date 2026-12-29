@@ -21,6 +21,7 @@
 #   7. the direct upgrade path refuses before stop
 #   8. worker-failure-log reports unknown, not "enabled: false"
 #
+# shellcheck disable=SC2034  # fixture state is consumed by sourced helpers.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
