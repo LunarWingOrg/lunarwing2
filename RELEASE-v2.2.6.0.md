@@ -438,7 +438,25 @@ final publication gates.
    reached the provider or why a turn failed. On a fresh tenant at `0c0ca46ff`,
    [SweetieBot reported six successful prompt jobs](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279#note_37731):
    three Kimi, two Pebble and one OpenCode v1 control. The original failure
-   did not recur, so the run never exercised the new failure diagnostics.
+   did not recur, so the run never exercised the new failure diagnostics;
+   CI cases 238 and 239 cover them. WI#1279 was closed on that evidence by
+   maintainer decision, and the historical cause stays recorded as unknown.
+
+12. **An external worker that keeps refusing now reports every re-probe.** The
+   daemon's five-minute periodic check previously logged only on a state change,
+   so a lane that stayed unreachable went silent after the boot probe. It now
+   records each periodic check while a refusal continues, and the daemon-side
+   worker route is gated on the tenant's selection, so an unselected lane no
+   longer leaves a stale entry behind; mt-admin reconciles those entries and
+   never does so on an unconfirmable registry state. `worker-failure-log` also
+   reports the split task-container state and the init-system evidence, and
+   refuses to label a stale tail as current when the log exceeds its 1 MiB read
+   limit.
+   ([WI#1288](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1288),
+   [!3564](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3564),
+   [!3570](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3570).)
+   These changes improve evidence collection; they do not establish why the
+   earlier Sunburst boots failed.
 
 ## Known limitations
 
