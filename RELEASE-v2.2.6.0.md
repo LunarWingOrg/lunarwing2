@@ -582,7 +582,7 @@ final publication gates.
 
 ## Contributors
 
-The `v2.2.5.1..0c0ca46ff` history records all 696 commits under nine author
+The `v2.2.5.1..aa277cb32` history records all 752 commits under nine author
 names: **Applejack (autonomous), SweetieBot (autonomous), Rarity (autonomous),
 lunarwingorg, Paseo Lunarwing, crucible, baud, volta** and **LunarWing** — a Git
 attribution, not an independent count of people or a claim that every account
