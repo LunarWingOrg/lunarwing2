@@ -518,8 +518,17 @@ final publication gates.
 - **The cause of the Kimi prompt failure at `d4691a18` remains unknown.** All
   six jobs passed on [one fresh tenant at `0c0ca46ff`](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279#note_37731).
   That run did not reproduce the original failure or exercise the diagnostics
-  added in !3548. [WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)
-  remains open.
+  added in !3548, so it establishes only that the failure did not recur there.
+  [WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)
+  is closed on that evidence by maintainer decision, with the historical cause
+  recorded as unknown.
+- **The Sunburst Pebble boot failure at `bee7c73b4` is likewise unexplained.**
+  [WI#1288](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1288)
+  is closed, and !3564 and !3570 improved re-probe reporting, worker-selection
+  gating and startup evidence collection. Those changes do not establish why
+  the earlier Sunburst boots could not reach Pebble at `loopback:10008`, and
+  the host-side upgrade, image-revision and listener questions remain
+  unanswered.
 - **Kimi Code stays on 2.9.0** for this release; the Node 24 floor is a shared
   maintainer decision, not a lane-local bump.
 - **Wingtip is the desktop client, not a third worker lane.** The mobile and
