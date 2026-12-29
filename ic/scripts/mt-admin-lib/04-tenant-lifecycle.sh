@@ -233,29 +233,14 @@ _set_tenant_weechat_enabled_locked() {
 }
 
 # WI#1300: resolve every worker lane ONCE and hand the decisions to the writer
-# consumers, so one stop pass cannot read the registry twice and act on two
-# different answers (a first read that confirms and a second that cannot). The
+# consumers, so one pass cannot read the registry twice and act on two different
+# answers (a first read that confirms and a second that cannot). This is the
+# canonical WI#1293 all-lane resolver — the same contract, the same refusal
+# message and the same no-partial-choices rule — read for the INIT_SYSTEM this
+# host actually runs, so the writer pass never re-implements the gate. The
 # status is the canonical gate's: 0 confirmed, 2 unconfirmable.
 tenant_writer_selection() {  # <tenant> <associative array> <error_out>
-  local name="$1" lane decision subject="external-worker selection"
-  local -n _writer_choices="$2" _writer_error="$3"
-  local -a unknown=()
-  _writer_choices=()
-  _writer_error=""
-  for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
-    if tenant_worker_decision "$name" "$lane" "${INIT_SYSTEM:-}" decision; then
-      _writer_choices[$lane]="$decision"
-    else
-      unknown+=("$lane")
-    fi
-  done
-  if (( ${#unknown[@]} )); then
-    _writer_choices=()
-    if [[ "${INIT_SYSTEM:-}" == openrc ]]; then subject+=" or OpenRC runtime intent"; fi
-    _writer_error="cannot confirm the $subject for tenant '$name' in the ports registry (unconfirmable lane(s): ${unknown[*]})"
-    return 2
-  fi
-  return 0
+  tenant_worker_selection "$1" "$2" "$3" "${INIT_SYSTEM:-}"
 }
 
 # Stop only services that can mutate a migration snapshot. PostgreSQL remains
