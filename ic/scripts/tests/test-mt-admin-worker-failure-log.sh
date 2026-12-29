@@ -17,6 +17,8 @@
 #  - ordinary counters (`prompt_tokens=12`) are left alone
 #  - every line then passes through sanitize_display_value (unprintable bytes)
 #  - when the redaction filter cannot run, no log line is printed
+#  - systemd journals are read independently of live manager state
+#  - OpenRC shows only complete bounded tails, including unterminated lines
 #  - an unknown tenant is refused
 # shellcheck disable=SC2034  # fixture globals are consumed by sourced helpers.
 set -euo pipefail
@@ -31,11 +33,60 @@ fail() { printf 'FAIL: %s\n' "$1"; failures=$((failures + 1)); }
 # shellcheck source=../lunarwing-mt-admin.sh
 source "$MT_ADMIN"
 
+fixture="$(mktemp -d)"
+trap 'rm -rf -- "$fixture"' EXIT
+OPENRC_INITD_DIR="$fixture/init.d"
+mkdir -p "$fixture/bin" "$fixture/logs" "$OPENRC_INITD_DIR"
+
 say() { printf '%s\n' "$*"; }
 sanitize_name() { printf '%s' "$1"; }
 tenant_exists_in_registry() { [[ "$1" == alice ]]; }
 ensure_container_runtime() { CONTAINER_RT=podman; MT_ROOTLESS=false; }
 tenant_worker_enabled() { [[ "$2" == pebble ]]; }
+
+# WI#1288: the init-system evidence. The fixture models a systemd host whose
+# Quadlet task unit never started — the shape that leaves `podman logs` empty
+# and made the original report undiagnosable from host-side output alone.
+INIT_SYSTEM=systemd
+ensure_init_system() { :; }
+tenant_log_dir() { printf '%s/logs' "$fixture"; }
+_user_manager_usable() { return 0; }
+_systemctl_user() {  # <tenant> <verb> [args...]
+  local verb="$2"
+  printf '%s\n' "$*" >>"$fixture/systemctl.calls"
+  case "$verb" in
+    is-active) [[ "${3:-}" == "lunarwing-pebble-task-alice.service" ]] && { echo failed; return 3; }
+                echo active; return 0 ;;
+    show)       printf 'Result=exit-code\nExecMainStatus=125\nNRestarts=4\nActiveEnterTimestamp=n/a\n'; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# Both readers invoke external programs under timeout. Keep the real readers
+# and filters, but run their tenant commands entirely inside the fixture.
+id() {
+  case "$*" in
+    '-u alice') printf '4242\n' ;;
+    -un) printf 'operator\n' ;;
+    *) command id "$@" ;;
+  esac
+}
+cat >"$fixture/bin/sudo" <<'SH'
+#!/bin/sh
+[ "$1 $2 $3" = '-n -u alice' ] || exit 64
+export FIXTURE_TENANT="$3"
+shift 3
+exec "$@"
+SH
+cat >"$fixture/bin/journalctl" <<'SH'
+#!/bin/sh
+[ "$FIXTURE_TENANT" = alice ] && [ "$XDG_RUNTIME_DIR" = /run/user/4242 ] || exit 64
+[ "$1 $2 $4 $5" = '--user -u --no-pager -n' ] || exit 64
+printf '%s %s\n' "$3" "$6" >>"${0%/*}/journal.calls"
+printf '%s\n' 'unit configured with AGENT_AUTH_TOKEN=journalTOKENvalue987'
+printf 'task runner did not create /run/lunarwing-shared/runner/task-runner.sock after 120s trace=\001'
+SH
+chmod +x "$fixture/bin/sudo" "$fixture/bin/journalctl"
+export PATH="$fixture/bin:$PATH"
 
 # Fixture runtime: pebble bridge exists and is running; its task container
 # exists; every other lane is absent. The bridge log carries four
@@ -67,7 +118,8 @@ _ctr() {  # <tenant> [container] <verb> ...
       local tail="0" container="${*: -1}"
       [[ "${2:-}" == "--tail" ]] && tail="${3:-0}"
       [[ -n "${LOGS[$container]+set}" ]] || return 1
-      printf '%s\n' "${LOGS[$container]}" | tail -n "$tail"
+      # Preserve the missing final newline on both fixture streams.
+      printf '%s' "${LOGS[$container]}" | tail -n "$tail"
       ;;
     *) return 1 ;;
   esac
@@ -86,6 +138,38 @@ else fail "reads the bridge container log"; fi
 if contains x "--- last 10 log lines: lunarwing-pebble-task-alice ---"; then
   pass "reads the task container log too"
 else fail "reads the task container log too"; fi
+
+# WI#1288: the split-lane task container's own state is the evidence that
+# separates "never started" from "started, then died" — a running bridge proves
+# nothing about the published WSS port.
+if contains x "task container: lunarwing-pebble-task-alice running=true status=running image=sha256:abc"; then
+  pass "reports the task container state and image"
+else fail "reports the task container state and image"; printf '%s\n' "$out" >&2; fi
+
+# WI#1288: the init-system evidence. A Quadlet unit that never started leaves
+# nothing in a container log, so the unit state and journal are the only
+# host-side record of the boot.
+if contains x "--- init-system evidence (systemd) ---"; then
+  pass "reports the init-system evidence section"
+else fail "reports the init-system evidence section"; printf '%s\n' "$out" >&2; fi
+if contains x "unit lunarwing-pebble-alice.service: active=active"; then
+  pass "reports the bridge unit's active state"
+else fail "reports the bridge unit's active state"; printf '%s\n' "$out" >&2; fi
+if contains x "unit lunarwing-pebble-task-alice.service: active=failed"; then
+  pass "reports a failed task unit's active state"
+else fail "reports a failed task unit's active state"; printf '%s\n' "$out" >&2; fi
+if contains x "Result=exit-code" && contains x "ExecMainStatus=125" && contains x "NRestarts=4"; then
+  pass "reports the unit's failure properties with their names"
+else fail "reports the unit's failure properties with their names"; printf '%s\n' "$out" >&2; fi
+if contains x "--- last 10 journal lines: lunarwing-pebble-task-alice.service ---"; then
+  pass "reads the task unit's journal"
+else fail "reads the task unit's journal"; printf '%s\n' "$out" >&2; fi
+if contains x "task runner did not create /run/lunarwing-shared/runner/task-runner.sock after 120s"; then
+  pass "prints the journal's split-lane refusal line"
+else fail "prints the journal's split-lane refusal line"; printf '%s\n' "$out" >&2; fi
+if contains x "AGENT_AUTH_TOKEN=[redacted]" && ! contains x "journalTOKENvalue987"; then
+  pass "a credential in the journal is redacted"
+else fail "a credential in the journal is redacted"; printf '%s\n' "$out" >&2; fi
 # WI#882 (review AMJ-3): the key stays, the value does not.
 expect_redacted() {  # <label> <text that must be there> <secret that must not>
   if contains x "$2" && ! contains x "$3"; then
@@ -132,6 +216,73 @@ if [[ "$out" == *"bridge container: absent (lunarwing-opencode-alice)"* ]]; then
   pass "an absent bridge container is named"
 else fail "an absent bridge container is named"; printf '%s\n' "$out" >&2; fi
 if [[ "$out" != *"log lines"* ]]; then pass "no log read for an absent container"; else fail "no log read for an absent container"; fi
+
+# A persistent journal can outlive the user manager. Neither unit may issue
+# live property requests while the manager is down.
+: >"$fixture/systemctl.calls"
+: >"$fixture/bin/journal.calls"
+out="$(
+  _user_manager_usable() { return 1; }
+  worker_failure_log alice pebble 2
+)"
+if [[ ! -s "$fixture/systemctl.calls" ]] && contains x "lunarwing-pebble-alice.service state unknown" &&
+   contains x "lunarwing-pebble-task-alice.service state unknown"; then
+  pass "manager failure skips live state queries for both units"
+else fail "manager failure skips live state queries for both units"; fi
+if [[ "$(<"$fixture/bin/journal.calls")" == $'lunarwing-pebble-alice.service 2\nlunarwing-pebble-task-alice.service 2' ]] &&
+   contains x "after 120s trace=%01"; then
+  pass "both bounded tenant journals remain available without the manager"
+else fail "both bounded tenant journals remain available without the manager"; fi
+expect_redacted "journal redaction survives manager failure" "AGENT_AUTH_TOKEN=[redacted]" "journalTOKENvalue987"
+
+: >"$fixture/bin/journal.calls"
+out="$(
+  _user_manager_usable() { return 1; }
+  id() { return 1; }
+  worker_failure_log alice pebble 2
+)"
+if [[ ! -s "$fixture/bin/journal.calls" ]] && contains x "cannot resolve the uid of 'alice'; journal not read"; then
+  pass "a missing tenant account never falls back to the caller's journal"
+else fail "a missing tenant account never falls back to the caller's journal"; fi
+
+INIT_SYSTEM=openrc
+: >"$OPENRC_INITD_DIR/lunarwing-pebble-alice"
+: >"$OPENRC_INITD_DIR/lunarwing-pebble-task-alice-sup"
+log="$fixture/logs/pebble-babysitter.log"
+err="$fixture/logs/pebble-babysitter.err"
+# Put two complete lines at the 1 MiB boundary. After appending, a tail of
+# the first MiB would still print this pair as the latest startup evidence.
+boundary=$'\nold-001\nold-002\n'
+printf '%-*s%s' "$((1048576 - ${#boundary}))" earlier-record "$boundary" >"$log"
+printf 'last failure trace=\001 token=syntheticOPENRCvalue' >"$err"
+out="$(worker_failure_log alice pebble 2)"
+if contains x "unit lunarwing-pebble-alice: installed" && contains x "unit lunarwing-pebble-task-alice: absent" &&
+   contains x "unit lunarwing-pebble-alice-sup: absent" && contains x "unit lunarwing-pebble-task-alice-sup: installed"; then
+  pass "OpenRC reports both worker units and supervisors"
+else fail "OpenRC reports both worker units and supervisors"; fi
+if contains x "last 2 lines: $log" && contains x "old-001" && contains x "old-002" && ! contains x "earlier-record"; then
+  pass "a complete 1 MiB babysitter log prints the requested tail"
+else fail "a complete 1 MiB babysitter log prints the requested tail"; fi
+expect_redacted "unterminated babysitter error is escaped and redacted" \
+  "last failure trace=%01 token=[redacted]" "syntheticOPENRCvalue"
+
+printf 'new-1\nnew-2\n' >>"$log"
+out="$(worker_failure_log alice pebble 2)"
+if contains x "pebble-babysitter.log exceeds 1 MiB; tail unavailable" &&
+   ! contains x "last 2 lines: $log" && ! contains x "old-001" && ! contains x "old-002" &&
+   contains x "last failure trace=%01 token=[redacted]"; then
+  pass "an oversized log reports no stale tail and leaves the other log readable"
+else fail "an oversized log reports no stale tail and leaves the other log readable"; fi
+
+rm -f -- "$log" "$err"
+printf 'symlink target\n' >"$fixture/target"
+ln -s "$fixture/target" "$log"
+mkfifo "$err"
+out="$(worker_failure_log alice pebble 2)"
+if contains x "no readable pebble-babysitter.log" && contains x "no readable pebble-babysitter.err" &&
+   ! contains x "symlink target"; then
+  pass "OpenRC refuses symlinks and FIFOs"
+else fail "OpenRC refuses symlinks and FIFOs"; fi
 
 # Argument validation happens before any runtime call.
 _CALLS=""
