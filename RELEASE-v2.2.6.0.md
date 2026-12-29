@@ -239,13 +239,26 @@ every check in *Before tagging* against the new head and re-pin this section.
 
 ## Tools and workers
 
-- **All three worker lanes hold.** No pin moved this cycle: kimi-code stays at
-  **2.9.0** (2.10.1 declares a Node `>=24.15.0` floor that is shared with the
-  LunarDepth lane and is a maintainer decision), OpenCode 2 stays at **v2.5.1**
-  (v2.6.x removed three worker controls), OpenCode v1 stays at **v1.19.6** (no
-  newer v1 tag). No candidate image was built or approved for a bump.
+- **All three worker lanes hold.** No pin moved this cycle. The merged
+  re-evaluation in
+  [!3566](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3566)
+  checked these exact candidates: **kimi-code 2.11.1**, **OpenCode 2 v2.6.7**
+  and **OpenCode v1 v1.19.6**. kimi-code stays at **2.9.0** — 2.10.0, 2.11.0 and
+  2.11.1 all declare an `engines.node` floor of `>=24.15.0`, shared with the
+  LunarDepth lane on the pinned Node 22.23.4 base, and the lane sets no
+  `engine-strict`, so this is an upstream-declared unsupported combination
+  rather than a demonstrated install failure; no install was attempted. The
+  2.11.1 bundle also has no reviewed `reviewedBundles` entry, so the image build
+  would fail closed. OpenCode 2 stays at **v2.5.1** — against the exact v2.6.7
+  tag the registry moved from 22 to 26 keys, removing **four** worker controls
+  (`env_secrets`, `identities`, `litellm`, `mcp_skills`) and adding eight, which
+  is wider than the three-control difference recorded for v2.6.4/v2.6.5. The
+  repository's own flag-pin gate was run unmodified against a v2.6.7 checkout
+  and fails closed. OpenCode v1 stays at **v1.19.6**, still the newest `v1.*`
+  tag. No candidate image was built or approved for a bump.
   ([WI#1231](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1231),
   [WI#1244](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1244),
+  [WI#1292](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1292),
   [!3400](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3400),
   [!3415](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3415),
   [worker record](docs/ops/WORKER-CONTAINERS.md).)
