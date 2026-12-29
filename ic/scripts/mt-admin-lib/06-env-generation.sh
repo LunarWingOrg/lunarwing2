@@ -1150,12 +1150,20 @@ _resolve_worker_base_url() {  # <env_path> <KEY> <flag_value> <inherited_default
   return 0
 }
 
-# An enabled worker must never render an empty base URL: the image placeholder
-# guard would kill the worker at startup. Fail the render with the fix instead.
+# WI#330/WI#1300: the renderer omits unresolved worker URLs. Only a confirmed
+# unselected lane (rc=1) may omit its URL. An unknown selection (rc=2) used
+# to skip this guard, even though a persistent error could still block the
+# later worker config write. Refuse before replacing the existing lunarwing.env.
 _require_enabled_worker_url() {  # <tenant> <worker> <KEY> <resolved_url>
-  local name="$1" worker="$2" key="$3" url="$4"
+  local name="$1" worker="$2" key="$3" url="$4" selection_rc=0
   [[ -z "$url" ]] || return 0
-  tenant_worker_enabled "$name" "$worker" || return 0
+  tenant_worker_enabled "$name" "$worker" || selection_rc=$?
+  if (( selection_rc == 1 )); then
+    return 0
+  fi
+  if (( selection_rc != 0 )); then
+    die "cannot confirm whether the $worker worker is selected for tenant '$name' in the ports registry, and no container-reachable LLM endpoint resolved for $key; refusing to render an env that could strand a selected worker at startup. Repair the registry, or pass --llm-base-url/--tensorzero-url with a reachable address, or set one explicitly: $0 configure-$worker $name --base-url <url>"
+  fi
   die "tenant '$name' has the $worker worker enabled but no container-reachable LLM endpoint to inherit (host loopback and overlay MagicDNS names are unreachable from worker containers). Pass --llm-base-url/--tensorzero-url with a reachable address, or set one explicitly: $0 configure-$worker $name --base-url <url>"
 }
 
