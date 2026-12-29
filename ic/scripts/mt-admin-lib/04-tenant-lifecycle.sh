@@ -2747,6 +2747,17 @@ upgrade_tenant_locked() {
   fi
 
   local build_lock_fd migrations_type previous_commit
+  # WI#1293: resolve the whole worker selection BEFORE the checkout, the build
+  # lock and the pre-stop lane flags, and refuse while the tenant still runs.
+  # The `if tenant_worker_enabled` gates below collapsed an unconfirmable read
+  # into "lane not selected", so a registry this path could not read prepared
+  # zero lane flags and stopped the tenant for an upgrade that silently dropped
+  # every worker lane. An unconfirmable registry is refused before any of that.
+  local upgrade_unconfirmed_lanes
+  upgrade_unconfirmed_lanes="$(tenant_worker_unconfirmed_lanes "$name" || true)"
+  [[ -z "$upgrade_unconfirmed_lanes" ]] \
+    || die "$(tenant_worker_selection_refusal "$name" "$upgrade_unconfirmed_lanes"); tenant '$name' was not stopped"
+
   say "acquiring build lock for checkout ..."
   # run-294 TJ-12: fail fast instead of blocking silently on an inherited build
   # lock (WI#526 class) while other tenants wait.
@@ -2769,16 +2780,6 @@ upgrade_tenant_locked() {
   if [[ "$INIT_SYSTEM" == openrc ]] && tenant_proxy_enabled "$name"; then
     validate_openrc_proxy_env "$name" || die "proxy validation failed; tenant was not stopped"
   fi
-
-  # WI#1293: resolve the whole selection BEFORE the pre-stop lane flags are
-  # prepared, and refuse while the tenant still runs. Each `if
-  # tenant_worker_enabled` below collapsed an unconfirmable read into "lane not
-  # selected", so a registry this path could not read built no candidates and
-  # stopped the tenant for an upgrade that silently dropped its worker lanes.
-  local upgrade_unconfirmed_lanes
-  upgrade_unconfirmed_lanes="$(tenant_worker_unconfirmed_lanes "$name" || true)"
-  [[ -z "$upgrade_unconfirmed_lanes" ]] \
-    || die "$(tenant_worker_selection_refusal "$name" "$upgrade_unconfirmed_lanes"); tenant '$name' was not stopped"
 
   # WI#456: preflight the opencode2 builder floor while the tenant still runs.
   # build_opencode2_worker refuses a below-floor builder; the pre-stop candidate
