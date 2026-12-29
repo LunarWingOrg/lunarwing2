@@ -42,7 +42,7 @@ turned.
   specific error `unknown_voice`.
   ([WI#1252](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1252),
   [!3437](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3437),
-  [evidence](docs/ops/WI1252_LIVE_VOICE_CHECKS.md).)
+  [evidence](../ops/WI1252_LIVE_VOICE_CHECKS.md).)
 - **A Hermes agent migrates end to end.** A real Hermes installation was
   imported into a fresh disposable LunarWing PostgreSQL tenant over Engine V2
   and exercised after restart; the second run was against the repaired tree
@@ -54,8 +54,8 @@ turned.
   [WI#1249](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1249),
   [WI#1251](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1251),
   [WI#312](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/312),
-  [live acceptance](docs/ops/ITEM252_KAWARIMI_LIVE_ACCEPTANCE.md),
-  [rehearsal](docs/ops/ITEM1249_KAWARIMI_REHEARSAL.md).)
+  [live acceptance](../ops/ITEM252_KAWARIMI_LIVE_ACCEPTANCE.md),
+  [rehearsal](../ops/ITEM1249_KAWARIMI_REHEARSAL.md).)
 - **Tenant port allocation validates before it publishes.** mt-admin now
   rejects out-of-range and duplicate worker reservations before writing the
   registry, and both v18 migration paths use the effective ranges and preserve
@@ -95,7 +95,7 @@ turned.
   ([WI#1148](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1148),
   [!3399](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3399),
   [!3454](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3454),
-  [status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md).)
+  [status](../ops/DARKIRC-KEYEXCHANGE-STATUS.md).)
 
 ## Security and reliability
 
@@ -111,15 +111,15 @@ turned.
   inventory only. Exit code 2 means the exchange is blocked, including when
   the bindings are unavailable.
   ([WI#1240](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1240),
-  [plan](docs/plans/OMEMO_PQ_EXTENSION_PLAN.md),
-  [inventory](docs/security/crypto-inventory.md).)
+  [plan](../plans/OMEMO_PQ_EXTENSION_PLAN.md),
+  [inventory](../security/crypto-inventory.md).)
 - **Two dependency fixes followed the crate security audit.** The audit
   at `effa8d933` checked all **15** standing advisory acceptances against
   RustSec `c5d0516f4`. It found no unaccepted reachable vulnerability,
   unsoundness finding or yanked pin. Both subsequent fixes preserve the same
   15 acceptances in `ic/deny.toml`.
   ([WI#1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227),
-  [audit](docs/ops/v2.2.6.0_CARGO_DENY_AUDIT.md).)
+  [audit](../ops/v2.2.6.0_CARGO_DENY_AUDIT.md).)
   - **Linux credential storage (RUSTSEC-2026-0724).** LunarWing now uses
     `secret-service 6.0.0` with `zbus 6.9.0`. This removes the `zvariant` 4
     and `zbus_names` 3 dependency chains from the daemon and XMPP bridge.
@@ -130,7 +130,7 @@ turned.
     stays at `0.40.0`.
     ([WI#1301](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1301),
     [!3583](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3583),
-    [patch details](ic/patches/eventsource-stream/LUNARWING-PATCH.md).)
+    [patch details](../../ic/patches/eventsource-stream/LUNARWING-PATCH.md).)
 - **Secret-history scanning is optional.** v2.2.5.1 retired the blocking
   history check and its commit-bound baseline. Operators can now schedule
   `secret-history-advisory` to scan project history. A separate merge request
@@ -186,7 +186,7 @@ turned.
   [WI#1292](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1292),
   [!3400](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3400),
   [!3415](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3415),
-  [worker record](docs/ops/WORKER-CONTAINERS.md).)
+  [worker record](../ops/WORKER-CONTAINERS.md).)
 - **The five worker images, sandbox and CI share Debian snapshot
   `20261219T084158Z`.** All five worker candidates built, pushed and passed
   their scans on [master pipeline 10790](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10790).
@@ -221,8 +221,8 @@ turned.
   and import, the LunarVoice map and the GitLab tool.
   ([WI#1243](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1243),
   [WI#1248](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1248),
-  [evidence](docs/ops/wi-1243-evidence/README.md),
-  [report](docs/ops/WI1248_FEATURE_TEST.md).)
+  [evidence](../ops/wi-1243-evidence/README.md),
+  [report](../ops/WI1248_FEATURE_TEST.md).)
 - **Two reported issues could not be reproduced.** The checks covered
   [interactive chat clearing failures for unexecuted tools](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1275)
   and [DarkIRC Stage B cancellation after rollback](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1276).
@@ -245,9 +245,9 @@ turned.
   checks that `python3 -I` can import `tomllib` in a cleared environment with
   `PATH=/usr/bin:/bin`. An interpreter available only under `/usr/local/bin`
   suffices for Stage B but fails the Stage C preflight.
-  ([multi-tenant guide](docs/ops/DARKIRC-MULTITENANT.md),
-  [interop runbook](docs/ops/OMEMO_PQ_INTEROP_RUNBOOK.md),
-  [Stage C runbook](docs/ops/DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md).)
+  ([multi-tenant guide](../ops/DARKIRC-MULTITENANT.md),
+  [interop runbook](../ops/OMEMO_PQ_INTEROP_RUNBOOK.md),
+  [Stage C runbook](../ops/DARKIRC-STAGE-C-ROUNDTRIP-RUNBOOK.md).)
 
 ## Compatibility
 
@@ -288,7 +288,7 @@ Multica. For existing tenants, verify the deployed worker images during upgrade.
    job releases the turn, the result arrives as a live notice on the original
    `thread_id` without a `message_id` or `client_turn_id`. Chat history has
    no separate row for that response. See
-   [`docs/guides/GATEWAY_CHAT_API.md`](docs/guides/GATEWAY_CHAT_API.md).
+   [`docs/guides/GATEWAY_CHAT_API.md`](../guides/GATEWAY_CHAT_API.md).
 5. **A sandbox job keeps its first recorded outcome.** For deferred `wait=true`
    Docker jobs, the first successful write of a terminal status wins. Later
    callbacks, cancellations and waiters cannot overwrite it. Reaching the
@@ -337,7 +337,7 @@ Multica. For existing tenants, verify the deployed worker images during upgrade.
    readiness, and the systemd counterpart of the OpenRC hardening is still open
    ([WI#1280](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1280)).
    See the recovery guidance in
-   [`docs/ops/WORKER-CONTAINERS.md`](docs/ops/WORKER-CONTAINERS.md)
+   [`docs/ops/WORKER-CONTAINERS.md`](../ops/WORKER-CONTAINERS.md)
    ([WI#1283](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1283)).
 9. **Re-check port reservations on an existing fleet.** The allocator now
    refuses duplicate and out-of-range worker reservations, but it does not
@@ -368,7 +368,7 @@ Multica. For existing tenants, verify the deployed worker images during upgrade.
    ([WI#1288](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1288),
    [!3564](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3564),
    [!3570](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3570),
-   [worker configuration guide](docs/ops/WORKER-CONTAINERS.md).)
+   [worker configuration guide](../ops/WORKER-CONTAINERS.md).)
 13. **If worker selection is unknown, check the upgrade log before restarting.**
    Check the last completed stage and any rollback, then repair the named
    entries in the ports registry. If provisioning stopped early, finish it
@@ -376,7 +376,7 @@ Multica. For existing tenants, verify the deployed worker images during upgrade.
    If startup completed and only the worker refresh
    failed, retry `refresh-worker-containers <tenant>`. After it succeeds,
    run `start-tenant <tenant>` to recreate the removed containers. See the
-   [worker recovery instructions](docs/ops/WORKER-CONTAINERS.md#rebuilt-image-rollout-image-id-contract).
+   [worker recovery instructions](../ops/WORKER-CONTAINERS.md#rebuilt-image-rollout-image-id-contract).
 14. **For repeated connection refusals, check `worker-failure-log`.** The
    daemon logs each five-minute probe while refusals continue. The report
    includes task-container and service state, flags incomplete reads and
@@ -410,7 +410,7 @@ Multica. For existing tenants, verify the deployed worker images during upgrade.
 - **DarkIRC live-host acceptance is still open.** The source and local
   validation are complete, but the OpenRC and systemd-user H3 runs have not been
   recorded, and Stage D and delivery remain disabled
-  ([status](docs/ops/DARKIRC-KEYEXCHANGE-STATUS.md),
+  ([status](../ops/DARKIRC-KEYEXCHANGE-STATUS.md),
   [WI#1111](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1111)).
 - **A legacy `state/darkirc` mode is not repaired automatically.** The OpenRC
   unit re-applies mode `0700`, but the systemd-user unit has no counterpart, so
