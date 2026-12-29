@@ -1440,6 +1440,15 @@ main() {
       # the wrapper rebuilds exactly the lanes the mt-admin path does instead of
       # claiming skew protection while it only rebuilt pebble.
       if [[ "$cand_all_enabled" == true ]]; then
+        # WI#1293: every managed lane is read BEFORE any lane is selected. A
+        # read this run cannot confirm used to collapse into "not enabled", so
+        # --enabled built nothing and reported success on a registry it could
+        # not read. One indeterminate lane now refuses the whole build, before
+        # the upgrade lock is taken and long before the tenant is stopped.
+        local cand_unconfirmed
+        cand_unconfirmed="$(tenant_worker_unconfirmed_lanes "$cand_name" || true)"
+        [[ -z "$cand_unconfirmed" ]] \
+          || die "$(tenant_worker_selection_refusal "$cand_name" "$cand_unconfirmed"); refusing to build zero worker candidates for '$cand_name'"
         cand_pebble="false" cand_oc="false" cand_kimi="false" cand_oc2="false" cand_lunardepth="false"
         tenant_worker_enabled "$cand_name" pebble    && cand_pebble="true"
         tenant_worker_enabled "$cand_name" opencode  && cand_oc="true"
