@@ -169,7 +169,7 @@ every check in *Before tagging* against the new head and re-pin this section.
   the same **15** IDs at this head. Wasmtime and `wasmtime-wasi` stay at
   `48.0.12` with the matching `[bans]` floors. The audit's coverage point stays
   `effa8d933` at its original date and scope; the pinned head of this draft is
-  **563** commits later, over **71** changed non-vendor `.rs` paths and **30**
+  **619** commits later, over **72** changed non-vendor `.rs` paths and **30**
   changed `ic/vendor/` directories.
   `ic/Cargo.toml` is the only changed non-vendor Cargo manifest. It adds the
   private-mount `darkirc_stage_c_helper` test executable and five direct dev
@@ -466,7 +466,7 @@ final publication gates.
   still delay delivery, and the retained page does not survive a process
   restart; durable recovery is separate.
 - **The crate audit's coverage point is behind this draft's head.** The audit
-  re-verified at `effa8d933`; **563** commits, **71** changed non-vendor `.rs`
+  re-verified at `effa8d933`; **619** commits, **72** changed non-vendor `.rs`
   paths and **30** changed `ic/vendor/` directories landed after it.
   `ic/Cargo.toml` is the only changed non-vendor Cargo manifest. It adds one
   private-mount test executable and five direct dev dependencies, drops a dead
