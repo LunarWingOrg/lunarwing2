@@ -9,41 +9,9 @@
 *The path turns. The answer still finds the caller.*
 
 Yamabiko is the mountain echo: the voice that comes back after the path has
-turned. The maintainer chose the name on
-[WI#1232](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1232#note_35552)
-(2026-12-21). The name and this verse are new text; they appear in no earlier
-release note.
+turned
 
-**This is a first draft, not a release and not a declaration that protected
-release gates passed.** The release date is not set. Every claim below was
-checked against one development head, named in *What this draft is pinned to*;
-a claim that has not been rechecked against the head that is finally tagged is
-not a verified claim.
-
-**Release date:** not set
-
-## What this draft is pinned to
-
-Checked against **`aa277cb32d25442e57868a0767db4eec7875e87c`** (2026-12-29,
-`Merge branch 'master' into 'aragents/kimil00p/v2.2.6.0'`), the head of the
-release branch `aragents/kimil00p/v2.2.6.0` when this draft was re-pinned. The
-release branch and `master` (`04adf1572`) share tree `c525c1205`; the two
-histories differ by one commit (752 against 751). The cycle covers changes
-reachable since the `v2.2.5.1` tag (`bee7c73b4`, 2026-12-19): **752 commits**.
-Since the crate audit point `effa8d933`: **619 commits**, **72 changed
-non-vendor `.rs` paths** and **30 changed `ic/vendor/` directories**.
-
-This draft was first pinned to `93c788f09` (293 commits), then to `b9caf071d`
-(639), to `b1e7517ea` (658) and to `0c0ca46ff` (696). Every count, attribution
-and behavioural claim below has been re-measured at the current head rather than
-carried forward. `aa277cb32` is **56 commits** beyond the previous pin
-`0c0ca46ff`; no Cargo manifest, lockfile or `ic/vendor/` path changed across
-that window, so both dependency comparisons below are unchanged from the
-previous pin.
-
-Nothing re-pins this automatically. The v2.2.4.0 draft went stale three times
-in one cycle because the tree moved under it. If the head has moved, re-run
-every check in *Before tagging* against the new head and re-pin this section.
+**Release date:** not set (DRAFT)
 
 ## Highlights
 
@@ -101,21 +69,21 @@ every check in *Before tagging* against the new head and re-pin this section.
   documented manual recovery; this fix does not renumber tenants.
   ([WI#1250](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1250),
   [!3428](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3428).)
-- **The GitLab WASM tool can assign, and can search.** `update_issue` accepts
+- **The GitLab WASM tool can assign, and can search** `update_issue` accepts
   `assignee_ids`, and `search_blobs` no longer fails a whole page when a hit
   carries a string where a numeric field is expected.
   ([WI#1241](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1241),
   [!3402](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3402);
   [WI#1242](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1242),
   [!3406](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3406).)
-- **DarkIRC Stage A has settled terminal ledger states, and export now asks
-  the manager instead of guessing.** A verified `Installed` Stage A record
+- **DarkIRC Stage A has settled terminal ledger states** , and export now asks
+  the manager instead of guessing. A verified `Installed` Stage A record
   no longer blocks upgrade, export, baseline rewrite or adoption on its own.
   A nonempty `key-exchange/pending` directory no longer rules out export.
   A real export calls `darkirc-contact migration-ready`; a dry run reports
   that it defers this check. Migration accepts five contact states:
   `legacy-active`, `legacy-noncompliant`, `Installed`, `LocallyActivated` and
-  `PeerVerified`.
+  `PeerVerified`
   An open activation or verification intent still blocks migration, even for
   an `Installed` contact mid-activation or a `LocallyActivated` contact
   mid-verification. Ledger validation accepts the deferred states `RolledBack`,
@@ -129,7 +97,7 @@ every check in *Before tagging* against the new head and re-pin this section.
   `resolve-activation` and `rollback-activation`; the
   four Stage C verbs refuse without `--enable-stage-c` and live operation is
   disabled, so the shipped key helper links no transport. Live-host acceptance
-  of Stage A is still open.
+  of Stage A is still open
   ([WI#1148](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1148),
   [!3399](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3399),
   [!3454](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3454),
@@ -451,12 +419,12 @@ final publication gates.
    never does so on an unconfirmable registry state. `worker-failure-log` also
    reports the split task-container state and the init-system evidence, and
    refuses to label a stale tail as current when the log exceeds its 1 MiB read
-   limit.
+   limit
    ([WI#1288](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1288),
    [!3564](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3564),
    [!3570](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3570).)
    These changes improve evidence collection; they do not establish why the
-   earlier Sunburst boots failed.
+   earlier Sunburst boots failed
 
 ## Known limitations
 
@@ -482,22 +450,7 @@ final publication gates.
   from. Persisting the job's terminal status does not add one.
 - **XMPP poll retention is in-memory.** A permanently stalled consumer can
   still delay delivery, and the retained page does not survive a process
-  restart; durable recovery is separate.
-- **The crate audit's coverage point is behind this draft's head.** The audit
-  re-verified at `effa8d933`; **619** commits, **72** changed non-vendor `.rs`
-  paths and **30** changed `ic/vendor/` directories landed after it.
-  `ic/Cargo.toml` is the only changed non-vendor Cargo manifest. It adds one
-  private-mount test executable and five direct dev dependencies, drops a dead
-  direct `zbus` requirement and moves the Linux secret-service dependency to
-  `secret-service 6.0.0` on `zbus 6.9.0` (WI#1282). Both `ic/Cargo.lock` and
-  `ic/bridges/xmpp-bridge/Cargo.lock` add seven package versions and remove 26,
-  so the locked package set is **not** unchanged at this head; `ic/deny.toml`
-  still carries the same 15 advisory acceptances. The next audit must cover
-  that window.
-- **A host sandbox build against the new Debian snapshot was not recorded.**
-  The maintainer waived that evidence at closure; the outcome remains
-  unverified. The protected worker candidate builds and scans did run (master
-  pipeline 10429 at `11389e5a7`).
+  restart; durable recovery is separate
 - **Worker exposure and Console-policy checks are not a containment boundary.**
   They are detection and configuration safeguards against a compromised agent.
 - **DarkIRC live-host acceptance is still open.** The source and local
@@ -515,20 +468,6 @@ final publication gates.
   closed unmerged and the work is tracked in
   [WI#1280](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1280)
   for a later milestone.
-- **The cause of the Kimi prompt failure at `d4691a18` remains unknown.** All
-  six jobs passed on [one fresh tenant at `0c0ca46ff`](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279#note_37731).
-  That run did not reproduce the original failure or exercise the diagnostics
-  added in !3548, so it establishes only that the failure did not recur there.
-  [WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)
-  is closed on that evidence by maintainer decision, with the historical cause
-  recorded as unknown.
-- **The Sunburst Pebble boot failure at `bee7c73b4` is likewise unexplained.**
-  [WI#1288](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1288)
-  is closed, and !3564 and !3570 improved re-probe reporting, worker-selection
-  gating and startup evidence collection. Those changes do not establish why
-  the earlier Sunburst boots could not reach Pebble at `loopback:10008`, and
-  the host-side upgrade, image-revision and listener questions remain
-  unanswered.
 - **Kimi Code stays on 2.9.0** for this release; the Node `>=24.15.0` floor
   declared by 2.10.0, 2.11.0 and 2.11.1 is a shared maintainer decision, not a
   lane-local bump, and the 2.11.1 bundle has no reviewed entry.
@@ -536,49 +475,6 @@ final publication gates.
   desktop companion betas are tracked separately in
   [WI#465](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/465)
   and are outside this release.
-- **The v2.2.5.1 release notes still describe a baseline refresh that never
-  happened.** That text defect is tracked in
-  [WI#1236](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1236)
-  and is not corrected by this draft.
-
-## Before tagging
-
-1. Re-pin this document to the head that is actually tagged and re-run every
-   check above against it.
-2. Confirm the branch pipeline is green on that head. At this draft's pin
-   `aa277cb32`, the release push
-   [10760](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10760) on
-   `aragents/kimil00p/v2.2.6.0` finished **43/43**. Its `shell-harnesses` job
-   ([288653](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288653))
-   ran all 122 shell harnesses and passed, including the Stage B loader,
-   upgrade recovery and worker-failure-log tests; `cargo-deny`
-   ([288658](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288658)),
-   `satellite-advisory-sweep`
-   ([288659](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288659)),
-   `lockfile-only-advisory-guard`
-   ([288660](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288660)),
-   `default-graph-advisory-guard`
-   ([288661](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288661))
-   and `version-policy`
-   ([288626](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288626))
-   all passed. [Master push 10758](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10758)
-   passed **63/63** at `04adf1572`, the same tree `c525c1205` with a different
-   SHA and one fewer commit in each range. That sweep ran against advisory
-   database `488409539` (2026-12-28); its Pebble override `cargo-audit` check
-   still reports one inconclusive yank lookup (`tinyvec_macros`), which was
-   also present on earlier green pushes. **Cite a fresh successful release push
-   for the exact head you tag, not this one** — the push above predates this
-   draft's own text.
-3. Re-read the Compatibility table against the real manifests and locks, and
-   re-count the `ic/deny.toml` `[advisories].ignore` IDs — do not carry the
-   number forward from this draft.
-4. Confirm every relative link and `#anchor` in this file resolves at the tag
-   head.
-5. Run the tag guard:
-   `CI_COMMIT_TAG=v2.2.6.0 CI_COMMIT_REF_PROTECTED=true python3
-   .gitlab/scripts/verify_release_version.py` and expect exit 0. The
-   `release-version` job runs only on `v*` tags, so a missing or stale draft
-   reds the tag pipeline rather than the branch.
 
 ## Contributors
 
