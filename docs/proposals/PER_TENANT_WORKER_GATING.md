@@ -85,3 +85,48 @@ threading the same flags through import's `add-tenant` call.
   the operator's choice, unchanged semantics).
 - Not tearing down already-running workers on disable (one-directional, like
   darkirc; teardown remains a manual op).
+
+## The gate is fail-closed on unknown registry state (WI#1293)
+
+The reader above has since become a three-state gate and gained a single
+definition. `tenant_worker_enabled <name> <worker>` returns:
+
+| rc | meaning |
+|----|---------|
+| 0 | selected |
+| 1 | unselected (an absent key is unselected) |
+| 2 | **unknown** — the registry could not be confirmed |
+
+Unknown is not unselected. A corrupt document, a multi-document file, an
+array-valued `tenants`, or a non-boolean flag (string `"true"`, explicit `null`)
+all return 2, so a read that cannot confirm the operator's choice never
+authorizes a cleanup or a silent skip.
+
+The single definition lives in `ic/scripts/mt-admin-lib/00-worker-selection.sh`.
+It is sourced by `mt-admin-lib/00-common.sh` (so every mt-admin call site has
+it) and directly by `ic/scripts/lunarwing-port-drift-preflight.sh`. **No caller
+may re-declare it** — the fail-open divergence WI#1293 fixed existed precisely
+because the drift preflight carried its own two-state copy.
+
+Helpers in the same module:
+
+- `LUNARWING_MANAGED_WORKER_LANES` — the lanes every call site iterates.
+- `tenant_worker_unconfirmed_lanes <name>` — prints every lane whose read
+  returned 2, and returns 0 when at least one did. Callers that act on a subset
+  of lanes must run this **first**: a clean read on one lane must never hide an
+  indeterminate neighbour inside a pass that reports success.
+- `tenant_worker_selection_refusal <name> <lanes>` — the named refusal text.
+
+Call sites that must refuse on rc=2 rather than skip lanes:
+
+- `lunarwing-port-drift-preflight.sh` — marks a FAIL per unconfirmable lane
+  instead of skipping its Quadlet port checks.
+- `upgrade_refresh_worker_containers` (`mt-admin refresh-worker-containers`) —
+  refuses the whole pass before touching a container.
+- `build-worker-candidates --enabled` — refuses before taking the upgrade lock,
+  long before the tenant is stopped.
+- `upgrade_tenant_locked` (direct upgrade) — refuses before the checkout and
+  the build lock, while the tenant still runs.
+- `worker_failure_log` — prints `enabled: unknown` rather than `enabled: false`.
+
+Regression harness: `ic/scripts/tests/test-worker-selection-unknown.sh`.
