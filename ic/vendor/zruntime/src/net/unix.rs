@@ -24,7 +24,7 @@
 use std::{
     fmt,
     future::poll_fn,
-    io::{self, IoSlice, Read},
+    io::{self, IoSlice, IoSliceMut, Read},
     net::Shutdown,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
@@ -39,7 +39,7 @@ use std::{
 use futures_core::Stream;
 use futures_io::{AsyncRead, AsyncWrite};
 
-use super::{connect, set_nosigpipe};
+use super::{connect, set_nosigpipe, vectored};
 use crate::{AsyncIo, Local, Mode, Runtime, coop};
 
 /// A unix-domain socket server, listening for connections.
@@ -171,6 +171,12 @@ where
     /// listener's [`runtime`](UnixListener::runtime). On Apple's platforms an accept that finds no
     /// descriptor left closes the connection instead: the error does not repeat, but the connection
     /// is lost.
+    ///
+    /// On Apple's platforms, the stream has `SO_NOSIGPIPE` from the listener, unless its connection
+    /// was made before [`from_std`](UnixListener::from_std) set that option there. If the option
+    /// can not be set on such a stream any more, as the peer has gone, this fails with
+    /// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted). The next call takes the next
+    /// connection.
     ///
     /// # Cancel safety
     ///
@@ -533,12 +539,13 @@ where
     ///
     /// # Example
     ///
-    /// A file descriptor received along with the bytes, through the `recvmsg` of the zocket crate,
-    /// from a peer that sends it through the crate's `sendmsg`.
+    /// The client sends a file descriptor along with the bytes, and the server receives both. Both
+    /// sides wrap their streams in a `zocket::Socket`.
     ///
     /// ```
-    /// use std::{io::IoSlice, os::fd::AsFd};
+    /// use std::os::fd::AsFd;
     ///
+    /// use zocket::{Message, Socket};
     /// use zruntime::{LocalRuntime, net::unix::UnixStream};
     ///
     /// let runtime = LocalRuntime::new()?;
@@ -547,16 +554,21 @@ where
     ///
     /// runtime.block_on(async {
     ///     let fds = [pipe.as_fd()];
+    ///     let message = Message::new(b"ping").with_fds(&fds);
     ///     client
-    ///         .write_with(|stream| zocket::sendmsg(stream, &[IoSlice::new(b"ping")], &fds))
+    ///         .write_with(|stream| Socket::new(stream).send(&message))
     ///         .await?;
     ///
     ///     let mut bytes = [0; 4];
-    ///     let received = server
-    ///         .read_with(|stream| zocket::recvmsg(stream, &mut bytes))
+    ///     let (len, fds) = server
+    ///         .read_with(|stream| {
+    ///             let message = Socket::new(stream).recv(&mut bytes)?;
+    ///
+    ///             Ok((message.bytes().len(), message.into_fds()))
+    ///         })
     ///         .await?;
-    ///     assert_eq!(&bytes[..received.len], b"ping");
-    ///     assert_eq!(received.fds.len(), 1);
+    ///     assert_eq!(&bytes[..len], b"ping");
+    ///     assert_eq!(fds.len(), 1);
     ///     # Ok::<_, std::io::Error>(())
     /// })?;
     /// # Ok::<_, std::io::Error>(())
@@ -582,8 +594,8 @@ where
     /// tasks can do this at once.
     ///
     /// On unix, a write to a peer that has gone away raises `SIGPIPE` unless the operation sends
-    /// with `MSG_NOSIGNAL`, as the writes of this type do. Apple's platforms have no such flag, so
-    /// there the stream has `SO_NOSIGPIPE` set instead, which makes such a write fail too.
+    /// with `MSG_NOSIGNAL`. On Apple's platforms, such a write fails with an error even without
+    /// that flag, because the stream has `SO_NOSIGPIPE` set there.
     ///
     /// # Cancel safety
     ///
@@ -643,6 +655,14 @@ where
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut &*self).poll_read(cx, buf)
     }
+
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut &*self).poll_read_vectored(cx, bufs)
+    }
 }
 
 impl<M> AsyncWrite for UnixStream<M>
@@ -655,6 +675,14 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut &*self).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut &*self).poll_write_vectored(cx, bufs)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -677,13 +705,20 @@ where
     ) -> Poll<io::Result<usize>> {
         self.io.poll_read_with(cx, |mut stream| stream.read(buf))
     }
+
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.io
+            .poll_read_with(cx, |stream| vectored::read(stream, bufs))
+    }
 }
 
-// A write is zocket's `sendmsg`, which sends with `MSG_NOSIGNAL` where the platform has it, and
-// not std's `Write for &UnixStream`, which does so only from a release later than this crate's
-// MSRV: a write to a peer that has gone must be an error and never a `SIGPIPE`. The vectored
-// methods are left to the traits' defaults, which write the first buffer that is not empty, so
-// that they send as this does: std's vectored write sends without the flag.
+// A write is zocket's `Socket::send`, which sends with `MSG_NOSIGNAL` where the platform has it,
+// and not std's `Write for &UnixStream`, which does so only from a release later than this crate's
+// MSRV: a write to a peer that has gone must be an error and never a `SIGPIPE`.
 impl<M> AsyncWrite for &UnixStream<M>
 where
     M: Mode,
@@ -694,8 +729,17 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.io.poll_write_with(cx, |stream| {
-            zocket::sendmsg(stream, &[IoSlice::new(buf)], &[])
+            zocket::Socket::new(stream).send(&zocket::Message::new(buf))
         })
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.io
+            .poll_write_with(cx, |stream| vectored::write(stream, bufs))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -864,6 +908,14 @@ where
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut &self.stream).poll_read(cx, buf)
     }
+
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut &self.stream).poll_read_vectored(cx, bufs)
+    }
 }
 
 impl<M> fmt::Debug for ReadHalf<M>
@@ -979,6 +1031,14 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut &self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut &self.stream).poll_write_vectored(cx, bufs)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1283,11 +1343,12 @@ where
     /// [`connect`](UnixDatagram::connect), or create it with [`pair`](UnixDatagram::pair).
     pub async fn send(&self, buf: &[u8]) -> io::Result<usize> {
         // Not std's `send`: that is a plain `write(2)`, which raises `SIGPIPE` on the BSDs and on
-        // Apple's platforms after a `shutdown` of the write half. zocket's `sendmsg` sends with
-        // `MSG_NOSIGNAL` where there is one, as a stream's writes do. `send_to` stays std's, which
-        // sends with that flag where there is one.
+        // Apple's platforms after a `shutdown` of the write half. zocket's `Socket::send` sends
+        // with `MSG_NOSIGNAL` where there is one, as a stream's writes do. `send_to` stays std's,
+        // which sends with that flag too, but not on Apple's platforms, where the socket has
+        // `SO_NOSIGPIPE` set.
         self.io
-            .write_with(|socket| zocket::sendmsg(socket, &[IoSlice::new(buf)], &[]))
+            .write_with(|socket| zocket::Socket::new(socket).send(&zocket::Message::new(buf)))
             .await
     }
 
@@ -1371,8 +1432,8 @@ where
     /// tasks can do this at once.
     ///
     /// On unix, a write to a peer that has gone away raises `SIGPIPE` unless the operation sends
-    /// with `MSG_NOSIGNAL`, as the writes of this type do. Apple's platforms have no such flag, so
-    /// there the socket has `SO_NOSIGPIPE` set instead, which makes such a write fail too.
+    /// with `MSG_NOSIGNAL`. On Apple's platforms, such a write fails with an error even without
+    /// that flag, because the socket has `SO_NOSIGPIPE` set there.
     ///
     /// The wait for the socket to be writable only works for a datagram to the socket's connected
     /// peer, sent without an address of its own. Linux reports a socket that sends to an address of
@@ -1543,8 +1604,17 @@ where
         stream: std::os::unix::net::UnixStream,
         address: SocketAddr,
     ) -> io::Result<(UnixStream<M>, SocketAddr)> {
-        // std's `accept` leaves the accepted socket in blocking mode on Linux, which `from_std`
-        // sets right.
-        UnixStream::from_std(&self.io.runtime(), stream).map(|stream| (stream, address))
+        // std's `accept` leaves the accepted socket in blocking mode on Linux.
+        stream.set_nonblocking(true)?;
+        // On Apple's platforms this fails with `EINVAL` if the stream did not get `SO_NOSIGPIPE`
+        // from the listener, and its peer has gone. A caller would take that for the error of a
+        // socket that is not listening.
+        set_nosigpipe(&stream).map_err(|e| match e.raw_os_error() {
+            Some(libc::EINVAL) => io::Error::from_raw_os_error(libc::ECONNABORTED),
+            _ => e,
+        })?;
+        let io = AsyncIo::from_nonblocking(&self.io.runtime(), stream)?;
+
+        Ok((UnixStream { io }, address))
     }
 }

@@ -40,7 +40,10 @@ use criterion::{
     criterion_main, measurement::Measurement,
 };
 use futures::future::{self, try_join_all};
-use zruntime::{Event, Shared, SharedRuntime, Task, lock};
+use zruntime::{
+    Shared, SharedRuntime, Task,
+    sync::{Event, lock},
+};
 
 #[path = "common/cpus.rs"]
 mod cpus;
@@ -238,7 +241,7 @@ type BoxedWriter = Box<dyn FrameWriter>;
 /// tasks (a connection's signals and, on a server, its incoming calls), and bounded where it
 /// stands in for a transport (`channel_pair`'s in-process channel), so that a full queue
 /// backpressures its writer exactly as zbus's own `Channel`, built on
-/// `zruntime::broadcast`, does.
+/// `zruntime::sync::broadcast`, does.
 struct Queue<T> {
     items: Mutex<VecDeque<T>>,
     capacity: Option<usize>,

@@ -1,4 +1,5 @@
-//! Tests of [`OnceCell`], a cell that is set once and whose value tasks can wait for.
+//! Tests of `OnceCell`, a cell that is set once and whose value tasks can wait for, in both
+//! flavours: [`crate::lock::OnceCell`] and [`crate::sync::lock::OnceCell`].
 //!
 //! Most of these drive the futures of a cell by hand, polling each with a waker that goes nowhere,
 //! and hold an initialiser in the middle of its work with a future that stays pending until the
@@ -11,20 +12,21 @@
 //! that runs, and fails or succeeds as that initialiser does, where no other initialiser is in
 //! line. Then come what a value does to the wakers of the tasks that wait for it, which are those
 //! of `wait`, of the initialisers that wait their turn and of `set`, the last two let out all
-//! together rather than one behind the other, and the smaller conveniences (borrowing the value,
-//! taking it back, making a cell, printing it).
+//! together rather than one behind the other, and one of which may come back into the cell, and the
+//! smaller conveniences (borrowing the value, taking it back, making a cell, printing it).
 //!
-//! The last three drive cells from many threads at once. The first has threads ask for the value of
-//! one cell together and checks that one initialiser runs and every thread gets its value; the
-//! second that threads waiting for a value are all released by the one that initialises it; the
-//! third that a value set racing the start of a wait is not missed. All three are shrunk under
-//! Miri, which runs them far more slowly.
+//! The last three drive cells of `sync` from many threads at once. The first has threads ask for
+//! the value of one cell together and checks that one initialiser runs and every thread gets its
+//! value; the second that threads waiting for a value are all released by the one that initialises
+//! it; the third that a value set racing the start of a wait is not missed. All three are shrunk
+//! under Miri, which runs them far more slowly.
 
 use std::{
     any::Any,
     cell::Cell,
     future::{Future, poll_fn},
     panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -37,399 +39,467 @@ use futures::executor::block_on;
 use ntest::timeout;
 
 use super::{counting_waker, handoff, linger, poll_once, poll_with, ready};
-use crate::{lock::OnceCell, tests::yield_now};
+use crate::{
+    sync::lock::OnceCell,
+    tests::{
+        flavours::{in_both_flavours, waker_running},
+        yield_now,
+    },
+};
 
-/// A new cell has no value, which `get` reports without waiting; once a value is set, `get` hands
-/// it out.
-#[test]
-fn get_finds_no_value_until_one_is_set() {
-    let cell = OnceCell::new();
-    assert_eq!(cell.get(), None);
-
-    assert_eq!(ready(cell.set(1)), Ok(&1));
-
-    assert_eq!(cell.get(), Some(&1));
+/// What the tests in the flavour for the tasks of one thread run with.
+mod local {
+    pub(super) use crate::lock::OnceCell;
 }
 
-/// `get_or_init` calls its closure on a cell with no value, and hands out what the future it makes
-/// resolves to. Later calls hand out that same value, the very same reference, and call no closure
-/// of their own.
-#[test]
-fn get_or_init_runs_its_closure_once_and_hands_back_the_same_value() {
-    let cell = OnceCell::new();
-    let runs = Cell::new(0);
-
-    let first = ready(cell.get_or_init(|| {
-        runs.set(runs.get() + 1);
-        async { 1 }
-    }));
-    let second = ready(cell.get_or_init(|| {
-        runs.set(runs.get() + 1);
-        async { 2 }
-    }));
-
-    assert_eq!((first, second), (&1, &1));
-    assert!(std::ptr::eq(first, second));
-    assert_eq!(runs.get(), 1);
+/// What the tests in the flavour that threads share run with.
+mod sync {
+    pub(super) use crate::sync::lock::OnceCell;
 }
 
-/// An initialiser that comes while another runs waits for it, and hands out the value that one sets
-/// without calling its own closure. Until the first initialiser's future completes, the cell has no
-/// value for `get` to find.
-#[test]
-fn a_concurrent_initialiser_waits_for_the_first_and_gets_its_value() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let second_runs = Cell::new(0);
-    let mut first = Box::pin(cell.get_or_init(|| gate.hold(1)));
-    let mut second = Box::pin(cell.get_or_init(|| {
-        second_runs.set(second_runs.get() + 1);
-        gate.hold(2)
-    }));
-    assert!(poll_once(&mut first).is_pending());
-    assert!(poll_once(&mut second).is_pending());
-    assert_eq!(cell.get(), None);
+in_both_flavours! {
+    /// A new cell has no value, which `get` reports without waiting; once a value is set, `get`
+    /// hands it out.
+    fn get_finds_no_value_until_one_is_set() {
+        let cell = OnceCell::new();
+        assert_eq!(cell.get(), None);
 
-    gate.open();
+        assert_eq!(ready(cell.set(1)), Ok(&1));
 
-    assert_eq!(poll_once(&mut first), Poll::Ready(&1));
-    assert_eq!(poll_once(&mut second), Poll::Ready(&1));
-    assert_eq!(second_runs.get(), 0);
+        assert_eq!(cell.get(), Some(&1));
+    }
 }
 
-/// An initialiser whose future fails hands the error to its caller alone and leaves the cell
-/// empty, so the next initialiser runs its closure, and its value is the one the cell keeps.
-#[test]
-fn a_failing_initialiser_leaves_the_cell_empty_and_the_next_one_runs() {
-    let cell = OnceCell::<u8>::new();
+in_both_flavours! {
+    /// `get_or_init` calls its closure on a cell with no value, and hands out what the future it
+    /// makes resolves to. Later calls hand out that same value, the very same reference, and call
+    /// no closure of their own.
+    fn get_or_init_runs_its_closure_once_and_hands_back_the_same_value() {
+        let cell = OnceCell::new();
+        let runs = Cell::new(0);
 
-    let failed = ready(cell.get_or_try_init(|| async { Err("failed") }));
-    assert_eq!(failed, Err("failed"));
-    assert_eq!(cell.get(), None);
+        let first = ready(cell.get_or_init(|| {
+            runs.set(runs.get() + 1);
+            async { 1 }
+        }));
+        let second = ready(cell.get_or_init(|| {
+            runs.set(runs.get() + 1);
+            async { 2 }
+        }));
 
-    let made = ready(cell.get_or_try_init(|| async { Ok::<_, &str>(1) }));
-    assert_eq!(made, Ok(&1));
-    assert_eq!(cell.get(), Some(&1));
+        assert_eq!((first, second), (&1, &1));
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(runs.get(), 1);
+    }
 }
 
-/// An initialiser that waits behind one that fails does not take the failure for its answer: it
-/// runs its own closure, once the failing one is gone, and sets the value.
-#[test]
-fn an_initialiser_waiting_behind_a_failing_one_runs_its_own_closure() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let mut failing = Box::pin(cell.get_or_try_init(|| gate.hold(Err("failed"))));
-    let mut waiting = Box::pin(cell.get_or_init(|| gate.hold(2)));
-    assert!(poll_once(&mut failing).is_pending());
-    assert!(poll_once(&mut waiting).is_pending());
+in_both_flavours! {
+    /// An initialiser that comes while another runs waits for it, and hands out the value that one
+    /// sets without calling its own closure. Until the first initialiser's future completes, the
+    /// cell has no value for `get` to find.
+    fn a_concurrent_initialiser_waits_for_the_first_and_gets_its_value() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let second_runs = Cell::new(0);
+        let mut first = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        let mut second = Box::pin(cell.get_or_init(|| {
+            second_runs.set(second_runs.get() + 1);
+            gate.hold(2)
+        }));
+        assert!(poll_once(&mut first).is_pending());
+        assert!(poll_once(&mut second).is_pending());
+        assert_eq!(cell.get(), None);
 
-    gate.open();
+        gate.open();
 
-    assert_eq!(poll_once(&mut failing), Poll::Ready(Err("failed")));
-    assert_eq!(cell.get(), None);
-    assert_eq!(poll_once(&mut waiting), Poll::Ready(&2));
+        assert_eq!(poll_once(&mut first), Poll::Ready(&1));
+        assert_eq!(poll_once(&mut second), Poll::Ready(&1));
+        assert_eq!(second_runs.get(), 0);
+    }
 }
 
-/// An initialiser given up while its future is pending, by dropping the call, leaves the cell empty
-/// and lets go of the initialising: the next initialiser, which was waiting, is woken, and runs its
-/// own closure.
-#[test]
-fn a_cancelled_initialiser_lets_the_next_waiting_initialiser_run() {
-    let cell = OnceCell::new();
-    let (woken, waker) = counting_waker();
-    let gate = Gate::default();
-    let mut cancelled = Box::pin(cell.get_or_init(|| gate.hold(1)));
-    let mut waiting = Box::pin(cell.get_or_init(|| async { 2 }));
-    assert!(poll_once(&mut cancelled).is_pending());
-    assert!(poll_with(&mut waiting, &waker).is_pending());
+in_both_flavours! {
+    /// An initialiser whose future fails hands the error to its caller alone and leaves the cell
+    /// empty, so the next initialiser runs its closure, and its value is the one the cell keeps.
+    fn a_failing_initialiser_leaves_the_cell_empty_and_the_next_one_runs() {
+        let cell = OnceCell::<u8>::new();
 
-    drop(cancelled);
+        let failed = ready(cell.get_or_try_init(|| async { Err("failed") }));
+        assert_eq!(failed, Err("failed"));
+        assert_eq!(cell.get(), None);
 
-    assert_eq!(woken.load(Ordering::SeqCst), 1);
-    assert_eq!(cell.get(), None);
-    assert_eq!(poll_once(&mut waiting), Poll::Ready(&2));
+        let made = ready(cell.get_or_try_init(|| async { Ok::<_, &str>(1) }));
+        assert_eq!(made, Ok(&1));
+        assert_eq!(cell.get(), Some(&1));
+    }
 }
 
-/// An initialiser that panics, whether in its closure or in the future that closure makes, leaves
-/// the cell empty and lets go of the initialising: nothing poisons the cell, and the next
-/// initialiser runs.
-#[test]
-fn a_panic_in_the_initialiser_leaves_the_cell_empty_and_usable() {
-    let cell = OnceCell::<u8>::new();
+in_both_flavours! {
+    /// An initialiser that waits behind one that fails does not take the failure for its answer: it
+    /// runs its own closure, once the failing one is gone, and sets the value.
+    fn an_initialiser_waiting_behind_a_failing_one_runs_its_own_closure() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let mut failing = Box::pin(cell.get_or_try_init(|| gate.hold(Err("failed"))));
+        let mut waiting = Box::pin(cell.get_or_init(|| gate.hold(2)));
+        assert!(poll_once(&mut failing).is_pending());
+        assert!(poll_once(&mut waiting).is_pending());
 
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        ready(cell.get_or_init(|| -> std::future::Ready<u8> { panic!("the closure panicked") }))
-    }));
-    assert_eq!(message(panicked), "the closure panicked");
-    assert_eq!(cell.get(), None);
+        gate.open();
 
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        ready(cell.get_or_init(panics_in_the_future))
-    }));
-    assert_eq!(message(panicked), "the future panicked");
-    assert_eq!(cell.get(), None);
-
-    // The cell is not left held by either: this initialiser takes its turn at once.
-    assert_eq!(ready(cell.get_or_init(|| async { 3 })), &3);
+        assert_eq!(poll_once(&mut failing), Poll::Ready(Err("failed")));
+        assert_eq!(cell.get(), None);
+        assert_eq!(poll_once(&mut waiting), Poll::Ready(&2));
+    }
 }
 
-/// `wait` waits while the cell has no value and completes once another task sets one, and at once
-/// for a cell that has a value already.
-#[test]
-fn wait_completes_once_another_task_sets_the_value() {
-    let cell = OnceCell::new();
-    let mut waiting = Box::pin(cell.wait());
-    assert!(poll_once(&mut waiting).is_pending());
+in_both_flavours! {
+    /// An initialiser given up while its future is pending, by dropping the call, leaves the cell
+    /// empty and lets go of the initialising: the next initialiser, which was waiting, is woken,
+    /// and runs its own closure.
+    fn a_cancelled_initialiser_lets_the_next_waiting_initialiser_run() {
+        let cell = OnceCell::new();
+        let (woken, waker) = counting_waker();
+        let gate = Gate::default();
+        let mut cancelled = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        let mut waiting = Box::pin(cell.get_or_init(|| async { 2 }));
+        assert!(poll_once(&mut cancelled).is_pending());
+        assert!(poll_with(&mut waiting, &waker).is_pending());
 
-    assert_eq!(ready(cell.set(4)), Ok(&4));
+        drop(cancelled);
 
-    assert_eq!(poll_once(&mut waiting), Poll::Ready(&4));
-    assert_eq!(ready(cell.wait()), &4);
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        assert_eq!(cell.get(), None);
+        assert_eq!(poll_once(&mut waiting), Poll::Ready(&2));
+    }
 }
 
-/// `wait` never initialises the cell, and does not take an initialiser's failure, or its being
-/// given up, for an answer: it goes on waiting, for the value of whichever task sets one.
-#[test]
-fn wait_keeps_waiting_through_initialisers_that_fail_or_are_cancelled() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let mut waiting = Box::pin(cell.wait());
-    assert!(poll_once(&mut waiting).is_pending());
+in_both_flavours! {
+    /// An initialiser that panics, whether in its closure or in the future that closure makes,
+    /// leaves the cell empty and lets go of the initialising: nothing poisons the cell, and the
+    /// next initialiser runs.
+    fn a_panic_in_the_initialiser_leaves_the_cell_empty_and_usable() {
+        let cell = OnceCell::<u8>::new();
 
-    let mut cancelled = Box::pin(cell.get_or_init(|| gate.hold(1)));
-    assert!(poll_once(&mut cancelled).is_pending());
-    drop(cancelled);
-    assert!(poll_once(&mut waiting).is_pending());
-    assert_eq!(cell.get(), None);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            ready(cell.get_or_init(|| -> std::future::Ready<u8> { panic!("the closure panicked") }))
+        }));
+        assert_eq!(message(panicked), "the closure panicked");
+        assert_eq!(cell.get(), None);
 
-    let failed = ready(cell.get_or_try_init(|| async { Err("failed") }));
-    assert_eq!(failed, Err("failed"));
-    assert!(poll_once(&mut waiting).is_pending());
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            ready(cell.get_or_init(panics_in_the_future))
+        }));
+        assert_eq!(message(panicked), "the future panicked");
+        assert_eq!(cell.get(), None);
 
-    assert_eq!(ready(cell.get_or_init(|| async { 5 })), &5);
-    assert_eq!(poll_once(&mut waiting), Poll::Ready(&5));
+        // The cell is not left held by either: this initialiser takes its turn at once.
+        assert_eq!(ready(cell.get_or_init(|| async { 3 })), &3);
+    }
 }
 
-/// `set` stores its value in a cell that has none, and hands it out; on a cell that has one it
-/// fails, handing the value it was given back, and the value the cell has stays.
-#[test]
-fn set_succeeds_on_an_empty_cell_and_fails_on_a_set_one() {
-    let cell = OnceCell::new();
+in_both_flavours! {
+    /// `wait` waits while the cell has no value and completes once another task sets one, and at
+    /// once for a cell that has a value already.
+    fn wait_completes_once_another_task_sets_the_value() {
+        let cell = OnceCell::new();
+        let mut waiting = Box::pin(cell.wait());
+        assert!(poll_once(&mut waiting).is_pending());
 
-    assert_eq!(ready(cell.set(1)), Ok(&1));
-    assert_eq!(ready(cell.set(2)), Err(2));
+        assert_eq!(ready(cell.set(4)), Ok(&4));
 
-    assert_eq!(cell.get(), Some(&1));
+        assert_eq!(poll_once(&mut waiting), Poll::Ready(&4));
+        assert_eq!(ready(cell.wait()), &4);
+    }
 }
 
-/// `set` waits for an initialiser that runs, as it would otherwise set a value the initialiser then
-/// has no say over. Where the initialiser sets a value, `set` fails, handing its value back.
-#[test]
-fn set_waits_for_an_initialiser_in_progress_and_fails_when_it_succeeds() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
-    let mut setting = Box::pin(cell.set(9));
-    assert!(poll_once(&mut initialising).is_pending());
-    assert!(poll_once(&mut setting).is_pending());
+in_both_flavours! {
+    /// `wait` never initialises the cell, and does not take an initialiser's failure, or its being
+    /// given up, for an answer: it goes on waiting, for the value of whichever task sets one.
+    fn wait_keeps_waiting_through_initialisers_that_fail_or_are_cancelled() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let mut waiting = Box::pin(cell.wait());
+        assert!(poll_once(&mut waiting).is_pending());
 
-    gate.open();
+        let mut cancelled = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        assert!(poll_once(&mut cancelled).is_pending());
+        drop(cancelled);
+        assert!(poll_once(&mut waiting).is_pending());
+        assert_eq!(cell.get(), None);
 
-    assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
-    assert_eq!(poll_once(&mut setting), Poll::Ready(Err(9)));
-    assert_eq!(cell.get(), Some(&1));
+        let failed = ready(cell.get_or_try_init(|| async { Err("failed") }));
+        assert_eq!(failed, Err("failed"));
+        assert!(poll_once(&mut waiting).is_pending());
+
+        assert_eq!(ready(cell.get_or_init(|| async { 5 })), &5);
+        assert_eq!(poll_once(&mut waiting), Poll::Ready(&5));
+    }
 }
 
-/// `set` waits for an initialiser that runs, and sets its value if that initialiser fails, as the
-/// cell is still empty.
-#[test]
-fn set_waits_for_an_initialiser_in_progress_and_succeeds_when_it_fails() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let mut initialising = Box::pin(cell.get_or_try_init(|| gate.hold(Err("failed"))));
-    let mut setting = Box::pin(cell.set(9));
-    assert!(poll_once(&mut initialising).is_pending());
-    assert!(poll_once(&mut setting).is_pending());
+in_both_flavours! {
+    /// `set` stores its value in a cell that has none, and hands it out; on a cell that has one it
+    /// fails, handing the value it was given back, and the value the cell has stays.
+    fn set_succeeds_on_an_empty_cell_and_fails_on_a_set_one() {
+        let cell = OnceCell::new();
 
-    gate.open();
+        assert_eq!(ready(cell.set(1)), Ok(&1));
+        assert_eq!(ready(cell.set(2)), Err(2));
 
-    assert_eq!(poll_once(&mut initialising), Poll::Ready(Err("failed")));
-    assert_eq!(poll_once(&mut setting), Poll::Ready(Ok(&9)));
-    assert_eq!(cell.get(), Some(&9));
+        assert_eq!(cell.get(), Some(&1));
+    }
 }
 
-/// A `set` given up while it waits for an initialiser leaves the cell as it was: the initialiser
-/// goes on, and sets its value.
-#[test]
-fn a_cancelled_set_leaves_the_initialiser_alone() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
-    let mut setting = Box::pin(cell.set(9));
-    assert!(poll_once(&mut initialising).is_pending());
-    assert!(poll_once(&mut setting).is_pending());
+in_both_flavours! {
+    /// `set` waits for an initialiser that runs, as it would otherwise set a value the initialiser
+    /// then has no say over. Where the initialiser sets a value, `set` fails, handing its value
+    /// back.
+    fn set_waits_for_an_initialiser_in_progress_and_fails_when_it_succeeds() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        let mut setting = Box::pin(cell.set(9));
+        assert!(poll_once(&mut initialising).is_pending());
+        assert!(poll_once(&mut setting).is_pending());
 
-    drop(setting);
-    gate.open();
+        gate.open();
 
-    assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
+        assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
+        assert_eq!(poll_once(&mut setting), Poll::Ready(Err(9)));
+        assert_eq!(cell.get(), Some(&1));
+    }
 }
 
-/// A value set by `set` wakes the task of every `wait` for it, once each.
-#[test]
-fn setting_the_value_wakes_every_task_that_waits_for_it() {
-    let cell = OnceCell::new();
-    let (first_woken, first_waker) = counting_waker();
-    let (second_woken, second_waker) = counting_waker();
-    let mut first = Box::pin(cell.wait());
-    let mut second = Box::pin(cell.wait());
-    assert!(poll_with(&mut first, &first_waker).is_pending());
-    assert!(poll_with(&mut second, &second_waker).is_pending());
-    assert_eq!(first_woken.load(Ordering::SeqCst), 0);
-    assert_eq!(second_woken.load(Ordering::SeqCst), 0);
+in_both_flavours! {
+    /// `set` waits for an initialiser that runs, and sets its value if that initialiser fails, as
+    /// the cell is still empty.
+    fn set_waits_for_an_initialiser_in_progress_and_succeeds_when_it_fails() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let mut initialising = Box::pin(cell.get_or_try_init(|| gate.hold(Err("failed"))));
+        let mut setting = Box::pin(cell.set(9));
+        assert!(poll_once(&mut initialising).is_pending());
+        assert!(poll_once(&mut setting).is_pending());
 
-    assert_eq!(ready(cell.set(1)), Ok(&1));
+        gate.open();
 
-    assert_eq!(first_woken.load(Ordering::SeqCst), 1);
-    assert_eq!(second_woken.load(Ordering::SeqCst), 1);
-    assert_eq!(poll_with(&mut first, &first_waker), Poll::Ready(&1));
-    assert_eq!(poll_with(&mut second, &second_waker), Poll::Ready(&1));
+        assert_eq!(poll_once(&mut initialising), Poll::Ready(Err("failed")));
+        assert_eq!(poll_once(&mut setting), Poll::Ready(Ok(&9)));
+        assert_eq!(cell.get(), Some(&9));
+    }
 }
 
-/// A value made by an initialiser wakes the task of every `wait` for it, once each, as one set by
-/// `set` does.
-#[test]
-fn initialising_the_cell_wakes_every_task_that_waits_for_it() {
-    let cell = OnceCell::new();
-    let (first_woken, first_waker) = counting_waker();
-    let (second_woken, second_waker) = counting_waker();
-    let mut first = Box::pin(cell.wait());
-    let mut second = Box::pin(cell.wait());
-    assert!(poll_with(&mut first, &first_waker).is_pending());
-    assert!(poll_with(&mut second, &second_waker).is_pending());
+in_both_flavours! {
+    /// A `set` given up while it waits for an initialiser leaves the cell as it was: the
+    /// initialiser goes on, and sets its value.
+    fn a_cancelled_set_leaves_the_initialiser_alone() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        let mut setting = Box::pin(cell.set(9));
+        assert!(poll_once(&mut initialising).is_pending());
+        assert!(poll_once(&mut setting).is_pending());
 
-    assert_eq!(ready(cell.get_or_init(|| async { 1 })), &1);
+        drop(setting);
+        gate.open();
 
-    assert_eq!(first_woken.load(Ordering::SeqCst), 1);
-    assert_eq!(second_woken.load(Ordering::SeqCst), 1);
-    assert_eq!(poll_with(&mut first, &first_waker), Poll::Ready(&1));
-    assert_eq!(poll_with(&mut second, &second_waker), Poll::Ready(&1));
+        assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
+    }
 }
 
-/// A value made by an initialiser wakes the task of every call that waits for its turn to
-/// initialise the cell, not just the next in line: the second of two such calls is let out as soon
-/// as it is polled, while the first, which was woken before it, has not run yet, and each hands out
-/// the value without running its closure.
-#[test]
-fn initialising_the_cell_wakes_every_task_that_waits_to_initialise_it() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let runs = Cell::new(0);
-    let (first_woken, first_waker) = counting_waker();
-    let (second_woken, second_waker) = counting_waker();
-    let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
-    let mut first = Box::pin(cell.get_or_init(|| {
-        runs.set(runs.get() + 1);
-        async { 2 }
-    }));
-    let mut second = Box::pin(cell.get_or_init(|| {
-        runs.set(runs.get() + 1);
-        async { 3 }
-    }));
-    assert!(poll_once(&mut initialising).is_pending());
-    assert!(poll_with(&mut first, &first_waker).is_pending());
-    assert!(poll_with(&mut second, &second_waker).is_pending());
-    assert_eq!(first_woken.load(Ordering::SeqCst), 0);
-    assert_eq!(second_woken.load(Ordering::SeqCst), 0);
+in_both_flavours! {
+    /// A value set by `set` wakes the task of every `wait` for it, once each.
+    fn setting_the_value_wakes_every_task_that_waits_for_it() {
+        let cell = OnceCell::new();
+        let (first_woken, first_waker) = counting_waker();
+        let (second_woken, second_waker) = counting_waker();
+        let mut first = Box::pin(cell.wait());
+        let mut second = Box::pin(cell.wait());
+        assert!(poll_with(&mut first, &first_waker).is_pending());
+        assert!(poll_with(&mut second, &second_waker).is_pending());
+        assert_eq!(first_woken.load(Ordering::SeqCst), 0);
+        assert_eq!(second_woken.load(Ordering::SeqCst), 0);
 
-    gate.open();
-    assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
+        assert_eq!(ready(cell.set(1)), Ok(&1));
 
-    assert_ne!(first_woken.load(Ordering::SeqCst), 0);
-    assert_ne!(second_woken.load(Ordering::SeqCst), 0);
-    // The second is let out though the first, woken before it, has not run yet.
-    assert_eq!(poll_with(&mut second, &second_waker), Poll::Ready(&1));
-    assert_eq!(poll_with(&mut first, &first_waker), Poll::Ready(&1));
-    assert_eq!(runs.get(), 0);
+        assert_eq!(first_woken.load(Ordering::SeqCst), 1);
+        assert_eq!(second_woken.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_with(&mut first, &first_waker), Poll::Ready(&1));
+        assert_eq!(poll_with(&mut second, &second_waker), Poll::Ready(&1));
+    }
 }
 
-/// A value made by an initialiser wakes the task of a `set` that waits for its turn as well, and
-/// the `set` fails, handing its value back, as soon as it is polled: it does not wait for the
-/// initialiser that is in line ahead of it to take its turn, which has not run yet, nor does that
-/// initialiser run its closure.
-#[test]
-fn initialising_the_cell_wakes_a_set_that_waits_behind_an_initialiser() {
-    let cell = OnceCell::new();
-    let gate = Gate::default();
-    let runs = Cell::new(0);
-    let (setting_woken, setting_waker) = counting_waker();
-    let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
-    let mut queued = Box::pin(cell.get_or_init(|| {
-        runs.set(runs.get() + 1);
-        async { 2 }
-    }));
-    let mut setting = Box::pin(cell.set(3));
-    assert!(poll_once(&mut initialising).is_pending());
-    assert!(poll_once(&mut queued).is_pending());
-    assert!(poll_with(&mut setting, &setting_waker).is_pending());
-    assert_eq!(setting_woken.load(Ordering::SeqCst), 0);
+in_both_flavours! {
+    /// A value made by an initialiser wakes the task of every `wait` for it, once each, as one set
+    /// by `set` does.
+    fn initialising_the_cell_wakes_every_task_that_waits_for_it() {
+        let cell = OnceCell::new();
+        let (first_woken, first_waker) = counting_waker();
+        let (second_woken, second_waker) = counting_waker();
+        let mut first = Box::pin(cell.wait());
+        let mut second = Box::pin(cell.wait());
+        assert!(poll_with(&mut first, &first_waker).is_pending());
+        assert!(poll_with(&mut second, &second_waker).is_pending());
 
-    gate.open();
-    assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
+        assert_eq!(ready(cell.get_or_init(|| async { 1 })), &1);
 
-    assert_ne!(setting_woken.load(Ordering::SeqCst), 0);
-    // The `set` is let out though the initialiser ahead of it in line has not run yet.
-    assert_eq!(poll_with(&mut setting, &setting_waker), Poll::Ready(Err(3)));
-    assert_eq!(poll_once(&mut queued), Poll::Ready(&1));
-    assert_eq!(runs.get(), 0);
+        assert_eq!(first_woken.load(Ordering::SeqCst), 1);
+        assert_eq!(second_woken.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_with(&mut first, &first_waker), Poll::Ready(&1));
+        assert_eq!(poll_with(&mut second, &second_waker), Poll::Ready(&1));
+    }
 }
 
-/// A cell borrowed mutably has no initialiser to wait for, so `get_mut` and `take` reach the value
-/// without a wait, and `into_inner` hands it back: each finds nothing in a cell with no value. A
-/// cell whose value was taken has none, and can be set again.
-#[test]
-fn get_mut_take_and_into_inner_reach_the_value_without_a_wait() {
-    let mut cell = OnceCell::new();
-    assert_eq!(cell.get_mut(), None);
-    assert_eq!(cell.take(), None);
+in_both_flavours! {
+    /// A value made by an initialiser wakes the task of every call that waits for its turn to
+    /// initialise the cell, not just the next in line: the second of two such calls is let out as
+    /// soon as it is polled, while the first, which was woken before it, has not run yet, and each
+    /// hands out the value without running its closure.
+    fn initialising_the_cell_wakes_every_task_that_waits_to_initialise_it() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let runs = Cell::new(0);
+        let (first_woken, first_waker) = counting_waker();
+        let (second_woken, second_waker) = counting_waker();
+        let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        let mut first = Box::pin(cell.get_or_init(|| {
+            runs.set(runs.get() + 1);
+            async { 2 }
+        }));
+        let mut second = Box::pin(cell.get_or_init(|| {
+            runs.set(runs.get() + 1);
+            async { 3 }
+        }));
+        assert!(poll_once(&mut initialising).is_pending());
+        assert!(poll_with(&mut first, &first_waker).is_pending());
+        assert!(poll_with(&mut second, &second_waker).is_pending());
+        assert_eq!(first_woken.load(Ordering::SeqCst), 0);
+        assert_eq!(second_woken.load(Ordering::SeqCst), 0);
 
-    assert_eq!(ready(cell.set(vec![1])), Ok(&vec![1]));
-    cell.get_mut().expect("the cell has a value").push(2);
-    assert_eq!(cell.get(), Some(&vec![1, 2]));
+        gate.open();
+        assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
 
-    assert_eq!(cell.take(), Some(vec![1, 2]));
-    assert_eq!(cell.get(), None);
-    assert_eq!(ready(cell.set(vec![3])), Ok(&vec![3]));
-    assert_eq!(cell.into_inner(), Some(vec![3]));
-    assert_eq!(OnceCell::<u8>::new().into_inner(), None);
+        assert_ne!(first_woken.load(Ordering::SeqCst), 0);
+        assert_ne!(second_woken.load(Ordering::SeqCst), 0);
+        // The second is let out though the first, woken before it, has not run yet.
+        assert_eq!(poll_with(&mut second, &second_waker), Poll::Ready(&1));
+        assert_eq!(poll_with(&mut first, &first_waker), Poll::Ready(&1));
+        assert_eq!(runs.get(), 0);
+    }
 }
 
-/// A cell made by `default` has no value, whatever its type, and one made by `from` has the value
-/// it is given, which a `set` cannot change and a `wait` finds at once.
-#[test]
-fn a_cell_is_made_from_a_default_or_from_a_value() {
-    /// A type with no `Default`, to show the cell needs none.
-    struct NotDefault;
+in_both_flavours! {
+    /// A value made by an initialiser wakes the task of a `set` that waits for its turn as well,
+    /// and the `set` fails, handing its value back, as soon as it is polled: it does not wait for
+    /// the initialiser that is in line ahead of it to take its turn, which has not run yet, nor
+    /// does that initialiser run its closure.
+    fn initialising_the_cell_wakes_a_set_that_waits_behind_an_initialiser() {
+        let cell = OnceCell::new();
+        let gate = Gate::default();
+        let runs = Cell::new(0);
+        let (setting_woken, setting_waker) = counting_waker();
+        let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        let mut queued = Box::pin(cell.get_or_init(|| {
+            runs.set(runs.get() + 1);
+            async { 2 }
+        }));
+        let mut setting = Box::pin(cell.set(3));
+        assert!(poll_once(&mut initialising).is_pending());
+        assert!(poll_once(&mut queued).is_pending());
+        assert!(poll_with(&mut setting, &setting_waker).is_pending());
+        assert_eq!(setting_woken.load(Ordering::SeqCst), 0);
 
-    assert!(OnceCell::<NotDefault>::default().get().is_none());
+        gate.open();
+        assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
 
-    let cell = OnceCell::from(7);
-    assert_eq!(cell.get(), Some(&7));
-    assert_eq!(ready(cell.set(8)), Err(8));
-    assert_eq!(ready(cell.wait()), &7);
+        assert_ne!(setting_woken.load(Ordering::SeqCst), 0);
+        // The `set` is let out though the initialiser ahead of it in line has not run yet.
+        assert_eq!(poll_with(&mut setting, &setting_waker), Poll::Ready(Err(3)));
+        assert_eq!(poll_once(&mut queued), Poll::Ready(&1));
+        assert_eq!(runs.get(), 0);
+    }
 }
 
-/// A cell prints as `OnceCell` around its value, or around `<uninit>` while it has none, with the
-/// options of the format passed on to the value.
-#[test]
-fn a_cell_prints_its_value_or_a_placeholder() {
-    let cell = OnceCell::new();
-    assert_eq!(format!("{cell:?}"), "OnceCell(<uninit>)");
+in_both_flavours! {
+    /// A waker may come back into the cell that wakes it, and finds the value there: that of a task
+    /// that waits for the value, and that of one that waits its turn to initialise the cell.
+    fn a_waker_that_uses_the_cell_as_it_is_woken_finds_the_value() {
+        let cell = Rc::new(OnceCell::new());
+        let gate = Gate::default();
+        let woken = Rc::new(Cell::new(0));
+        let waker = waker_running({
+            let (cell, woken) = (cell.clone(), woken.clone());
+            move || {
+                assert_eq!(cell.get(), Some(&1));
+                assert_eq!(ready(cell.set(3)), Err(3));
+                woken.set(woken.get() + 1);
+            }
+        });
+        let mut initialising = Box::pin(cell.get_or_init(|| gate.hold(1)));
+        assert!(poll_once(&mut initialising).is_pending());
+        let mut waiting = Box::pin(cell.wait());
+        assert!(poll_with(&mut waiting, &waker).is_pending());
+        let mut queued = Box::pin(cell.get_or_init(|| async { 2 }));
+        assert!(poll_with(&mut queued, &waker).is_pending());
 
-    assert_eq!(ready(cell.set(1)), Ok(&1));
+        gate.open();
+        assert_eq!(poll_once(&mut initialising), Poll::Ready(&1));
 
-    assert_eq!(format!("{cell:?}"), "OnceCell(1)");
-    assert_eq!(format!("{cell:#?}"), "OnceCell(\n    1,\n)");
+        assert_ne!(woken.get(), 0);
+        assert_eq!(poll_once(&mut waiting), Poll::Ready(&1));
+        assert_eq!(poll_once(&mut queued), Poll::Ready(&1));
+    }
+}
+
+in_both_flavours! {
+    /// A cell borrowed mutably has no initialiser to wait for, so `get_mut` and `take` reach the
+    /// value without a wait, and `into_inner` hands it back: each finds nothing in a cell with no
+    /// value. A cell whose value was taken has none, and can be set again.
+    fn get_mut_take_and_into_inner_reach_the_value_without_a_wait() {
+        let mut cell = OnceCell::new();
+        assert_eq!(cell.get_mut(), None);
+        assert_eq!(cell.take(), None);
+
+        assert_eq!(ready(cell.set(vec![1])), Ok(&vec![1]));
+        cell.get_mut().expect("the cell has a value").push(2);
+        assert_eq!(cell.get(), Some(&vec![1, 2]));
+
+        assert_eq!(cell.take(), Some(vec![1, 2]));
+        assert_eq!(cell.get(), None);
+        assert_eq!(ready(cell.set(vec![3])), Ok(&vec![3]));
+        assert_eq!(cell.into_inner(), Some(vec![3]));
+        assert_eq!(OnceCell::<u8>::new().into_inner(), None);
+    }
+}
+
+in_both_flavours! {
+    /// A cell made by `default` has no value, whatever its type, and one made by `from` has the
+    /// value it is given, which a `set` cannot change and a `wait` finds at once.
+    fn a_cell_is_made_from_a_default_or_from_a_value() {
+        /// A type with no `Default`, to show the cell needs none.
+        struct NotDefault;
+
+        assert!(OnceCell::<NotDefault>::default().get().is_none());
+
+        let cell = OnceCell::from(7);
+        assert_eq!(cell.get(), Some(&7));
+        assert_eq!(ready(cell.set(8)), Err(8));
+        assert_eq!(ready(cell.wait()), &7);
+    }
+}
+
+in_both_flavours! {
+    /// A cell prints as `OnceCell` around its value, or around `<uninit>` while it has none, with
+    /// the options of the format passed on to the value.
+    fn a_cell_prints_its_value_or_a_placeholder() {
+        let cell = OnceCell::new();
+        assert_eq!(format!("{cell:?}"), "OnceCell(<uninit>)");
+
+        assert_eq!(ready(cell.set(1)), Ok(&1));
+
+        assert_eq!(format!("{cell:?}"), "OnceCell(1)");
+        assert_eq!(format!("{cell:#?}"), "OnceCell(\n    1,\n)");
+    }
 }
 
 /// Threads that ask for the value of one cell together: one initialiser runs, however many of them

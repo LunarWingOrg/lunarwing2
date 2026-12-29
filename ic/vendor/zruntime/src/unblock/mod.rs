@@ -31,7 +31,6 @@ use std::{
     any::Any,
     fmt,
     future::Future,
-    mem,
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     pin::Pin,
@@ -281,20 +280,4 @@ impl<T> Drop for Finish<'_, T> {
 /// The state behind its lock, taken whether or not a panic poisoned it.
 fn lock<T>(state: &Mutex<State<T>>) -> MutexGuard<'_, State<T>> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Drops the payload of a panic that is to go no further, with a panic of its destructor caught.
-///
-/// The payload is somebody else's value, and its `Drop` may panic in turn. The payload of such a
-/// second panic is dropped too, the same way, and only one that panics a third time is leaked, so
-/// as not to follow a chain of destructors that each panic. `Event` has a function like this one
-/// too, but this module does not use it: the `event` feature may be left out of the build, and
-/// blocking work needs none of it.
-fn dispose(payload: Box<dyn Any + Send>) {
-    let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) else {
-        return;
-    };
-    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-        mem::forget(payload);
-    }
 }

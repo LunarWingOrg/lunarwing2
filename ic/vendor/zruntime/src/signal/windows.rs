@@ -17,7 +17,7 @@ use windows_sys::{
 };
 
 use super::{Set, Signal, lock, wake};
-use crate::{Mode, Runtime, scheduler::dispose};
+use crate::{Mode, Runtime, unwind::dispose};
 
 /// What a `Signals` waits on for signals to arrive: nothing, as the handler routine wakes the
 /// listeners itself.

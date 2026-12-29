@@ -13,22 +13,24 @@
 //! any source a runtime watches, is tested in the `async_io` module, in both flavours wherever the
 //! test means the same in each. An event and its listeners, which need no runtime, are tested in
 //! the `event` module. What the type system is to rule out — a local runtime's handles leaving
-//! their thread, a shared runtime taking a future or a source that could not follow it to another,
-//! a lock or a channel handing its value or its messages to a thread that could not own them, the
-//! future of blocking work doing the same with the value it resolves to, and an adapter of a
-//! blocking handle with its handle — can only be shown by code that does not compile, so it is
-//! shown here, by the doc tests of the items below. The broadcast channel, the MPMC channel and the
-//! locks, built on the event, are tested in the `broadcast`, `mpmc` and `lock` modules. Blocking
-//! work, which needs neither the runtime nor the event, is tested in the `unblock` module, and the
-//! filesystem access of the `fs` module, which needs no runtime either, in the `fs` module. The
-//! sockets of the `net` module are tested in the `net` module, one family of them to a module
-//! there, in both flavours wherever the test means the same in each. The child processes of the
-//! `process` module, built on a runtime and on blocking work, are tested in the `process` module,
-//! in both flavours wherever the test means the same in each. The signals of the `signal` module
-//! are tested in the `signal` module where the tests call the handler themselves, as the OS would.
-//! The tests that send the process real signals, on unix, are a binary of their own,
-//! `tests/signal.rs`: what handles a signal is set for the process as a whole, and would reach
-//! every test of this one.
+//! their thread, and an event, a lock or a channel for one thread leaving theirs, a shared runtime
+//! taking a future or a source that could not follow it to another, a lock or a channel of `sync`
+//! handing its value or its messages to a thread that could not own them, the future of blocking
+//! work doing the same with the value it resolves to, and an adapter of a blocking handle with its
+//! handle — can only be shown by code that does not compile, so it is shown here, by the doc tests
+//! of the items below. The broadcast channel, the MPMC channel and the locks, built on the event,
+//! are tested in the `broadcast`, `mpmc` and `lock` modules. The event, the channels and the locks
+//! come in two flavours, for one thread and for several, and are tested in both wherever the test
+//! means the same in each, with the help of the `flavours` module. Blocking work, which needs
+//! neither the runtime nor the event, is tested in the `unblock` module, and the filesystem access
+//! of the `fs` module, which needs no runtime either, in the `fs` module. The sockets of the `net`
+//! module are tested in the `net` module, one family of them to a module there, in both flavours
+//! wherever the test means the same in each. The child processes of the `process` module, built on
+//! a runtime and on blocking work, are tested in the `process` module, in both flavours wherever
+//! the test means the same in each. The signals of the `signal` module are tested in the `signal`
+//! module where the tests call the handler themselves, as the OS would. The tests that send the
+//! process real signals, on unix, are a binary of their own, `tests/signal.rs`: what handles a
+//! signal is set for the process as a whole, and would reach every test of this one.
 //!
 //! The runtime and the event are features of their own, and a build may have either without the
 //! other. A test of the runtime that uses an event to know that something happened is built only
@@ -45,6 +47,8 @@ mod coop;
 mod core;
 #[cfg(all(test, feature = "event"))]
 mod event;
+#[cfg(all(test, feature = "event"))]
+mod flavours;
 #[cfg(all(test, feature = "fs"))]
 mod fs;
 #[cfg(all(test, feature = "helper"))]
@@ -400,6 +404,131 @@ struct SharedRuntimeTakesSendFuturesOnly;
 #[cfg(all(doctest, feature = "runtime"))]
 struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 
+/// The event for one thread stays on its thread, and so do its listeners: neither is `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::Event>();
+/// ```
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::EventListener>();
+/// ```
+///
+/// ...and neither is `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::Event>();
+/// ```
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::EventListener>();
+/// ```
+///
+/// ...while the event of `sync` and its listeners are both, which is what says the four checks
+/// above fail for the reason they were written for and no other.
+///
+/// ```
+/// fn sent_and_shared<T>()
+/// where
+///     T: Send + Sync,
+/// {
+/// }
+///
+/// sent_and_shared::<zruntime::sync::Event>();
+/// sent_and_shared::<zruntime::sync::EventListener>();
+/// ```
+#[cfg(all(doctest, feature = "event"))]
+struct AnEventForOneThreadStaysOnItsThread;
+
+/// A lock for the tasks of one thread stays on that thread, whatever its value: it has nothing that
+/// keeps two threads apart. A mutex is neither `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::lock::Mutex<u8>>();
+/// ```
+///
+/// ...nor `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::lock::Mutex<u8>>();
+/// ```
+///
+/// ...and a readers-writer lock is neither `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::lock::RwLock<u8>>();
+/// ```
+///
+/// ...nor `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::lock::RwLock<u8>>();
+/// ```
+///
+/// ...while those of `sync` are both, which is what says the four checks above fail for the reason
+/// they were written for and no other.
+///
+/// ```
+/// fn sent_and_shared<T>()
+/// where
+///     T: Send + Sync,
+/// {
+/// }
+///
+/// sent_and_shared::<zruntime::sync::lock::Mutex<u8>>();
+/// sent_and_shared::<zruntime::sync::lock::RwLock<u8>>();
+/// ```
+#[cfg(all(doctest, feature = "lock"))]
+struct ALockForOneThreadStaysOnItsThread;
+
 /// A lock hands its value to whichever thread holds a guard, so a lock may go to another thread, or
 /// be shared with one, only where its value may: a mutex of an `Rc`, which cannot be sent, is not
 /// `Send`...
@@ -413,7 +542,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::Mutex<Rc<u8>>>();
+/// sent::<zruntime::sync::lock::Mutex<Rc<u8>>>();
 /// ```
 ///
 /// ...nor `Sync`, since sharing it lets one thread after another take the `Rc`...
@@ -427,7 +556,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::Mutex<Rc<u8>>>();
+/// shared::<zruntime::sync::lock::Mutex<Rc<u8>>>();
 /// ```
 ///
 /// ...and a readers-writer lock of an `Rc` is not `Send` either...
@@ -441,7 +570,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::RwLock<Rc<u8>>>();
+/// sent::<zruntime::sync::lock::RwLock<Rc<u8>>>();
 /// ```
 ///
 /// ...while a readers-writer lock of a `Cell`, which may be sent, is not `Sync`, unlike a mutex of
@@ -456,7 +585,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::RwLock<Cell<u8>>>();
+/// shared::<zruntime::sync::lock::RwLock<Cell<u8>>>();
 /// ```
 ///
 /// A guard is as `Send` and `Sync` as the reference it stands for: a `&mut T` for the guard of a
@@ -472,7 +601,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::MutexGuard<'static, Rc<u8>>>();
+/// sent::<zruntime::sync::lock::MutexGuard<'static, Rc<u8>>>();
 /// ```
 ///
 /// ...and one of a `Cell` is not `Sync`, for sharing the guard shares the `&Cell` it dereferences
@@ -487,7 +616,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::MutexGuard<'static, Cell<u8>>>();
+/// shared::<zruntime::sync::lock::MutexGuard<'static, Cell<u8>>>();
 /// ```
 ///
 /// ...a read guard yields a `&T` and nothing more, so it is `Send` only where `T` is `Sync`, which
@@ -502,7 +631,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::RwLockReadGuard<'static, Cell<u8>>>();
+/// sent::<zruntime::sync::lock::RwLockReadGuard<'static, Cell<u8>>>();
 /// ```
 ///
 /// ...and it is `Sync` only where `T` is, for sharing the guard shares that `&T`...
@@ -516,7 +645,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::RwLockReadGuard<'static, Cell<u8>>>();
+/// shared::<zruntime::sync::lock::RwLockReadGuard<'static, Cell<u8>>>();
 /// ```
 ///
 /// ...a write guard of an `Rc` is not `Send`, for it would hand the `Rc` to the thread it goes to,
@@ -531,7 +660,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::RwLockWriteGuard<'static, Rc<u8>>>();
+/// sent::<zruntime::sync::lock::RwLockWriteGuard<'static, Rc<u8>>>();
 /// ```
 ///
 /// ...and a write guard of a `Cell`, which may be sent, is not `Sync`, for the same reason as a
@@ -546,7 +675,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::RwLockWriteGuard<'static, Cell<u8>>>();
+/// shared::<zruntime::sync::lock::RwLockWriteGuard<'static, Cell<u8>>>();
 /// ```
 ///
 /// ...while a guard that holds an `Arc` of its lock rather than a borrow is as `Send` as that
@@ -562,7 +691,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::MutexGuardArc<Rc<u8>>>();
+/// sent::<zruntime::sync::lock::MutexGuardArc<Rc<u8>>>();
 /// ```
 ///
 /// ...and one of a `Cell` is not `Sync`, as a mutex guard of one is not, though its `Arc` is: the
@@ -578,7 +707,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::MutexGuardArc<Cell<u8>>>();
+/// shared::<zruntime::sync::lock::MutexGuardArc<Cell<u8>>>();
 /// ```
 ///
 /// ...the `Arc` guards of a readers-writer lock are `Send` and `Sync` where the lock may be shared,
@@ -593,7 +722,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::RwLockReadGuardArc<Cell<u8>>>();
+/// sent::<zruntime::sync::lock::RwLockReadGuardArc<Cell<u8>>>();
 /// ```
 ///
 /// ...nor `Sync`...
@@ -607,7 +736,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::RwLockReadGuardArc<Cell<u8>>>();
+/// shared::<zruntime::sync::lock::RwLockReadGuardArc<Cell<u8>>>();
 /// ```
 ///
 /// ...a write guard of an `Rc` is not `Send`...
@@ -621,7 +750,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::RwLockWriteGuardArc<Rc<u8>>>();
+/// sent::<zruntime::sync::lock::RwLockWriteGuardArc<Rc<u8>>>();
 /// ```
 ///
 /// ...and a write guard of a `Cell` is neither `Send`, unlike a write guard that borrows the lock,
@@ -636,7 +765,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::RwLockWriteGuardArc<Cell<u8>>>();
+/// sent::<zruntime::sync::lock::RwLockWriteGuardArc<Cell<u8>>>();
 /// ```
 ///
 /// ...nor `Sync`.
@@ -650,7 +779,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::RwLockWriteGuardArc<Cell<u8>>>();
+/// shared::<zruntime::sync::lock::RwLockWriteGuardArc<Cell<u8>>>();
 /// ```
 ///
 /// A once cell has its value set by one task, which may be on any thread, and handed by reference
@@ -666,7 +795,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// sent::<zruntime::lock::OnceCell<Rc<u8>>>();
+/// sent::<zruntime::sync::lock::OnceCell<Rc<u8>>>();
 /// ```
 ///
 /// ...and is shared with another only where its value may be shared as well as sent, so a cell of a
@@ -682,7 +811,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// {
 /// }
 ///
-/// shared::<zruntime::lock::OnceCell<Cell<u8>>>();
+/// shared::<zruntime::sync::lock::OnceCell<Cell<u8>>>();
 /// ```
 ///
 /// Where the value's own bounds hold, the locks and their guards are `Send` and `Sync` as far as
@@ -699,7 +828,7 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 /// ```
 /// use std::{cell::Cell, sync::Arc};
 ///
-/// use zruntime::lock::{
+/// use zruntime::sync::lock::{
 ///     Barrier, BarrierWaitResult, Mutex, MutexGuard, MutexGuardArc, OnceCell, RwLock,
 ///     RwLockReadGuard, RwLockReadGuardArc, RwLockWriteGuard, RwLockWriteGuardArc, Semaphore,
 ///     SemaphoreGuard, SemaphoreGuardArc,
@@ -783,7 +912,162 @@ struct ASharedRuntimeWatchesOnlySourcesThatMayBeSharedBetweenThreads;
 #[cfg(all(doctest, feature = "lock"))]
 struct LocksAreAsSendAndSyncAsTheirValues;
 
-/// A channel moves its messages from the threads that send them to the threads that receive them,
+/// The ends of a broadcast channel for the tasks of one thread stay on that thread, whatever its
+/// messages: they hold it with nothing to keep two threads apart. Its sender is neither `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::broadcast::Sender<u8>>();
+/// ```
+///
+/// ...nor `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::broadcast::Sender<u8>>();
+/// ```
+///
+/// ...and its receiver is neither `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::broadcast::Receiver<u8>>();
+/// ```
+///
+/// ...nor `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::broadcast::Receiver<u8>>();
+/// ```
+///
+/// ...and nor is an inactive one `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::broadcast::InactiveReceiver<u8>>();
+/// ```
+///
+/// ...nor `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::broadcast::InactiveReceiver<u8>>();
+/// ```
+///
+/// ...while the ends of such a channel of `sync` are all both, which is what says the checks above
+/// fail for the reason they were written for and no other.
+///
+/// ```
+/// fn sent_and_shared<T>()
+/// where
+///     T: Send + Sync,
+/// {
+/// }
+///
+/// sent_and_shared::<zruntime::sync::broadcast::Sender<u8>>();
+/// sent_and_shared::<zruntime::sync::broadcast::Receiver<u8>>();
+/// sent_and_shared::<zruntime::sync::broadcast::InactiveReceiver<u8>>();
+/// ```
+#[cfg(all(doctest, feature = "broadcast"))]
+struct ABroadcastChannelForOneThreadStaysOnItsThread;
+
+/// The ends of an MPMC channel for the tasks of one thread stay on that thread, whatever its
+/// messages: they hold it with nothing to keep two threads apart. Its sender is neither `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::mpmc::Sender<u8>>();
+/// ```
+///
+/// ...nor `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::mpmc::Sender<u8>>();
+/// ```
+///
+/// ...and its receiver is neither `Send`...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::mpmc::Receiver<u8>>();
+/// ```
+///
+/// ...nor `Sync`...
+///
+/// ```compile_fail
+/// fn shared<T>()
+/// where
+///     T: Sync,
+/// {
+/// }
+///
+/// shared::<zruntime::mpmc::Receiver<u8>>();
+/// ```
+///
+/// ...while both ends of such a channel of `sync` are both, which is what says the four checks
+/// above fail for the reason they were written for and no other.
+///
+/// ```
+/// fn sent_and_shared<T>()
+/// where
+///     T: Send + Sync,
+/// {
+/// }
+///
+/// sent_and_shared::<zruntime::sync::mpmc::Sender<u8>>();
+/// sent_and_shared::<zruntime::sync::mpmc::Receiver<u8>>();
+/// ```
+#[cfg(all(doctest, feature = "mpmc"))]
+struct AnMpmcChannelForOneThreadStaysOnItsThread;
+
+/// A channel of `sync` moves its messages from the threads that send them to those that receive,
 /// so an end of it may go to another thread, or be shared with one, only where its messages may be
 /// sent: a sender of an `Rc`, which cannot be sent, is not `Send`...
 ///
@@ -796,7 +1080,7 @@ struct LocksAreAsSendAndSyncAsTheirValues;
 /// {
 /// }
 ///
-/// sent::<zruntime::mpmc::Sender<Rc<()>>>();
+/// sent::<zruntime::sync::mpmc::Sender<Rc<()>>>();
 /// ```
 ///
 /// ...nor `Sync`, since sharing it lets one thread after another send an `Rc`...
@@ -810,7 +1094,7 @@ struct LocksAreAsSendAndSyncAsTheirValues;
 /// {
 /// }
 ///
-/// shared::<zruntime::mpmc::Sender<Rc<()>>>();
+/// shared::<zruntime::sync::mpmc::Sender<Rc<()>>>();
 /// ```
 ///
 /// ...and a receiver of an `Rc` is not `Send` either, for it would hand the `Rc`s it receives to
@@ -825,7 +1109,7 @@ struct LocksAreAsSendAndSyncAsTheirValues;
 /// {
 /// }
 ///
-/// sent::<zruntime::mpmc::Receiver<Rc<()>>>();
+/// sent::<zruntime::sync::mpmc::Receiver<Rc<()>>>();
 /// ```
 ///
 /// ...nor `Sync`, since sharing it lets one thread after another receive one.
@@ -839,7 +1123,7 @@ struct LocksAreAsSendAndSyncAsTheirValues;
 /// {
 /// }
 ///
-/// shared::<zruntime::mpmc::Receiver<Rc<()>>>();
+/// shared::<zruntime::sync::mpmc::Receiver<Rc<()>>>();
 /// ```
 ///
 /// Where the messages may be sent, both ends are `Send` and `Sync`, even where the messages are not
@@ -851,7 +1135,7 @@ struct LocksAreAsSendAndSyncAsTheirValues;
 /// ```
 /// use std::{cell::Cell, num::NonZeroUsize};
 ///
-/// use zruntime::mpmc::{Receiver, Sender, bounded};
+/// use zruntime::sync::mpmc::{Receiver, Sender, bounded};
 ///
 /// fn sent_and_shared<T>()
 /// where
@@ -1089,9 +1373,32 @@ struct FsTypesAndFuturesAreSendAndSync;
 /// sent::<zruntime::net::Incoming<'static, zruntime::Local>>();
 /// ```
 ///
+/// ...and the halves of a stream split with `into_split` share the stream, so they are not `Send`
+/// either...
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::net::ReadHalf<zruntime::Local>>();
+/// ```
+///
+/// ```compile_fail
+/// fn sent<T>()
+/// where
+///     T: Send,
+/// {
+/// }
+///
+/// sent::<zruntime::net::WriteHalf<zruntime::Local>>();
+/// ```
+///
 /// ...while the same sockets built on a shared runtime may go anywhere, and so may the stream of
-/// the connections a listener accepts: which is what says the checks above fail for the reason
-/// they were written for and no other.
+/// the connections a listener accepts and the halves of a stream: which says the checks above fail
+/// for the reason they were written for and no other.
 ///
 /// ```
 /// fn sent_and_shared<T>()
@@ -1103,6 +1410,8 @@ struct FsTypesAndFuturesAreSendAndSync;
 /// sent_and_shared::<zruntime::net::TcpStream<zruntime::Shared>>();
 /// sent_and_shared::<zruntime::net::TcpListener<zruntime::Shared>>();
 /// sent_and_shared::<zruntime::net::Incoming<'static, zruntime::Shared>>();
+/// sent_and_shared::<zruntime::net::ReadHalf<zruntime::Shared>>();
+/// sent_and_shared::<zruntime::net::WriteHalf<zruntime::Shared>>();
 /// ```
 #[cfg(all(doctest, feature = "tcp"))]
 struct LocalSocketsStayOnTheirThread;

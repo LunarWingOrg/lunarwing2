@@ -1,21 +1,27 @@
-//! Tests of the sockets of [`crate::net`], one module per family of them, and what the families'
-//! tests have in common.
+//! Tests of the sockets of [`crate::net`], one module per family of them, one of the lookup of host
+//! names, and what the families' tests have in common.
 //!
 //! Most of the tests run in both flavours of runtime, through [`in_both_modes`], since a socket
 //! means the same on either; the ones that only mean something in one — a stream that moves to
 //! another thread, which only a shared one may do — are written for that flavour alone. The
 //! helpers here build the situations several families' tests need: a delay that puts a call to
 //! sleep before the thing it waits for happens, a count of how often a call is polled while it
-//! waits, a loopback address to bind to, a port that refuses connections, and a listener that has
+//! waits, bytes to send, a vectored write of a buffer for each of them and a vectored read into
+//! several, a loopback address to bind to, a port that refuses connections, and a listener that has
 //! room for one connection only.
 
+#[cfg(any(feature = "tcp", all(feature = "unix", unix)))]
+use std::io::{IoSlice, IoSliceMut};
 #[cfg(any(feature = "tcp", feature = "udp"))]
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(feature = "tcp")]
 use std::net::{TcpListener, TcpStream};
-#[cfg(all(
-    any(feature = "tcp", feature = "unix"),
-    any(target_os = "linux", target_os = "android")
+#[cfg(any(
+    all(
+        any(feature = "tcp", feature = "unix"),
+        any(target_os = "linux", target_os = "android")
+    ),
+    all(feature = "unix", target_vendor = "apple")
 ))]
 use std::os::fd::{AsFd, AsRawFd};
 use std::{
@@ -24,8 +30,13 @@ use std::{
     time::Duration,
 };
 
+#[cfg(any(feature = "tcp", all(feature = "unix", unix)))]
+use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
 use crate::{Mode, Runtime};
 
+#[cfg(any(feature = "tcp", feature = "udp"))]
+mod resolve;
 #[cfg(feature = "tcp")]
 mod tcp;
 #[cfg(feature = "udp")]
@@ -114,6 +125,37 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
+/// Writes `bytes` to `writer` with vectored writes, whose buffers hold one byte each.
+#[cfg(any(feature = "tcp", all(feature = "unix", unix)))]
+async fn write_a_byte_per_buffer<W>(writer: &mut W, bytes: &[u8])
+where
+    W: AsyncWrite + Unpin,
+{
+    let bufs: Vec<_> = bytes.chunks(1).map(IoSlice::new).collect();
+
+    let mut num_written = 0;
+    while num_written < bufs.len() {
+        let written = writer.write_vectored(&bufs[num_written..]).await.unwrap();
+        assert_ne!(written, 0);
+        num_written += written;
+    }
+}
+
+/// Asserts that one vectored read from `reader`, which has `hello` to read, takes all of it, into
+/// buffers that come after many empty ones.
+#[cfg(any(feature = "tcp", all(feature = "unix", unix)))]
+async fn a_vectored_read_takes_hello<R>(mut reader: R)
+where
+    R: AsyncRead + Unpin,
+{
+    let (mut first, mut second, mut third) = ([0; 2], [0; 0], [0; 3]);
+    let mut bufs: Vec<_> = (0..3000).map(|_| IoSliceMut::new(&mut [])).collect();
+    bufs.extend([&mut first[..], &mut second, &mut third].map(IoSliceMut::new));
+
+    assert_eq!(reader.read_vectored(&mut bufs).await.unwrap(), 5);
+    assert_eq!((&first, &third), (b"he", b"llo"));
+}
+
 /// A loopback TCP port that refuses every connection made to it.
 ///
 /// Only a port nothing listens on can refuse a connection, and a test needs one that no other test
@@ -186,6 +228,25 @@ fn leave_room_for_one(listener: &impl AsFd) {
     // descriptor open across the call.
     let listened = crate::sys::cvt(unsafe { libc::listen(listener.as_fd().as_raw_fd(), 0) });
     listened.expect("a socket that listens can listen again");
+}
+
+/// Clears `SO_NOSIGPIPE` on `listener`, so that the connections queued before a `from_std` do not
+/// get it from there. A listener that std did not make may lack the option too.
+#[cfg(all(feature = "unix", target_vendor = "apple"))]
+fn unset_nosigpipe(listener: &impl AsFd) {
+    let off: libc::c_int = 0;
+    // SAFETY: `SO_NOSIGPIPE` reads an `int` from the value that the call points to, which `off`
+    // is, and which lives across the call, and `listener` keeps the descriptor open across it.
+    let unset = crate::sys::cvt(unsafe {
+        libc::setsockopt(
+            listener.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const off).cast(),
+            size_of_val(&off) as libc::socklen_t,
+        )
+    });
+    unset.expect("an option of a socket that listens can be set");
 }
 
 /// The loopback address a socket binds to, with port `0` for the system to pick a free port.

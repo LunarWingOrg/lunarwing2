@@ -17,7 +17,8 @@ use std::{
 use futures_core::Stream;
 use futures_io::{AsyncRead, AsyncSeek, AsyncWrite};
 
-use super::{BlockingWork, dispose, unblock};
+use super::{BlockingWork, unblock};
+use crate::unwind::dispose;
 
 /// An async adapter for a blocking I/O handle.
 ///

@@ -55,7 +55,8 @@ What needs no runtime, and works under any executor:
 
 * **Blocking work**: [`unblock()`] and [`Unblock`].
 * **Files**: the [`fs`] module.
-* **Events, locks and channels**: [`Event`], the [`lock`] module, [`mpmc`] and [`broadcast`].
+* **Events, locks and channels**: [`Event`], [`lock`], [`mpmc`] and [`broadcast`] for the tasks of
+  one thread, and the same in the [`sync`] module for threads to share.
 
 The runtime and [`Event`] are on by default. The rest is behind [cargo features](#cargo-features).
 
@@ -160,16 +161,19 @@ task, and the reactor, for as long as the loop lasts. So a runtime gives every p
 I/O operations, and each operation that completes spends one. Once the budget is gone, the next
 operation, and every one after it in that poll, wakes its own task and returns `Pending` instead of
 running. That puts the task at the back of the queue: the tasks that were woken before it have
-their turn then, and the reactor has its own once the batch of polls the task is in is over. The
-task's next poll starts with a full budget. The future passed to [`Runtime::block_on`] or to the
-free [`block_on`] has the same budget, because the tasks run only between its polls.
+their turn then, and so has the reactor. The task's next poll starts with a full budget. The future
+passed to [`Runtime::block_on`] or to the free [`block_on`] has the same budget, because the tasks
+run only between its polls.
 
 The sockets of the [`net`] module, [`AsyncIo`], [`Registration::poll_io`], the operations of the
 [`fs`] module and, on unix, the pipes to a child process spend the budget. Only an operation that
 completes counts: one that fails with `WouldBlock` spends nothing, and neither does waiting for
-readiness alone. The budget is for I/O alone, so a task that computes, or blocks, still holds the
-thread until its poll returns. A thread that is inside no poll by a runtime of this crate has no
-budget: a future polled there by another executor, or by plain code, never yields for it.
+readiness alone. A thread that is inside no poll by a runtime of this crate has no budget: a future
+polled there by another executor, or by plain code, never yields for it.
+
+The budget is for I/O alone, so a task that computes, or blocks, still holds the thread until its
+poll returns. A task that spends a long time computing can await [`yield_now`] between two parts of
+its work. The other tasks and the reactor have their turn then.
 
 The budget belongs to the thread, not to the future, so a future that another executor polls
 inside a task shares what is left of the task's budget. An executor that blocks the thread until its
@@ -210,10 +214,11 @@ runtime.block_on(async {
 The [`net`] module has TCP and UDP sockets: `TcpListener`, `TcpStream` and `UdpSocket`. On unix,
 its `unix` module has `UnixListener`, `UnixStream` and `UnixDatagram`. They are like the sockets of
 `smol::net`, and work on both flavours of runtime. Streams implement `AsyncRead` and `AsyncWrite`
-from `futures-io`. Connecting never blocks the thread.
+from `futures-io`, and split into a half that reads and a half that writes, which two tasks can own.
+Connecting never blocks the thread.
 
-The TCP and UDP sockets take socket addresses, not host names. To look up a name without blocking
-the thread, run the lookup with [`unblock()`].
+The TCP and UDP sockets take socket addresses. `net::resolve` looks up the addresses of a host name
+without blocking the thread, and `TcpStream::connect_host` connects a stream to a host name.
 
 ## Other I/O sources
 
@@ -294,8 +299,7 @@ before once the last one is dropped. The [`signal`] module documentation has the
 
 ## Events, locks and channels
 
-These work under any executor, not only zruntime's. Tasks on different runtimes and threads can
-share them.
+These work under any executor, not only zruntime's:
 
 * [`Event`] is a notification that tasks can wait for. A task gets an [`EventListener`] from the
   event and awaits it. Code that changes what the task waits for, for example by releasing a lock,
@@ -306,6 +310,14 @@ share them.
   one receiver.
 * [`broadcast`] is a multi-producer, multi-consumer broadcast channel. Each message goes to every
   receiver.
+
+Like the runtime, each of them comes in two flavours:
+
+* The default ones, listed above, stay on the thread that created them. They use no locks and no
+  atomic operations of their own, so they cost less, and what they hold need not be `Send`. Prefer
+  them on a [`LocalRuntime`].
+* The ones in the [`sync`] module can be shared by tasks on different threads and runtimes. The
+  tasks of a [`SharedRuntime`] need these, because such tasks have to be `Send`.
 
 ## Running on several threads
 
@@ -318,10 +330,10 @@ To use more cores, use several runtimes, one per thread, each run by its own `bl
 `helper` feature, the free [`block_on`] already works like this: each thread that calls it runs
 its own runtime.
 
-To spread work over the threads, give each thread a clone of the same [`mpmc`] receiver. Each
-piece of work goes to whichever thread receives it first, as [the module's example] shows. To run
-a task on a specific thread, spawn it on that thread's runtime. A [`SharedRuntime`] can be spawned
-on from any thread, as the second example above shows.
+To spread work over the threads, give each thread a clone of the same [`sync::mpmc`] receiver.
+Each piece of work goes to whichever thread receives it first, as [the module's example] shows. To
+run a task on a specific thread, spawn it on that thread's runtime. A [`SharedRuntime`] can be
+spawned on from any thread, as the second example above shows.
 
 ## Per-thread runtimes
 
@@ -362,6 +374,9 @@ The sockets of the [`net`] module work on `wasm32-wasip2`, where the host grants
 work there only on one that the host hands in, and the UDP socket not at all. WASI has no
 unix-domain sockets and no child processes, so the `unix` and `process` features build nothing
 there.
+
+`net::resolve` blocks the thread on WASI until the lookup is done. On `wasm32-wasip2`, the host has
+to grant lookups, as `wasmtime run -S allow-ip-name-lookup` does. `wasm32-wasip1` has none.
 
 The [`fs`] module works on both previews as it does elsewhere, with these differences:
 
@@ -437,11 +452,14 @@ To race a future against a timer, use [`Runtime::timeout`].
 * `broadcast`: the [`broadcast`] module. Implies `event`.
 * `unblock`: [`unblock()`] and [`Unblock`], except on WASI.
 * `fs`: the [`fs`] module.
-* `tcp`: `TcpListener` and `TcpStream` in the [`net`] module. Implies `runtime`.
-* `udp`: `UdpSocket` in the [`net`] module. Implies `runtime`.
+* `tcp`: `TcpListener` and `TcpStream` in the [`net`] module. Implies `runtime` and `unblock`.
+* `udp`: `UdpSocket` in the [`net`] module. Implies `runtime` and `unblock`.
 * `unix`: the `net::unix` module, on unix only. Implies `runtime`.
 * `process`: the [`process`] module, except on WASI. Implies `runtime` and `unblock`.
 * `signal`: the [`signal`] module, except on WASI. Implies `runtime`.
+
+`event`, `lock`, `mpmc` and `broadcast` each enable both flavours, the one in the [`sync`] module
+as well.
 
 `runtime` and `event` do not depend on each other. A crate that only needs `Event`, or the locks
 and channels built on it, can turn off the default features. It then enables only what it uses,
@@ -473,6 +491,7 @@ default. It was split into a separate project so non-zbus users can use it too.
 [`SharedRuntime::current`]:
     https://docs.rs/zruntime/latest/zruntime/struct.Runtime.html#method.current
 [`block_on`]: https://docs.rs/zruntime/latest/zruntime/fn.block_on.html
+[`yield_now`]: https://docs.rs/zruntime/latest/zruntime/fn.yield_now.html
 [`unconstrained`]: https://docs.rs/zruntime/latest/zruntime/fn.unconstrained.html
 [`Runtime::spawn`]: https://docs.rs/zruntime/latest/zruntime/struct.Runtime.html#method.spawn
 [`spawn`]: https://docs.rs/zruntime/latest/zruntime/fn.spawn.html
@@ -513,9 +532,11 @@ default. It was split into a separate project so non-zbus users can use it too.
 [`EventListener`]: https://docs.rs/zruntime/latest/zruntime/struct.EventListener.html
 [`broadcast`]: https://docs.rs/zruntime/latest/zruntime/broadcast/index.html
 [`mpmc`]: https://docs.rs/zruntime/latest/zruntime/mpmc/index.html
-[the module's example]:
-    https://docs.rs/zruntime/latest/zruntime/mpmc/index.html#spreading-work-over-threads
 [`lock`]: https://docs.rs/zruntime/latest/zruntime/lock/index.html
+[`sync`]: https://docs.rs/zruntime/latest/zruntime/sync/index.html
+[`sync::mpmc`]: https://docs.rs/zruntime/latest/zruntime/sync/mpmc/index.html
+[the module's example]:
+    https://docs.rs/zruntime/latest/zruntime/sync/mpmc/index.html#spreading-work-over-threads
 [`unblock()`]: https://docs.rs/zruntime/latest/zruntime/fn.unblock.html
 [`Unblock`]: https://docs.rs/zruntime/latest/zruntime/struct.Unblock.html
 [`fs`]: https://docs.rs/zruntime/latest/zruntime/fs/index.html
