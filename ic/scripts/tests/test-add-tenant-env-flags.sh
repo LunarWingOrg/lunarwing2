@@ -72,6 +72,11 @@ echo "=== write_tenant_lunarwing_env fixture tests ==="
 MT_FIXTURE="$(mktemp -d)"
 trap 'rm -rf "$MT_FIXTURE"' EXIT
 
+# Worker selection reads the registry directly, independently of ports_get.
+# The initial render cases, including MagicDNS, have no workers selected.
+PORTS_REGISTRY="$MT_FIXTURE/ports-env.json"
+printf '%s\n' '{"tenants":{"fixture-tenant":{"workers":{}}}}' >"$PORTS_REGISTRY"
+
 # Stub tenant_* path helpers to point at the fixture dir.
 tenant_lw_root()    { echo "$MT_FIXTURE"; }
 tenant_env_dir()    { echo "$MT_FIXTURE/env"; }
@@ -730,6 +735,22 @@ assert_eq "MagicDNS tensorzero: no kimi worker URL rendered" \
   "$(grep -c '^KIMI_BASE_URL=' "$MT_FIXTURE/env/lunarwing.env" || true)" "0"
 assert_eq "MagicDNS tensorzero: no opencode2 worker URL rendered" \
   "$(grep -c '^OPENCODE2_BASE_URL=' "$MT_FIXTURE/env/lunarwing.env" || true)" "0"
+
+# WI#1300: re-render with a different MagicDNS upstream. Call the writer
+# directly because run_writer removes the existing env before each test.
+magicdns_before="$(sha256sum <"$MT_FIXTURE/env/lunarwing.env")"
+printf '%s\n' '{"tenants":{"fixture-tenant":{"workers":{"opencode":null}}}}' >"$MT_FIXTURE/ports-null.json"
+for registry_case in missing null; do
+  render_rc=0
+  ( PORTS_REGISTRY="$MT_FIXTURE/ports-$registry_case.json"
+    write_tenant_lunarwing_env fixture-tenant "" "" "http://node2.netbird.selfhosted:3000"
+  ) >"$MT_FIXTURE/render.log" 2>&1 || render_rc=$?
+  assert_eq "MagicDNS ($registry_case): unknown selection refuses the render" "$render_rc" "1"
+  assert_eq "MagicDNS ($registry_case): refusal identifies the worker" \
+    "$(grep -cF 'cannot confirm whether the opencode worker is selected' "$MT_FIXTURE/render.log" || true)" "1"
+  assert_eq "MagicDNS ($registry_case): refusal preserves lunarwing.env" \
+    "$(sha256sum <"$MT_FIXTURE/env/lunarwing.env")" "$magicdns_before"
+done
 
 # Explicit per-worker flags beat the inherited default and carry no marker.
 out="$(run_writer fixture-tenant \

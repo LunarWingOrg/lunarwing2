@@ -1150,16 +1150,10 @@ _resolve_worker_base_url() {  # <env_path> <KEY> <flag_value> <inherited_default
   return 0
 }
 
-# An enabled worker must never render an empty base URL: the image placeholder
-# guard would kill the worker at startup. Fail the render with the fix instead.
-# WI#1300: only a CONFIRMED unselected lane (rc=1) may render without an
-# endpoint. An unconfirmable selection (rc=2) used to fall through the same
-# `|| return 0`, so a registry nobody could read rendered an env with no
-# <KEY>_BASE_URL for a lane that may well be selected — the placeholder-refusing
-# image then kill-loops at first start (WI#330/WI#402 class). Refuse instead,
-# before anything is written: the render stages to a temp file and only
-# replaces lunarwing.env at the very end, so dying here leaves the previous
-# env byte-identical.
+# WI#330/WI#1300: the renderer omits unresolved worker URLs. Only a confirmed
+# unselected lane (rc=1) may omit its URL. An unknown selection (rc=2) used
+# to skip this guard, even though a persistent error could still block the
+# later worker config write. Refuse before replacing the existing lunarwing.env.
 _require_enabled_worker_url() {  # <tenant> <worker> <KEY> <resolved_url>
   local name="$1" worker="$2" key="$3" url="$4" selection_rc=0
   [[ -z "$url" ]] || return 0

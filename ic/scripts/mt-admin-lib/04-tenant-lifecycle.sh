@@ -243,16 +243,11 @@ tenant_writer_selection() {  # <tenant> <associative array> <error_out>
   tenant_worker_selection "$1" "$2" "$3" "${INIT_SYSTEM:-}"
 }
 
-# Stop only services that can mutate a migration snapshot. PostgreSQL remains
+# List services that can mutate a migration snapshot. PostgreSQL remains
 # running so export can take a consistent pg_dump after quiescence.
 #
-# WI#1300: a lane whose selection cannot be confirmed is INCLUDED, because a
-# writer that may be running must be visible to the stop pass — silently
-# omitting it from the writer list is how an unconfirmable registry quiesced a
-# respawn-capable worker unit out from under its supervisor. Use
-# _tenant_writer_services_with <name> <selection> when the caller already
-# resolved the lanes; this wrapper resolves them itself and returns the
-# selection status.
+# WI#1300: if selection is unknown, list all potential worker units and
+# return 2. Callers that already checked selection use the helper below.
 tenant_writer_services() {  # <tenant>
   local name="$1" error
   local -A choices=()
@@ -262,8 +257,8 @@ tenant_writer_services() {  # <tenant>
   return "$status"
 }
 
-# <selection> is a name of an associative array holding one confirmed decision
-# per lane (true / false / paused). Every lane the selection names is emitted.
+# List selected and paused workers. A missing decision includes the lane
+# because the resolver clears the entire array on an unknown selection.
 _tenant_writer_services_with() {  # <tenant> <selection array name>
   local name="$1"
   local -n _writer_lanes="$2"
@@ -315,10 +310,8 @@ container_name_list_has() {
   return 1
 }
 
-# Stop every lane the resolved selection names, or — on OpenRC — whose init
-# scripts still exist, so a confirmed-deselected lane keeps its stale-supervisor
-# cleanup (goal-12 writer-quiescence hardening). Decisions come from the
-# caller's single resolution; this pass never re-reads the registry.
+# Stop selected workers, including paused ones. On OpenRC, also stop stale
+# supervisors for deselected workers with executable init scripts.
 _stop_tenant_writer_lanes() {  # <tenant> <selection array name>
   local name="$1" worker container
   local -n _stop_lanes="$2"
@@ -335,14 +328,11 @@ _stop_tenant_writer_lanes() {  # <tenant> <selection array name>
   done
 }
 
-# WI#1300: an unconfirmable selection must never reach the stop. The pass used
-# to resolve the registry twice — once for the unit list and once per lane for
-# stop_worker — and an unknown answer on either read skipped stop_worker (no
-# unit stop, no desired_running=false, no runlevel removal) while the
-# unconditional container sweep below still killed the container out from under
-# a supervisor that could respawn it. Resolve every lane ONCE here and refuse
-# before ANY stop, and reuse that resolution for the unit list and the lane
-# stops.
+# WI#1300: the unit list and worker stop loop used separate selection reads.
+# An unknown result could omit systemd units or skip a worker stop even
+# though the container sweep still covered every lane. OpenRC also checked
+# for executable init scripts and could still stop an installed supervisor.
+# Confirm every lane before the first stop and reuse those decisions.
 stop_tenant_writers() {
   local name="$1" service state rc container names running writer_rc
   local selection_error
