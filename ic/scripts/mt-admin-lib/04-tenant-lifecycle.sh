@@ -2770,6 +2770,16 @@ upgrade_tenant_locked() {
     validate_openrc_proxy_env "$name" || die "proxy validation failed; tenant was not stopped"
   fi
 
+  # WI#1293: resolve the whole selection BEFORE the pre-stop lane flags are
+  # prepared, and refuse while the tenant still runs. Each `if
+  # tenant_worker_enabled` below collapsed an unconfirmable read into "lane not
+  # selected", so a registry this path could not read built no candidates and
+  # stopped the tenant for an upgrade that silently dropped its worker lanes.
+  local upgrade_unconfirmed_lanes
+  upgrade_unconfirmed_lanes="$(tenant_worker_unconfirmed_lanes "$name" || true)"
+  [[ -z "$upgrade_unconfirmed_lanes" ]] \
+    || die "$(tenant_worker_selection_refusal "$name" "$upgrade_unconfirmed_lanes"); tenant '$name' was not stopped"
+
   # WI#456: preflight the opencode2 builder floor while the tenant still runs.
   # build_opencode2_worker refuses a below-floor builder; the pre-stop candidate
   # build below would otherwise surface it after every lane was built.
