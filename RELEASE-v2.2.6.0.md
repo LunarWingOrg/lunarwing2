@@ -24,18 +24,22 @@ not a verified claim.
 
 ## What this draft is pinned to
 
-Checked against **`0c0ca46ff05a4cac0aea5eb6a3c706d7123d25ca`** (2026-12-27,
+Checked against **`aa277cb32d25442e57868a0767db4eec7875e87c`** (2026-12-29,
 `Merge branch 'master' into 'aragents/kimil00p/v2.2.6.0'`), the head of the
 release branch `aragents/kimil00p/v2.2.6.0` when this draft was re-pinned. The
-release branch and `master` (`9e844a6b6`) share tree `1c0a6c706`; the two
-histories differ by one commit (696 against 695). The cycle covers changes
-reachable since the `v2.2.5.1` tag (`bee7c73b4`, 2026-12-19): **696 commits**.
-Since the crate audit point `effa8d933`: **563 commits**, **71 changed
+release branch and `master` (`04adf1572`) share tree `c525c1205`; the two
+histories differ by one commit (752 against 751). The cycle covers changes
+reachable since the `v2.2.5.1` tag (`bee7c73b4`, 2026-12-19): **752 commits**.
+Since the crate audit point `effa8d933`: **619 commits**, **72 changed
 non-vendor `.rs` paths** and **30 changed `ic/vendor/` directories**.
 
 This draft was first pinned to `93c788f09` (293 commits), then to `b9caf071d`
-(639) and to `b1e7517ea` (658). Every count, attribution and behavioural claim
-below has been re-measured at the current head rather than carried forward.
+(639), to `b1e7517ea` (658) and to `0c0ca46ff` (696). Every count, attribution
+and behavioural claim below has been re-measured at the current head rather than
+carried forward. `aa277cb32` is **56 commits** beyond the previous pin
+`0c0ca46ff`; no Cargo manifest, lockfile or `ic/vendor/` path changed across
+that window, so both dependency comparisons below are unchanged from the
+previous pin.
 
 Nothing re-pins this automatically. The v2.2.4.0 draft went stale three times
 in one cycle because the tree moved under it. If the head has moved, re-run
@@ -165,7 +169,7 @@ every check in *Before tagging* against the new head and re-pin this section.
   the same **15** IDs at this head. Wasmtime and `wasmtime-wasi` stay at
   `48.0.12` with the matching `[bans]` floors. The audit's coverage point stays
   `effa8d933` at its original date and scope; the pinned head of this draft is
-  **563** commits later, over **71** changed non-vendor `.rs` paths and **30**
+  **619** commits later, over **72** changed non-vendor `.rs` paths and **30**
   changed `ic/vendor/` directories.
   `ic/Cargo.toml` is the only changed non-vendor Cargo manifest. It adds the
   private-mount `darkirc_stage_c_helper` test executable and five direct dev
@@ -235,13 +239,26 @@ every check in *Before tagging* against the new head and re-pin this section.
 
 ## Tools and workers
 
-- **All three worker lanes hold.** No pin moved this cycle: kimi-code stays at
-  **2.9.0** (2.10.1 declares a Node `>=24.15.0` floor that is shared with the
-  LunarDepth lane and is a maintainer decision), OpenCode 2 stays at **v2.5.1**
-  (v2.6.x removed three worker controls), OpenCode v1 stays at **v1.19.6** (no
-  newer v1 tag). No candidate image was built or approved for a bump.
+- **All three worker lanes hold.** No pin moved this cycle. The merged
+  re-evaluation in
+  [!3566](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3566)
+  checked these exact candidates: **kimi-code 2.11.1**, **OpenCode 2 v2.6.7**
+  and **OpenCode v1 v1.19.6**. kimi-code stays at **2.9.0** — 2.10.0, 2.11.0 and
+  2.11.1 all declare an `engines.node` floor of `>=24.15.0`, shared with the
+  LunarDepth lane on the pinned Node 22.23.4 base, and the lane sets no
+  `engine-strict`, so this is an upstream-declared unsupported combination
+  rather than a demonstrated install failure; no install was attempted. The
+  2.11.1 bundle also has no reviewed `reviewedBundles` entry, so the image build
+  would fail closed. OpenCode 2 stays at **v2.5.1** — against the exact v2.6.7
+  tag the registry moved from 22 to 26 keys, removing **four** worker controls
+  (`env_secrets`, `identities`, `litellm`, `mcp_skills`) and adding eight, which
+  is wider than the three-control difference recorded for v2.6.4/v2.6.5. The
+  repository's own flag-pin gate was run unmodified against a v2.6.7 checkout
+  and fails closed. OpenCode v1 stays at **v1.19.6**, still the newest `v1.*`
+  tag. No candidate image was built or approved for a bump.
   ([WI#1231](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1231),
   [WI#1244](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1244),
+  [WI#1292](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1292),
   [!3400](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3400),
   [!3415](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3415),
   [worker record](docs/ops/WORKER-CONTAINERS.md).)
@@ -421,7 +438,25 @@ final publication gates.
    reached the provider or why a turn failed. On a fresh tenant at `0c0ca46ff`,
    [SweetieBot reported six successful prompt jobs](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279#note_37731):
    three Kimi, two Pebble and one OpenCode v1 control. The original failure
-   did not recur, so the run never exercised the new failure diagnostics.
+   did not recur, so the run never exercised the new failure diagnostics;
+   CI cases 238 and 239 cover them. WI#1279 was closed on that evidence by
+   maintainer decision, and the historical cause stays recorded as unknown.
+
+12. **An external worker that keeps refusing now reports every re-probe.** The
+   daemon's five-minute periodic check previously logged only on a state change,
+   so a lane that stayed unreachable went silent after the boot probe. It now
+   records each periodic check while a refusal continues, and the daemon-side
+   worker route is gated on the tenant's selection, so an unselected lane no
+   longer leaves a stale entry behind; mt-admin reconciles those entries and
+   never does so on an unconfirmable registry state. `worker-failure-log` also
+   reports the split task-container state and the init-system evidence, and
+   refuses to label a stale tail as current when the log exceeds its 1 MiB read
+   limit.
+   ([WI#1288](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1288),
+   [!3564](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3564),
+   [!3570](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3570).)
+   These changes improve evidence collection; they do not establish why the
+   earlier Sunburst boots failed.
 
 ## Known limitations
 
@@ -449,7 +484,7 @@ final publication gates.
   still delay delivery, and the retained page does not survive a process
   restart; durable recovery is separate.
 - **The crate audit's coverage point is behind this draft's head.** The audit
-  re-verified at `effa8d933`; **563** commits, **71** changed non-vendor `.rs`
+  re-verified at `effa8d933`; **619** commits, **72** changed non-vendor `.rs`
   paths and **30** changed `ic/vendor/` directories landed after it.
   `ic/Cargo.toml` is the only changed non-vendor Cargo manifest. It adds one
   private-mount test executable and five direct dev dependencies, drops a dead
@@ -483,10 +518,20 @@ final publication gates.
 - **The cause of the Kimi prompt failure at `d4691a18` remains unknown.** All
   six jobs passed on [one fresh tenant at `0c0ca46ff`](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279#note_37731).
   That run did not reproduce the original failure or exercise the diagnostics
-  added in !3548. [WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)
-  remains open.
-- **Kimi Code stays on 2.9.0** for this release; the Node 24 floor is a shared
-  maintainer decision, not a lane-local bump.
+  added in !3548, so it establishes only that the failure did not recur there.
+  [WI#1279](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1279)
+  is closed on that evidence by maintainer decision, with the historical cause
+  recorded as unknown.
+- **The Sunburst Pebble boot failure at `bee7c73b4` is likewise unexplained.**
+  [WI#1288](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1288)
+  is closed, and !3564 and !3570 improved re-probe reporting, worker-selection
+  gating and startup evidence collection. Those changes do not establish why
+  the earlier Sunburst boots could not reach Pebble at `loopback:10008`, and
+  the host-side upgrade, image-revision and listener questions remain
+  unanswered.
+- **Kimi Code stays on 2.9.0** for this release; the Node `>=24.15.0` floor
+  declared by 2.10.0, 2.11.0 and 2.11.1 is a shared maintainer decision, not a
+  lane-local bump, and the 2.11.1 bundle has no reviewed entry.
 - **Wingtip is the desktop client, not a third worker lane.** The mobile and
   desktop companion betas are tracked separately in
   [WI#465](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/465)
@@ -500,24 +545,30 @@ final publication gates.
 
 1. Re-pin this document to the head that is actually tagged and re-run every
    check above against it.
-2. Confirm the branch pipeline is green on that head. At development pin
-   `0c0ca46ff`, the release push
-   [10703](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10703) on
+2. Confirm the branch pipeline is green on that head. At this draft's pin
+   `aa277cb32`, the release push
+   [10760](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10760) on
    `aragents/kimil00p/v2.2.6.0` finished **43/43**. Its `shell-harnesses` job
-   ([286880](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286880))
-   passed all 121 shell suites, including the Stage B loader and upgrade
-   recovery tests; `cargo-deny` ([286885](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286885)),
-   `satellite-advisory-sweep` ([286886](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286886)),
-   `lockfile-only-advisory-guard` ([286887](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286887)),
-   `default-graph-advisory-guard` ([286888](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286888))
-   and `version-policy` ([286853](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286853))
-   all passed. [Master push 10701](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10701)
-   passed 63/63 at `9e844a6b6`, the same tree with a different SHA. That sweep
-   ran against advisory database `a2b2d2237`; its Pebble override
-   `cargo-audit` check still reports one inconclusive yank lookup
-   (`tinyvec_macros`), which was also present on earlier green pushes. **Cite a
-   fresh successful release push for the exact head you tag, not this one** —
-   the push above predates this draft's own text.
+   ([288653](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288653))
+   ran all 122 shell harnesses and passed, including the Stage B loader,
+   upgrade recovery and worker-failure-log tests; `cargo-deny`
+   ([288658](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288658)),
+   `satellite-advisory-sweep`
+   ([288659](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288659)),
+   `lockfile-only-advisory-guard`
+   ([288660](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288660)),
+   `default-graph-advisory-guard`
+   ([288661](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288661))
+   and `version-policy`
+   ([288626](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288626))
+   all passed. [Master push 10758](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10758)
+   passed **63/63** at `04adf1572`, the same tree `c525c1205` with a different
+   SHA and one fewer commit in each range. That sweep ran against advisory
+   database `488409539` (2026-12-28); its Pebble override `cargo-audit` check
+   still reports one inconclusive yank lookup (`tinyvec_macros`), which was
+   also present on earlier green pushes. **Cite a fresh successful release push
+   for the exact head you tag, not this one** — the push above predates this
+   draft's own text.
 3. Re-read the Compatibility table against the real manifests and locks, and
    re-count the `ic/deny.toml` `[advisories].ignore` IDs — do not carry the
    number forward from this draft.
@@ -531,7 +582,7 @@ final publication gates.
 
 ## Contributors
 
-The `v2.2.5.1..0c0ca46ff` history records all 696 commits under nine author
+The `v2.2.5.1..aa277cb32` history records all 752 commits under nine author
 names: **Applejack (autonomous), SweetieBot (autonomous), Rarity (autonomous),
 lunarwingorg, Paseo Lunarwing, crucible, baud, volta** and **LunarWing** — a Git
 attribution, not an independent count of people or a claim that every account
