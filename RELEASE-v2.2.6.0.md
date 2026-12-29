@@ -545,24 +545,30 @@ final publication gates.
 
 1. Re-pin this document to the head that is actually tagged and re-run every
    check above against it.
-2. Confirm the branch pipeline is green on that head. At development pin
-   `0c0ca46ff`, the release push
-   [10703](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10703) on
+2. Confirm the branch pipeline is green on that head. At this draft's pin
+   `aa277cb32`, the release push
+   [10760](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10760) on
    `aragents/kimil00p/v2.2.6.0` finished **43/43**. Its `shell-harnesses` job
-   ([286880](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286880))
-   passed all 121 shell suites, including the Stage B loader and upgrade
-   recovery tests; `cargo-deny` ([286885](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286885)),
-   `satellite-advisory-sweep` ([286886](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286886)),
-   `lockfile-only-advisory-guard` ([286887](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286887)),
-   `default-graph-advisory-guard` ([286888](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286888))
-   and `version-policy` ([286853](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/286853))
-   all passed. [Master push 10701](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10701)
-   passed 63/63 at `9e844a6b6`, the same tree with a different SHA. That sweep
-   ran against advisory database `a2b2d2237`; its Pebble override
-   `cargo-audit` check still reports one inconclusive yank lookup
-   (`tinyvec_macros`), which was also present on earlier green pushes. **Cite a
-   fresh successful release push for the exact head you tag, not this one** —
-   the push above predates this draft's own text.
+   ([288653](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288653))
+   ran all 122 shell harnesses and passed, including the Stage B loader,
+   upgrade recovery and worker-failure-log tests; `cargo-deny`
+   ([288658](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288658)),
+   `satellite-advisory-sweep`
+   ([288659](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288659)),
+   `lockfile-only-advisory-guard`
+   ([288660](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288660)),
+   `default-graph-advisory-guard`
+   ([288661](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288661))
+   and `version-policy`
+   ([288626](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/288626))
+   all passed. [Master push 10758](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10758)
+   passed **63/63** at `04adf1572`, the same tree `c525c1205` with a different
+   SHA and one fewer commit in each range. That sweep ran against advisory
+   database `488409539` (2026-12-28); its Pebble override `cargo-audit` check
+   still reports one inconclusive yank lookup (`tinyvec_macros`), which was
+   also present on earlier green pushes. **Cite a fresh successful release push
+   for the exact head you tag, not this one** — the push above predates this
+   draft's own text.
 3. Re-read the Compatibility table against the real manifests and locks, and
    re-count the `ic/deny.toml` `[advisories].ignore` IDs — do not carry the
    number forward from this draft.
