@@ -193,9 +193,13 @@ def _dry_run_unreachable(skill: MappedSkill) -> str | None:
 
 
 def _extract_and_map(
-    source: str | None, include_archived: bool = False
+    source: str | None,
+    include_archived: bool = False,
+    mem0_api_base: str = "",
 ) -> tuple[str, MappedAgent]:
-    snap = extract(source, include_archived=include_archived)
+    snap = extract(
+        source, include_archived=include_archived, mem0_api_base=mem0_api_base
+    )
     mapped = map_agent(snap)
     return snap.source_path, mapped
 
@@ -207,7 +211,9 @@ def _extract_and_map(
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     source_path, mapped = _extract_and_map(
-        args.source, include_archived=getattr(args, "include_archived", False)
+        args.source,
+        include_archived=getattr(args, "include_archived", False),
+        mem0_api_base=getattr(args, "mem0_api_base", ""),
     )
     _render_report(source_path, mapped)
     return 0
@@ -225,7 +231,9 @@ def _cmd_import(args: argparse.Namespace) -> int:
         return 2
 
     source_path, mapped = _extract_and_map(
-        plan.source or None, include_archived=plan.include_archived
+        plan.source or None,
+        include_archived=plan.include_archived,
+        mem0_api_base=plan.mem0_api_base,
     )
     _render_report(source_path, mapped)
     out("")
@@ -308,6 +316,8 @@ def _plan_from_args(args: argparse.Namespace) -> ImportPlan:
         plan.tensorzero_url = args.tensorzero_url
     if args.llm_model:
         plan.llm_model = args.llm_model
+    if getattr(args, "mem0_api_base", ""):
+        plan.mem0_api_base = args.mem0_api_base
     return plan
 
 
@@ -331,6 +341,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also import retired skills from dot-dirs (.archive/, ...)",
     )
+    insp.add_argument(
+        "--mem0-api-base",
+        default="",
+        help="read an API-backed Mem0 store from this base URL "
+        "(default: no API read; the home's own MEM0_HOST is never used)",
+    )
     insp.set_defaults(func=_cmd_inspect)
 
     imp = sub.add_parser("import", help="import a Hermes agent (dry-run unless --apply)")
@@ -353,6 +369,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-archived",
         action="store_true",
         help="also import retired skills from dot-dirs (.archive/, ...)",
+    )
+    imp.add_argument(
+        "--mem0-api-base",
+        default="",
+        help="read an API-backed Mem0 store from this base URL "
+        "(default: no API read; the home's own MEM0_HOST is never used)",
     )
     imp.set_defaults(func=_cmd_import)
     return parser

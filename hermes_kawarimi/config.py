@@ -42,6 +42,8 @@ class ImportPlan:
     # Extra source directories to copy verbatim (see workspace_files.py).
     # "" means only the default <home>/workspace; a JSON list is a saved plan.
     copy_dirs: str = ""
+    # Operator-approved Mem0 API base URL. "" means no API read at all.
+    mem0_api_base: str = ""
 
     def validate(self) -> str | None:
         if not self.tenant.strip():
@@ -75,6 +77,7 @@ class ImportPlan:
             "llm_model": self.llm_model,
             "include_archived": self.include_archived,
             "copy_dirs": self.copy_dirs,
+            "mem0_api_base": self.mem0_api_base,
         }
 
     def copy_dir_list(self) -> list[str]:
@@ -123,6 +126,7 @@ class ImportPlan:
             llm_model=_str(data.get("llm_model", "")),
             include_archived=_bool(data.get("include_archived", False)),
             copy_dirs=_str(data.get("copy_dirs", "")),
+            mem0_api_base=_str(data.get("mem0_api_base", "")),
         )
 
     @classmethod

@@ -24,6 +24,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from hermes_kawarimi import mem0_api
 from hermes_kawarimi.kanban import read_kanban
 from hermes_kawarimi.memory_providers import read_providers
 from hermes_kawarimi.model import (
@@ -48,9 +49,17 @@ def resolve_source(source: str | None) -> Path:
 
 
 def extract(
-    source: str | None = None, include_archived: bool = False
+    source: str | None = None,
+    include_archived: bool = False,
+    *,
+    mem0_api_base: str = "",
 ) -> HermesAgentSnapshot:
-    """Read the agent at *source* into a snapshot (read-only)."""
+    """Read the agent at *source* into a snapshot (read-only).
+
+    *mem0_api_base* names an operator-approved Mem0 endpoint. Only when it is
+    set does the importer dial Mem0's API (platform / self-hosted stores keep
+    no local copy); the home's own host setting is never used.
+    """
     home = resolve_source(source)
     snap = HermesAgentSnapshot(source_path=str(home))
 
@@ -64,7 +73,7 @@ def extract(
     snap.env = _parse_env_file(home / ".env", snap)
     _read_auth(home / "auth.json", snap)
     extract_skills(home, snap, include_archived=include_archived)
-    _read_memory_providers(home, snap)
+    _read_memory_providers(home, snap, mem0_api_base)
     _read_kanban(home, snap)
     return snap
 
@@ -83,15 +92,51 @@ def _read_kanban(home: Path, snap: HermesAgentSnapshot) -> None:
     snap.warnings.extend(f"kanban: {w}" for w in board.warnings)
 
 
-def _read_memory_providers(home: Path, snap: HermesAgentSnapshot) -> None:
+def _read_memory_providers(
+    home: Path, snap: HermesAgentSnapshot, mem0_api_base: str = ""
+) -> None:
     """Read the configured memory provider stores (Mem0, Enfold).
 
     A provider that keeps its facts behind an API cannot be read from disk; it
     is recorded with a warning rather than dropped, so the report says the
-    memory was not carried instead of implying a complete import.
+    memory was not carried instead of implying a complete import. Naming an
+    operator-approved endpoint with *mem0_api_base* replaces that warning with
+    a real read.
     """
-    for store in read_providers(home, snap.config):
+    stores = read_providers(home, snap.config)
+    if mem0_api_base.strip():
+        stores = _read_mem0_api(home, stores, mem0_api_base, snap)
+    for store in stores:
         snap.memory_providers.append(store)
+
+
+def _read_mem0_api(
+    home: Path,
+    stores: list,
+    base_url: str,
+    snap: HermesAgentSnapshot,
+) -> list:
+    """Add an API-backed Mem0 store, replacing an on-disk warning-only one."""
+    config = mem0_api.config_from_home(home, base_url)
+    if config is None:
+        snap.warnings.append(
+            "mem0 API read requested but the source home has no MEM0_API_KEY"
+        )
+        return stores
+    try:
+        api_store = mem0_api.read_mem0_api(config)
+    except mem0_api.Mem0ApiError as exc:
+        # The disk reader's "not importable from disk" store stays in place, so
+        # the report still says this memory was not carried.
+        snap.warnings.append(f"mem0: {exc}")
+        return stores
+    # The disk reader already produced a store for this provider whose only
+    # content is "not importable from disk"; a successful API read supersedes
+    # it, while a refused one keeps it so the gap is still reported.
+    if not api_store.facts and api_store.warnings:
+        snap.warnings.extend(f"mem0: {w}" for w in api_store.warnings)
+        return stores
+    return [store for store in stores if store.provider != "mem0"] + [api_store]
 
 
 # --------------------------------------------------------------------------- #
