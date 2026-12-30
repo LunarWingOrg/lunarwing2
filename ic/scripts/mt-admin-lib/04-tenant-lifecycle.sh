@@ -2557,8 +2557,12 @@ _userns_repair_report_worker_images() {  # <tenant>
   fi
 
   local verdict="probe OK"
-  [[ -n "$missing_images" ]] && verdict+="; worker image(s) missing"
-  [[ -n "$unconfirmed_lanes" ]] && verdict+="; worker selection unconfirmed for $unconfirmed_lanes"
+  if [[ -n "$missing_images" ]]; then
+    verdict+="; worker image(s) missing"
+  fi
+  if [[ -n "$unconfirmed_lanes" ]]; then
+    verdict+="; worker selection unconfirmed for $unconfirmed_lanes"
+  fi
   say "rootless podman userns repair complete for $name ($verdict)"
 }
 
