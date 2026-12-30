@@ -178,10 +178,10 @@ class MappedConversation:
 class MappedJobEvent:
     """A row for ``job_events`` (the audit trail hanging off one job)."""
 
-    id: int  # source event id; the loader assigns its own on re-import
+    id: int  # source row id (0 when the source row had none)
     event_type: str
     data: dict[str, Any]
-    created_at: datetime
+    created_at: datetime | None = None
 
 
 @dataclass
