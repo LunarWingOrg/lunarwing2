@@ -201,6 +201,31 @@ fn parse_role(s: &str) -> Result<Role, String> {
     }
 }
 
+fn convert_assistant_tool_calls(
+    tool_calls: &[OpenAiToolCall],
+    message_index: usize,
+) -> Result<Vec<ToolCall>, String> {
+    tool_calls
+        .iter()
+        .enumerate()
+        .map(|(j, tc)| {
+            let arguments: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                .map_err(|e| {
+                    format!(
+                        "messages[{}].tool_calls[{}]: 'function.arguments' is not valid JSON for tool '{}': {}",
+                        message_index, j, tc.function.name, e
+                    )
+                })?;
+            Ok(ToolCall {
+                id: tc.id.clone(),
+                name: tc.function.name.clone(),
+                arguments,
+                reasoning: None,
+            })
+        })
+        .collect()
+}
+
 pub fn convert_messages(messages: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, String> {
     messages
         .iter()
@@ -224,16 +249,7 @@ pub fn convert_messages(messages: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, 
                 }
                 Role::Assistant => {
                     if let Some(ref tcs) = m.tool_calls {
-                        let calls: Vec<ToolCall> = tcs
-                            .iter()
-                            .map(|tc| ToolCall {
-                                id: tc.id.clone(),
-                                name: tc.function.name.clone(),
-                                arguments: serde_json::from_str(&tc.function.arguments)
-                                    .unwrap_or(serde_json::Value::Object(Default::default())),
-                                reasoning: None,
-                            })
-                            .collect();
+                        let calls = convert_assistant_tool_calls(tcs, i)?;
                         Ok(ChatMessage::assistant_with_tool_calls(
                             m.content.clone(),
                             calls,
