@@ -196,38 +196,16 @@ def run_import(
     owner_id = env["LUNARWING_OWNER_ID"]
     backend = _backend(env)
 
-    # 2. create the schema by booting the daemon once, then 3. quiesce writers
-    # and 4. stop the tenant. stop-writers verifies writer quiescence
-    # (tenant_writers_active) and fails if any writer survived — without it,
-    # OpenRC restart policies / -sup babysitters can respawn writer containers
-    # during the populate window (WI#133/#134). stop-tenant performs the same
-    # verification itself; since WI#137 both paths poll over a bounded window
-    # (supervise-daemon teardown is asynchronous).
-    if not phase([mt, "start-tenant", plan.tenant]):
-        result.error = "start-tenant failed (needed to create the DB schema)"
+    # 2. create the schema by booting the daemon once, then 3. quiesce writers,
+    # 4. stop the tenant and bring the database back alone.
+    quiesce_error = _quiesce_for_populate(mt, plan, env, backend, phase, result)
+    if quiesce_error:
+        result.error = quiesce_error
         return result
-    try:
-        _wait_for_schema(env, backend)
-    except (TimeoutError, ValueError) as exc:
-        result.error = str(exc)
-        return result
-    if not phase([mt, "stop-writers", plan.tenant]):
-        result.error = "stop-writers failed (writers must be quiesced before populate)"
-        return result
-    if not phase([mt, "stop-tenant", plan.tenant]):
-        result.error = "stop-tenant failed (before populate)"
-        return result
-    # mt-admin's stop-tenant also stops PostgreSQL. Bring PG back up PG-only
-    # (daemon stays down) so populate can connect with nothing racing. A libSQL
-    # tenant has no PostgreSQL to bring back: its file is written directly.
-    postgres_owned = False
-    if backend == "postgres":
-        if not phase([mt, "start-pg", plan.tenant]):
-            result.error = "start-pg failed (populate needs PostgreSQL up, daemon down)"
-            return result
-        # This import owns the PG-only start until a successful result
-        # deliberately leaves the tenant staged or hands over to start-tenant.
-        postgres_owned = True
+    # This import owns the PG-only start until a successful result deliberately
+    # leaves the tenant staged or hands over to start-tenant. A libSQL tenant
+    # has no PostgreSQL to own: its file is written directly.
+    postgres_owned = backend == "postgres"
     try:
         populate_error = _populate_and_install(
             env, plan, mapped, result, backend, master_key, owner_id
@@ -249,6 +227,41 @@ def run_import(
     finally:
         if postgres_owned:
             _stop_owned_postgres(mt, plan.tenant, result, on_output)
+
+
+def _quiesce_for_populate(
+    mt: str,
+    plan: ImportPlan,
+    env: dict[str, str],
+    backend: str,
+    phase,
+    result: ImportResult,
+) -> str | None:
+    """Reach the populate window; return why it could not be reached, or None.
+
+    stop-writers verifies writer quiescence (tenant_writers_active) and fails if
+    any writer survived — without it, OpenRC restart policies / -sup babysitters
+    can respawn writer containers during the populate window (WI#133/#134).
+    stop-tenant performs the same verification itself; since WI#137 both paths
+    poll over a bounded window (supervise-daemon teardown is asynchronous).
+
+    mt-admin's stop-tenant also stops PostgreSQL, so a PostgreSQL tenant needs
+    PG brought back up alone (daemon stays down) for populate to connect with
+    nothing racing. A libSQL tenant has no PostgreSQL to bring back.
+    """
+    if not phase([mt, "start-tenant", plan.tenant]):
+        return "start-tenant failed (needed to create the DB schema)"
+    try:
+        _wait_for_schema(env, backend)
+    except (TimeoutError, ValueError) as exc:
+        return str(exc)
+    if not phase([mt, "stop-writers", plan.tenant]):
+        return "stop-writers failed (writers must be quiesced before populate)"
+    if not phase([mt, "stop-tenant", plan.tenant]):
+        return "stop-tenant failed (before populate)"
+    if backend == "postgres" and not phase([mt, "start-pg", plan.tenant]):
+        return "start-pg failed (populate needs PostgreSQL up, daemon down)"
+    return None
 
 
 def _backend(env: dict[str, str]) -> str:
