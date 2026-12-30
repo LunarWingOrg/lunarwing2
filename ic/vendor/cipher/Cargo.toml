@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "cipher"
-version = "0.5.2"
+version = "0.5.3"
 authors = ["RustCrypto Developers"]
 build = false
 autolib = false
@@ -92,7 +92,6 @@ cast_possible_wrap = "warn"
 cast_precision_loss = "warn"
 cast_sign_loss = "warn"
 checked_conversions = "warn"
-from_iter_instead_of_collect = "warn"
 implicit_saturating_sub = "warn"
 manual_assert = "warn"
 map_unwrap_or = "warn"

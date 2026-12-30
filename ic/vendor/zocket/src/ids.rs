@@ -52,6 +52,20 @@ impl Pid {
         }
     }
 
+    /// The process ID that the kernel tells as `pid`, or `None` if that is 0. The kernel tells 0
+    /// for a process that has no ID in the PID namespace of the caller.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    pub(crate) fn from_pid_t(pid: libc::pid_t) -> Option<Self> {
+        u32::try_from(pid).ok().and_then(Self::from_raw)
+    }
+
     /// The ID, as a number.
     pub const fn as_raw(self) -> u32 {
         self.0.get()

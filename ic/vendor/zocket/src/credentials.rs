@@ -1,12 +1,10 @@
 //! The credentials that go along with messages on Linux and Android.
 
-use std::{io, os::fd::AsFd};
-
-use crate::{Gid, Pid, Uid, options::setsockopt};
+use crate::{Gid, Pid, Uid};
 
 /// The credentials of a process, as they go along with a message over a unix socket on Linux and
-/// Android: see [`Received::credentials`](crate::Received::credentials) and
-/// [`sendmsg_with_credentials`](crate::sendmsg_with_credentials).
+/// Android: see [`Message::credentials`](crate::Message::credentials) and
+/// [`Message::with_credentials`](crate::Message::with_credentials).
 ///
 /// This type is only available on Linux and Android.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -19,17 +17,23 @@ pub struct Credentials {
     pub gid: Gid,
 }
 
-/// Sets whether the unix socket `socket` receives the credentials of the process that sent each
-/// message that it reads, which [`recvmsg`](crate::recvmsg) hands out as
-/// [`Received::credentials`](crate::Received::credentials) (`SO_PASSCRED`).
-///
-/// This function is only available on Linux and Android.
-///
-/// # Errors
-///
-/// The error of the call, such as when `socket` is not a socket.
-pub fn set_pass_credentials(socket: impl AsFd, pass: bool) -> io::Result<()> {
-    let value = libc::c_int::from(pass);
-    // SAFETY: The option is a `c_int`.
-    unsafe { setsockopt(socket.as_fd(), libc::SOL_SOCKET, libc::SO_PASSCRED, &value) }
+impl Credentials {
+    /// The credentials `ucred`, as the kernel tells them.
+    pub(crate) fn from_ucred(ucred: libc::ucred) -> Self {
+        Self {
+            pid: Pid::from_pid_t(ucred.pid),
+            uid: Uid::from_raw(ucred.uid),
+            gid: Gid::from_raw(ucred.gid),
+        }
+    }
+
+    /// The credentials, as the kernel takes them, or `None` if they have no process ID.
+    pub(crate) fn to_ucred(self) -> Option<libc::ucred> {
+        Some(libc::ucred {
+            // A `pid_t` holds any `Pid`.
+            pid: self.pid?.as_raw() as libc::pid_t,
+            uid: self.uid.as_raw(),
+            gid: self.gid.as_raw(),
+        })
+    }
 }

@@ -10,13 +10,32 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
+edition = "2024"
+rust-version = "1.85"
 name = "ordered-stream"
-version = "0.2.0"
+version = "0.2.1"
 authors = [
     "Daniel De Graaf <code@danieldg.net>",
-    "Zeeshan Ali Khan <zeeshanak@gnome.org>",
+    "Zeeshan Ali Khan <zeenix@z-gala.xyz>",
 ]
+build = false
+exclude = [
+    ".codespellrc",
+    ".commitlintrc.mjs",
+    ".editorconfig",
+    ".githooks/",
+    ".github/",
+    ".gitignore",
+    ".rustfmt.toml",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "release-plz.toml",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Streams that are ordered relative to external events"
 readme = "README.md"
 keywords = [
@@ -24,11 +43,17 @@ keywords = [
     "stream",
     "timestamp",
 ]
+categories = ["asynchronous"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/danieldg/ordered-stream"
+repository = "https://github.com/z-galaxy/ordered-stream"
+
+[lib]
+name = "ordered_stream"
+path = "src/lib.rs"
 
 [dependencies.futures-core]
 version = "0.3"
+default-features = false
 
 [dependencies.pin-project-lite]
 version = "0.2"

@@ -77,19 +77,21 @@ unsafe fn clock_nanosleep_relative_old(
         tv_nsec: req.tv_nsec.try_into().map_err(|_| io::Errno::INVAL)?,
     };
     let mut old_rem = MaybeUninit::<__kernel_old_timespec>::uninit();
-    ret(syscall!(
+    let result = ret(syscall!(
         __NR_clock_nanosleep,
         id,
         c_int(0),
         by_ref(&old_req),
         &mut old_rem
-    ))?;
-    let old_rem = old_rem.assume_init();
-    rem.write(Timespec {
-        tv_sec: old_rem.tv_sec.into(),
-        tv_nsec: old_rem.tv_nsec.into(),
-    });
-    Ok(())
+    ));
+    if result == Err(io::Errno::INTR) {
+        let old_rem = old_rem.assume_init();
+        rem.write(Timespec {
+            tv_sec: old_rem.tv_sec.into(),
+            tv_nsec: old_rem.tv_nsec.into(),
+        });
+    }
+    result
 }
 
 #[inline]
@@ -133,7 +135,7 @@ unsafe fn clock_nanosleep_absolute_old(id: ClockId, req: &Timespec) -> io::Resul
     ret(syscall_readonly!(
         __NR_clock_nanosleep,
         id,
-        c_int(0),
+        c_uint(TIMER_ABSTIME),
         by_ref(&old_req),
         zero()
     ))
@@ -182,13 +184,15 @@ unsafe fn nanosleep_old(req: &Timespec, rem: &mut MaybeUninit<Timespec>) -> io::
         tv_nsec: req.tv_nsec.try_into().map_err(|_| io::Errno::INVAL)?,
     };
     let mut old_rem = MaybeUninit::<__kernel_old_timespec>::uninit();
-    ret(syscall!(__NR_nanosleep, by_ref(&old_req), &mut old_rem))?;
-    let old_rem = old_rem.assume_init();
-    rem.write(Timespec {
-        tv_sec: old_rem.tv_sec.into(),
-        tv_nsec: old_rem.tv_nsec.into(),
-    });
-    Ok(())
+    let result = ret(syscall!(__NR_nanosleep, by_ref(&old_req), &mut old_rem));
+    if result == Err(io::Errno::INTR) {
+        let old_rem = old_rem.assume_init();
+        rem.write(Timespec {
+            tv_sec: old_rem.tv_sec.into(),
+            tv_nsec: old_rem.tv_nsec.into(),
+        });
+    }
+    result
 }
 
 #[inline]
@@ -213,14 +217,6 @@ pub(crate) unsafe fn futex_val2(
     uaddr2: *const AtomicU32,
     val3: u32,
 ) -> io::Result<usize> {
-    // Pass `val2` in the least-significant bytes of the `timeout` argument.
-    // [“the kernel casts the timeout value first to unsigned long, then to
-    // uint32_t”], so we perform that exact conversion in reverse to create
-    // the pointer.
-    //
-    // [“the kernel casts the timeout value first to unsigned long, then to uint32_t”]: https://man7.org/linux/man-pages/man2/futex.2.html
-    let timeout = val2 as usize as *const Timespec;
-
     #[cfg(target_pointer_width = "32")]
     {
         // Linux 5.1 added `futex_time64`; if we have that, use it. We don't
@@ -234,7 +230,7 @@ pub(crate) unsafe fn futex_val2(
                 uaddr,
                 (op, flags),
                 c_uint(val),
-                timeout,
+                c_uint(val2),
                 uaddr2,
                 c_uint(val3)
             ))
@@ -248,7 +244,7 @@ pub(crate) unsafe fn futex_val2(
                 uaddr,
                 (op, flags),
                 c_uint(val),
-                timeout,
+                c_uint(val2),
                 uaddr2,
                 c_uint(val3)
             ))
@@ -260,7 +256,7 @@ pub(crate) unsafe fn futex_val2(
         uaddr,
         (op, flags),
         c_uint(val),
-        timeout,
+        c_uint(val2),
         uaddr2,
         c_uint(val3)
     ))

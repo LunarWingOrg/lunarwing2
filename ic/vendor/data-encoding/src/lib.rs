@@ -900,7 +900,7 @@ pub type InternalEncoding = &'static [u8];
 
 /// Base-conversion encoding
 ///
-/// See [Specification](struct.Specification.html) for technical details or how to define a new one.
+/// See [Specification] for technical details or how to define a new one.
 // Required fields:
 //   0 - 256 (256) symbols
 // 256 - 512 (256) values
@@ -929,7 +929,7 @@ pub struct Encoding(#[doc(hidden)] pub InternalEncoding);
 /// The order matters. The first character of the `from` field is translated to the first character
 /// of the `to` field. The second to the second. Etc.
 ///
-/// See [Specification](struct.Specification.html) for more information.
+/// See [Specification] for more information.
 #[derive(Debug, Clone)]
 #[cfg(feature = "alloc")]
 pub struct Translate {
@@ -942,7 +942,7 @@ pub struct Translate {
 
 /// How to wrap the output when encoding
 ///
-/// See [Specification](struct.Specification.html) for more information.
+/// See [Specification] for more information.
 #[derive(Debug, Clone)]
 #[cfg(feature = "alloc")]
 pub struct Wrap {
@@ -1180,9 +1180,10 @@ pub struct Wrap {
 /// spec.wrap.separator.push_str(" ");
 /// let base64 = spec.encoding().unwrap();
 /// assert_eq!(base64.encode(b"Hey you"), "SGV5IHlv dQ== ");
+/// assert_eq!(base64.encode(b""), "");
 /// ```
 ///
-/// Note that the output always ends with the separator.
+/// Note that any non-empty output always ends with the separator.
 ///
 /// ### Translate characters when decoding
 ///
@@ -1409,6 +1410,10 @@ impl Encoding {
 
     /// Appends the encoding of `input` to `output`
     ///
+    /// # Panics
+    ///
+    /// Panics if the resulting length would overflow `usize`.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -1421,10 +1426,12 @@ impl Encoding {
     /// ```
     #[cfg(feature = "alloc")]
     pub fn encode_append(&self, input: &[u8], output: &mut String) {
-        // SAFETY: Ensured by correctness guarantees of encode_mut (and asserted below).
-        let output = unsafe { output.as_mut_vec() };
         let output_len = output.len();
-        output.resize(output_len + self.encode_len(input.len()), 0u8);
+        let new_len = output_len.checked_add(self.encode_len(input.len())).unwrap();
+        // SAFETY: `new_len >= output_len`, so `resize` preserves the existing UTF-8 prefix and
+        // only appends NUL bytes before `encode_mut` overwrites them with ASCII (asserted below).
+        let output = unsafe { output.as_mut_vec() };
+        output.resize(new_len, 0u8);
         self.encode_mut(input, &mut output[output_len ..]);
         safety_assert!(output[output_len ..].is_ascii());
     }
@@ -1448,6 +1455,12 @@ impl Encoding {
     pub fn encode_write(
         &self, input: &[u8], output: &mut impl core::fmt::Write,
     ) -> core::fmt::Result {
+        if !input.is_empty() && input.len() <= 96 {
+            let len = self.encode_len(input.len());
+            if len <= 128 {
+                return output.write_str(self.encode_mut_str(input, &mut [0; 128][.. len]));
+            }
+        }
         self.encode_write_buffer(input, output, &mut [0; 1024])
     }
 
@@ -1521,14 +1534,9 @@ impl Encoding {
     /// - `len <= 2_305843_009213_693951` when `target_pointer_width = "64"`
     ///
     /// If you need to decode an input of length greater than this limit (possibly of infinite
-    /// length), then you must decode your input chunk by chunk with [`decode_mut`], making sure
-    /// that you take into account how many bytes have been read from the input and how many bytes
-    /// have been written to the output:
-    /// - `Ok(written)` means all bytes have been read and `written` bytes have been written
-    /// - `Err(DecodePartial { error, .. })` means an error occurred if `error.kind !=
-    ///   DecodeKind::Length` or this was the last input chunk
-    /// - `Err(DecodePartial { read, written, .. })` means that `read` bytes have been read and
-    ///   `written` bytes written (the error can be ignored)
+    /// length), then you must chunk your input, decode each chunk, and concatenate to obtain the
+    /// output. The number of non-ignored characters of each input chunk (except the last) must be a
+    /// multiple of [`decode_align`].
     ///
     /// Note that this function only _may_ panic in those cases. The function may also return the
     /// correct value in some cases depending on the implementation. In other words, those limits
@@ -1540,6 +1548,7 @@ impl Encoding {
     /// Returns an error if `len` is invalid. The error kind is [`Length`] and the [position] is the
     /// greatest valid input length.
     ///
+    /// [`decode_align`]: struct.Encoding.html#method.decode_align
     /// [`decode_mut`]: struct.Encoding.html#method.decode_mut
     /// [`Length`]: enum.DecodeKind.html#variant.Length
     /// [position]: struct.DecodeError.html#structfield.position
@@ -1555,6 +1564,16 @@ impl Encoding {
             self.has_ignore() || len == ilen
         );
         Ok(olen)
+    }
+
+    /// Returns the minimum alignment when chunking a long input
+    ///
+    /// See [`decode_len`] for context.
+    ///
+    /// [`decode_len`]: struct.Encoding.html#method.decode_len
+    #[must_use]
+    pub fn decode_align(&self) -> usize {
+        dec(self.bit())
     }
 
     /// Decodes `input` in `output`
@@ -1976,7 +1995,9 @@ impl Specification {
             check!(SpecificationError(Undefined(to[i])), v != INVALID);
             set(&mut values, from[i], v)?;
         }
-        let mut encoding = Vec::new();
+        let has_ignore = values.contains(&IGNORE);
+        let capacity = 514 + has_ignore as usize + wrap.map_or(0, |(_, end)| end.len());
+        let mut encoding = Vec::with_capacity(capacity);
         for _ in 0 .. 256 / symbols.len() {
             encoding.extend_from_slice(symbols);
         }
@@ -1996,9 +2017,10 @@ impl Specification {
         if let Some((col, end)) = wrap {
             encoding.push(col);
             encoding.extend_from_slice(end);
-        } else if values.contains(&IGNORE) {
+        } else if has_ignore {
             encoding.push(0);
         }
+        debug_assert_eq!(encoding.len(), capacity);
         Ok(Encoding(Cow::Owned(encoding)))
     }
 }

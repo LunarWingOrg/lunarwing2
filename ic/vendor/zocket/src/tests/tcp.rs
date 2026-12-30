@@ -12,7 +12,7 @@ use std::{os::windows::io::AsRawSocket, ptr};
 #[cfg(windows)]
 use windows_sys::Win32::{Foundation, Networking::WinSock};
 
-use crate::connect_tcp_nonblocking;
+use crate::Connection;
 
 /// A connection goes to the listener at its address, over IPv4 and IPv6 alike, without the
 /// listener accepting it, on a socket that is non-blocking. On unix platforms, the socket is
@@ -33,7 +33,7 @@ fn a_connection_goes_to_the_listener() {
         };
         let address = listener.local_addr().unwrap();
 
-        let connection = connect_tcp_nonblocking(&address).unwrap();
+        let connection = Connection::tcp(&address).unwrap();
         let mut client = connection.stream;
         if connection.under_way {
             assert!(wait_out(&client));
@@ -69,13 +69,14 @@ fn a_connection_goes_to_the_listener() {
 /// or, on Windows, once `select` reports it in its set of exceptions.
 #[test]
 fn a_port_that_no_one_listens_on_refuses_connections() {
-    // A listener that goes leaves its port to no one.
-    let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // No one listens on the port of a client, and no other test gets it while the client is open.
+    // The port of a listener that was closed is not as safe: DragonFly closes sockets in the
+    // background, so the listener can still take the connection.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let address = client.local_addr().unwrap();
 
-    let error = match connect_tcp_nonblocking(&address) {
+    let error = match Connection::tcp(&address) {
         Ok(connection) => {
             assert!(connection.under_way);
             let writable = wait_out(&connection.stream);

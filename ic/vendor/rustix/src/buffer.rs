@@ -322,6 +322,7 @@ mod private {
     }
 }
 
+#[cfg(feature = "std")]
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]

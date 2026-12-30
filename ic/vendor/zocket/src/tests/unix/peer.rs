@@ -18,14 +18,14 @@ use std::{
 };
 
 use super::{TempDir, pipe};
-use crate::peer_credentials;
+use crate::Socket;
 
 /// The credentials of the peer of a socket that this process made a pair of are its own.
 #[test]
 fn credentials_of_a_peer() {
     let (socket, _peer) = UnixStream::pair().unwrap();
 
-    let credentials = peer_credentials(&socket).unwrap();
+    let credentials = Socket::new(&socket).peer_credentials().unwrap();
 
     // SAFETY: The calls have no preconditions.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -55,7 +55,7 @@ fn credentials_of_a_peer_that_closed_its_end() {
         socket
     };
 
-    let credentials = peer_credentials(&socket).unwrap();
+    let credentials = Socket::new(&socket).peer_credentials().unwrap();
 
     // SAFETY: The calls have no preconditions.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -80,7 +80,7 @@ fn the_pidfd_of_a_peer_is_its_process() {
 
     let (socket, _peer) = UnixStream::pair().unwrap();
 
-    let credentials = peer_credentials(&socket).unwrap();
+    let credentials = Socket::new(&socket).peer_credentials().unwrap();
 
     // Linux before 6.5 has no file descriptor to give.
     let Some(pidfd) = credentials.pidfd else {
@@ -101,7 +101,7 @@ fn the_pidfd_of_a_peer_is_its_process() {
 fn a_descriptor_that_is_no_socket_has_no_peer() {
     let fd = pipe();
 
-    let e = peer_credentials(&fd).unwrap_err();
+    let e = Socket::new(&fd).peer_credentials().unwrap_err();
 
     assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK), "{e}");
 }
@@ -111,7 +111,9 @@ fn a_descriptor_that_is_no_socket_has_no_peer() {
 /// tells a user and a group of -1.
 #[test]
 fn a_socket_with_no_peer_has_no_credentials() {
-    let e = peer_credentials(unconnected_stream()).unwrap_err();
+    let e = Socket::new(unconnected_stream())
+        .peer_credentials()
+        .unwrap_err();
     // NetBSD fails with EINVAL whatever the type of the socket.
     #[cfg(not(target_os = "netbsd"))]
     assert_eq!(e.raw_os_error(), Some(libc::ENOTCONN), "{e}");
@@ -123,12 +125,15 @@ fn a_socket_with_no_peer_has_no_credentials() {
     let _server = UnixDatagram::bind(&path).unwrap();
     let client = UnixDatagram::unbound().unwrap();
     client.connect(&path).unwrap();
-    let e = peer_credentials(&client).unwrap_err();
-    // OpenBSD fails with ENOTCONN whatever the type of the socket.
-    #[cfg(not(target_os = "openbsd"))]
+    let e = Socket::new(&client).peer_credentials().unwrap_err();
+    // OpenBSD fails with ENOTCONN whatever the type of the socket. DragonFly fails with EOPNOTSUPP
+    // for any socket of datagrams.
+    #[cfg(not(any(target_os = "openbsd", target_os = "dragonfly")))]
     assert_eq!(e.raw_os_error(), Some(libc::EINVAL), "{e}");
     #[cfg(target_os = "openbsd")]
     assert_eq!(e.raw_os_error(), Some(libc::ENOTCONN), "{e}");
+    #[cfg(target_os = "dragonfly")]
+    assert_eq!(e.raw_os_error(), Some(libc::EOPNOTSUPP), "{e}");
 }
 
 /// On Linux, the supplementary groups of this process, in ascending order.

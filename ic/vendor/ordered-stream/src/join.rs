@@ -1,7 +1,9 @@
 use crate::*;
-use core::mem;
-use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::{
+    mem,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 pin_project_lite::pin_project! {
     /// A stream for the [`join`](fn.join.html) function.
@@ -98,8 +100,8 @@ impl<I, T: Ord> PollState<I, T> {
         let ordering = match (before, other_token) {
             (Some(u), Some(o)) => {
                 if *u > *o {
-                    // The other ordering is earlier - so a retry might let us upgrade a Pending to a
-                    // NoneBefore
+                    // The other ordering is earlier - so a retry might let us upgrade a Pending to
+                    // a NoneBefore
                     Some(o)
                 } else if retry {
                     // A retry will not improve matters, so don't bother
@@ -148,6 +150,10 @@ where
     ///
     /// This method returns the source streams along with any buffered item and its
     /// ordering.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the API returns this tuple, which a type alias would only obscure"
+    )]
     pub fn into_inner(self) -> (A, B, Option<(A::Data, A::Ordering)>) {
         let item = match self.state {
             JoinState::A(a, o) => Some((a, o)),
@@ -181,6 +187,10 @@ where
     /// At most one of the two sides will be `Some`.  The returned item is a candidate for being
     /// the next item returned by the joined stream, but it could not be returned by the most
     /// recent [`OrderedStream::poll_next_before`] call.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the API returns this tuple, which a type alias would only obscure"
+    )]
     pub fn peek_buffered(
         self: Pin<&mut Self>,
     ) -> (
@@ -301,8 +311,8 @@ where
                 // buffer it.  However, we can return None because neither stream will produce
                 // items before the ordering passed in before.
                 //
-                // If before is either None or after A's ordering, B's NoneBefore return represents a
-                // promise to not produce an item before A's, so we can return A's item now.
+                // If before is either None or after A's ordering, B's NoneBefore return represents
+                // a promise to not produce an item before A's, so we can return A's item now.
                 match before {
                     Some(before) if ordering > *before => {
                         *this.state = JoinState::A(data, ordering);
@@ -336,7 +346,7 @@ where
                 self.stream_b.position_hint(),
             ),
             JoinState::B(_, t) => (
-                self.stream_b.position_hint(),
+                self.stream_a.position_hint(),
                 Some(MaybeBorrowed::Borrowed(t)),
             ),
             JoinState::OnlyPollA => return self.stream_a.position_hint(),
@@ -383,18 +393,18 @@ where
 #[cfg(test)]
 mod test {
     extern crate alloc;
-    use crate::join;
-    use crate::FromStream;
-    use crate::OrderedStream;
-    use crate::OrderedStreamExt;
-    use crate::PollResult;
+    use crate::{
+        FromFuture, FromStream, FromStreamDirect, OrderedFuture, OrderedStream, OrderedStreamExt,
+        PollResult, join,
+    };
     use alloc::rc::Rc;
-    use core::cell::Cell;
-    use core::pin::Pin;
-    use core::task::{Context, Poll};
+    use core::{
+        cell::Cell,
+        pin::Pin,
+        task::{Context, Poll},
+    };
     use futures_executor::block_on;
-    use futures_util::pin_mut;
-    use futures_util::stream::iter;
+    use futures_util::{pin_mut, stream::iter};
 
     #[derive(Debug, PartialEq)]
     pub struct Message {
@@ -522,5 +532,135 @@ mod test {
                 Poll::Ready(PollResult::Terminated)
             );
         });
+    }
+
+    #[test]
+    fn join_position_hint() {
+        struct ReadyOrderedFuture(Option<(u32, Message)>);
+
+        impl OrderedFuture for ReadyOrderedFuture {
+            type Ordering = u32;
+            type Output = Message;
+
+            fn poll_before(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: Option<&Self::Ordering>,
+            ) -> Poll<Option<(Self::Ordering, Self::Output)>> {
+                Poll::Ready(self.0.take())
+            }
+        }
+
+        let waker = futures_util::task::noop_waker();
+        let mut ctx = Context::from_waker(&waker);
+
+        // When stream B has a buffered item and stream A has no position hint,
+        // Join must not report B's ordering as a lower bound before A's earlier items.
+        let unhinted_a = FromStreamDirect::with_ordering(
+            iter([Message { serial: 1 }, Message { serial: 2 }]),
+            |m| m.serial,
+        );
+        let hinted_b = FromStream::with_ordering(iter([Message { serial: 10 }]), |m| m.serial);
+        let joined = join(unhinted_a, hinted_b);
+        pin_mut!(joined);
+
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 1 },
+                ordering: 1,
+            })
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), None);
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 2 },
+                ordering: 2,
+            })
+        );
+
+        // When both streams provide hints, JoinState::B combines stream A's hint with the ordering
+        // of B's buffered item.
+        let stream_a = FromStream::with_ordering(
+            iter([
+                Message { serial: 1 },
+                Message { serial: 3 },
+                Message { serial: 12 },
+            ]),
+            |m| m.serial,
+        );
+        let stream_b = FromStream::with_ordering(
+            iter([Message { serial: 10 }, Message { serial: 20 }]),
+            |m| m.serial,
+        );
+        let joined = join(stream_a, stream_b);
+        pin_mut!(joined);
+
+        assert_eq!(joined.position_hint().map(|h| *h), None);
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 1 },
+                ordering: 1,
+            })
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), Some(1));
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 3 },
+                ordering: 3,
+            })
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), Some(3));
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 10 },
+                ordering: 10,
+            })
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), Some(10));
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 12 },
+                ordering: 12,
+            })
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), Some(12));
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 20 },
+                ordering: 20,
+            })
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), Some(20));
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Terminated)
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), None);
+
+        // When stream B is a FromFuture whose single item is buffered in JoinState::B, stream B's
+        // own position_hint() is None, but Join still has B's buffered ordering and A's hint.
+        let stream_a =
+            FromStream::with_ordering(iter([Message { serial: 1 }, Message { serial: 5 }]), |m| {
+                m.serial
+            });
+        let stream_b = FromFuture::from(ReadyOrderedFuture(Some((10, Message { serial: 10 }))));
+        let joined = join(stream_a, stream_b);
+        pin_mut!(joined);
+
+        assert_eq!(
+            joined.as_mut().poll_next_before(&mut ctx, None),
+            Poll::Ready(PollResult::Item {
+                data: Message { serial: 1 },
+                ordering: 1,
+            })
+        );
+        assert_eq!(joined.position_hint().map(|h| *h), Some(1));
     }
 }

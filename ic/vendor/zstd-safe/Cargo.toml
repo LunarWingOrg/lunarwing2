@@ -13,7 +13,7 @@
 edition = "2018"
 rust-version = "1.64"
 name = "zstd-safe"
-version = "8.4.0"
+version = "8.5.0"
 authors = ["Alexandre Bury <alexandre.bury@gmail.com>"]
 build = "build.rs"
 exclude = ["update_consts.sh"]
@@ -95,7 +95,7 @@ name = "with_rust_allocator_one_shot"
 path = "tests/with_rust_allocator_one_shot.rs"
 
 [dependencies.zstd-sys]
-version = "2.2.0"
+version = "2.2.1"
 default-features = false
 
 [lints.rust]

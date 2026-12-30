@@ -13,7 +13,7 @@
 edition = "2018"
 rust-version = "1.64"
 name = "zstd"
-version = "0.14.5"
+version = "0.14.6"
 authors = ["Alexandre Bury <alexandre.bury@gmail.com>"]
 build = false
 exclude = [
@@ -144,7 +144,7 @@ name = "with_rust_allocator_stream"
 path = "tests/with_rust_allocator_stream.rs"
 
 [dependencies.zstd-safe]
-version = "8.4.0"
+version = "8.5.0"
 features = ["std"]
 default-features = false
 
@@ -159,4 +159,4 @@ version = "2.0"
 version = "0.5"
 
 [dev-dependencies.walkdir]
-version = "2.2"
+version = "3.1"
