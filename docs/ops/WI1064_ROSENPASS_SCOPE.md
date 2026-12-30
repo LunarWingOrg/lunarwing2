@@ -41,7 +41,7 @@ paths**:
 
 | Path | Binary | Pin |
 |---|---|---|
-| Sandbox tunnel sidecar | container image | **pinned by digest**, `docker.io/netbirdio/netbird@sha256:eca5b2…`, version 0.82.0 (`TunnelProvider::default_image` in `ic/src/sandbox/tunnel_sidecar.rs`) |
+| Sandbox tunnel sidecar | container image | **pinned by digest**, `docker.io/netbirdio/netbird@sha256:a67bb1…`, version 0.85.0 (`TunnelProvider::default_image` in `ic/src/sandbox/tunnel_sidecar.rs`); the previous 0.82.0 digest `sha256:eca5b2…` is the rollback pin (#1188) |
 | Gateway public tunnel | host `netbird` binary | **unpinned**; distribution/operator package. `PathBuf::from("netbird")` in `ic/src/tunnel/netbird.rs`. This dev host has Gentoo `net-vpn/netbird-0.83.1` |
 
 Only the **sidecar** runs `netbird up`, so only the sidecar carries the

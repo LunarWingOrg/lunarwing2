@@ -383,7 +383,7 @@ libsql chain), RUSTSEC-2026-0176/-0177 (`pyo3` 0.28.3).
 | Path | Emitting site | Fields |
 |---|---|---|
 | SSH | `ClientHandler::kex_done` | `host`, `kex`, `host_key_alg`, `cipher`, `policy` |
-| NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `quantum_resistance`, `rosenpass`, `wireguard_psk` |
+| NetBird | `NetBirdTunnel::start` | `curve`, `cipher`, `wireguard_psk`, local `rosenpass` / `mlkem` / `mlkem_strict`, and verified per-peer `peer_quantum` (`established` / `not-established` / `unknown`) |
 | PostgreSQL | `ic/src/db/tls_kex.rs::record_negotiated`, from `ObservedConnectFuture` on handshake completion | `policy`, `group` |
 | TLS | `ic/src/net/tls_kex.rs::log_negotiated_tls`, reached from an observed response by `send_observed` / `log_response_handshake`; daemon reqwest clients are built by `observed_client_builder`/`observed_client` | `group`, `cipher_suite`, `policy`, verdict |
 | OMEMO | `OmemoManager::enforce_kex_policy` (`ic/src/channels/xmpp/omemo/mod.rs:244`) | `policy`, `namespace`, `key_agreement`, `curve`; `verdict` on accepted attempts |
