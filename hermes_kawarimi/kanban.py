@@ -156,22 +156,18 @@ def _readonly_uri(db: Path) -> str:
 
 def _read_tasks(conn: sqlite3.Connection, board: HermesKanbanBoard) -> None:
     try:
-        rows = conn.execute("SELECT * FROM tasks ORDER BY created_at, id").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM tasks ORDER BY created_at, id LIMIT ?", (MAX_KANBAN_TASKS + 1,)
+        )
+        for index, row in enumerate(rows):
+            if index == MAX_KANBAN_TASKS:
+                board.warnings.append(f"tasks truncated (> {MAX_KANBAN_TASKS})")
+                break
+            task = _task(dict(row))
+            _read_children(conn, task, board)
+            board.tasks.append(task)
     except sqlite3.Error as exc:
         board.warnings.append(f"kanban.db has no readable tasks table: {exc}")
-        return
-
-    if len(rows) > MAX_KANBAN_TASKS:
-        board.warnings.append(
-            f"{len(rows)} tasks (> {MAX_KANBAN_TASKS}); only the first "
-            f"{MAX_KANBAN_TASKS} were read"
-        )
-        rows = rows[:MAX_KANBAN_TASKS]
-
-    for row in rows:
-        task = _task({key: row[key] for key in row.keys()})
-        _read_children(conn, task, board)
-        board.tasks.append(task)
 
 
 def _read_children(
@@ -207,20 +203,19 @@ def _child_rows(
     board: HermesKanbanBoard,
 ) -> list[dict[str, object]]:
     # Both identifiers are literals from _CHILD_TABLES, never source input.
-    sql = f'SELECT * FROM "{table}" WHERE task_id = ? ORDER BY {order}'
+    sql = f'SELECT * FROM "{table}" WHERE task_id = ? ORDER BY {order} LIMIT ?'
     try:
-        rows = conn.execute(sql, (task_id,)).fetchall()
+        rows = conn.execute(sql, (task_id, MAX_PER_TASK_ROWS + 1)).fetchall()
     except sqlite3.Error as exc:
         board.warnings.append(f"task {task_id}: no readable {table}: {exc}")
         return []
 
     if len(rows) > MAX_PER_TASK_ROWS:
         board.warnings.append(
-            f"task {task_id}: {len(rows)} {table} rows (> {MAX_PER_TASK_ROWS}); "
-            f"only the first {MAX_PER_TASK_ROWS} were read"
+            f"task {task_id}: {table} truncated (> {MAX_PER_TASK_ROWS})"
         )
         rows = rows[:MAX_PER_TASK_ROWS]
-    return [{key: row[key] for key in row.keys()} for row in rows]
+    return [dict(row) for row in rows]
 
 
 def _link_ids(
@@ -232,13 +227,17 @@ def _link_ids(
 ) -> list[str]:
     """Ids on the other side of ``task_links`` for this card."""
     # Column names are literals chosen by the caller, never source input.
-    sql = f'SELECT "{select}" FROM task_links WHERE "{where}" = ? ORDER BY "{select}"'
+    sql = f'SELECT "{select}" FROM task_links WHERE "{where}" = ? ORDER BY "{select}" LIMIT ?'
     try:
-        rows = conn.execute(sql, (task_id,)).fetchall()
+        rows = conn.execute(sql, (task_id, MAX_PER_TASK_ROWS + 1)).fetchall()
     except sqlite3.Error as exc:
         board.warnings.append(f"task {task_id}: no readable task_links: {exc}")
         return []
-    return [str(row[0]) for row in rows]
+    if len(rows) > MAX_PER_TASK_ROWS:
+        board.warnings.append(
+            f"task {task_id}: task_links {select} truncated (> {MAX_PER_TASK_ROWS})"
+        )
+    return [str(row[0]) for row in rows[:MAX_PER_TASK_ROWS]]
 
 
 def _task(data: dict[str, object]) -> HermesKanbanTask:

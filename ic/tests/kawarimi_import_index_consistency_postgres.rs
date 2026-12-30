@@ -71,14 +71,15 @@ async fn real_import_restart_rollback_and_scope_consistency() {
         .collect();
     docs.push((fresh, "whiskey"));
     populate(&owner, &docs, false);
+    // The importer commits the full-text projection even without embeddings.
+    for &(path, new) in &docs {
+        assert_hits(&ws, path, new, 1).await;
+    }
     for (path, old, _) in replacements {
         assert_hits(&ws, path, old, 0).await;
     }
     let restarted = Workspace::new_with_db(owner.clone(), connect().await);
-    assert_eq!(
-        restarted.repair_stale_index_at_boot(2).await.unwrap(),
-        docs.len()
-    );
+    assert_eq!(restarted.repair_stale_index_at_boot(2).await.unwrap(), 0);
     for &(path, new) in &docs {
         assert_eq!(restarted.read_primary(path).await.unwrap().content, new);
         assert_hits(&restarted, path, new, 1).await;
@@ -99,9 +100,9 @@ async fn real_import_restart_rollback_and_scope_consistency() {
             .is_empty()
     );
     populate(&owner, &[(provider, "uniform")], false);
-    assert_eq!(restarted.repair_stale_index_at_boot(100).await.unwrap(), 1);
     assert_hits(&restarted, provider, "uniform", 1).await;
     assert_hits(&restarted, provider, "zulu", 0).await;
+    assert_eq!(restarted.repair_stale_index_at_boot(100).await.unwrap(), 0);
     populate(&owner, &[(provider, "")], false);
     assert_hits(&restarted, provider, "uniform", 0).await;
     assert_eq!(restarted.repair_stale_index_at_boot(100).await.unwrap(), 0);
@@ -128,8 +129,14 @@ async fn boot_repair_covers_changed_and_unchanged_bulk_reimports() {
         .map(|(path, old, _)| (path.as_str(), old.as_str()))
         .collect();
     populate(&owner, &initial, false);
-    assert_eq!(ws.repair_stale_index_at_boot(100).await.unwrap(), 151);
+    for &(path, old) in &initial {
+        assert_hits(&ws, path, old, 1).await;
+    }
+    assert_eq!(ws.repair_stale_index_at_boot(100).await.unwrap(), 0);
+    let before = ws.read_primary(initial[0].0).await.unwrap();
     populate(&owner, &initial, false);
+    let after = ws.read_primary(initial[0].0).await.unwrap();
+    assert_eq!(after.updated_at, before.updated_at);
     assert_eq!(ws.repair_stale_index_at_boot(100).await.unwrap(), 0);
     for &(path, old) in &initial {
         assert_hits(&ws, path, old, 1).await;
@@ -148,20 +155,37 @@ async fn boot_repair_covers_changed_and_unchanged_bulk_reimports() {
     db.update_document(stale.id, initial[1].1).await.unwrap();
     populate(&owner, &initial, false);
     assert_hits(&ws, initial[0].0, "strandedtoken", 0).await;
-    assert_eq!(ws.repair_stale_index_at_boot(100).await.unwrap(), 2);
+    for &(path, old) in &initial[..2] {
+        assert_hits(&ws, path, old, 1).await;
+    }
+    assert_eq!(ws.repair_stale_index_at_boot(100).await.unwrap(), 0);
     let changed: Vec<_> = rows
         .iter()
         .map(|(path, _, new)| (path.as_str(), new.as_str()))
         .collect();
     populate(&owner, &changed, false);
+    for (path, old, new) in &rows {
+        assert_hits(&ws, path, old, 0).await;
+        assert_hits(&ws, path, new, 1).await;
+    }
+    assert_eq!(ws.repair_stale_index_at_boot(100).await.unwrap(), 0);
+
+    // Simulate interrupted writes after import. Only these rows need boot
+    // repair, and there are more than one batch of them.
+    for (n, (path, _, _)) in rows.iter().enumerate() {
+        let doc = ws.read_primary(path).await.unwrap();
+        db.update_document(doc.id, &format!("recovered{n}"))
+            .await
+            .unwrap();
+    }
     let restarted = Workspace::new_with_db(owner.clone(), connect().await);
     assert_eq!(
         restarted.repair_stale_index_at_boot(100).await.unwrap(),
-        151
+        rows.len()
     );
     assert_eq!(restarted.repair_stale_index_at_boot(100).await.unwrap(), 0);
-    for (path, old, new) in &rows {
-        assert_hits(&restarted, path, old, 0).await;
-        assert_hits(&restarted, path, new, 1).await;
+    for (n, (path, _, new)) in rows.iter().enumerate() {
+        assert_hits(&restarted, path, new, 0).await;
+        assert_hits(&restarted, path, &format!("recovered{n}"), 1).await;
     }
 }

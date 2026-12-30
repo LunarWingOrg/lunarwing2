@@ -5,9 +5,7 @@ different model (``qwen3-embedding-4b-q8`` at 2560 dims in the reference
 home), so a carried vector would be meaningless to LunarWing's search. The
 runtime can rebuild the projection itself — ``repair_stale_index_at_boot``
 re-chunks documents whose ``indexed_at`` marker is NULL, and
-``backfill_embeddings`` fills vectors — but ``backfill_embeddings`` is bounded
-to 100 chunks per boot, so a large import would stay unsearchable for many
-restarts.
+``backfill_embeddings`` fills vectors. Full-text search works without vectors.
 
 This module lets the importer do the work at populate time instead: it ports
 ``ic/src/workspace/chunker.rs::chunk_document`` verbatim and talks to the same
@@ -23,10 +21,10 @@ needs the daemon's session manager, so those chunks are left for the runtime.
 
 from __future__ import annotations
 
-import json
-import urllib.error
-import urllib.request
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
+
+from hermes_kawarimi.provider_http import ProviderRequestError, request_json
 
 # Mirrors ic/src/workspace/chunker.rs::ChunkConfig::default().
 CHUNK_SIZE = 800
@@ -35,7 +33,6 @@ MIN_CHUNK_SIZE = 50
 
 # The runtime rejects an input longer than this (embeddings.rs::max_input_length).
 MAX_INPUT_LENGTH = 32_000
-REQUEST_TIMEOUT = 30.0
 
 # Mirrors ic/src/config/embeddings.rs::default_dimension_for_model for the
 # models this importer is likely to meet; anything else needs an explicit
@@ -46,6 +43,7 @@ _KNOWN_DIMENSIONS = {
     "text-embedding-ada-002": 1536,
     "nomic-embed-text": 768,
     "mxbai-embed-large": 1024,
+    "all-minilm": 384,
 }
 DEFAULT_DIMENSION = 1536
 
@@ -68,7 +66,7 @@ class EmbeddingSettings:
     model: str = "text-embedding-3-small"
     dimension: int = DEFAULT_DIMENSION
     base_url: str = "https://api.openai.com"
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     unsupported: str = ""
 
     @property
@@ -77,7 +75,7 @@ class EmbeddingSettings:
 
 
 def settings_from_env(env: dict[str, str]) -> EmbeddingSettings:
-    """Resolve embedding settings the way ``EmbeddingsConfig::resolve`` does."""
+    """Use only explicitly enabled tenant env settings; DB settings need runtime backfill."""
     settings = EmbeddingSettings(
         enabled=_bool(env.get("EMBEDDING_ENABLED"), False),
         provider=(env.get("EMBEDDING_PROVIDER") or "openai").strip().lower(),
@@ -86,8 +84,6 @@ def settings_from_env(env: dict[str, str]) -> EmbeddingSettings:
     settings.dimension = _int(
         env.get("EMBEDDING_DIMENSION"), _KNOWN_DIMENSIONS.get(settings.model, DEFAULT_DIMENSION)
     )
-    settings.api_key = (env.get("OPENAI_API_KEY") or "").strip()
-
     if settings.provider == "ollama":
         settings.base_url = (env.get("OLLAMA_BASE_URL") or "http://localhost:11434").rstrip("/")
     elif settings.provider == "lunarwing_cloud":
@@ -96,12 +92,15 @@ def settings_from_env(env: dict[str, str]) -> EmbeddingSettings:
             "EMBEDDING_PROVIDER=lunarwing_cloud needs the daemon session; "
             "chunks are left unembedded for the runtime backfill"
         )
-    else:
+    elif settings.provider in ("openai", "openai_compatible"):
+        settings.api_key = (env.get("OPENAI_API_KEY") or "").strip()
         settings.base_url = (
             env.get("EMBEDDING_BASE_URL") or "https://api.openai.com"
         ).rstrip("/")
         if not settings.api_key:
             settings.unsupported = "no OPENAI_API_KEY in the tenant env"
+    else:
+        settings.unsupported = "unsupported EMBEDDING_PROVIDER; leaving vectors for backfill"
 
     if settings.enabled and settings.dimension < 1:
         settings.unsupported = f"EMBEDDING_DIMENSION={settings.dimension} is not positive"
@@ -160,7 +159,8 @@ def embed_batch(settings: EmbeddingSettings, texts: list[str]) -> list[list[floa
     _reject_oversized(texts)
 
     payload = {"model": settings.model, "input": texts}
-    data = _post(_embed_url(settings), payload, settings.api_key)
+    key = settings.api_key if settings.provider in ("openai", "openai_compatible") else ""
+    data = _post(_embed_url(settings), payload, key)
     return _check_vectors(_vectors_from(settings, data), texts, settings.dimension)
 
 
@@ -187,7 +187,7 @@ def _vectors_from(settings: EmbeddingSettings, data: dict[str, object]) -> objec
     items = data.get("data")
     if not isinstance(items, list):
         return None
-    return [item.get("embedding") for item in items if isinstance(item, dict)]
+    return [item.get("embedding") if isinstance(item, dict) else None for item in items]
 
 
 def _check_vectors(
@@ -199,30 +199,27 @@ def _check_vectors(
         if not isinstance(vector, list) or len(vector) != dimension:
             got = len(vector) if isinstance(vector, list) else "?"
             raise EmbeddingError(f"provider returned {got} dims, expected {dimension}")
+        # pgvector stores finite float32 components. Reject booleans, strings
+        # and out-of-range JSON numbers before conversion or a database write.
+        for value in vector:
+            if (
+                type(value) not in (int, float)
+                or abs(value) > 3.4028234663852886e38
+                or not math.isfinite(value)
+            ):
+                raise EmbeddingError("provider returned an invalid embedding component")
     return [[float(value) for value in vector] for vector in vectors]
 
 
 def _post(url: str, payload: dict[str, object], api_key: str) -> dict[str, object]:
     """POST JSON and parse the JSON response; never leak the key in an error."""
-    body = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-            raw = response.read()
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        # The exception text can carry the URL but never the Authorization
-        # header, so the key cannot reach a log or the import report.
-        raise EmbeddingError(f"embedding request to {url} failed: {exc}") from exc
-
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise EmbeddingError(f"embedding response from {url} is not JSON: {exc}") from exc
+        data = request_json(url, headers, payload)
+    except ProviderRequestError as exc:
+        raise EmbeddingError(f"embedding {exc}") from exc
     if not isinstance(data, dict):
-        raise EmbeddingError(f"embedding response from {url} is not an object")
+        raise EmbeddingError("embedding response is not an object")
     return data
 
 

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hermes_kawarimi import wizard
+from hermes_kawarimi import cli, loader, mem0_api, wizard
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.model import MappedAgent, MappedMemoryDoc
 
@@ -108,13 +108,14 @@ class ReviewTest(unittest.TestCase):
         result = wizard.review(mapped)
         self.assertTrue(any("100-skill" in d for d in result.decisions))
 
-    def test_has_api_backed_mem0_detects_the_disk_warning(self) -> None:
-        self.assertFalse(wizard._has_api_backed_mem0(MappedAgent()))
-        self.assertTrue(
-            wizard._has_api_backed_mem0(
-                MappedAgent(warnings=["mem0: keeps facts behind an API"])
-            )
-        )
+    def test_host_hint_offers_read_without_selecting_endpoint(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / ".env").write_text("MEM0_HOST=https://untrusted.example")
+        plan = ImportPlan(source=str(home))
+        with mock.patch.object(wizard, "_q_confirm", return_value=False) as confirm:
+            wizard._ask_mem0(plan, _quiet)
+        confirm.assert_called_once()
+        self.assertFalse(plan.mem0_api_base)
 
 
 class PromptFallbackTest(unittest.TestCase):
@@ -144,22 +145,23 @@ class PromptFallbackTest(unittest.TestCase):
         ):
             self.assertEqual(wizard._q_text("label", default="fallback"), "fallback")
 
-    def test_exhausted_stdin_reads_as_no_answer(self) -> None:
+    def test_exhausted_stdin_cancels_text(self) -> None:
         with (
             mock.patch.object(wizard, "_interactive", return_value=False),
             mock.patch("builtins.print"),
             mock.patch("builtins.input", side_effect=EOFError),
+            self.assertRaises(EOFError),
         ):
-            self.assertEqual(wizard._q_text("label", default="fallback"), "fallback")
+            wizard._q_text("label", default="fallback")
 
-    def test_confirm_defaults_on_exhausted_stdin(self) -> None:
+    def test_exhausted_stdin_never_confirms_a_default(self) -> None:
         with (
             mock.patch.object(wizard, "_interactive", return_value=False),
             mock.patch("builtins.print"),
             mock.patch("builtins.input", side_effect=EOFError),
+            self.assertRaises(EOFError),
         ):
-            self.assertTrue(wizard._q_confirm("label", default=True))
-            self.assertFalse(wizard._q_confirm("label", default=False))
+            wizard._q_confirm("label", default=True)
 
     def test_checkbox_parses_indices(self) -> None:
         with (
@@ -198,9 +200,11 @@ class AskTest(unittest.TestCase):
 
     def test_force_is_only_asked_for_an_existing_tenant(self) -> None:
         plan = ImportPlan(tenant="kageho")
-        with mock.patch.object(wizard, "_known_tenants", return_value=["other"]):
-            with mock.patch.object(wizard, "_q_confirm") as confirm:
-                wizard._ask_force(plan, _quiet)
+        with (
+            mock.patch.object(wizard, "_known_tenants", return_value=["other"]),
+            mock.patch.object(wizard, "_q_confirm") as confirm,
+        ):
+            wizard._ask_force(plan, _quiet)
         confirm.assert_not_called()
         self.assertFalse(plan.force)
 
@@ -224,20 +228,20 @@ class AskTest(unittest.TestCase):
         self.assertFalse(plan.with_opencode)
 
     def test_mem0_is_not_offered_without_an_api_backed_store(self) -> None:
-        plan = ImportPlan()
+        plan = ImportPlan(source=self.enterContext(tempfile.TemporaryDirectory()))
         with mock.patch.object(wizard, "_q_confirm") as confirm:
-            wizard._ask_mem0(plan, _quiet, MappedAgent())
+            wizard._ask_mem0(plan, _quiet)
         confirm.assert_not_called()
         self.assertEqual(plan.mem0_api_base, "")
 
     def test_mem0_base_is_recorded_when_offered_and_accepted(self) -> None:
-        plan = ImportPlan()
-        mapped = MappedAgent(warnings=["mem0: keeps facts behind an API"])
+        plan = ImportPlan(source=self.enterContext(tempfile.TemporaryDirectory()))
+        (Path(plan.source) / "mem0.json").write_text('{"mode": "platform"}')
         with (
             mock.patch.object(wizard, "_q_confirm", return_value=True),
             mock.patch.object(wizard, "_q_text", return_value="https://api.mem0.ai"),
         ):
-            wizard._ask_mem0(plan, _quiet, mapped)
+            wizard._ask_mem0(plan, _quiet)
         self.assertEqual(plan.mem0_api_base, "https://api.mem0.ai")
 
     def test_copy_dirs_are_serialised_as_json(self) -> None:
@@ -268,6 +272,131 @@ class RunWizardTest(unittest.TestCase):
             loaded = wizard.plan_from_file(path)
         self.assertEqual(loaded.tenant, "kageho")
         self.assertEqual(loaded.copy_dir_list(), ["data"])
+
+
+class WizardCliTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / "SOUL.md").write_text("hello")
+        self.save = self.home / "plan.json"
+        self.lines = []
+        self.argv = ["wizard", "--source", str(self.home), "--tenant", "kageho"]
+        self.enterContext(mock.patch.object(wizard, "_interactive", return_value=False))
+        self.enterContext(mock.patch.object(wizard, "_known_tenants", return_value=[]))
+        self.enterContext(mock.patch.object(cli, "out", side_effect=self.lines.append))
+        self.enterContext(mock.patch("builtins.print"))
+        self.preflight = self.enterContext(mock.patch.object(loader, "preflight"))
+        self.run_import = self.enterContext(
+            mock.patch.object(loader, "run_import", return_value=loader.ImportResult())
+        )
+
+    def invoke(self, args=(), answers=None):
+        choices = answers or {}
+
+        def answer(prompt):
+            for key, value in choices.items():
+                if prompt.startswith(key):
+                    if value is EOFError:
+                        raise EOFError
+                    return value
+            return ""
+
+        with mock.patch("builtins.input", side_effect=answer):
+            return cli.main([*self.argv, *args])
+
+    def test_apply_uses_confirmed_mapping_and_all_selected_roots(self) -> None:
+        for name in ("workspace", "extra"):
+            (self.home / name).mkdir()
+            (self.home / name / name).write_text("data")
+        (self.home / "mem0.json").write_text(json.dumps({
+            "mode": "platform", "api_key": "private-key", "user_id": "u"
+        }))
+        data = {"results": [{"id": "m1", "memory": "coffee"}], "count": 1, "next": None}
+        answers = {"Read an API": "yes", "Mem0 API base": "https://api.mem0.ai", "Confirm:": "y"}
+        with mock.patch.object(mem0_api, "_request", return_value=data) as request:
+            code = self.invoke(["--apply", "--copy-dir", "extra", "--start", "--with-kimi",
+                                "--include-archived", "--force"], answers)
+        self.assertEqual(code, 0)
+        request.assert_called_once()
+        self.run_import.assert_called_once()
+        plan, mapped = self.run_import.call_args.args
+        self.preflight.assert_called_once_with(plan)
+        self.assertTrue(plan.apply and plan.start and plan.with_kimi and plan.include_archived and plan.force)
+        self.assertEqual(plan.copy_dir_list(), ["extra"])
+        self.assertEqual(plan.source, str(self.home))
+        self.assertEqual(plan.tenant, "kageho")
+        self.assertEqual(mapped.provider_facts, {"mem0": 1})
+        self.assertIn("coffee", [d.content for d in mapped.memory_docs])
+        report = "\n".join(self.lines)
+        for name in ("workspace", "extra"):
+            self.assertIn(str(self.home / name), report)
+        self.assertNotIn("private-key", report)
+        self.assertNotIn("DRY RUN", report)
+
+    def test_dry_run_and_resume_do_not_authorize_writes_or_reads(self) -> None:
+        (self.home / "extra").mkdir()
+        ImportPlan(source=str(self.home), tenant="kageho", apply=True, with_pebble=True,
+                   mem0_api_base="https://api.mem0.ai", copy_dirs='["extra"]').to_json(self.save)
+        self.argv = ["wizard", "--resume", str(self.save)]
+        with mock.patch.object(mem0_api, "read_mem0_api") as read:
+            self.assertEqual(self.invoke(), 0)
+        read.assert_not_called()
+        report = "\n".join(self.lines)
+        self.assertIn("DRY RUN", report)
+        self.assertIn("with_pebble: true", report)
+        self.assertIn(str(self.home / "extra"), report)
+        self.assertIn('mem0_api_base: ""', report)
+        self.preflight.assert_not_called()
+        self.run_import.assert_not_called()
+
+    def test_eof_or_decline_cannot_apply_or_save(self) -> None:
+        for choices, expected in (({"> ": EOFError}, 130), ({"Confirm:": "no"}, 0)):
+            self.assertEqual(self.invoke(["--apply", "--save", str(self.save)], choices), expected)
+            self.assertFalse(self.save.exists())
+        self.assertIn("Cancelled", "\n".join(self.lines))
+        self.preflight.assert_not_called()
+        self.run_import.assert_not_called()
+
+    def test_noninteractive_resume_needs_fresh_apply_and_endpoint_flags(self) -> None:
+        (self.home / "mem0.json").write_text('{"api_key":"test-key","user_id":"u"}')
+        ImportPlan(
+            source=str(self.home), tenant="kageho", apply=True, mem0_api_base="https://saved.example"
+        ).to_json(self.save)
+        self.argv = ["import", "--resume", str(self.save)]
+        with mock.patch.object(mem0_api, "_request", return_value={"results": [], "count": 0}) as request:
+            self.assertEqual(self.invoke(), 0)
+            request.assert_not_called()
+            self.run_import.assert_not_called()
+            self.assertEqual(self.invoke(["--apply", "--mem0-api-base", "https://selected.example"]), 0)
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args[0].base_url, "https://selected.example")
+            self.run_import.assert_called_once()
+
+    def test_credential_bearing_endpoints_are_rejected_before_display_or_save(self) -> None:
+        for flag in ("--mem0-api-base", "--tensorzero-url"):
+            with self.subTest(flag=flag):
+                code = self.invoke([flag, "https://user:private-key@host", "--save", str(self.save)])
+                self.assertEqual(code, 2)
+                self.assertNotIn("private-key", "\n".join(self.lines))
+                self.assertFalse(self.save.exists())
+        self.run_import.assert_not_called()
+
+    def test_confirmed_save_is_reported_without_applying(self) -> None:
+        self.assertEqual(self.invoke(["--save", str(self.save)], {"Confirm:": "y"}), 0)
+        self.assertEqual(ImportPlan.from_json(self.save).tenant, "kageho")
+        self.assertIn("saved import plan", "\n".join(self.lines))
+        self.assertNotIn("Nothing written", "\n".join(self.lines))
+        self.run_import.assert_not_called()
+
+    def test_plain_preview_includes_extra_root_and_invalid_root_prevents_apply(self) -> None:
+        (self.home / "extra").mkdir()
+        self.argv[0] = "import"
+        self.assertEqual(self.invoke(["--copy-dir", "extra"]), 0)
+        self.assertIn(str(self.home / "extra"), "\n".join(self.lines))
+        self.assertEqual(self.invoke(["--apply", "--copy-dir", "missing"]), 2)
+        self.preflight.assert_not_called()
 
 
 if __name__ == "__main__":

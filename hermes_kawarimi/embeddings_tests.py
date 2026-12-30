@@ -13,6 +13,7 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import ClassVar
 
 from hermes_kawarimi.embeddings import (
     CHUNK_SIZE,
@@ -133,16 +134,25 @@ class SettingsTest(unittest.TestCase):
 
     def test_ollama_needs_no_key_and_defaults_to_loopback(self) -> None:
         settings = settings_from_env(
-            {"EMBEDDING_ENABLED": "true", "EMBEDDING_PROVIDER": "ollama"}
+            {"EMBEDDING_ENABLED": "true", "EMBEDDING_PROVIDER": "ollama", "OPENAI_API_KEY": "unused"}
         )
         self.assertTrue(settings.usable)
         self.assertEqual(settings.base_url, "http://localhost:11434")
+        self.assertEqual(settings.api_key, "")
+
+    def test_unknown_provider_cannot_fall_back_to_openai(self) -> None:
+        settings = settings_from_env(
+            {"EMBEDDING_ENABLED": "true", "EMBEDDING_PROVIDER": "other", "OPENAI_API_KEY": "unused"}
+        )
+        self.assertFalse(settings.usable)
+        self.assertEqual(settings.api_key, "")
 
     def test_known_model_dimensions_are_inferred(self) -> None:
         for model, dimension in (
             ("text-embedding-3-large", 3072),
             ("nomic-embed-text", 768),
             ("mxbai-embed-large", 1024),
+            ("all-minilm", 384),
         ):
             settings = settings_from_env({"EMBEDDING_MODEL": model})
             self.assertEqual(settings.dimension, dimension, model)
@@ -170,11 +180,11 @@ class SettingsTest(unittest.TestCase):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    payload: dict = {}
+    payload: ClassVar[dict] = {}
     status: int = 200
-    seen: dict = {}
+    seen: ClassVar[dict] = {}
 
-    def do_POST(self) -> None:  # noqa: N802 - http.server API
+    def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         _Handler.seen = {"path": self.path, "body": body, "auth": self.headers.get("Authorization")}
@@ -228,6 +238,7 @@ class EmbedBatchTest(unittest.TestCase):
             model="nomic-embed-text",
             dimension=3,
             base_url=base,
+            api_key="unused",
         )
         try:
             vectors = embed_batch(settings, ["hello"])
@@ -236,6 +247,7 @@ class EmbedBatchTest(unittest.TestCase):
             server.server_close()
         self.assertEqual(vectors, [[0.5, 0.25, 0.125]])
         self.assertEqual(_Handler.seen["path"], "/api/embed")
+        self.assertIsNone(_Handler.seen["auth"])
 
     def test_dimension_mismatch_is_an_error(self) -> None:
         server, base = self._serve({"data": [{"embedding": [1.0, 2.0]}]})
@@ -267,7 +279,7 @@ class EmbedBatchTest(unittest.TestCase):
 
     def test_non_json_response_is_an_error(self) -> None:
         class _NotJson(_Handler):
-            def do_POST(self) -> None:  # noqa: N802 - http.server API
+            def do_POST(self) -> None:
                 raw = b"<html>not json</html>"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")

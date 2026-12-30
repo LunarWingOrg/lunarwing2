@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from hermes_kawarimi.kanban import (
     MAX_PER_TASK_ROWS,
@@ -73,6 +74,27 @@ def _board(root: Path, *, tasks: list[tuple], children: bool = True) -> Path:
 
 
 class ReaderTest(unittest.TestCase):
+    def test_board_and_both_link_directions_are_bounded_and_report_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = _board(root, tasks=[(f"t{i}", "T", "", "todo", i) for i in range(4)])
+            conn = sqlite3.connect(db)
+            conn.executemany("INSERT INTO task_links VALUES (?, ?)", [
+                ("t0", "t2"), ("t0", "t3"), ("t1", "t0"), ("t3", "t0"),
+            ])
+            conn.commit()
+            conn.close()
+            with (
+                mock.patch("hermes_kawarimi.kanban.MAX_KANBAN_TASKS", 1),
+                mock.patch("hermes_kawarimi.kanban.MAX_PER_TASK_ROWS", 1),
+            ):
+                board = read_kanban(root)
+            self.assertEqual(board.count, 1)
+            self.assertEqual(board.tasks[0].children, ["t2"])
+            self.assertEqual(board.tasks[0].parents, ["t1"])
+            for table in ("tasks", "task_links parent_id", "task_links child_id"):
+                self.assertIn(f"{table} truncated", " ".join(board.warnings))
+
     def test_absent_board_is_none(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(read_kanban(Path(tmp)))

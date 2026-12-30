@@ -47,7 +47,6 @@ ROOT_SUITES = [
     "hermes_kawarimi.memory_providers_tests",
     "hermes_kawarimi.kanban_tests",
     "hermes_kawarimi.embeddings_tests",
-    "hermes_kawarimi.libsql_store_tests",
     "hermes_kawarimi.workspace_files_tests",
     "hermes_kawarimi.mem0_api_tests",
     "hermes_kawarimi.wizard_tests",

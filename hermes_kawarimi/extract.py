@@ -136,6 +136,14 @@ def _read_mem0_api(
     if not api_store.facts and api_store.warnings:
         snap.warnings.extend(f"mem0: {w}" for w in api_store.warnings)
         return stores
+    # An API read can supplement an on-disk collection. Keep local facts even
+    # if the endpoint is empty, truncated, or returns overlapping IDs.
+    for store in stores:
+        if store.provider == "mem0" and store.facts:
+            local_ids = {fact.source_id for fact in store.facts}
+            store.facts.extend(fact for fact in api_store.facts if fact.source_id not in local_ids)
+            store.warnings.extend(api_store.warnings)
+            return stores
     return [store for store in stores if store.provider != "mem0"] + [api_store]
 
 

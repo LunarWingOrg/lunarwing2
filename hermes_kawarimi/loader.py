@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from hermes_kawarimi import extract, libsql_store, workspace_files
+from hermes_kawarimi import extract, workspace_files
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.embeddings import (
     EmbeddingError,
@@ -138,10 +138,18 @@ def preflight(plan: ImportPlan) -> None:
     err = plan.validate()
     if err:
         raise ImportError_(err)
-    if plan.tenant in secrets_ops.list_tenants() and not plan.force:
-        raise ImportError_(
-            f"tenant '{plan.tenant}' already exists — pass --force to reuse it"
-        )
+    if plan.tenant in secrets_ops.list_tenants():
+        if not plan.force:
+            raise ImportError_(
+                f"tenant '{plan.tenant}' already exists — pass --force to reuse it"
+            )
+        # Check an existing tenant before add-tenant can render a new env.
+        try:
+            problem = _check_tenant_env(secrets_ops.parse_tenant_env(plan.tenant))
+        except OSError as exc:
+            raise ImportError_("cannot verify the existing tenant environment") from exc
+        if problem:
+            raise ImportError_(problem)
     if plan.with_vision:
         raise ImportError_(
             "--with-vision is not supported by mt-admin add-tenant/build-tenant; "
@@ -192,24 +200,17 @@ def run_import(
     if env_error:
         result.error = env_error
         return result
-    master_key = env["SECRETS_MASTER_KEY"]
-    owner_id = env["LUNARWING_OWNER_ID"]
-    backend = _backend(env)
-
     # 2. create the schema by booting the daemon once, then 3. quiesce writers,
     # 4. stop the tenant and bring the database back alone.
-    quiesce_error = _quiesce_for_populate(mt, plan, env, backend, phase, result)
+    quiesce_error = _quiesce_for_populate(mt, plan, env["DATABASE_URL"], phase)
     if quiesce_error:
         result.error = quiesce_error
         return result
     # This import owns the PG-only start until a successful result deliberately
-    # leaves the tenant staged or hands over to start-tenant. A libSQL tenant
-    # has no PostgreSQL to own: its file is written directly.
-    postgres_owned = backend == "postgres"
+    # leaves the tenant staged or hands over to start-tenant.
+    postgres_owned = True
     try:
-        populate_error = _populate_and_install(
-            env, plan, mapped, result, backend, master_key, owner_id
-        )
+        populate_error = _populate_and_install(env, plan, mapped, result)
         if populate_error:
             result.error = populate_error
             return result
@@ -232,10 +233,8 @@ def run_import(
 def _quiesce_for_populate(
     mt: str,
     plan: ImportPlan,
-    env: dict[str, str],
-    backend: str,
+    db_url: str,
     phase,
-    result: ImportResult,
 ) -> str | None:
     """Reach the populate window; return why it could not be reached, or None.
 
@@ -247,56 +246,32 @@ def _quiesce_for_populate(
 
     mt-admin's stop-tenant also stops PostgreSQL, so a PostgreSQL tenant needs
     PG brought back up alone (daemon stays down) for populate to connect with
-    nothing racing. A libSQL tenant has no PostgreSQL to bring back.
+    nothing racing.
     """
     if not phase([mt, "start-tenant", plan.tenant]):
         return "start-tenant failed (needed to create the DB schema)"
     try:
-        _wait_for_schema(env, backend)
+        _wait_for_schema(db_url)
     except (TimeoutError, ValueError) as exc:
         return str(exc)
     if not phase([mt, "stop-writers", plan.tenant]):
         return "stop-writers failed (writers must be quiesced before populate)"
     if not phase([mt, "stop-tenant", plan.tenant]):
         return "stop-tenant failed (before populate)"
-    if backend == "postgres" and not phase([mt, "start-pg", plan.tenant]):
+    if not phase([mt, "start-pg", plan.tenant]):
         return "start-pg failed (populate needs PostgreSQL up, daemon down)"
     return None
 
 
-def _backend(env: dict[str, str]) -> str:
-    """``postgres`` or ``libsql`` — ``DatabaseBackend`` accepts a few aliases."""
-    raw = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
-    return "libsql" if raw in ("libsql", "turso", "sqlite") else raw
-
-
 def _check_tenant_env(env: dict[str, str]) -> str | None:
-    """Return why this tenant cannot be populated, or ``None`` when it can."""
-    backend = _backend(env)
-    if backend not in ("postgres", "libsql"):
-        return (
-            f"DATABASE_BACKEND={backend} is neither postgres nor libsql — "
-            "leaving the tenant provisioned but unpopulated"
-        )
-    for key in ("SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
+    """mt-admin provisions PostgreSQL. SQLite cannot maintain libSQL vector indexes."""
+    if env.get("LIBSQL_URL", "").strip():
+        return "libSQL remote replicas are unsupported; refusing to populate"
+    if env.get("DATABASE_BACKEND", "postgres").strip().lower() != "postgres":
+        return "managed imports require DATABASE_BACKEND=postgres; refusing to populate"
+    for key in ("SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID", "DATABASE_URL"):
         if not env.get(key):
             return f"tenant env missing {key} after provisioning"
-    if backend == "postgres":
-        if not env.get("DATABASE_URL"):
-            return "tenant env missing DATABASE_URL after provisioning"
-        return None
-    try:
-        path = libsql_store.resolve_path(env)
-    except ValueError as exc:
-        return f"libsql tenant env is unusable: {exc}"
-    if libsql_store.remote_replica_requested(env):
-        return (
-            "LIBSQL_URL is set: a remote replica is only populated if the daemon "
-            "is built with the libsql-remote-replica feature, which this importer "
-            "cannot verify — leaving the tenant provisioned but unpopulated"
-        )
-    if not path.is_absolute():
-        return f"libsql path {path} is not absolute"
     return None
 
 
@@ -305,28 +280,19 @@ def _populate_and_install(
     plan: ImportPlan,
     mapped: MappedAgent,
     result: ImportResult,
-    backend: str,
-    master_key: str,
-    owner_id: str,
 ) -> str | None:
     """Write rows, secrets and skills while the daemon is down. Returns an error."""
     embeddings = settings_from_env(env)
     if not embeddings.usable and embeddings.enabled:
         result.warnings.append(f"embeddings not regenerated at import: {embeddings.unsupported}")
     try:
-        if backend == "libsql":
-            counts = _populate_libsql(env, owner_id, mapped, embeddings, result)
-        else:
-            counts = _populate(
-                env["DATABASE_URL"],
-                owner_id,
-                mapped,
-                embeddings=embeddings,
-                warnings=result.warnings,
-            )
-            result.counts = counts  # set before _insert_secrets adds counts["secrets"]
-            _insert_secrets(env["DATABASE_URL"], master_key, owner_id, mapped, result)
-    except Exception as exc:  # psycopg2 / sqlite / crypto errors
+        owner_id = env["LUNARWING_OWNER_ID"]
+        result.counts = _populate(
+            env["DATABASE_URL"], owner_id, mapped,
+            embeddings=embeddings, warnings=result.warnings,
+        )
+        _insert_secrets(env["DATABASE_URL"], env["SECRETS_MASTER_KEY"], owner_id, mapped, result)
+    except Exception as exc:  # psycopg2 / crypto errors
         return f"populate failed: {exc}"
 
     # Still daemon-down, so discovery cannot race a half-written skill tree.
@@ -344,20 +310,15 @@ def _copy_workspace_files(
     are already committed, and the report has to say what did not land rather
     than abort a populated tenant.
     """
-    home = extract.resolve_source(plan.source or None)
     try:
+        home = extract.resolve_source(plan.source or None)
         roots = workspace_files.source_roots(home, plan.copy_dir_list())
-    except workspace_files.WorkspaceCopyError as exc:
-        result.warnings.append(f"workspace files not copied: {exc}")
-        return
-    if not roots:
-        return
-
-    destination = workspace_files.destination_root(env, plan.tenant)
-    try:
+        if not roots:
+            return
+        destination = workspace_files.destination_root(env, plan.tenant)
         reports = workspace_files.copy_roots(roots, destination, owner=plan.tenant)
     except workspace_files.WorkspaceCopyError as exc:
-        result.warnings.append(f"workspace files not copied: {exc}")
+        result.warnings.append(f"workspace copy incomplete (database already committed): {exc}")
         return
 
     result.counts["workspace_files"] = sum(r.files_copied for r in reports)
@@ -371,25 +332,6 @@ def _copy_workspace_files(
             result.warnings.append(
                 f"workspace: … and {len(report.skipped) - 20} more skipped entries"
             )
-
-
-def _populate_libsql(
-    env: dict[str, str],
-    owner_id: str,
-    mapped: MappedAgent,
-    embeddings: EmbeddingSettings,
-    result: ImportResult,
-) -> dict[str, int]:
-    """Write rows and secrets into a libSQL tenant's database file."""
-    path = libsql_store.resolve_path(env)
-    counts = libsql_store.populate(
-        path, owner_id, mapped, embeddings=embeddings, warnings=result.warnings
-    )
-    result.counts = counts
-    stored, warnings = libsql_store.insert_secrets(path, env["SECRETS_MASTER_KEY"], owner_id, mapped)
-    result.counts["secrets"] = stored
-    result.warnings.extend(warnings)
-    return counts
 
 
 # --------------------------------------------------------------------------- #
@@ -636,17 +578,10 @@ def _build_flags(plan: ImportPlan) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
-def _wait_for_schema(env: dict[str, str], backend: str) -> None:
+def _wait_for_schema(db_url: str) -> None:
     """Poll until the core schema exists (daemon migrations finished)."""
-    if backend == "libsql":
-        libsql_store.wait_for_schema(
-            libsql_store.resolve_path(env), _schema_wait_seconds()
-        )
-        return
-
     import psycopg2
 
-    db_url = env["DATABASE_URL"]
     wait_seconds = _schema_wait_seconds()
     deadline = time.monotonic() + wait_seconds
     last_exc: Exception | None = None
@@ -971,10 +906,7 @@ def _write_memory_docs(cur, owner_id: str, docs: list[MappedMemoryDoc]) -> list[
                 "ON CONFLICT (user_id, agent_id, path) DO NOTHING",
                 (owner_id, doc.path, doc.content, _json(metadata)),
             )
-            # A brand-new row owns no chunks; the INSERT above cannot tell us
-            # whether it landed, so a re-import of an unchanged row would
-            # re-chunk it once. Cheap next to embedding it, and the marker
-            # keeps the runtime's repair sweep from doing it a second time.
+            # ON CONFLICT reports zero affected rows for an identical re-import.
             if cur.rowcount:
                 dirty.append(doc.path)
         else:
@@ -1007,10 +939,10 @@ def _write_chunks(
     if not dirty:
         return {"chunks": 0, "embedded_chunks": 0}
 
-    wanted = [doc for doc in docs if doc.path in set(dirty)]
+    dirty_paths = set(dirty)
     counts = {"chunks": 0, "embedded_chunks": 0}
-    for doc in wanted:
-        if not is_search_indexable_path(doc.path):
+    for doc in docs:
+        if doc.path not in dirty_paths or not is_search_indexable_path(doc.path):
             continue
         texts = chunk_document(doc.content)
         if not texts:

@@ -29,7 +29,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from hermes_kawarimi import mem0_api, workspace_files
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.extract import extract, resolve_source
 from hermes_kawarimi.mapper import map_agent
@@ -45,15 +47,6 @@ WORKERS = (
 # --------------------------------------------------------------------------- #
 # Prompt helpers (questionary with an input() fallback)
 # --------------------------------------------------------------------------- #
-
-
-def _readline(prompt: str) -> str:
-    """``input`` that reports exhausted stdin as "no answer", not a traceback."""
-    try:
-        return input(prompt)
-    except EOFError:
-        print("")
-        return ""
 
 
 def _interactive() -> bool:
@@ -84,11 +77,9 @@ def _q_text(label: str, *, default: str = "") -> str:
         # questionary pre-fills the default, so a bare Enter returns it
         # verbatim; the plain-input path below applies its own fallback.
         return result.strip() or default
-    except KeyboardInterrupt:
-        raise
-    except Exception:
+    except (ImportError, RuntimeError, OSError):
         prompt = f"{label}: " if not default else f"{label} [{default}]: "
-        return _readline(prompt).strip() or default
+        return input(prompt).strip() or default
 
 
 def _q_confirm(label: str, *, default: bool = False) -> bool:
@@ -101,33 +92,30 @@ def _q_confirm(label: str, *, default: bool = False) -> bool:
         if answer is None:
             raise KeyboardInterrupt
         return bool(answer)
-    except KeyboardInterrupt:
-        raise
-    except Exception:
+    except (ImportError, RuntimeError, OSError):
         suffix = " [Y/n]" if default else " [y/N]"
-        raw = _readline(f"{label}{suffix}: ").strip().lower()
+        raw = input(f"{label}{suffix}: ").strip().lower()
         return default if not raw else raw in ("y", "yes")
 
 
-def _q_checkbox(label: str, choices: list[str]) -> list[str]:
+def _q_checkbox(label: str, choices: list[str], defaults: tuple[str, ...] = ()) -> list[str]:
     try:
         import questionary
 
         if not _interactive():
             raise RuntimeError("not a terminal")
-        result = questionary.checkbox(label, choices=choices).ask()
+        options = [questionary.Choice(c, checked=c in defaults) for c in choices]
+        result = questionary.checkbox(label, choices=options).ask()
         if result is None:
             raise KeyboardInterrupt
         return list(result or [])
-    except KeyboardInterrupt:
-        raise
-    except Exception:
-        print(f"{label} (comma-separated numbers, blank for none):")
+    except (ImportError, RuntimeError, OSError):
+        print(f"{label} (comma-separated numbers, blank to keep, 0 for none):")
         for index, choice in enumerate(choices, 1):
-            print(f"   {index}) {choice}")
-        raw = _readline("> ").strip()
+            print(f"   {index}) {choice}{' *' if choice in defaults else ''}")
+        raw = input("> ").strip()
         if not raw:
-            return []
+            return list(defaults)
         picked = {int(part) - 1 for part in raw.split(",") if part.strip().isdigit()}
         return [choices[i] for i in sorted(picked) if 0 <= i < len(choices)]
 
@@ -174,6 +162,10 @@ def validate_plan(plan: ImportPlan, existing_tenants: list[str] | None = None) -
             "--with-vision is not supported by mt-admin; provision vision manually "
             "after the import"
         )
+    if plan.tensorzero_url:
+        url = urlsplit(plan.tensorzero_url)
+        if url.username is not None or url.query or url.fragment:
+            errors.append("TensorZero URL must not include credentials, query or fragment")
     known = existing_tenants if existing_tenants is not None else _known_tenants()
     if plan.tenant in known and not plan.force:
         errors.append(
@@ -189,7 +181,7 @@ def _known_tenants() -> list[str]:
         from lunarwing_mt_onboard import secrets_ops
 
         return secrets_ops.list_tenants()
-    except Exception:  # no root, no mt-admin, no registry
+    except (ImportError, OSError, ValueError):  # no root, no mt-admin, no registry
         return []
 
 
@@ -230,11 +222,13 @@ class WizardResult:
     mapped: MappedAgent
     validation: Validation
     confirmed: bool = False
+    save_path: str | None = None
 
 
 def run_wizard(
     plan: ImportPlan | None = None,
     *,
+    save_path: str | None = None,
     out=print,
 ) -> WizardResult:
     """Ask for every choice, validate, and return a plan to run or save."""
@@ -244,30 +238,46 @@ def run_wizard(
     if errors:
         return _failed(plan, source, errors)
 
-    mapped, source_path = _extract(source, plan)
-    _render_counts(source_path, mapped, out)
-    _render_review(mapped, out)
-
     _ask_tenant(plan, out)
     _ask_force(plan, out)
     _ask_workers(plan, out)
-    _ask_mem0(plan, out, mapped)
     _ask_copy_dirs(plan, out)
     _ask_start(plan, out)
+    errors = validate_plan(plan)
+    if errors:
+        return _failed(plan, source, errors)
+    try:
+        roots = workspace_files.source_roots(resolve_source(source), plan.copy_dir_list())
+        copy = workspace_files.plan_copy(roots)
+    except workspace_files.WorkspaceCopyError as exc:
+        return _failed(plan, source, [str(exc)])
+
+    # Resolve provider consent before the one full extraction. A saved
+    # endpoint can prefill the prompt but never authorizes a request.
+    _ask_mem0(plan, out)
+    mapped, source = _extract(source, plan)
 
     validation = review(mapped)
-    validation.errors.extend(validate_plan(plan))
-    if not validation.ok:
-        return WizardResult(plan, source_path, mapped, validation, confirmed=False)
-
     _render_validation(validation, out)
-    confirmed = _q_confirm("Run the import now?", default=False)
-    if not confirmed and _q_confirm("Save this plan to a file?", default=True):
-        path = _q_text("Plan file", default=f"{plan.tenant or 'hermes'}-import.json")
-        if path.strip():
-            plan.to_json(path)
-            out(f"saved import plan -> {path}")
-    return WizardResult(plan, source_path, mapped, validation, confirmed=confirmed)
+    if not validation.ok:
+        return WizardResult(plan, source, mapped, validation)
+
+    _render_counts(source, mapped, out)
+    for report in copy.reports:
+        out(f"  workspace: {report.source} ({report.files_planned} files, {len(report.skipped)} skipped)")
+    out("Plan (PostgreSQL):")
+    for name, value in plan.to_dict().items():
+        out(f"  {name}: {json.dumps(plan.copy_dir_list() if name == 'copy_dirs' else value)}")
+
+    if not plan.apply and not save_path and _q_confirm("Save this dry-run plan to a file?"):
+        save_path = _q_text("Plan file", default=f"{plan.tenant}-import.json")
+    actions = []
+    if save_path:
+        actions.append(f"save the plan to {save_path}")
+    if plan.apply:
+        actions.append(f"apply this import to tenant '{plan.tenant}'")
+    confirmed = not actions or _q_confirm(f"Confirm: {' and '.join(actions)}?", default=False)
+    return WizardResult(plan, source, mapped, validation, confirmed, save_path)
 
 
 def _failed(plan: ImportPlan, source: str, errors: list[str]) -> WizardResult:
@@ -308,42 +318,54 @@ def _ask_force(plan: ImportPlan, out) -> None:
     if plan.tenant not in known:
         return
     plan.force = _q_confirm(
-        f"tenant '{plan.tenant}' already exists — reuse it?", default=False
+        f"tenant '{plan.tenant}' already exists — reuse it?", default=plan.force
     )
     out(f"reuse existing tenant: {plan.force}")
 
 
 def _ask_workers(plan: ImportPlan, out) -> None:
     labels = [label for _, label in WORKERS]
-    chosen = _q_checkbox("Workers to provision with the tenant", labels)
+    defaults = tuple(label for attr, label in WORKERS if getattr(plan, attr))
+    chosen = _q_checkbox("Workers to provision with the tenant", labels, defaults)
     picked = {label for label in chosen}
     for attribute, label in WORKERS:
         setattr(plan, attribute, label in picked)
     out(f"workers: {', '.join(sorted(picked)) or 'none'}")
 
 
-def _ask_mem0(plan: ImportPlan, out, mapped: MappedAgent | None = None) -> None:
-    """Offer the API read only when the source actually has one behind an API."""
-    if mapped is not None and not _has_api_backed_mem0(mapped):
+def _ask_mem0(plan: ImportPlan, out) -> None:
+    """Offer a read for an API-backed source or an operator-selected URL."""
+    if not plan.mem0_api_base and not mem0_api.api_configured(resolve_source(plan.source)):
         return
+    if plan.mem0_api_base:
+        problem = mem0_api.validate_base(plan.mem0_api_base)
+        if problem:
+            raise ValueError(problem)
+        out(f"Selected Mem0 endpoint: {plan.mem0_api_base}")
     if not _q_confirm(
         "Read an API-backed Mem0 store (platform / self-hosted)?", default=False
     ):
+        plan.mem0_api_base = ""
         return
     base = _q_text(
         "Mem0 API base URL (https://…, or http:// on loopback)",
         default=plan.mem0_api_base,
     ).strip()
+    if not base:
+        raise ValueError("Mem0 API base URL required for a provider read")
+    problem = mem0_api.validate_base(base)
+    if problem:
+        raise ValueError(problem)
     plan.mem0_api_base = base
     out(f"mem0 api base: {base or '(none)'}")
 
 
-def _has_api_backed_mem0(mapped: MappedAgent) -> bool:
-    """True when the source reported a Mem0 store that cannot be read on disk."""
-    return any("behind an API" in warning for warning in mapped.warnings)
-
-
 def _ask_copy_dirs(plan: ImportPlan, out) -> None:
+    if plan.copy_dir_list():
+        out(f"Extra directories: {', '.join(plan.copy_dir_list())}")
+        if not _q_confirm("Change the selected extra directories?", default=False):
+            return
+        plan.copy_dirs = ""
     if not _q_confirm(
         "Copy extra directories besides <home>/workspace?", default=False
     ):
@@ -382,17 +404,6 @@ def _render_counts(source_path: str, mapped: MappedAgent, out) -> None:
     out("  provider facts   : " + str(counts["provider_facts"]))
 
 
-def _render_review(mapped: MappedAgent, out) -> None:
-    if not mapped.warnings:
-        return
-    out("")
-    out(f"Source warnings ({len(mapped.warnings)}):")
-    for warning in mapped.warnings[:15]:
-        out(f"  ! {warning}")
-    if len(mapped.warnings) > 15:
-        out(f"  … and {len(mapped.warnings) - 15} more")
-
-
 def _render_validation(validation: Validation, out) -> None:
     out("")
     if validation.decisions:
@@ -401,12 +412,8 @@ def _render_validation(validation: Validation, out) -> None:
             out(f"  ? {decision}")
     if validation.warnings:
         out(f"Warnings ({len(validation.warnings)}):")
-        for warning in validation.warnings[:15]:
+        for warning in validation.warnings:
             out(f"  ! {warning}")
-    if validation.errors:
-        out("Errors:")
-        for error in validation.errors:
-            out(f"  x {error}")
 
 
 def plan_from_file(path: str | Path) -> ImportPlan:

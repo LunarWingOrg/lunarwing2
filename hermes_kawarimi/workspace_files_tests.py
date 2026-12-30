@@ -3,8 +3,7 @@
 The source home is untrusted input and ``--apply`` runs as root, so the
 properties that matter are: a symlink is never followed, a destination reached
 through a symlinked ancestor is refused, row-owned names and plaintext
-credentials are skipped rather than clobbered, and a re-import rewrites only
-what changed.
+credentials are skipped, and a re-import never overwrites tenant files.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from hermes_kawarimi import workspace_files as wf
@@ -66,6 +66,20 @@ class SourceRootsTest(unittest.TestCase):
         self.addCleanup(home.cleanup)
         with self.assertRaises(wf.WorkspaceCopyError):
             wf.source_roots(home.root, ["nope"])
+
+    def test_saved_relative_dir_never_expands_to_the_applying_users_home(self) -> None:
+        home = _Home()
+        self.addCleanup(home.cleanup)
+        (home.root / "~").mkdir()
+        self.assertEqual(wf.source_roots(home.root, ["~"]), [home.workspace, home.root / "~"])
+
+    def test_refuses_linked_and_escaping_extra_roots(self) -> None:
+        home = _Home()
+        self.addCleanup(home.cleanup)
+        (home.root / "alias").symlink_to(home.workspace)
+        for name in ("alias", "../home"):
+            with self.subTest(name=name), self.assertRaises(wf.WorkspaceCopyError):
+                wf.source_roots(home.root, [name])
 
     def test_destination_follows_the_runtime_workspace_dir(self) -> None:
         self.assertEqual(
@@ -136,21 +150,21 @@ class CopyTest(unittest.TestCase):
         self.assertEqual(report.files_copied, 1)
         self.assertEqual(len([e for e in report.skipped if "sidecar" in e]), 4)
 
-    def test_a_symlink_is_copied_as_a_link_never_followed(self) -> None:
-        secret = Path(tempfile.mkdtemp()) / "host-secret.txt"
+    def test_a_symlink_is_neither_copied_nor_followed(self) -> None:
+        secret = self.home.root / "host-secret.txt"
         secret.write_text("do not copy me")
         self.addCleanup(lambda: secret.unlink(missing_ok=True))
         os.symlink(secret, self.home.workspace / "escape")
 
-        self.home.copy()
+        report = self.home.copy()
 
         target = self.home.dest / "escape"
-        self.assertTrue(target.is_symlink())
-        self.assertEqual(os.readlink(target), str(secret))
-        self.assertFalse(target.is_file() and not target.is_symlink())
+        self.assertFalse(target.is_symlink() or target.exists())
+        self.assertTrue(any("symlink" in entry for entry in report.skipped))
 
     def test_a_symlinked_directory_is_not_descended(self) -> None:
-        outside = Path(tempfile.mkdtemp())
+        outside = self.home.root / "outside"
+        outside.mkdir()
         (outside / "secret.txt").write_text("nope")
         os.symlink(outside, self.home.workspace / "linkdir")
         self.home.write("keep.txt")
@@ -158,11 +172,11 @@ class CopyTest(unittest.TestCase):
         report = self.home.copy()
 
         self.assertFalse((self.home.dest / "linkdir").exists())
-        self.assertTrue(any("symlinked directory" in entry for entry in report.skipped))
+        self.assertTrue(any("symlink" in entry for entry in report.skipped))
         self.assertTrue((self.home.dest / "keep.txt").is_file())
 
     def test_a_symlinked_ancestor_destination_is_refused(self) -> None:
-        base = Path(tempfile.mkdtemp())
+        base = self.home.root
         real = base / "real"
         real.mkdir()
         os.symlink(real, base / "link")
@@ -173,35 +187,54 @@ class CopyTest(unittest.TestCase):
 
     def test_an_oversized_file_is_skipped(self) -> None:
         self.home.write("big.bin", "xx")  # 2 bytes, over the patched 1-byte cap
-        report = wf.CopyReport(source="s", destination="d")
-        budget = {"files": 0, "bytes": 0}
         with mock.patch.object(wf, "MAX_FILE_BYTES", 1):
-            wf._copy_file(
-                self.home.workspace / "big.bin",
-                self.home.workspace,
-                self.home.dest,
-                budget,
-                report,
-            )
+            report = self.home.copy()
         self.assertEqual(report.files_copied, 0)
         self.assertTrue(any("bytes >" in entry for entry in report.skipped))
 
-    def test_an_exhausted_budget_stops_copying(self) -> None:
-        self.home.write("a.txt")
-        self.home.write("b.txt")
-        report = wf.CopyReport(source="s", destination="d")
-        budget = {"files": wf.MAX_FILES, "bytes": 0}
-        wf._copy_file(
-            self.home.workspace / "a.txt",
-            self.home.workspace,
-            self.home.dest,
-            budget,
-            report,
-        )
-        self.assertEqual(report.files_copied, 0)
-        self.assertTrue(any("budget exhausted" in entry for entry in report.skipped))
+    def test_file_and_byte_budgets_span_all_roots(self) -> None:
+        self.home.write("a.txt", "abc")
+        extra = self.home.root / "extra"
+        extra.mkdir()
+        (extra / "b.txt").write_text("xyz")
+        for key, cap in (("MAX_FILES", 1), ("MAX_TOTAL_BYTES", 3)):
+            with self.subTest(key=key), mock.patch.object(wf, key, cap):
+                dest = self.home.dest / key
+                first, second = wf.copy_roots([self.home.workspace, extra], dest)
+                self.assertEqual(first.files_copied, 1)
+                self.assertEqual(second.files_copied, 0)
+                self.assertIn("budget exhausted", second.skipped[0])
+                self.assertFalse((dest / "b.txt").exists())
 
-    def test_reimport_rewrites_only_what_changed(self) -> None:
+    def test_source_collisions_abort_before_creating_anything(self) -> None:
+        self.home.write("a.txt")
+        self.home.write("dir/game.txt")
+        for name in ("dir/game.txt", "dir", "a.txt/child"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                file = Path(tmp) / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("other")
+                with self.assertRaisesRegex(wf.WorkspaceCopyError, "collision"):
+                    wf.copy_roots([self.home.workspace, Path(tmp)], self.home.dest)
+                self.assertFalse(self.home.dest.exists())
+
+    def test_destination_links_at_every_level_fail_before_any_write(self) -> None:
+        self.home.write("a.txt")
+        self.home.write("nested/data.txt")
+        for rel in (".", "nested", "nested/data.txt"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "workspace"
+                link = dest / rel
+                link.parent.mkdir(parents=True, exist_ok=True)
+                outside = Path(tmp) / "outside"
+                outside.mkdir()
+                link.symlink_to(outside)
+                with self.assertRaises(wf.WorkspaceCopyError):
+                    wf.copy_roots([self.home.workspace], dest)
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertFalse((dest / "a.txt").exists())
+
+    def test_reimport_keeps_identical_files_and_refuses_different_bodies(self) -> None:
         path = self.home.write("a.txt", "one")
         self.home.write("b.txt", "two")
 
@@ -211,9 +244,9 @@ class CopyTest(unittest.TestCase):
         self.assertEqual((second.files_copied, second.files_unchanged), (0, 2))
 
         path.write_text("one changed", encoding="utf-8")
-        third = self.home.copy()
-        self.assertEqual((third.files_copied, third.files_unchanged), (1, 1))
-        self.assertEqual((self.home.dest / "a.txt").read_text(), "one changed")
+        with self.assertRaisesRegex(wf.WorkspaceCopyError, "collision"):
+            self.home.copy()
+        self.assertEqual((self.home.dest / "a.txt").read_text(), "one")
 
     def test_a_file_the_tenant_created_is_never_deleted(self) -> None:
         self.home.write("a.txt")
@@ -224,12 +257,91 @@ class CopyTest(unittest.TestCase):
 
         self.assertTrue((self.home.dest / "tenant-own.txt").is_file())
 
-    def test_modes_are_widened_for_the_daemon(self) -> None:
+    def test_unrelated_modes_and_ownership_are_untouched(self) -> None:
+        self.home.dest.mkdir(parents=True)
+        for name, mode in (("secret", 0o600), ("script", 0o700)):
+            path = self.home.dest / name
+            path.write_text("private")
+            path.chmod(mode)
+        before = {p: p.stat() for p in self.home.dest.iterdir()}
+        self.home.write("data/new")
+        self.home.copy()
+        for path, old in before.items():
+            now = path.stat()
+            self.assertEqual((old.st_mode, old.st_uid, old.st_gid, old.st_ctime_ns),
+                             (now.st_mode, now.st_uid, now.st_gid, now.st_ctime_ns))
+
+    def test_bad_account_or_other_tenant_destination_is_refused(self) -> None:
+        self.home.write("file")
+        for owner in ("root", "no-such-lunarwing-account"):
+            with self.assertRaises(wf.WorkspaceCopyError):
+                wf.copy_roots([self.home.workspace], self.home.dest, owner=owner)
+        self.assertFalse(self.home.dest.exists())
+
+    def test_new_files_are_private(self) -> None:
         self.home.write("a.txt")
         os.chmod(self.home.workspace / "a.txt", 0o600)
         self.home.copy()
         mode = (self.home.dest / "a.txt").stat().st_mode & 0o777
-        self.assertEqual(mode, 0o644)
+        self.assertEqual(mode, 0o600)
+
+    def test_late_collision_cannot_overwrite_new_tenant_file(self) -> None:
+        self.home.write("data.txt")
+        self.home.dest.mkdir(parents=True)
+        target = self.home.dest / "data.txt"
+        transfer = wf._transfer
+
+        def race(source, size, write):
+            transfer(source, size, write)
+            target.write_text("mine")
+
+        with mock.patch.object(wf, "_transfer", side_effect=race), self.assertRaises(wf.WorkspaceCopyError):
+            self.home.copy()
+        self.assertEqual(target.read_text(), "mine")
+        self.assertEqual(list(self.home.dest.iterdir()), [target])
+
+    def test_late_failure_reports_partial_copy_and_discards_staging_file(self) -> None:
+        self.home.write("a")
+        self.home.write("b")
+        transfer = wf._transfer
+
+        def fail_second(source, size, write):
+            transfer(source, size, write)
+            if (self.home.dest / "a").exists():
+                raise OSError("disk full")
+
+        with (
+            mock.patch.object(wf, "_transfer", side_effect=fail_second),
+            self.assertRaisesRegex(wf.WorkspaceCopyError, "stopped at b after copying 1"),
+        ):
+            self.home.copy()
+        self.assertEqual(list(self.home.dest.iterdir()), [self.home.dest / "a"])
+
+    def test_credential_scope_restored_even_if_copy_fails(self) -> None:
+        account = SimpleNamespace(pw_uid=1100, pw_gid=1101)
+        calls = []
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(os, "getegid", return_value=0),
+            mock.patch.object(os, "getgroups", return_value=[0, 4]),
+            mock.patch.object(os, "setgroups", side_effect=lambda groups: calls.append(groups)),
+            mock.patch.object(os, "setegid", side_effect=lambda gid: calls.append(("gid", gid))),
+            mock.patch.object(os, "seteuid", side_effect=lambda uid: calls.append(("uid", uid))),
+            mock.patch.object(wf.threading, "active_count", return_value=1),
+            self.assertRaises(OSError),
+            wf._tenant_access(account),
+        ):
+            raise OSError("copy failed")
+        self.assertEqual(calls, [[], ("gid", 1101), ("uid", 1100), ("uid", 0), ("gid", 0), [0, 4]])
+
+    def test_managed_copy_requires_the_accounts_own_workspace(self) -> None:
+        self.home.write("data.txt")
+        account = SimpleNamespace(pw_dir=str(self.home.root), pw_uid=1100, pw_gid=1101)
+        with mock.patch("pwd.getpwnam", return_value=account), self.assertRaisesRegex(
+            wf.WorkspaceCopyError, "outside tenant"
+        ):
+            wf.copy_roots([self.home.workspace], self.home.dest, owner="tenant")
+        self.assertFalse(self.home.dest.exists())
 
     def test_no_roots_means_no_reports(self) -> None:
         self.assertEqual(wf.copy_roots([], self.home.dest), [])
