@@ -578,7 +578,19 @@ export async function executeTask(
     // combination with -p (print mode), which forces the auto permission
     // policy on its own. Dangerous-command enforcement comes from the baked
     // PreToolUse hook (WI#206), not a permission-mode flag.
-    const args = ["-p", promptText, "--output-format", "stream-json"]
+    //
+    // WI#1312: at 2.11.1 `-p` takes an OPTIONAL value, so a prompt word that
+    // starts with `-` is parsed as an option instead of the prompt text. A
+    // task-supplied prompt of `--` turned the rest of the argv into the
+    // subcommand's arguments (verified: `kimi -p -- server --output-format
+    // stream-json` ran `server`, and `kimi -p -- web` started the server).
+    // The prompt is attacker-controllable task input, so it is carried in the
+    // `--prompt=<text>` equals form, which the CLI reads as one option word
+    // whatever the text starts with. Verified at 2.11.1: `--prompt=--`,
+    // `--prompt=--stdin`, `--prompt=--yolo` and `--prompt=-x server` all reach
+    // the prompt path, and `--prompt=--yolo` is still rejected as a prompt
+    // value rather than enabling yolo.
+    const args = [`--prompt=${promptText}`, "--output-format", "stream-json"]
     // Per-task env is assembled, never injected into the bridge's shared
     // process.env — concurrent tasks in different workspaces must not see
     // each other's variables (no mutation means nothing to leak or restore).
