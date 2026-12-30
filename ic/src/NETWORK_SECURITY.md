@@ -525,7 +525,7 @@ Sandboxed policies (`readonly`, `workspace_write`) select an egress mode via
 |------|-----------|-------------|
 | `none` (default off Linux) | `--network none` on the container | **Kernel-enforced** — no egress at all; the proxy is not started |
 | `proxy-enforced` (Linux default; WI#155/537) | Container keeps `--network none`; egress only through a per-execution **Unix-socket relay** to the allowlist proxy | **Enforced** — no direct egress path exists anywhere (loopback included); the proxy rejects non-public destinations and pins DNS |
-| `tunnel` (WI#248/592) | Commands join the verified container ID of their daemon's NetBird/WireGuard sidecar netns; `nft` `input`/`output` base chains have policy drop; only loopback, tunnel interfaces, marked provider traffic and provider-specific DNS pass; link-local IPv4 drops; WireGuard custom joined-run DNS removes direct uplink DNS rules, NetBird allows only its `wt0` resolver and rejects custom DNS | **Kernel-enforced egress-only** — joined commands reach what the tunnel routes plus the provider-specific DNS path; non-DNS uplink, host loopback, LAN and cloud metadata are unreachable and new inbound drops. Core NetBird 0.82.0 interoperability is live-validated in WI#600; NetBird custom DNS is rejected before runtime |
+| `tunnel` (WI#248/592) | Commands join the verified container ID of their daemon's NetBird/WireGuard sidecar netns; `nft` `input`/`output` base chains have policy drop; only loopback, tunnel interfaces, marked provider traffic and provider-specific DNS pass; link-local IPv4 drops; WireGuard custom joined-run DNS removes direct uplink DNS rules, NetBird allows only its `wt0` resolver and rejects custom DNS | **Kernel-enforced egress-only** — joined commands reach what the tunnel routes plus the provider-specific DNS path; non-DNS uplink, host loopback, LAN and cloud metadata are unreachable and new inbound drops. Core NetBird interoperability is live-validated in WI#600 against 0.82.0; the default pin moved to 0.85.0 in WI#1188; NetBird custom DNS is rejected before runtime |
 | `proxy` | HTTP proxy + `http_proxy`/`https_proxy` env vars in the container | **Advisory (legacy)** — a process that ignores proxy env vars can still egress directly |
 
 **Default policy (WI#537, v2.2.0.0):** on Linux the in-code default and new
@@ -716,7 +716,8 @@ last value in each peer, and malformed values fail with a line number rather
 than degrading to a peerless probe. DNS/canary validation rejects loopback,
 link-local, broadcast, unspecified, and multicast addresses, and the canary is
 re-probed after the firewall is installed. NetBird's default image is the
-digest-pinned 0.82.0 OCI index; mutable references warn with auto-pull enabled.
+digest-pinned 0.85.0 OCI index (previous 0.82.0 digest recorded as the rollback
+pin); mutable references warn with auto-pull enabled.
 The NetBird sidecar adds only `NET_ADMIN`, `NET_RAW`, and `NET_BIND_SERVICE`,
 never `SYS_ADMIN`; joined commands receive none of them.
 `NB_DISABLE_FIREWALL=true` prevents NetBird's interface allower from inserting
