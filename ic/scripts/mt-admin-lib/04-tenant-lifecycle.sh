@@ -2517,19 +2517,49 @@ _repair_tenant_podman_userns_locked() {
   # store-level problem) leaves already-materialized containers running while
   # the image itself is absent, so the next recreate would strand the worker
   # (WI#271). The userns repair itself succeeded, so warn — do not fail.
-  local lane img missing_images=""
+  _userns_repair_report_worker_images "$name"
+}
+
+# Post-repair worker-image inventory for the userns repair path (WI#1303).
+# Split out of _repair_tenant_podman_userns_locked so the caller stays inside
+# the function-size budget and so the three-state gate can be exercised on its
+# own.
+#
+# rc=1 (confirmed unselected) skips silently — that is an operator choice.
+# rc=2 (unconfirmable) used to collapse into the same `|| continue`, so an
+# unreadable ports registry verified no lane at all and the repair still
+# printed a bare "probe OK": a clean verdict built on zero evidence. Report
+# those lanes instead, and keep the warn-only shape (the repair itself
+# succeeded, so this must never `die`).
+_userns_repair_report_worker_images() {  # <tenant>
+  local name="$1" lane img selection_rc=0
+  local missing_images="" unconfirmed_lanes=""
   while read -r lane img; do
-    tenant_worker_enabled "$name" "$lane" || continue
+    selection_rc=0
+    tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+    if (( selection_rc == 1 )); then
+      continue
+    elif (( selection_rc != 0 )); then
+      unconfirmed_lanes+="${unconfirmed_lanes:+ }$lane"
+      continue
+    fi
     _ctr_probe "$name" image inspect "$img" && continue
     missing_images+="${missing_images:+ }$img"
   done < <(_worker_image_refs)
+
+  if [[ -n "$unconfirmed_lanes" ]]; then
+    say "WARNING: cannot confirm whether worker lane(s) $unconfirmed_lanes are selected for $name (ports registry read failed); their images were NOT checked" >&2
+    say "  re-run 'mt-admin status $name' once the ports registry is readable to complete the image inventory" >&2
+  fi
   if [[ -n "$missing_images" ]]; then
     say "WARNING: worker image(s) missing from ${name}'s rootless store after repair: $missing_images" >&2
     say "  running containers are unaffected, but the next recreate needs the image; re-distribute with 'start-tenant $name' (build the image first if the admin store also lacks it)" >&2
-    say "rootless podman userns repair complete for $name (probe OK; worker image(s) missing)"
-  else
-    say "rootless podman userns repair complete for $name (probe OK)"
   fi
+
+  local verdict="probe OK"
+  [[ -n "$missing_images" ]] && verdict+="; worker image(s) missing"
+  [[ -n "$unconfirmed_lanes" ]] && verdict+="; worker selection unconfirmed for $unconfirmed_lanes"
+  say "rootless podman userns repair complete for $name ($verdict)"
 }
 
 darkirc_managed_state_exists() {
