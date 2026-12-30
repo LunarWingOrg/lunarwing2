@@ -1037,19 +1037,39 @@ mod tests {
     fn test_normalize_tool_choice() {
         // String variant
         let v = serde_json::json!("auto");
-        assert_eq!(normalize_tool_choice(&v), Some("auto".to_string()));
+        assert_eq!(normalize_tool_choice(&v), Ok(Some("auto".to_string())));
 
         // Object with function
         let v = serde_json::json!({"type": "function", "function": {"name": "foo"}});
-        assert_eq!(normalize_tool_choice(&v), Some("required".to_string()));
+        assert_eq!(normalize_tool_choice(&v), Ok(Some("required".to_string())));
 
         // Object with type only
         let v = serde_json::json!({"type": "none"});
-        assert_eq!(normalize_tool_choice(&v), Some("none".to_string()));
+        assert_eq!(normalize_tool_choice(&v), Ok(Some("none".to_string())));
 
         // Null
         let v = serde_json::Value::Null;
-        assert_eq!(normalize_tool_choice(&v), None);
+        assert_eq!(normalize_tool_choice(&v), Ok(None));
+    }
+
+    #[test]
+    fn test_normalize_tool_choice_rejects_unsupported_shapes() {
+        // Number / bool / array shapes must not silently fall back to default.
+        for v in [
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["auto"]),
+        ] {
+            let err = normalize_tool_choice(&v).unwrap_err();
+            assert!(err.contains("tool_choice must be"), "got: {}", err);
+        }
+
+        // Object without 'function' and without a string 'type'.
+        let err = normalize_tool_choice(&serde_json::json!({"foo": "bar"})).unwrap_err();
+        assert!(err.contains("'function'"), "got: {}", err);
+
+        let err = normalize_tool_choice(&serde_json::json!({"type": 7})).unwrap_err();
+        assert!(err.contains("'function'"), "got: {}", err);
     }
 
     #[test]
@@ -1154,7 +1174,7 @@ mod tests {
     #[test]
     fn test_parse_stop_string() {
         let v = serde_json::json!("STOP");
-        assert_eq!(parse_stop(&v), Some(vec!["STOP".to_string()]));
+        assert_eq!(parse_stop(&v), Ok(Some(vec!["STOP".to_string()])));
     }
 
     #[test]
@@ -1162,14 +1182,85 @@ mod tests {
         let v = serde_json::json!(["STOP", "END"]);
         assert_eq!(
             parse_stop(&v),
-            Some(vec!["STOP".to_string(), "END".to_string()])
+            Ok(Some(vec!["STOP".to_string(), "END".to_string()]))
         );
     }
 
     #[test]
     fn test_parse_stop_null() {
         let v = serde_json::Value::Null;
-        assert_eq!(parse_stop(&v), None);
+        assert_eq!(parse_stop(&v), Ok(None));
+    }
+
+    #[test]
+    fn test_parse_stop_empty_array_is_absent() {
+        let v = serde_json::json!([]);
+        assert_eq!(parse_stop(&v), Ok(None));
+    }
+
+    #[test]
+    fn test_parse_stop_rejects_mixed_array() {
+        // A mixed array must not be silently truncated to its string members.
+        let v = serde_json::json!(["STOP", 7]);
+        let err = parse_stop(&v).unwrap_err();
+        assert!(err.contains("stop[1]"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_parse_stop_rejects_unsupported_shape() {
+        let err = parse_stop(&serde_json::json!(7)).unwrap_err();
+        assert!(err.contains("stop must be"), "got: {}", err);
+    }
+
+    fn assistant_tool_call_message(arguments: &str) -> OpenAiMessage {
+        OpenAiMessage {
+            role: "assistant".to_string(),
+            content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![OpenAiToolCall {
+                id: "call_1".to_string(),
+                call_type: "function".to_string(),
+                function: OpenAiToolCallFunction {
+                    name: "search".to_string(),
+                    arguments: arguments.to_string(),
+                },
+            }]),
+        }
+    }
+
+    #[test]
+    fn test_convert_messages_rejects_malformed_tool_call_arguments() {
+        let msgs = vec![assistant_tool_call_message("{\"q\": \"rust\"")];
+        let err = convert_messages(&msgs).unwrap_err();
+        assert!(err.contains("messages[0].tool_calls[0]"), "got: {}", err);
+        assert!(err.contains("not valid JSON"), "got: {}", err);
+        assert!(err.contains("search"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_convert_messages_accepts_empty_object_arguments() {
+        // The control case: a valid `{}` is still a legitimate no-argument call.
+        let msgs = vec![assistant_tool_call_message("{}")];
+        let converted = convert_messages(&msgs).unwrap();
+        assert_eq!(converted.len(), 1);
+        let calls = converted[0]
+            .tool_calls
+            .as_ref()
+            .expect("assistant message keeps its tool calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn test_convert_messages_preserves_valid_tool_call_arguments() {
+        let msgs = vec![assistant_tool_call_message("{\"q\": \"rust\"}")];
+        let converted = convert_messages(&msgs).unwrap();
+        let calls = converted[0]
+            .tool_calls
+            .as_ref()
+            .expect("assistant message keeps its tool calls");
+        assert_eq!(calls[0].arguments, serde_json::json!({"q": "rust"}));
     }
 
     #[test]
