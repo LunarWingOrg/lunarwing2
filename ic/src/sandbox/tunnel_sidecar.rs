@@ -96,10 +96,18 @@ impl TunnelProvider {
 
     pub fn default_image(self) -> &'static str {
         match self {
-            // NetBird 0.82.0, OCI multi-architecture index. Keep the version in
+            // NetBird 0.85.0, OCI multi-architecture index. Keep the version in
             // this comment and the digest in sync when upgrading the client.
+            //
+            // 0.85.0 is the first release whose `netbird up` carries
+            // `--enable-pq-mlkem` / `--pq-mlkem-strict`, so the ML-KEM env
+            // staging below is a no-op on any older pin (`SetFlagsFromEnvVars`
+            // only visits flags the command actually defines).
+            //
+            // Rollback: pin `SANDBOX_TUNNEL_IMAGE` to the previous 0.82.0 index
+            // `docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965`.
             Self::Netbird => {
-                "docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965"
+                "docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d"
             }
             Self::Wireguard => "localhost/lunarwing-tunnel-wireguard:latest",
         }
@@ -137,10 +145,21 @@ pub struct TunnelSidecarConfig {
     /// Opt-in post-quantum key exchange. NetBird deprecated Rosenpass in
     /// v0.82.0; the switch is ours so the upstream replacement is a config
     /// change rather than a rewrite. Passed as `NB_ENABLE_ROSENPASS`.
+    /// Superseded by [`Self::netbird_pq_mlkem`]; kept as an alias.
     pub netbird_rosenpass: bool,
     /// Keep negotiating PSKs where possible and fall back to plain WireGuard
     /// for peers without Rosenpass. Passed as `NB_ROSENPASS_PERMISSIVE`.
     pub netbird_rosenpass_permissive: bool,
+    /// Opt in to NetBird 0.85.0's experimental hybrid X25519 + ML-KEM-1024 key
+    /// exchange. Passed as `NB_ENABLE_PQ_MLKEM`. Off by default: ML-KEM is
+    /// experimental upstream, it displaces Rosenpass, and its default permissive
+    /// mode is not the same as enabling Rosenpass alone.
+    pub netbird_pq_mlkem: bool,
+    /// Block traffic to a peer until the ML-KEM key is established, so no peer is
+    /// reached without post-quantum protection. Passed as `NB_PQ_MLKEM_STRICT`.
+    /// Off by default: strict mode refuses peers that cannot run the exchange,
+    /// so a mixed-version herd would lose connectivity.
+    pub netbird_pq_mlkem_strict: bool,
     pub wireguard_config: Option<PathBuf>,
     /// Optional resolver addresses reachable through WireGuard. When nonempty,
     /// joined runs use them and no DNS traffic is allowed onto the uplink;
@@ -164,6 +183,8 @@ impl Default for TunnelSidecarConfig {
             netbird_setup_key: None,
             netbird_rosenpass: false,
             netbird_rosenpass_permissive: false,
+            netbird_pq_mlkem: false,
+            netbird_pq_mlkem_strict: false,
             wireguard_config: None,
             dns: Vec::new(),
             wireguard_canary: None,
@@ -209,6 +230,8 @@ impl TunnelSidecarConfig {
         if self.provider == TunnelProvider::Netbird {
             hash_field(&mut hasher, &[u8::from(self.netbird_rosenpass)]);
             hash_field(&mut hasher, &[u8::from(self.netbird_rosenpass_permissive)]);
+            hash_field(&mut hasher, &[u8::from(self.netbird_pq_mlkem)]);
+            hash_field(&mut hasher, &[u8::from(self.netbird_pq_mlkem_strict)]);
         }
         let wireguard_path = self
             .wireguard_config
@@ -330,6 +353,19 @@ impl TunnelSidecarConfig {
         if self.netbird_rosenpass_permissive && !self.netbird_rosenpass {
             return Err(
                 "SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE requires SANDBOX_TUNNEL_NETBIRD_ROSENPASS"
+                    .into(),
+            );
+        }
+        if self.netbird_pq_mlkem_strict && !self.netbird_pq_mlkem {
+            return Err(
+                "SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT requires SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM"
+                    .into(),
+            );
+        }
+        if self.netbird_pq_mlkem && self.netbird_rosenpass {
+            return Err(
+                "SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM displaces Rosenpass and cannot be combined with \
+                 SANDBOX_TUNNEL_NETBIRD_ROSENPASS; enable one mechanism at a time"
                     .into(),
             );
         }
@@ -1557,7 +1593,19 @@ impl TunnelSidecar {
             tracing::warn!(
                 permissive = self.cfg.netbird_rosenpass_permissive,
                 "Sandbox tunnel uses NetBird Rosenpass, which upstream deprecated in v0.82.0; \
-                 a replacement is in testing and this switch will need re-pointing when it lands"
+                 NetBird 0.85.0 shipped the experimental ML-KEM replacement, so migrate this \
+                 tenant to SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM"
+            );
+        }
+        if self.cfg.provider == TunnelProvider::Netbird && self.cfg.netbird_pq_mlkem {
+            // Experimental upstream and permissive unless strict is also set, so
+            // a mixed-version peer still connects classically. The host-side
+            // tunnel reports the verified per-peer result separately.
+            tracing::warn!(
+                strict = self.cfg.netbird_pq_mlkem_strict,
+                "Sandbox tunnel uses NetBird's experimental ML-KEM key exchange; \
+                 permissive mode still falls back to classical WireGuard for peers without \
+                 ML-KEM, and strict mode refuses them"
             );
         }
         let state_volume = match self.cfg.provider {
@@ -2456,15 +2504,28 @@ impl TunnelSidecar {
         // flag reaches the login request. `NB_ROSENPASS_PERMISSIVE` on its own
         // does nothing. The image entrypoint runs `netbird up` with no
         // arguments, so this env file is the only insertion point.
-        let mut rosenpass = String::new();
+        //
+        // ML-KEM follows the same rule with NetBird 0.85.0's own names
+        // (`--enable-pq-mlkem` / `--pq-mlkem-strict` map to
+        // `NB_ENABLE_PQ_MLKEM` / `NB_PQ_MLKEM_STRICT`). Strict is only emitted
+        // alongside the enable, and validation refuses strict without enable.
+        // On an older pin `SetFlagsFromEnvVars` never visits these names, so a
+        // rollback image ignores them instead of failing.
+        let mut post_quantum = String::new();
         if self.cfg.netbird_rosenpass {
-            rosenpass.push_str("NB_ENABLE_ROSENPASS=true\n");
+            post_quantum.push_str("NB_ENABLE_ROSENPASS=true\n");
             if self.cfg.netbird_rosenpass_permissive {
-                rosenpass.push_str("NB_ROSENPASS_PERMISSIVE=true\n");
+                post_quantum.push_str("NB_ROSENPASS_PERMISSIVE=true\n");
+            }
+        }
+        if self.cfg.netbird_pq_mlkem {
+            post_quantum.push_str("NB_ENABLE_PQ_MLKEM=true\n");
+            if self.cfg.netbird_pq_mlkem_strict {
+                post_quantum.push_str("NB_PQ_MLKEM_STRICT=true\n");
             }
         }
         let contents = SecretString::from(format!(
-            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n{rosenpass}"
+            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n{post_quantum}"
         ));
         let dir = self.runtime_dir()?;
         SecretEnvFile::write(&dir, &contents)
