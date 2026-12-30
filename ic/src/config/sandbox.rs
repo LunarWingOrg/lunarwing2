@@ -1244,7 +1244,7 @@ mod tests {
         assert_eq!(tunnel.provider, crate::sandbox::TunnelProvider::Netbird);
         assert_eq!(
             tunnel.image(),
-            "docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965"
+            "docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d"
         );
         assert!(tunnel.dns.is_empty());
     }
