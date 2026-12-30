@@ -27,9 +27,52 @@ Run it **after** both smokes. Gate the run's status on its exit code.
 
 | Code | Meaning | Harness action |
 |------|---------|----------------|
-| `0`  | every probed surface healthy | report a clean pass |
+| `0`  | every probed surface healthy **and every worker lane's selection was confirmed** | report a clean pass |
 | `1`  | at least one surface degraded/unreachable | **fail the run**: "passed readiness then degraded" |
-| `2`  | the probe could not run (bad usage, unknown tenant, no container runtime, no `jq`) | report an inconclusive run — do not claim a clean pass |
+| `2`  | the probe could not run (bad usage, unknown tenant, no container runtime, no `jq`) **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+
+**Precedence when both apply:** a measured regression wins. A run with a
+degraded surface *and* an unconfirmable lane exits `1`, and the verdict line
+names both outcomes:
+
+```
+post-smoke verdict: REGRESSED (1 surface(s) degraded; 1 lane(s) NOT probed — worker selection unconfirmed)
+```
+
+An otherwise healthy run with an unconfirmable lane exits `2`:
+
+```
+post-smoke verdict: INCONCLUSIVE (1 lane(s) NOT probed — worker selection unconfirmed)
+```
+
+## Unconfirmed worker selection (WI#1316)
+
+The selection gate `tenant_worker_enabled` is three-state: `0` selected, `1`
+unselected, `2` unknown (ports registry unreadable, or a `workers.<lane>` value
+that is not a boolean). The probe used to read it as `... || continue`, so an
+unconfirmable lane was skipped exactly like an unselected one: on a malformed
+registry **zero** lanes were probed, no line was printed, and the command still
+reported `post-smoke verdict: HEALTHY` and exited `0` — a clean pass over
+coverage nobody had confirmed.
+
+Now:
+
+| Gate result | Lane behaviour | Effect on the verdict |
+|-------------|----------------|-----------------------|
+| `0` selected | probed from inside the container, as before | contributes `HEALTHY:` / `SKIPPED:` / `UNHEALTHY:` |
+| `1` unselected | skipped silently — no container, not a failure | none |
+| `2` unknown | **not probed**, named on an `UNKNOWN:` line | blocks a clean pass (exit `2`, or `1` if something else degraded) |
+
+Confirmed lanes are still probed when a neighbour is unconfirmable, so a
+partially readable registry still yields as much evidence as it can. The
+`UNKNOWN:` line names the lane and the gate return code, e.g.
+
+```
+UNKNOWN:lunarwing-kimi-acorn:lane kimi selection could not be confirmed in the ports registry (gate rc=2); this lane was NOT probed
+```
+
+The probe stays read-only: an unknown lane is never inspected or executed
+against.
 
 ## What it probes
 
@@ -71,7 +114,9 @@ so it survives any future loopback tightening.
 ## Scope of the verdict
 
 - Only lanes the tenant actually selected (`.tenants[<t>].workers[<lane>]`) are
-  probed. An unselected lane has no container and is not a failure.
+  probed. An unselected lane has no container and is not a failure. A lane
+  whose selection **cannot be confirmed** is reported and never probed, and it
+  prevents a clean pass (see WI#1316 above).
 - An **absent** or **stopped** container is `SKIPPED`, not a regression.
 - An **inspect failure** is a finding, never a silent skip — the same rule
   `worker-listeners` follows.
@@ -89,7 +134,7 @@ if ! sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
   rc=$?
   VERIFY_OK=false
   if (( rc == 2 )); then
-    echo "post-smoke probe could not run — inconclusive, not a clean pass"
+    echo "post-smoke probe inconclusive — could not run, or a worker lane's selection could not be confirmed; not a clean pass"
   else
     echo "post-smoke regression: tenant degraded under smoke traffic"
   fi
@@ -123,4 +168,9 @@ bash ic/scripts/tests/test-mt-admin-postsmoke-probe.sh
 
 Fully stubbed: no registry, runtime, container, tenant account or network
 request. The probe direction is mutation-checked — flipping the worker probe to
-the host side fails four assertions rather than passing vacuously.
+the host side fails four assertions rather than passing vacuously. The WI#1316
+rows assert the final command output and exit status for a valid on/off
+selection, a malformed selection, a malformed worker map, mixed
+healthy/unknown and degraded/unknown, and drive the real
+`mt-admin-lib/00-worker-selection.sh` gate over real registry documents; they
+fail against the pre-fix library.
