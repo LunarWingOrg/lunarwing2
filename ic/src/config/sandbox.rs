@@ -72,13 +72,28 @@ pub struct SandboxTunnelModeConfig {
     /// NetBird deprecated Rosenpass in v0.82.0 and hides the client flag, so
     /// the switch is ours to keep until the upstream replacement lands. It is
     /// plumbed through to `NB_ENABLE_ROSENPASS` / `NB_ROSENPASS_PERMISSIVE`
-    /// and never hard-wires the mechanism into the binary.
+    /// and never hard-wires the mechanism into the binary. Superseded by
+    /// [`Self::netbird_pq_mlkem`] from NetBird 0.85.0; kept as an alias.
     pub netbird_rosenpass: bool,
     /// `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE`: permissive Rosenpass.
     ///
     /// Strict mode only talks to other Rosenpass peers, so permissive is the
     /// default for a herd with mixed NetBird versions.
     pub netbird_rosenpass_permissive: bool,
+    /// `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM`: opt in to the NetBird 0.85.0
+    /// experimental hybrid X25519 + ML-KEM-1024 key exchange.
+    ///
+    /// Off by default: ML-KEM is experimental upstream and displaces Rosenpass,
+    /// and its default permissive mode is not the same as enabling Rosenpass
+    /// alone. Plumbed through to `NB_ENABLE_PQ_MLKEM`.
+    pub netbird_pq_mlkem: bool,
+    /// `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT`: block traffic to a peer until
+    /// the ML-KEM key is established.
+    ///
+    /// Off by default and never enabled fleet-wide: strict mode refuses peers
+    /// that cannot run the exchange, so a mixed-version herd would lose
+    /// connectivity. Plumbed through to `NB_PQ_MLKEM_STRICT`.
+    pub netbird_pq_mlkem_strict: bool,
     pub wireguard_config: Option<PathBuf>,
     /// WireGuard-only joined-run resolvers; NetBird validation rejects these.
     pub dns: Vec<IpAddr>,
@@ -154,6 +169,11 @@ impl SandboxTunnelModeConfig {
                 "SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE",
                 false,
             )?,
+            netbird_pq_mlkem: parse_bool_env("SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM", false)?,
+            netbird_pq_mlkem_strict: parse_bool_env(
+                "SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT",
+                false,
+            )?,
             wireguard_config: optional_env("SANDBOX_TUNNEL_WIREGUARD_CONFIG")?.map(PathBuf::from),
             dns: parse_ip_list_env("SANDBOX_TUNNEL_DNS")?,
             wireguard_canary: parse_optional_ip_env("SANDBOX_TUNNEL_WIREGUARD_CANARY")?,
@@ -181,6 +201,8 @@ impl SandboxTunnelModeConfig {
             netbird_setup_key: self.netbird_setup_key.clone(),
             netbird_rosenpass: self.netbird_rosenpass,
             netbird_rosenpass_permissive: self.netbird_rosenpass_permissive,
+            netbird_pq_mlkem: self.netbird_pq_mlkem,
+            netbird_pq_mlkem_strict: self.netbird_pq_mlkem_strict,
             wireguard_config: self.wireguard_config.clone(),
             dns: self.dns.clone(),
             wireguard_canary: self.wireguard_canary,
@@ -1191,6 +1213,8 @@ mod tests {
                 "SANDBOX_TUNNEL_NETBIRD_SETUP_KEY",
                 "SANDBOX_TUNNEL_NETBIRD_ROSENPASS",
                 "SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE",
+                "SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM",
+                "SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT",
                 "SANDBOX_TUNNEL_WIREGUARD_CONFIG",
                 "SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS",
             ] {
