@@ -119,35 +119,64 @@ postsmoke_probe_worker_container() {  # <tenant> <lane> <container>
   return 1
 }
 
+# Probe one selected worker lane from inside its container.
+# Prints one `HEALTHY:` / `SKIPPED:` / `UNHEALTHY:` line, or none when the
+# container is absent or stopped. Returns 1 when the lane is degraded.
+#
+# Split out of postsmoke_probe_workers (WI#1316) so the three-state selection
+# gate can be resolved before any lane is touched and each function stays
+# inside the size budget.
+postsmoke_probe_worker_lane() {  # <tenant> <lane>
+  local name="$1" lane="$2" container state inspected=0
+  container="lunarwing-${lane}-${name}"
+  state="$(_ctr_inspect "$name" -f '{{.State.Running}}' "$container" 2>&1)" || inspected=$?
+  if ((inspected != 0)); then
+    # An absent container is a lane that is not running, not a degraded one;
+    # anything else (inspect failure, missing account) is reported, never
+    # silently skipped — the same rule worker_listeners follows.
+    if _worker_inspect_absent "$container" "$state"; then
+      printf 'SKIPPED:%s:lane %s container is not present\n' "$container" "$lane"
+      return 0
+    fi
+    printf 'UNHEALTHY:%s:lane %s container inspect failed: %s\n' \
+      "$container" "$lane" "$(head -n 1 <<<"$state" | tr -d '\r')"
+    return 1
+  fi
+  if [[ "$(tr -d '[:space:]' <<<"$state")" != "true" ]]; then
+    printf 'SKIPPED:%s:lane %s container is not running\n' "$container" "$lane"
+    return 0
+  fi
+  postsmoke_probe_worker_container "$name" "$lane" "$container"
+}
+
 # Probe every running worker lane of a tenant from inside its container.
 # Prints one line per lane; returns non-zero if any lane is degraded.
+#
+# WI#1316: the selection gate is three-state (0 selected / 1 unselected /
+# 2 unknown), and `tenant_worker_enabled ... || continue` used to collapse
+# rc=2 into "skip this lane". On an unreadable or malformed ports registry
+# every lane was skipped with zero output lines and the caller still printed
+# `post-smoke verdict: HEALTHY` — a clean pass over worker coverage nobody
+# confirmed. A CONFIRMED unselected lane (rc=1) still skips silently; an
+# unconfirmable lane (rc=2) is named on an `UNKNOWN:` line and still blocks a
+# clean verdict in postsmoke_probe. Confirmed selections are probed as before.
 postsmoke_probe_workers() {  # <tenant>
-  local name="$1" lane container state rc=0 degraded=0 inspected
+  local name="$1" lane selection_rc=0 degraded=0 unknown=0
   for lane in "${POSTSMOKE_LANES[@]}"; do
     # Only lanes the tenant actually selected: an unselected lane has no
     # container and must not read as a failure.
-    tenant_worker_enabled "$name" "$lane" || continue
-    container="lunarwing-${lane}-${name}"
-    inspected=0
-    state="$(_ctr_inspect "$name" -f '{{.State.Running}}' "$container" 2>&1)" || inspected=$?
-    if ((inspected != 0)); then
-      # An absent container is a lane that is not running, not a degraded one;
-      # anything else (inspect failure, missing account) is reported, never
-      # silently skipped — the same rule worker_listeners follows.
-      if _worker_inspect_absent "$container" "$state"; then
-        printf 'SKIPPED:%s:lane %s container is not present\n' "$container" "$lane"
-        continue
-      fi
-      printf 'UNHEALTHY:%s:lane %s container inspect failed: %s\n' \
-        "$container" "$lane" "$(head -n 1 <<<"$state" | tr -d '\r')"
-      degraded=$((degraded + 1))
+    selection_rc=0
+    tenant_worker_enabled "$name" "$lane" || selection_rc=$?
+    if ((selection_rc == 1)); then
       continue
     fi
-    if [[ "$(tr -d '[:space:]' <<<"$state")" != "true" ]]; then
-      printf 'SKIPPED:%s:lane %s container is not running\n' "$container" "$lane"
+    if ((selection_rc != 0)); then
+      printf 'UNKNOWN:%s:lane %s selection could not be confirmed in the ports registry (gate rc=%d); this lane was NOT probed\n' \
+        "lunarwing-${lane}-${name}" "$lane" "$selection_rc"
+      unknown=$((unknown + 1))
       continue
     fi
-    if ! postsmoke_probe_worker_container "$name" "$lane" "$container"; then
+    if ! postsmoke_probe_worker_lane "$name" "$lane"; then
       degraded=$((degraded + 1))
     fi
   done
@@ -160,8 +189,15 @@ postsmoke_probe_workers() {  # <tenant>
 # documented "probe could not run" code, so a harness can tell an inconclusive
 # run from a real post-smoke regression. `die` is deliberately NOT used here:
 # it exits 1, which would read as a regression.
+#
+# WI#1316: worker coverage is counted separately from degradation. A lane whose
+# selection could not be confirmed is reported on an `UNKNOWN:` line, and an
+# unresolved selection must never produce a clean verdict — a harness would
+# otherwise accept a run that verified only part of the tenant. Precedence:
+# confirmed degradation (1) beats inconclusive coverage (2), which beats a
+# clean pass (0); the verdict line names both outcomes when they are mixed.
 postsmoke_probe() {  # <tenant>
-  local name="$1" gateway_port verdict failures=0
+  local name="$1" gateway_port verdict line failures=0 unknown=0
   name="$(sanitize_name "$name")"
   if ! tenant_exists_in_registry "$name"; then
     say "post-smoke probe could not run: tenant '$name' not found in registry" >&2
@@ -186,12 +222,25 @@ postsmoke_probe() {  # <tenant>
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     say "  $line"
-    [[ "$line" == UNHEALTHY:* ]] && failures=$((failures + 1))
+    if [[ "$line" == UNHEALTHY:* ]]; then
+      failures=$((failures + 1))
+    elif [[ "$line" == UNKNOWN:* ]]; then
+      unknown=$((unknown + 1))
+    fi
   done < <(postsmoke_probe_workers "$name" && true)
 
   if ((failures > 0)); then
-    say "post-smoke verdict: REGRESSED ($failures surface(s) degraded)"
+    if ((unknown > 0)); then
+      say "post-smoke verdict: REGRESSED ($failures surface(s) degraded; $unknown lane(s) NOT probed — worker selection unconfirmed)"
+    else
+      say "post-smoke verdict: REGRESSED ($failures surface(s) degraded)"
+    fi
     return 1
+  fi
+  if ((unknown > 0)); then
+    say "post-smoke verdict: INCONCLUSIVE ($unknown lane(s) NOT probed — worker selection unconfirmed)"
+    say "  re-run 'mt-admin postsmoke-probe $name' once the ports registry is readable to complete worker coverage" >&2
+    return 2
   fi
   say "post-smoke verdict: HEALTHY"
   return 0
