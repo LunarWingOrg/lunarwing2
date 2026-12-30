@@ -199,10 +199,10 @@ case "$MODE" in
     if [ "$(id -u)" = "0" ]; then
       exec setpriv "${SETPRIV_FLAGS[@]}" \
         env -u AGENT_AUTH_TOKEN -u AGENT_AUTH_TOKEN_FILE HOME=/home/kimi PATH="$TASK_PATH" \
-        kimi -p "$*" --output-format stream-json
+        kimi "--prompt=$*" --output-format stream-json
     fi
     exec env -u AGENT_AUTH_TOKEN -u AGENT_AUTH_TOKEN_FILE HOME="${HOME:-/home/kimi}" PATH="$TASK_PATH" \
-      kimi -p "$*" --output-format stream-json
+      kimi "--prompt=$*" --output-format stream-json
     ;;
 
   websocket)

@@ -16,13 +16,18 @@ import { runInNewContext } from "node:vm"
  * flag surface was pinned only in a comment. These tests execute the REAL
  * installed kimi binary and assert the contract the worker shells out to:
  *
- *   1. the headless invocation `-p <prompt> --output-format stream-json` is
- *      usage-valid: stream-json mode engages, the seeded model resolves, and
- *      the run reaches the provider layer — never a usage rejection
+ *   1. the headless invocation `--prompt=<prompt> --output-format stream-json`
+ *      is usage-valid: stream-json mode engages, the seeded model resolves,
+ *      and the run reaches the provider layer — never a usage rejection
  *      (exit 64 / exit 2 / "unknown option"), and
- *   2. `--yolo` is rejected alongside `-p` (kimi-code 2.0.x+ enforces this
- *      explicitly: "error: Cannot combine --prompt with --yolo."), which is
- *      why kimi_task_executor.ts relies on config-only auto-approval, and
+ *   2. `--yolo` is rejected alongside `--prompt` (kimi-code 2.0.x+ enforces
+ *      this explicitly: "error: Cannot combine --prompt with --yolo."), which
+ *      is why kimi_task_executor.ts relies on config-only auto-approval, and
+ *
+ * WI#1312: the lane passes the prompt in the `--prompt=<text>` equals form. At
+ * 2.11.1 `-p` takes an OPTIONAL value, so in the separate-word form a prompt
+ * beginning with `-` is parsed as an option instead of the prompt; the equals
+ * form is one option word whatever the text starts with.
  *   3. (WI#324) the CLI loads `$KIMI_CODE_HOME/mcp.json`, spawns the stdio
  *      MCP server with the parent env passed through, and completes
  *      initialize -> tools/list over newline-delimited JSON-RPC — the
@@ -82,7 +87,7 @@ function runHeadlessContract(bin: string, env: NodeJS.ProcessEnv): Promise<Contr
   return new Promise((resolve, reject) => {
     const proc = spawn(
       bin,
-      ["-p", "say hi", "--output-format", "stream-json"],
+      ["--prompt=say hi", "--output-format", "stream-json"],
       { env, stdio: ["ignore", "pipe", "pipe"] },
     )
     let stdout = ""
@@ -188,7 +193,7 @@ function usageRejection(run: ParsedResult): boolean {
 }
 
 test(
-  "real CLI accepts the headless worker invocation (-p --output-format stream-json)",
+  "real CLI accepts the headless worker invocation (--prompt= --output-format stream-json)",
   contractOpts,
   async () => {
     const run = await runHeadlessContract(realKimiBin, contractEnv())
@@ -216,10 +221,10 @@ test(
 )
 
 test(
-  "real CLI rejects --yolo alongside -p (pins the config-only auto-approval rationale)",
+  "real CLI rejects --yolo alongside --prompt (pins the config-only auto-approval rationale)",
   contractOpts,
   async () => {
-    const run = await runCli(realKimiBin, ["-p", "say hi", "--yolo"], contractEnv())
+    const run = await runCli(realKimiBin, ["--prompt=say hi", "--yolo"], contractEnv())
     assert.notEqual(run.code, 0, "--yolo should NOT be accepted in print mode")
     assert.match(
       run.stderr,
@@ -396,7 +401,7 @@ process.stdin.on("data", (chunk) => {
 
     const proc = spawn(
       realKimiBin,
-      ["-p", "say hi", "--output-format", "stream-json"],
+      ["--prompt=say hi", "--output-format", "stream-json"],
       {
         env: {
           ...contractEnv(),

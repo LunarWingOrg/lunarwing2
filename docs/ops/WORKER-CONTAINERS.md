@@ -20,10 +20,16 @@ for the current pin. The validator requires every worker's snapshot to match CI
 and rejects older snapshots.
 
 The bundled decoders need separate pins because an OS-package scan does not
-cover them. Kimi's builder/runtime and `CI_NODE_IMAGE` use Node `22.23.4`
-(index `sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da`),
-whose [security release](https://nodejs.org/en/blog/release/v22.23.4) backports
-the Brotli fix; its `process.versions.brotli` still reports `1.1.0`. Both
+cover them. Kimi's builder/runtime, LunarDepth's builder/runtime and
+`CI_NODE_IMAGE` use Node `24.24.0` (index
+`sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`,
+resolved from `registry-1.docker.io` on 2026-12-30 and checked then), moved from
+Node `22.23.4` by WI#1312 for Kimi Code 2.11.1's `>=24.15.0` floor. Node
+`24.24.0` is LTS Krypton, released 2026-12-07, and satisfies LunarDepth's
+`^22.19 || >=24` toolchain range unchanged; the previous `22.23.4` pin's
+[security release](https://nodejs.org/en/blog/release/v22.23.4) backported the
+Brotli fix while its `process.versions.brotli` still reported `1.1.0`, so the
+new base must be re-scanned rather than assumed equivalent. Both
 OpenCode builders/runtimes and `CI_BUN_IMAGE` use Bun `1.4.4`
 (index `sha256:93d5032fe06d163427822dc1598f420363759bb18155c9cc90eb1be05a64a19e`).
 The image's source revision `38afee6c` pins
@@ -2155,7 +2161,7 @@ The canonical repository is `https://git.lunarwing.org/lunarwing/lunardepth.git`
 - compatibility/item 9: `17aef23e05cc074c8621d38d159d77d25cb348ca`;
 - TensorMoon routing: `8c610180c84a2f4c27fb2958e6e7dab9e48d476b`.
 
-A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `22.23.4-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261230T083227Z` snapshot (WI#1311) with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
+A branch, short SHA, moving tag, or substitute repository is not a valid pin. Both worker and CI build arguments carry the same values. Node is `24.24.0-bookworm-slim` at the shared `CI_NODE_IMAGE` digest, pnpm is exactly `11.7.0`, and `DEBIAN_SNAPSHOT` is the shared `20261230T083227Z` snapshot (WI#1311) with the WI#559/561 APT controls. `pnpm install --frozen-lockfile` must leave the upstream lock byte-identical.
 
 The build runs LunarDepth's focused worker tests/typechecks and materializes the production closure with `build-exe-for-python-sdk.ts --deploy-to`. Both `@lunardepth/dsh-lunarwing-worker-app` and `@lunardepth/dsh-lunarwing-worker` must resolve from that deployed closure, not a source checkout. The runtime launches built artifacts, never `tsx`. The optional `--with-toolchains` image adds the lane's Python/C++ job toolchain, not the other lanes' Rust/Go sets. Podman 4.5+ or Docker BuildKit/buildx is required for the real entrypoint's `RUN --network=none` split-role smoke.
 
@@ -2323,7 +2329,8 @@ literal occurrences in the nine non-documentation files moved together:
 **Checked at the new pin.** Both ancestry markers remain merge bases of
 `8f8975370…` (`17aef23e05cc…`, `8c610180c84a…`). Source package version stays
 `0.2.1-alpha.1`, `packageManager` stays `pnpm@11.7.0`, and the declared engine
-range stays `^22.19.0 || >=24.0.0`, so Node `22.23.4` is unchanged — the Node
+range stays `^22.19.0 || >=24.0.0`, so the WI#1312 move to Node `24.24.0` needs no
+LunarDepth source change — the Node
 move belongs to #1159, not here. The merged `deepseek-harness/pnpm-lock.yaml`
 has SHA-256 `10536544972425310a35f204e92fcb8f9d2f19a6e922c473c98d3c9d85de90b3`
 (replacing `fc1ca6d29df3bd15052cb7114b875314e6299036dfa25438c9978d991beba033` at
@@ -2351,7 +2358,7 @@ and the advisory was new, not the package. The image carried two copies:
 | Path | Source | Disposition |
 |---|---|---|
 | `/opt/lunardepth/node_modules/cross-spawn` 7.0.6 | the app lockfile at the old pin | fixed upstream in **lunardepth!51** and picked up by the pin bump |
-| `/usr/local/lib/node_modules/npm/node_modules/cross-spawn` 7.0.6 | npm 10.9.9 bundled in `node:22.23.4-bookworm-slim` | npm deleted from the runtime stage |
+| `/usr/local/lib/node_modules/npm/node_modules/cross-spawn` 7.0.6 | npm 10.9.9 bundled in `node:22.23.4-bookworm-slim` | npm deleted from the runtime stage (unchanged at `node:24.24.0`, which bundles npm 11.21.3 with no `cross-spawn` at all — the removal is now defense in depth) |
 
 The floor is **7.1.1** (6.0.8 on the 6.x line): 7.1.0 fixes the CVE, but
 GHSA-w3gc-668g-rf8f bypasses that fix. The new pin is
@@ -4492,13 +4499,37 @@ optional for OAuth-backed setups. mt-admin keeps both credentials out of process
 arguments by materializing private `kimi-runtime.env`; API key input uses file
 path rather than plaintext argv. The Kimi Code CLI and bridge are installed
 with `npm ci` from committed integrity locks. `KIMI_CODE_VERSION` defaults to
-`2.9.0` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
+`2.11.1` and must match `kimi-cli/package-lock.json`. WI#609 moved the pin to
 2.5.3 on 2026-11-12, WI#775 to 2.6.3 on 2026-11-19, WI#804 to 2.7.2 on
-2026-11-21, WI#916 to 2.8.1 on 2026-11-28 and WI#1031 to 2.9.0 on
-2026-12-04; the engine requirement remains `node >=22.19.0`, satisfied by the
-pinned Node 22 base (2.9.0 bundles its `ws`/`qrcode`/`chokidar` runtime
-dependencies, so the lock no longer resolves them separately). The worker uses only headless
-`kimi -p --output-format stream-json`, not the server APIs removed in 2.5.0.
+2026-11-21, WI#916 to 2.8.1 on 2026-11-28, WI#1031 to 2.9.0 on
+2026-12-04 and WI#1312 to 2.11.1 on 2026-12-30. 2.11.1 raises the engine
+requirement to `node >=24.15.0`, which is why WI#1312 moved the shared base to
+Node `24.24.0`; 2.9.0's floor was `>=22.19.0`. The lane's own scripts still
+declare `node >=22.0.0`. The worker uses only headless
+`kimi --prompt=<text> --output-format stream-json`, not the server APIs removed
+in 2.5.0.
+
+**WI#1312 (2026-12-30) — `-p` became an optional-value option.** At 2.11.1 a
+following word is the prompt only when it does not start with `-`, so the
+separate-word form is unsafe on two counts, both verified against the real
+2.11.1 binary:
+
+- **Guard bypass.** `kimi -p --model X server`, `kimi --prompt --model X web`,
+  `kimi -p -- server`, `kimi -p --yolo server` and `kimi -p --auto server` all
+  print `Kimi server ready`; the guard allowed every one of them, because its
+  option table consumed a value after `-p`. `kimi -S --model X server` started
+  the server at 2.9.0 too, for the same reason. `kimiServiceSubcommands` now
+  reads `-p`/`--prompt` and `-S`/`--session` both ways when the next word is
+  dash-leading.
+- **Executor option injection.** With `["-p", promptText, …]` a task prompt of
+  `--` turned the rest of the argv into a subcommand's arguments
+  (`kimi -p -- server --output-format stream-json` ran `server`; `kimi -p -- web`
+  started the server). `kimi_task_executor.ts` and `entrypoint.sh`'s `cli` mode
+  now pass `--prompt=<text>`, which the CLI reads as one option word whatever
+  the text starts with.
+
+The new 2.11.1 `--stdin` and `--file` options stay out of the guard's option
+tables, so the unknown-option both-ways reading covers them.
 The real-CLI contract gate (`kimi_cli_contract_test.ts`) runs during the image
 build and covers headless invocation, `--yolo` rejection, PreToolUse guard
 configuration, and the MCP handshake. One test starts `kimi web` and reads its
@@ -8005,3 +8036,164 @@ permission action rather than a flag — plus dispositions for the six new flags
 and v2.7.0 is not window-eligible until 2026-12-30 08:51:22Z. v1 had no newer
 release. No protected candidate, scan or exposure-verification job ran for this
 assessment; any later bump still needs those results on master.
+
+## WI#1312 implementation (2026-12-30)
+
+[!3605](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3605)
+covers Kimi Code 2.11.1 and the shared Node.js 24 runtime. WI#1312 remains open
+for the OpenCode v2 upgrade and protected image verification. The source checks
+below ran on 2026-12-30 18:00–18:35 UTC.
+
+### Shared Node.js 24 runtime
+
+| Lane | Was | Now |
+|---|---|---|
+| Kimi builder + runtime | `node:22.23.4-bookworm-slim@sha256:4b150b48…` | `node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202` |
+| LunarDepth builder + runtime | same `22.23.4` pin | same `24.24.0` pin |
+| `CI_NODE_IMAGE` | same `22.23.4` pin | same `24.24.0` pin |
+| `worker-lunardepth-exposure-verify` job image | same `22.23.4` pin | same `24.24.0` pin |
+| mt-admin's independent verifier (`17-lunardepth.sh`) | same `22.23.4` pin | same `24.24.0` pin |
+
+The digest is the OCI **index** digest returned by `registry-1.docker.io` for the
+`24.24.0-bookworm-slim` tag on 2026-12-30 (amd64, arm64 and ppc64le children
+present). `nodejs.org` lists `v24.24.0` as LTS Krypton, released 2026-12-07, so
+it is well past the 24-hour window and satisfies Kimi 2.11.1's `>=24.15.0` floor
+and LunarDepth's `^22.19 || >=24` toolchain range. The cross-checks in
+`.gitlab/scripts/validate_config.py` (both Dockerfiles tied to `CI_NODE_IMAGE`,
+plus the LunarDepth exposure-verify job image and the Node/pnpm drift literal)
+still reject divergent pins, and `.gitlab/go/dockerfile-parse/lunardepth_test.go`
+carries the new literal. `validate_config.py` passes; the Go parser suite passes;
+LunarDepth's `exposure_policy_assert.py --source` passes and both its Python
+policy suites pass (10 + 5 tests).
+
+**LunarDepth's npm removal is unchanged but re-reasoned.** `node:22.23.4`
+bundled npm 10.9.9, whose `node_modules/cross-spawn` was 7.0.6
+(CVE-2026-137199); `node:24.24.0` bundles npm 11.21.3, which carries **no**
+`cross-spawn` at all (checked against the published npm-11.21.3 tarball). The
+`rm -rf …/npm …/npx` step and the `assert_cross_spawn_fixed.py` floor therefore
+stay as defense in depth rather than as a CVE workaround.
+
+### Kimi Code 2.9.0 → 2.11.1
+
+| Field | Value |
+|---|---|
+| Version | `2.11.1`, published 2026-12-27T08:08:13Z |
+| Source ref | `bb7aaadbc5bc666ec0753274acc8097ed8203462` |
+| Tarball | `https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-2.11.1.tgz` |
+| Integrity | `sha512-uNtYZ1jlPOm6cpFPFUdMmFKkkFys4Jdsv88tZWSzRl+oQq0ambL6p9woCEcxg5dM6+FVnUEPeGwFmigLCsPgZg==` |
+| Engine | `node >=24.15.0` |
+| Feedback bundle | `dist/main.mjs` sha256 `bbb02168aadb468d9021451514de22f756431fc29dbc7de024ce88b4679d4f16` |
+
+The source ref agrees between the upstream tag
+`@moonshot-ai/kimi-code@2.11.1` and the npm SLSA provenance statement
+(`resolvedDependencies` `gitCommit`, built from `refs/heads/release/2026-12-27`).
+The integrity value was recomputed from the downloaded tarball and matches the
+committed lock; the committed lock is byte-identical to one `npm` generated from
+the same manifest. `2.12.0` (published 2026-12-30T11:10:30Z, 6h50m old) is
+inside its waiting period and was not adopted; the superseded `2.9.1` fallback is
+skipped per the item.
+
+**Feedback paths re-reviewed.** All four anchors (TUI `resolveTarget`, KAP route
+registration, KAP capability, KAP gateway) are byte-identical to the 2.9.0
+shapes and each occurs exactly once in the 2.11.1 bundle, so the reviewed entry
+reuses them. Verified against the real patched bundle with the lane's own probe
+shape (`kimi web --host 127.0.0.1 --port 0 --json`): `/api/v1/meta` capabilities
+carry **no** `feedback` key, and `POST /feedback`, `PATCH /feedback/1`,
+`POST /feedback/1/attachments`, `POST /feedback/1/attachments/session` and
+`POST /feedback/session-archives` all return **404**. Feedback stays disabled and
+unknown or tampered bundles still fail the build.
+
+**Checks run.** Both in-image source checks pass (`verify-source-ref.mjs`, and
+the negative controls: a mismatched commit, an unreviewed version and a tampered
+bundle each fail). `validate_config.py` passes. `tsc` is clean.
+`kimi_task_executor_test` 35 pass / 1 skip, `entrypoint_config_test` 24 pass,
+guard words suite 38 pass, contract lane 1 pass / 4 skip on a host with no CLI.
+Re-run by hand against the patched 2.11.1 bundle with the lane's seeded config:
+stream-json mode engages, six `turn.step.retrying` events show the provider
+layer was reached, no usage rejection and no `No model configured`; `--yolo`
+alongside `--prompt` still fails naming `--yolo`; the MCP handshake still spawns
+the `mcp.json` server with the parent env and completes
+`initialize` → `tools/list`.
+
+### Image verification and rollback
+
+**Before promotion**, run `worker-kimi-candidate` and `worker-lunardepth-candidate`
+on the integrated commit. For both images, require a matching clean rebuild
+digest and passing scans, SSH probes and any applicable negative controls.
+LunarDepth must also pass its split-role smoke test and the independent
+`worker-lunardepth-exposure-verify` check. Record versions, verified digests and
+job links in [WI#1307](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1307).
+Record the promoted digests before any separate tenant operation.
+
+**Image rollback.** Use deployment records to confirm the previous image digest
+for each worker on the affected tenant before restoring it.
+[WI#1311 note 38576](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1311#note_38576)
+records these verified Node `22.23.4` **candidates** from pipeline `10845`;
+that run did not promote or deploy them.
+
+| Worker | Verified candidate digest |
+|---|---|
+| Kimi Code `2.9.0` | `sha256:1caf43f66590bef54dedbc175aa8699aef2134f879385be6485767bd0bfaa398` |
+| LunarDepth | `sha256:2da18f71161a875cf3796636fea42b84da9f2214770a6a57c26c9c6a1ca2534e` |
+
+**Source rollback.** Revert !3605 in full, including the Kimi executor,
+entrypoint, guard and tests. Before rebuilding both images and repeating the
+checks above, verify that these pins moved back together:
+
+- `KIMI_CODE_VERSION=2.9.0` and `KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58`
+  in the Kimi Dockerfile and `.gitlab/scripts/build-worker-image.sh` (including
+  `source_ref`). Check the matching `kimi-cli/` manifest, lock, `source-ref.json`
+  and reviewed feedback bundle in `disable_kimi_feedback.ts`.
+- The Node `22.23.4` digest in both stages of both Dockerfiles, `CI_NODE_IMAGE`,
+  the `worker-lunardepth-exposure-verify` job and mt-admin's `17-lunardepth.sh`.
+  Restore the matching `validate_config.py`, LunarDepth source policy and
+  Python and Go test fixtures.
+
+### OpenCode v2 blocked at v2.7.0
+
+`v2.7.0` at `0bca64a044e2313bc4120aabb9b7eef995dcee1c` is window-eligible
+(published 2026-12-29T08:51:22Z, checked 2026-12-30 18:30 UTC) and was analysed
+against the pinned `v2.5.1` source. Upstream removed the `env_secrets`
+experiment. Three other features remain but lost the switches the worker
+used to disable them: MCP skills, configured identities and LiteLLM sign-in.
+
+| Registry key | v2.5.1 | v2.7.0 | Wrapper pinned it off | Replacement off-switch |
+|---|---|---|---|---|
+| `mcp_skills` | flag | **removed** | yes | **none** — `packages/core/src/mcp/index.ts` passes `skills: true` unconditionally (v2.5.1 read `Flag.enabled("mcp_skills")`) |
+| `identities` | flag | **removed** | yes | **none** — `config/plugin/identity.ts` lost its `flags.current().identities.enabled` gate |
+| `litellm` | flag | **removed** | yes | **none** — `plugin/provider/litellm.ts` lost its `Flag.enabled("litellm")` early return, so LiteLLM sign-in is always offered |
+| `env_secrets` | flag | **removed** | yes | n/a — the experiment was removed upstream; `env-secret/sql.ts` is `@deprecated` and nothing reads it |
+| `opencode_api` | flag | **removed** | no (not a wrapper negative) | now a permission action (`packages/tui/src/util/permission.ts:131`), not a flag |
+| `compaction_jobs` | flag | **removed** | no | none |
+| `bifrost`, `portkey`, `session_asset`, `side_threads`, `sidebar_multi_select`, `tool_updates` | — | **added** | n/a | new registry keys needing a disposition each |
+
+Three checks in `opencode2.4lunarwing/scripts/compile_out_remote_tunnel.py`
+also block the v2.7.0 image build:
+
+- `FLAG_FILE_DIGESTS`: `packages/core/src/flag/resolve.ts` is
+  `9c960d9930e663721c10044a2c5836df8e874ca41ed0dfa3fae7eefeca63bd46`
+  (reviewed `f1ac353f…`) and `packages/schema/src/config/flag.ts` is
+  `721936173eac153e8fd1dc70db474700bc80890fc1d7f3ced62f790432654f0d`
+  (reviewed `452b4276…`). `packages/core/src/flag.ts` is unchanged.
+- `REVIEWED_FLAGS` is the complete v2.5.1 key set; six keys are gone and six are
+  new.
+- `WATCH_FILE_COUNTS`: `OpencodeWatches` appears in **5** scanned files
+  (reviewed 3) and `Flag.Overrides` in **36** (reviewed 1). The
+  `console_watches` gate text in `plugin/provider/opencode.ts` is itself
+  unchanged.
+
+In v2.5.1 the resolver used one document's whole `experimental` block. In
+v2.7.0 `packages/core/src/flag/resolve.ts:45–49` looks up each key in the
+highest-priority document that sets **that key**. For example, if the project
+sets only `experimental.A`, a global `experimental.B` still applies unless
+`OPENCODE_FLAGS` overrides it.
+
+**What is needed to unblock.** Implement equivalent worker restrictions for
+`mcp_skills`, `identities` and `litellm`. Test them and the inheritance case
+above with the candidate binary, and verify that `env_secrets` is gone. Review
+the six new flags, `opencode_api` as a permission action, the removal of
+`compaction_jobs` and all three build-time checks before updating the pin.
+Until then `v2.5.1` at `d98c6c183` stays.
+
+OpenCode v1 was re-checked: `v1.19.6` at `f4e363c82` is still the newest stable
+v1 tag, so that pin is retained unchanged.

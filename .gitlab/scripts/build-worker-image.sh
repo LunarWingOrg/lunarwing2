@@ -281,9 +281,9 @@ kimicode4lunarwing/scripts/task_runner_client_test.ts
 kimicode4lunarwing/scripts/task_prompt_test.ts
 kimicode4lunarwing/scripts/workspace_path.ts
 kimicode4lunarwing/scripts/worker-download-retry.sh'
-        source_ref=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
-        build_args="KIMI_CODE_VERSION=2.9.0
-KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
+        source_ref=bb7aaadbc5bc666ec0753274acc8097ed8203462
+        build_args="KIMI_CODE_VERSION=2.11.1
+KIMI_SOURCE_REF=bb7aaadbc5bc666ec0753274acc8097ed8203462
 WITH_TOOLCHAINS=false
 SOURCE_REVISION=$CI_COMMIT_SHA"
         ;;

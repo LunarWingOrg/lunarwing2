@@ -1,10 +1,10 @@
 # Keep release inputs immutable: the CLI version is cross-checked against the
 # committed npm lock, and package indexes come from one Debian snapshot.
-ARG KIMI_CODE_VERSION=2.9.0
-# WI#1159: the lane's commit pin. 2.9.0 is an npm version, not a commit, so
+ARG KIMI_CODE_VERSION=2.11.1
+# WI#1159: the lane's commit pin. 2.11.1 is an npm version, not a commit, so
 # KIMI_CODE_VERSION alone could not satisfy "every lane pin is a commit SHA".
-# This is the commit the published 2.9.0 tarball was built from: the upstream
-# tag @moonshot-ai/kimi-code@2.9.0 peels to it and the npm SLSA provenance
+# This is the commit the published 2.11.1 tarball was built from: the upstream
+# tag @moonshot-ai/kimi-code@2.11.1 peels to it and the npm SLSA provenance
 # statement names the same gitCommit. The installed tarball stays pinned by
 # kimi-cli/package-lock.json's integrity hash; this ARG records the source
 # commit and is validated as a full 40-hex commit by validate_config.py.
@@ -15,14 +15,14 @@ ARG KIMI_CODE_VERSION=2.9.0
 # KIMI_SOURCE_REF=<x> is a real build input and the shipped image carries the
 # commit. validate_config.py ties this value to KIMI_CODE_VERSION through
 # kimi-cli/source-ref.json.
-ARG KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
+ARG KIMI_SOURCE_REF=bb7aaadbc5bc666ec0753274acc8097ed8203462
 ARG DEBIAN_SNAPSHOT=20261230T083227Z
 ARG SOURCE_REVISION=unknown
 
 # ──────────────────────────────
 # Stage 1: build the bridge + tests
 # ──────────────────────────────
-FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS builder
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS builder
 
 ARG DEBIAN_SNAPSHOT
 WORKDIR /build
@@ -108,7 +108,7 @@ RUN --network=none KIMI_WORKER_TEST_BUNDLE=/opt/kimi-cli/node_modules/@moonshot-
 # ──────────────────────────────
 # Stage 2: runtime image
 # ──────────────────────────────
-FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS runtime
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 
 ARG DEBIAN_SNAPSHOT
 ARG SOURCE_REVISION
@@ -285,8 +285,8 @@ RUN chmod +x /app/entrypoint.sh /app/entrypoint-split.sh /app/entrypoint-task-se
 ARG KIMI_CODE_VERSION
 ENV KIMI_CODE_IMAGE_VERSION="${KIMI_CODE_VERSION}"
 COPY kimi-cli/package.json kimi-cli/package-lock.json kimi-cli/source-ref.json kimi-cli/verify-source-ref.mjs /opt/kimi-cli/
-# The stock npm bundled in the node base ships node-tar < 7.5.19
-# (CVE-2026-59873); upgrade npm to a pinned release that bundles the fix.
+# Node 24.24.0 ships npm 11.21.3 with tar 7.5.22. The runtime install below
+# pins npm 12.0.2 with tar 7.5.19. Both meet the 7.5.19 floor for CVE-2026-59873.
 # The trailing touch pins the /usr/local directory mtime: this step does not
 # always modify the directory itself, so depending on the run the layer tar
 # records either the base image mtime or SOURCE_DATE_EPOCH (clamped by
