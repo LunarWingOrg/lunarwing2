@@ -824,3 +824,208 @@ async fn test_chat_completions_body_too_large() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), 413);
 }
+
+// ---------------------------------------------------------------------------
+// Malformed tool-call arguments (WI#1314)
+// ---------------------------------------------------------------------------
+
+fn assistant_tool_call_history(arguments: &str) -> serde_json::Value {
+    serde_json::json!([
+        {"role": "user", "content": "What's the weather?"},
+        {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": arguments}
+            }]
+        },
+        {
+            "role": "tool",
+            "name": "get_weather",
+            "tool_call_id": "call_1",
+            "content": "sunny"
+        },
+        {"role": "user", "content": "And tomorrow?"}
+    ])
+}
+
+async fn post_history(
+    addr: SocketAddr,
+    messages: serde_json::Value,
+    stream: bool,
+) -> reqwest::Response {
+    client()
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .bearer_auth(AUTH_TOKEN)
+        .json(&serde_json::json!({
+            "model": "mock-model-v1",
+            "messages": messages,
+            "stream": stream
+        }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_malformed_tool_call_arguments() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        let resp = post_history(addr, assistant_tool_call_history("{\"location\": \"Paris\""), stream)
+            .await;
+
+        assert_eq!(
+            resp.status(),
+            400,
+            "stream={} must reject malformed arguments",
+            stream
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let message = body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("not valid JSON"),
+            "stream={} unexpected message: {}",
+            stream,
+            message
+        );
+
+        // Rejection happens before provider dispatch on both paths.
+        assert!(
+            mock_state.completion_models.lock().await.is_empty(),
+            "stream={} must not reach the provider",
+            stream
+        );
+        assert!(
+            mock_state.tool_completion_models.lock().await.is_empty(),
+            "stream={} must not reach the provider",
+            stream
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_accepts_empty_object_tool_call_arguments() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        let resp = post_history(addr, assistant_tool_call_history("{}"), stream).await;
+
+        assert_eq!(
+            resp.status(),
+            200,
+            "stream={} must accept a valid empty argument object",
+            stream
+        );
+        assert_eq!(
+            *mock_state.completion_models.lock().await,
+            vec![Some("mock-model-v1".to_string())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_unsupported_stop_shape() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        let resp = client()
+            .post(format!("http://{}/v1/chat/completions", addr))
+            .bearer_auth(AUTH_TOKEN)
+            .json(&serde_json::json!({
+                "model": "mock-model-v1",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stop": ["STOP", 7],
+                "stream": stream
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), 400, "stream={}", stream);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stop[1]"),
+            "stream={} unexpected message: {}",
+            stream,
+            body
+        );
+        assert!(
+            mock_state.completion_models.lock().await.is_empty(),
+            "stream={} must not reach the provider",
+            stream
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_unsupported_tool_choice_shape() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        let resp = client()
+            .post(format!("http://{}/v1/chat/completions", addr))
+            .bearer_auth(AUTH_TOKEN)
+            .json(&serde_json::json!({
+                "model": "mock-model-v1",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "get_weather", "parameters": {"type": "object"}}
+                }],
+                "tool_choice": 42,
+                "stream": stream
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), 400, "stream={}", stream);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("tool_choice must be"),
+            "stream={} unexpected message: {}",
+            stream,
+            body
+        );
+        assert!(
+            mock_state.tool_completion_models.lock().await.is_empty(),
+            "stream={} must not reach the provider",
+            stream
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_accepts_supported_stop_and_tool_choice() {
+    let (addr, _state, mock_state) = start_test_server().await;
+    let resp = client()
+        .post(format!("http://{}/v1/chat/completions", addr))
+        .bearer_auth(AUTH_TOKEN)
+        .json(&serde_json::json!({
+            "model": "mock-model-v1",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "get_weather", "parameters": {"type": "object"}}
+            }],
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "stop": ["STOP", "END"]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        *mock_state.tool_completion_models.lock().await,
+        vec![Some("mock-model-v1".to_string())]
+    );
+}
