@@ -12,7 +12,7 @@
 [package]
 edition = "2018"
 name = "siphasher"
-version = "1.0.5"
+version = "1.0.6"
 authors = ["Frank Denis <github@pureftpd.org>"]
 build = false
 include = [

@@ -1,16 +1,32 @@
 [package]
 name = "ordered-stream"
-version = "0.2.0"
-authors = ["Daniel De Graaf <code@danieldg.net>", "Zeeshan Ali Khan <zeeshanak@gnome.org>"]
+version = "0.2.1"
+authors = ["Daniel De Graaf <code@danieldg.net>", "Zeeshan Ali Khan <zeenix@z-gala.xyz>"]
 license = "MIT OR Apache-2.0"
-edition = "2018"
+edition = "2024"
+rust-version = "1.85"
 
 description = "Streams that are ordered relative to external events"
-repository = "https://github.com/danieldg/ordered-stream"
+repository = "https://github.com/z-galaxy/ordered-stream"
 keywords = ["async", "stream", "timestamp"]
+categories = ["asynchronous"]
+# The tooling of the repository, such as its CI, git hooks and guidance for AI agents, is of no use
+# to those who build the crate.
+exclude = [
+    ".codespellrc",
+    ".commitlintrc.mjs",
+    ".editorconfig",
+    ".githooks/",
+    ".github/",
+    ".gitignore",
+    ".rustfmt.toml",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "release-plz.toml",
+]
 
 [dependencies]
-futures-core = "0.3"
+futures-core = { version = "0.3", default-features = false }
 pin-project-lite = "0.2"
 
 [dev-dependencies]

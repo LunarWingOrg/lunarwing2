@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "zbus_macros"
-version = "6.10.0"
+version = "6.11.0"
 authors = [
     "Marc-André Lureau <marcandre.lureau@redhat.com>",
     "Zeeshan Ali Khan <zeenix@z-gala.xyz>",

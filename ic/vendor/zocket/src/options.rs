@@ -1,115 +1,13 @@
-//! Socket options: the type of a socket, and on Linux and Android its domain, whether it is
-//! listening, and whether it takes file descriptors.
+//! Socket options: what the type and the domain of a socket can be, and the methods of [`Socket`]
+//! that read and set an option.
 
 use std::{
     fmt, io,
     mem::MaybeUninit,
-    os::fd::{AsFd, AsRawFd, BorrowedFd},
+    os::fd::{AsFd, AsRawFd},
 };
 
-/// The type of `socket` (`SO_TYPE`).
-///
-/// # Errors
-///
-/// The error of the call, which fails if the file descriptor is not a socket.
-///
-/// # Example
-///
-/// ```
-/// use std::os::unix::net::{UnixDatagram, UnixStream};
-///
-/// use zocket::SocketType;
-///
-/// let (stream, _) = UnixStream::pair()?;
-/// assert_eq!(zocket::socket_type(&stream)?, SocketType::STREAM);
-///
-/// let (datagrams, _) = UnixDatagram::pair()?;
-/// assert_eq!(zocket::socket_type(&datagrams)?, SocketType::DGRAM);
-/// # Ok::<(), std::io::Error>(())
-/// ```
-pub fn socket_type(socket: impl AsFd) -> io::Result<SocketType> {
-    // SAFETY: The option is a `c_int`.
-    unsafe { getsockopt::<libc::c_int>(socket.as_fd(), libc::SOL_SOCKET, libc::SO_TYPE) }
-        .map(SocketType)
-}
-
-/// The domain of `socket` (`SO_DOMAIN`): the family of its addresses.
-///
-/// # Errors
-///
-/// The error of the call, which fails if the file descriptor is not a socket.
-///
-/// # Example
-///
-/// ```
-/// use std::{
-///     net::{Ipv4Addr, TcpListener},
-///     os::unix::net::UnixStream,
-/// };
-///
-/// use zocket::Domain;
-///
-/// let (stream, _) = UnixStream::pair()?;
-/// assert_eq!(zocket::socket_domain(&stream)?, Domain::UNIX);
-///
-/// let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-/// assert_eq!(zocket::socket_domain(&listener)?, Domain::INET);
-/// # Ok::<(), std::io::Error>(())
-/// ```
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn socket_domain(socket: impl AsFd) -> io::Result<Domain> {
-    // SAFETY: The option is a `c_int`.
-    unsafe { getsockopt::<libc::c_int>(socket.as_fd(), libc::SOL_SOCKET, libc::SO_DOMAIN) }
-        .map(Domain)
-}
-
-/// Whether `socket` is listening for connections (`SO_ACCEPTCONN`), as `listen(2)` makes it.
-///
-/// # Errors
-///
-/// The error of the call, which fails if the file descriptor is not a socket.
-///
-/// # Example
-///
-/// ```
-/// use std::net::{Ipv4Addr, TcpListener, TcpStream};
-///
-/// let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-/// assert!(zocket::is_listening(&listener)?);
-///
-/// let stream = TcpStream::connect(listener.local_addr()?)?;
-/// assert!(!zocket::is_listening(&stream)?);
-/// # Ok::<(), std::io::Error>(())
-/// ```
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn is_listening(socket: impl AsFd) -> io::Result<bool> {
-    // SAFETY: The option is a `c_int`.
-    unsafe { getsockopt::<libc::c_int>(socket.as_fd(), libc::SOL_SOCKET, libc::SO_ACCEPTCONN) }
-        .map(|listening| listening != 0)
-}
-
-/// Sets whether the unix socket `socket` takes the file descriptors that its peer sends it
-/// (`SO_PASSRIGHTS`), which it does unless this turns that off.
-///
-/// A send of file descriptors to a socket that doesn't take them fails with
-/// [`io::ErrorKind::PermissionDenied`] (`EPERM`), so that none are queued in it. A connection that
-/// a listening socket accepts takes them as the listener did when the client connected, which is
-/// before the listener accepts it: setting this on a listener leaves the connections that wait to
-/// be accepted as they are.
-///
-/// This function is only available on Linux and Android.
-///
-/// # Errors
-///
-/// The error of the call. It fails with `ENOPROTOOPT` where the kernel has no such option, before
-/// Linux 6.16, and with [`io::ErrorKind::Unsupported`] (`EOPNOTSUPP`) for a socket other than a
-/// unix one.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn set_pass_rights(socket: impl AsFd, pass: bool) -> io::Result<()> {
-    let value = libc::c_int::from(pass);
-    // SAFETY: The option is a `c_int`.
-    unsafe { setsockopt(socket.as_fd(), libc::SOL_SOCKET, SO_PASSRIGHTS, &value) }
-}
+use crate::Socket;
 
 /// The type of a socket, such as [`SocketType::STREAM`]: how the bytes go over it.
 ///
@@ -197,71 +95,81 @@ impl fmt::Debug for Domain {
 /// of the kernel's sources, as on MIPS and PowerPC, which number some other options apart, and 92
 /// on SPARC (`arch/sparc/include/uapi/asm/socket.h`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const SO_PASSRIGHTS: libc::c_int = if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
-    92
-} else {
-    83
-};
-
-/// The value of the option `name` at `level` of `socket`.
-///
-/// # Safety
-///
-/// `T` has to be the type of the option, or one that holds more of it than the kernel writes, of
-/// which any bytes, zeroes included, are a valid value.
-pub(crate) unsafe fn getsockopt<T>(
-    socket: BorrowedFd<'_>,
-    level: libc::c_int,
-    name: libc::c_int,
-) -> io::Result<T> {
-    let mut value = MaybeUninit::<T>::zeroed();
-    let mut len = size_of::<T>() as libc::socklen_t;
-    // SAFETY: `value` has room for the `len` bytes that the call writes at most, and `socket` stays
-    // open for as long as the call lasts.
-    let ret = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            level,
-            name,
-            value.as_mut_ptr().cast(),
-            &mut len,
-        )
+pub(crate) const SO_PASSRIGHTS: libc::c_int =
+    if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        92
+    } else {
+        83
     };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
+
+impl<S> Socket<S>
+where
+    S: AsFd,
+{
+    /// The value of the option `name` at `level`.
+    ///
+    /// # Safety
+    ///
+    /// `T` has to be the type of the option, or one that holds more of it than the kernel writes,
+    /// of which any bytes, zeroes included, are a valid value.
+    pub(crate) unsafe fn option<T>(&self, level: libc::c_int, name: libc::c_int) -> io::Result<T> {
+        let mut value = MaybeUninit::<T>::zeroed();
+        let mut len = size_of::<T>() as libc::socklen_t;
+        // SAFETY: `value` has room for the `len` bytes that the call writes at most, and the socket
+        // stays open for as long as the call lasts.
+        let ret = unsafe {
+            libc::getsockopt(
+                self.as_raw_fd(),
+                level,
+                name,
+                value.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: `value` was zeroed, the kernel wrote a `T` over it, or part of one, and the
+        // caller makes sure that any bytes make a valid `T`.
+        Ok(unsafe { value.assume_init() })
     }
 
-    // SAFETY: `value` was zeroed, the kernel wrote a `T` over it, or part of one, and the caller
-    // makes sure that any bytes make a valid `T`.
-    Ok(unsafe { value.assume_init() })
-}
+    /// Sets the option `name` at `level` to `value`.
+    ///
+    /// # Safety
+    ///
+    /// `T` has to be the type of the option.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        test
+    ))]
+    pub(crate) unsafe fn set_option<T>(
+        &self,
+        level: libc::c_int,
+        name: libc::c_int,
+        value: &T,
+    ) -> io::Result<()> {
+        // SAFETY: `value` holds the `T` that the call reads, and the socket stays open for as long
+        // as the call lasts.
+        let ret = unsafe {
+            libc::setsockopt(
+                self.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(value).cast(),
+                size_of::<T>() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
 
-/// Sets the option `name` at `level` of `socket` to `value`.
-///
-/// # Safety
-///
-/// `T` has to be the type of the option.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) unsafe fn setsockopt<T>(
-    socket: BorrowedFd<'_>,
-    level: libc::c_int,
-    name: libc::c_int,
-    value: &T,
-) -> io::Result<()> {
-    // SAFETY: `value` holds the `T` that the call reads, and `socket` stays open for as long as the
-    // call lasts.
-    let ret = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            level,
-            name,
-            std::ptr::from_ref(value).cast(),
-            size_of::<T>() as libc::socklen_t,
-        )
-    };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
+        Ok(())
     }
-
-    Ok(())
 }

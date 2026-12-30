@@ -1,6 +1,6 @@
 [package]
 name = "zocket"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -26,7 +26,7 @@ exclude = [
 
 [package.metadata.docs.rs]
 # The API differs between platforms: credentials go along with messages on Linux and on FreeBSD,
-# each in its own way, and on Windows the crate has `connect_tcp_nonblocking` alone.
+# each in its own way, and on Windows the crate has `Connection::tcp` alone.
 targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-apple-darwin",
@@ -43,4 +43,4 @@ self_named_module_files = "warn"
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock"] }

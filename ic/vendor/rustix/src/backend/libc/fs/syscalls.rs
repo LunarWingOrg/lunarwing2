@@ -1,9 +1,9 @@
 //! libc syscalls supporting `rustix::fs`.
 
 use crate::backend::c;
-#[cfg(any(not(target_os = "redox"), feature = "alloc"))]
-use crate::backend::conv::ret_usize;
-use crate::backend::conv::{borrowed_fd, c_str, ret, ret_c_int, ret_off_t, ret_owned_fd};
+use crate::backend::conv::{
+    borrowed_fd, c_str, ret, ret_c_int, ret_off_t, ret_owned_fd, ret_usize,
+};
 use crate::fd::{BorrowedFd, OwnedFd};
 #[allow(unused_imports)]
 use crate::ffi;
@@ -12,7 +12,7 @@ use crate::ffi::CStr;
 use crate::ffi::CString;
 #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "vita")))]
 use crate::fs::Access;
-#[cfg(not(any(target_os = "espidf", target_os = "redox")))]
+#[cfg(not(target_os = "espidf"))]
 use crate::fs::AtFlags;
 #[cfg(not(any(
     netbsdlike,
@@ -52,10 +52,8 @@ use crate::fs::StatFs;
 #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "vita")))]
 use crate::fs::Timestamps;
 #[cfg(not(any(
-    apple,
     target_os = "espidf",
     target_os = "horizon",
-    target_os = "redox",
     target_os = "vita",
     target_os = "wasi"
 )))]
@@ -206,7 +204,6 @@ fn openat_via_syscall(
     }
 }
 
-#[cfg(not(target_os = "redox"))]
 pub(crate) fn openat(
     dirfd: BorrowedFd<'_>,
     path: &CStr,
@@ -266,7 +263,7 @@ pub(crate) fn openat(
 #[inline]
 pub(crate) fn statfs(filename: &CStr) -> io::Result<StatFs> {
     unsafe {
-        let mut result = MaybeUninit::<StatFs>::uninit();
+        let mut result = MaybeUninit::<StatFs>::zeroed();
         ret(c::statfs(c_str(filename), result.as_mut_ptr()))?;
         Ok(result.assume_init())
     }
@@ -276,7 +273,7 @@ pub(crate) fn statfs(filename: &CStr) -> io::Result<StatFs> {
 #[inline]
 pub(crate) fn statvfs(filename: &CStr) -> io::Result<StatVfs> {
     unsafe {
-        let mut result = MaybeUninit::<c::statvfs>::uninit();
+        let mut result = MaybeUninit::<c::statvfs>::zeroed();
         ret(c::statvfs(c_str(filename), result.as_mut_ptr()))?;
         Ok(libc_statvfs_to_statvfs(result.assume_init()))
     }
@@ -288,7 +285,6 @@ pub(crate) fn readlink(path: &CStr, buf: &mut [u8]) -> io::Result<usize> {
     unsafe { ret_usize(c::readlink(c_str(path), buf.as_mut_ptr().cast(), buf.len()) as isize) }
 }
 
-#[cfg(not(target_os = "redox"))]
 #[inline]
 pub(crate) unsafe fn readlinkat(
     dirfd: BorrowedFd<'_>,
@@ -302,7 +298,6 @@ pub(crate) fn mkdir(path: &CStr, mode: Mode) -> io::Result<()> {
     unsafe { ret(c::mkdir(c_str(path), mode.bits() as c::mode_t)) }
 }
 
-#[cfg(not(target_os = "redox"))]
 pub(crate) fn mkdirat(dirfd: BorrowedFd<'_>, path: &CStr, mode: Mode) -> io::Result<()> {
     unsafe {
         ret(c::mkdirat(
@@ -338,7 +333,7 @@ pub(crate) fn link(old_path: &CStr, new_path: &CStr) -> io::Result<()> {
     unsafe { ret(c::link(c_str(old_path), c_str(new_path))) }
 }
 
-#[cfg(not(any(target_os = "espidf", target_os = "redox")))]
+#[cfg(not(target_os = "espidf"))]
 pub(crate) fn linkat(
     old_dirfd: BorrowedFd<'_>,
     old_path: &CStr,
@@ -401,7 +396,7 @@ pub(crate) fn unlink(path: &CStr) -> io::Result<()> {
     unsafe { ret(c::unlink(c_str(path))) }
 }
 
-#[cfg(not(any(target_os = "espidf", target_os = "redox")))]
+#[cfg(not(target_os = "espidf"))]
 pub(crate) fn unlinkat(dirfd: BorrowedFd<'_>, path: &CStr, flags: AtFlags) -> io::Result<()> {
     // macOS ≤ 10.9 lacks `unlinkat`.
     #[cfg(target_os = "macos")]
@@ -628,7 +623,6 @@ pub(crate) fn symlink(old_path: &CStr, new_path: &CStr) -> io::Result<()> {
     unsafe { ret(c::symlink(c_str(old_path), c_str(new_path))) }
 }
 
-#[cfg(not(target_os = "redox"))]
 pub(crate) fn symlinkat(
     old_path: &CStr,
     new_dirfd: BorrowedFd<'_>,
@@ -675,7 +669,7 @@ pub(crate) fn stat(path: &CStr) -> io::Result<Stat> {
         #[cfg(test)]
         static_assertions::assert_eq_size!(Stat, c::stat);
 
-        let mut stat = MaybeUninit::<Stat>::uninit();
+        let mut stat = MaybeUninit::<Stat>::zeroed();
         ret(c::stat(c_str(path), stat.as_mut_ptr().cast()))?;
         let stat = stat.assume_init();
         #[cfg(apple)]
@@ -721,7 +715,7 @@ pub(crate) fn lstat(path: &CStr) -> io::Result<Stat> {
         #[cfg(test)]
         static_assertions::assert_eq_size!(Stat, c::stat);
 
-        let mut stat = MaybeUninit::<Stat>::uninit();
+        let mut stat = MaybeUninit::<Stat>::zeroed();
         ret(c::lstat(c_str(path), stat.as_mut_ptr().cast()))?;
         let stat = stat.assume_init();
         #[cfg(apple)]
@@ -730,7 +724,7 @@ pub(crate) fn lstat(path: &CStr) -> io::Result<Stat> {
     }
 }
 
-#[cfg(not(any(target_os = "espidf", target_os = "redox")))]
+#[cfg(not(target_os = "espidf"))]
 pub(crate) fn statat(dirfd: BorrowedFd<'_>, path: &CStr, flags: AtFlags) -> io::Result<Stat> {
     // See the comments in `fstat` about using `crate::fs::statx` here.
     #[cfg(all(
@@ -763,7 +757,7 @@ pub(crate) fn statat(dirfd: BorrowedFd<'_>, path: &CStr, flags: AtFlags) -> io::
         #[cfg(test)]
         static_assertions::assert_eq_size!(Stat, c::stat);
 
-        let mut stat = MaybeUninit::<Stat>::uninit();
+        let mut stat = MaybeUninit::<Stat>::zeroed();
         ret(c::fstatat(
             borrowed_fd(dirfd),
             c_str(path),
@@ -787,7 +781,7 @@ pub(crate) fn statat(dirfd: BorrowedFd<'_>, path: &CStr, flags: AtFlags) -> io::
 ))]
 fn statat_old(dirfd: BorrowedFd<'_>, path: &CStr, flags: AtFlags) -> io::Result<Stat> {
     unsafe {
-        let mut result = MaybeUninit::<c::stat64>::uninit();
+        let mut result = MaybeUninit::<c::stat64>::zeroed();
         ret(c::fstatat(
             borrowed_fd(dirfd),
             c_str(path),
@@ -812,7 +806,6 @@ pub(crate) fn access(path: &CStr, access: Access) -> io::Result<()> {
     target_os = "emscripten",
     target_os = "espidf",
     target_os = "horizon",
-    target_os = "redox",
     target_os = "vita"
 )))]
 pub(crate) fn accessat(
@@ -880,12 +873,7 @@ pub(crate) fn accessat(
     Ok(())
 }
 
-#[cfg(not(any(
-    target_os = "espidf",
-    target_os = "horizon",
-    target_os = "redox",
-    target_os = "vita"
-)))]
+#[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "vita")))]
 pub(crate) fn utimensat(
     dirfd: BorrowedFd<'_>,
     path: &CStr,
@@ -1102,12 +1090,7 @@ pub(crate) fn chmod(path: &CStr, mode: Mode) -> io::Result<()> {
     unsafe { ret(c::chmod(c_str(path), mode.bits() as c::mode_t)) }
 }
 
-#[cfg(not(any(
-    linux_kernel,
-    target_os = "espidf",
-    target_os = "redox",
-    target_os = "wasi"
-)))]
+#[cfg(not(any(linux_kernel, target_os = "espidf", target_os = "wasi")))]
 pub(crate) fn chmodat(
     dirfd: BorrowedFd<'_>,
     path: &CStr,
@@ -1185,7 +1168,7 @@ pub(crate) fn fclonefileat(
     }
 }
 
-#[cfg(not(any(target_os = "espidf", target_os = "redox", target_os = "wasi")))]
+#[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
 pub(crate) fn chownat(
     dirfd: BorrowedFd<'_>,
     path: &CStr,
@@ -1206,10 +1189,8 @@ pub(crate) fn chownat(
 }
 
 #[cfg(not(any(
-    apple,
     target_os = "espidf",
     target_os = "horizon",
-    target_os = "redox",
     target_os = "vita",
     target_os = "wasi"
 )))]
@@ -1220,13 +1201,30 @@ pub(crate) fn mknodat(
     mode: Mode,
     dev: Dev,
 ) -> io::Result<()> {
+    let dirfd = borrowed_fd(dirfd);
+    let pathname = c_str(path);
+    let mode = (mode.bits() | file_type.as_raw_mode()) as c::mode_t;
+    let dev = dev.try_into().map_err(|_e| io::Errno::PERM)?;
+
+    // Apple platforms before macOS 13.0, iOS 16.0, tvOS 16.0, and watchOS 9.0
+    // lack `mknodat`.
+    #[cfg(apple)]
     unsafe {
-        ret(c::mknodat(
-            borrowed_fd(dirfd),
-            c_str(path),
-            (mode.bits() | file_type.as_raw_mode()) as c::mode_t,
-            dev.try_into().map_err(|_e| io::Errno::PERM)?,
-        ))
+        weak! {
+            fn mknodat(
+                c::c_int,
+                *const ffi::c_char,
+                c::mode_t,
+                c::dev_t
+            ) -> c::c_int
+        }
+        let libc_mknodat = mknodat.get().ok_or(io::Errno::NOSYS)?;
+        ret(libc_mknodat(dirfd, pathname, mode, dev))
+    }
+
+    #[cfg(not(apple))]
+    unsafe {
+        ret(c::mknodat(dirfd, pathname, mode, dev))
     }
 }
 
@@ -1580,7 +1578,7 @@ pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<Stat> {
         #[cfg(test)]
         static_assertions::assert_eq_size!(Stat, c::stat);
 
-        let mut stat = MaybeUninit::<Stat>::uninit();
+        let mut stat = MaybeUninit::<Stat>::zeroed();
         ret(c::fstat(borrowed_fd(fd), stat.as_mut_ptr().cast()))?;
         let stat = stat.assume_init();
         #[cfg(apple)]
@@ -1599,7 +1597,7 @@ pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<Stat> {
 ))]
 fn fstat_old(fd: BorrowedFd<'_>) -> io::Result<Stat> {
     unsafe {
-        let mut result = MaybeUninit::<c::stat64>::uninit();
+        let mut result = MaybeUninit::<c::stat64>::zeroed();
         ret(c::fstat(borrowed_fd(fd), result.as_mut_ptr()))?;
         stat64_to_stat(result.assume_init())
     }
@@ -1617,7 +1615,7 @@ fn fstat_old(fd: BorrowedFd<'_>) -> io::Result<Stat> {
     target_os = "wasi",
 )))]
 pub(crate) fn fstatfs(fd: BorrowedFd<'_>) -> io::Result<StatFs> {
-    let mut statfs = MaybeUninit::<StatFs>::uninit();
+    let mut statfs = MaybeUninit::<StatFs>::zeroed();
     unsafe {
         ret(c::fstatfs(borrowed_fd(fd), statfs.as_mut_ptr()))?;
         Ok(statfs.assume_init())
@@ -1626,7 +1624,7 @@ pub(crate) fn fstatfs(fd: BorrowedFd<'_>) -> io::Result<StatFs> {
 
 #[cfg(not(target_os = "wasi"))]
 pub(crate) fn fstatvfs(fd: BorrowedFd<'_>) -> io::Result<StatVfs> {
-    let mut statvfs = MaybeUninit::<c::statvfs>::uninit();
+    let mut statvfs = MaybeUninit::<c::statvfs>::zeroed();
     unsafe {
         ret(c::fstatvfs(borrowed_fd(fd), statvfs.as_mut_ptr()))?;
         Ok(libc_statvfs_to_statvfs(statvfs.assume_init()))
@@ -1643,7 +1641,7 @@ fn libc_statvfs_to_statvfs(from: c::statvfs) -> StatVfs {
         f_bavail: from.f_bavail as u64,
         f_files: from.f_files as u64,
         f_ffree: from.f_ffree as u64,
-        f_favail: from.f_ffree as u64,
+        f_favail: from.f_favail as u64,
         #[cfg(not(target_os = "aix"))]
         f_fsid: from.f_fsid as u64,
         #[cfg(target_os = "aix")]
@@ -2097,7 +2095,7 @@ pub(crate) fn statx(
     }
     let mask = mask & StatxFlags::all();
 
-    let mut statx_buf = MaybeUninit::<Statx>::uninit();
+    let mut statx_buf = MaybeUninit::<Statx>::zeroed();
     unsafe {
         ret(sys::statx(
             dirfd,

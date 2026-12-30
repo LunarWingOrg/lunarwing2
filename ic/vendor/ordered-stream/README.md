@@ -1,6 +1,18 @@
-[![](https://docs.rs/ordered-stream/badge.svg)](https://docs.rs/ordered-stream/) [![](https://img.shields.io/crates/v/ordered-stream)](https://crates.io/crates/ordered-stream)
+<p align="center">
+  <a href="https://github.com/z-galaxy/ordered-stream/actions/workflows/rust.yml">
+    <img alt="CI Pipeline Status" src="https://github.com/z-galaxy/ordered-stream/actions/workflows/rust.yml/badge.svg">
+  </a>
+  <a href="https://docs.rs/ordered-stream/">
+    <img alt="API Documentation" src="https://docs.rs/ordered-stream/badge.svg">
+  </a>
+  <a href="https://crates.io/crates/ordered-stream">
+    <img alt="crates.io" src="https://img.shields.io/crates/v/ordered-stream">
+  </a>
+</p>
 
-# Streams that produce elements with an associated ordering
+<h1 align="center">ordered-stream</h1>
+
+Streams that produce elements with an associated ordering.
 
  Say you have a bunch of events that all have a timestamp, sequence number, or other ordering
  attribute.  If you get these events from multiple [`Stream`]s, then you should be able to produce
@@ -54,5 +66,7 @@
      }
  }
  ```
+
+ The crate is `no_std`: it needs neither `std` nor `alloc`.
 
 [`Stream`]: https://docs.rs/futures/latest/futures/stream/trait.Stream.html

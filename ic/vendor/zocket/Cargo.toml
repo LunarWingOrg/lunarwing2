@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "zocket"
-version = "0.2.2"
+version = "0.3.0"
 authors = ["Zeeshan Ali Khan <zeenix@gmail.com>"]
 build = false
 exclude = [
@@ -81,7 +81,7 @@ path = "tests/without_fds.rs"
 version = "0.2.191"
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = "0.61.2"
+version = "0.101.0"
 features = ["Win32_Networking_WinSock"]
 
 [lints.clippy]

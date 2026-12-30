@@ -1,8 +1,10 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
-use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::{
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 /// A stream that produces items that are ordered according to some token.
 ///
@@ -34,26 +36,26 @@ pub trait OrderedStream {
     /// on the value passed in `before`:
     ///
     /// - If `before` was `None`, `Poll::Pending` means that this stream's next value is not ready
-    /// yet. Implementations will ensure that the current task is notified when the next value may
-    /// be ready.
+    ///   yet. Implementations will ensure that the current task is notified when the next value may
+    ///   be ready.
     ///
     /// - If `before` was `Some`, `Poll::Pending` means that this stream's next value is not ready
-    /// and that it is not yet known if the stream will produce a value ordered prior to the given
-    /// ordering value.  Implementations will ensure that the current task is notified when either
-    /// the next value is ready or once it is known that no such value will be produced.
+    ///   and that it is not yet known if the stream will produce a value ordered prior to the given
+    ///   ordering value.  Implementations will ensure that the current task is notified when either
+    ///   the next value is ready or once it is known that no such value will be produced.
     ///
-    /// - `Poll::Ready(PollResult::Item)` means that the stream has successfully produced
-    /// an item.  The stream may produce further values on subsequent `poll_next_before` calls.
-    /// The returned ordering value must not be less than any prior ordering value returned by this
-    /// stream.  The returned ordering value **may** be greater than the value passed to `before`.
+    /// - `Poll::Ready(PollResult::Item)` means that the stream has successfully produced an item.
+    ///   The stream may produce further values on subsequent `poll_next_before` calls. The returned
+    ///   ordering value must not be less than any prior ordering value returned by this stream. The
+    ///   returned ordering value **may** be greater than the value passed to `before`.
     ///
     /// - `Poll::Ready(PollResult::Terminated)` means that the stream has terminated, and
-    /// `poll_next_before` should not be invoked again.
+    ///   `poll_next_before` should not be invoked again.
     ///
-    /// - `Poll::Ready(PollResult::NoneBefore)` means that the stream will not produce
-    /// any further ordering tokens less than the given token.  Subsequent `poll_next_before` calls
-    /// may still produce additional items, but their tokens will be greater than or equal to the
-    /// given token.  It does not make sense to return this value if `before` was `None`.
+    /// - `Poll::Ready(PollResult::NoneBefore)` means that the stream will not produce any further
+    ///   ordering tokens less than the given token.  Subsequent `poll_next_before` calls may still
+    ///   produce additional items, but their tokens will be greater than or equal to the given
+    ///   token.  It does not make sense to return this value if `before` was `None`.
     fn poll_next_before(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -179,7 +181,7 @@ where
     S: FusedOrderedStream,
 {
     fn is_terminated(&self) -> bool {
-        self.as_ref().map_or(true, |s| s.is_terminated())
+        self.as_ref().is_none_or(|s| s.is_terminated())
     }
 }
 
@@ -247,12 +249,12 @@ impl<T, D, E> PollResult<T, Result<D, E>> {
     }
 }
 
-/// A [`Future`](core::future::Future) that produces an item with an associated ordering.
+/// A [`Future`] that produces an item with an associated ordering.
 ///
 /// This is equivalent to an [`OrderedStream`] that always produces exactly one item.  This trait
 /// is not very useful on its own; see [`FromFuture`] to convert it to a stream.
 ///
-/// It is valid to implement both [`Future`](core::future::Future) and [`OrderedFuture`] on the
+/// It is valid to implement both [`Future`] and [`OrderedFuture`] on the
 /// same type.  In this case, unless otherwise documented by the implementing type, neither poll
 /// function should be invoked after either returns an output value.
 pub trait OrderedFuture {
@@ -272,20 +274,20 @@ pub trait OrderedFuture {
     /// value passed in `before`:
     ///
     /// - If `before` was `None`, `Poll::Pending` means that this future's value is not ready yet.
-    /// Implementations will ensure that the current task is notified when the next value may be
-    /// ready.
+    ///   Implementations will ensure that the current task is notified when the next value may be
+    ///   ready.
     ///
     /// - If `before` was `Some`, `Poll::Pending` means that this future's value is not ready and
-    /// that it is not yet known if the value will be ordered prior to the given ordering value.
-    /// Implementations will ensure that the current task is notified when either the next value is
-    /// ready or once it is known that no such value will be produced.
+    ///   that it is not yet known if the value will be ordered prior to the given ordering value.
+    ///   Implementations will ensure that the current task is notified when either the next value
+    ///   is ready or once it is known that no such value will be produced.
     ///
-    /// - `Poll::Ready(Some(Data))` means that the future has successfully terminated.  The
-    /// returned ordering value **may** be greater than the value passed to `before`.  The
-    /// `poll_before` function should not be invoked again.
+    /// - `Poll::Ready(Some(Data))` means that the future has successfully terminated.  The returned
+    ///   ordering value **may** be greater than the value passed to `before`.  The `poll_before`
+    ///   function should not be invoked again.
     ///
     /// - `Poll::Ready(None)` means that this future will not produce an ordering token less than
-    /// the given token.  It is an error to return `None` if `before` was `None`.
+    ///   the given token.  It is an error to return `None` if `before` was `None`.
     fn poll_before(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

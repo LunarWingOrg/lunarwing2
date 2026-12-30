@@ -1,7 +1,9 @@
 use crate::*;
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use futures_core::{FusedStream, Stream};
 
 /// Helpers for chaining [`OrderedStream`]s.
@@ -327,6 +329,10 @@ where
     }
 
     /// Helper function to simplify the creation of a stream when you have a get_ordering function.
+    #[expect(
+        clippy::type_complexity,
+        reason = "no type alias can name the type of the closure"
+    )]
     pub fn with_ordering(
         stream: S,
         mut get_ordering: F,
@@ -962,6 +968,10 @@ impl<S: OrderedStream> Peekable<S> {
     ///
     /// This method returns the source stream along with any buffered item and its
     /// ordering.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the API returns this tuple, which a type alias would only obscure"
+    )]
     pub fn into_inner(self) -> (S, Option<(S::Data, S::Ordering)>) {
         (self.stream, self.item.map(|(o, d)| (d, o)))
     }

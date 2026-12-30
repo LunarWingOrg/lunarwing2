@@ -86,6 +86,9 @@ one thing you have to supply yourself.
 
 On the way back, `decode_all` reads that header and sizes its output for you,
 and `decompressed_size` gives you the same number for a buffer of your own.
+That number is only what the header claims, and a few bytes of input can claim
+any size: for data you do not trust, cap it before you reserve it. `decode_all`
+reserves at most 32 MiB up front, and grows its output from there.
 
 ## Matching the C library
 
@@ -261,7 +264,7 @@ This implementation is largely inspired by bozaro's [lz4-rs].
   the BSD-2-Clause license.
 * This zstd-rs binding library is under a [BSD-3-Clause](LICENSE) license.
 
-[zstd]: https://github.com/facebook/zstd
+[zstd]: https://github.com/meta/zstd
 [lz4-rs]: https://github.com/bozaro/lz4-rs
 [cargo-edit]: https://github.com/killercup/cargo-edit#cargo-add
 [doc]: https://docs.rs/zstd

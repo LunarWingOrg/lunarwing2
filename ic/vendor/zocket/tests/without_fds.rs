@@ -6,39 +6,47 @@
 
 #![cfg(unix)]
 
-use std::{
-    io::IoSlice,
-    os::{fd::AsFd, unix::net::UnixStream},
-};
+use std::os::{fd::AsFd, unix::net::UnixStream};
+
+use zocket::{Message, Socket};
 
 #[test]
 fn a_read_without_file_descriptors_leaves_none_open() {
     let (client, server) = UnixStream::pair().unwrap();
+    let server = Socket::new(server);
     let (pipe, _) = std::io::pipe().unwrap();
+    let mut buffer = [0; 16];
 
-    send_and_read(&client, &server, &pipe);
+    let _ = send_and_read(&client, &server, &pipe, &mut buffer);
     // On Linux, the kernel puts file descriptors in the room that a read has for the credentials of
     // the sender, but where the socket asks for those.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        zocket::set_pass_credentials(&server, true).unwrap();
-        let received = send_and_read(&client, &server, &pipe);
-        assert!(received.credentials.is_some());
+        server.set_pass_credentials(true).unwrap();
+        let received = send_and_read(&client, &server, &pipe, &mut buffer);
+        assert!(received.credentials().is_some());
     }
 }
 
-/// Sends bytes from `client` to `server` along with file descriptors of `fd`, and reads them
-/// without the file descriptors.
-fn send_and_read(client: &UnixStream, server: &UnixStream, fd: &impl AsFd) -> zocket::Received {
-    zocket::sendmsg(client, &[IoSlice::new(b"hello")], &[fd.as_fd(); 8]).unwrap();
+/// Sends bytes from `client` to `server` along with file descriptors of `fd`, and reads them into
+/// `buffer` without the file descriptors.
+fn send_and_read<'a>(
+    client: &UnixStream,
+    server: &Socket<UnixStream>,
+    fd: &impl AsFd,
+    buffer: &'a mut [u8],
+) -> Message<'a> {
+    Socket::new(client)
+        .send(&Message::new(b"hello").with_fds(&[fd.as_fd(); 8]))
+        .unwrap();
 
     let before = open_fds();
-    let received = zocket::recvmsg_without_fds(server, &mut [0; 16]).unwrap();
+    let received = server.recv_without_fds(buffer).unwrap();
 
     assert_eq!(open_fds(), before);
-    assert_eq!(received.len, 5);
-    assert!(received.fds.is_empty());
-    assert!(received.control_truncated);
+    assert_eq!(received.bytes().len(), 5);
+    assert!(received.fds().is_empty());
+    assert!(received.is_control_truncated());
 
     received
 }
