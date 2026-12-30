@@ -110,10 +110,10 @@ re-probe and bounded inspection, firewall, and cleanup probes. A shell caller
 can time out first; the sidecar-owned attempt still finishes and records its
 result.
 
-Each per-command health-verification chain uses the individual runtime-probe
-deadlines rather than a second aggregate ceiling. WireGuard has seven probes
-with 10-second deadlines, so a healthy chain can take **70 seconds**; NetBird
-has six, so its chain can take **60 seconds**. The health path never pulls an
+Each health probe has its own 10-second deadline. NetBird normally runs six
+probes before a command (**60 seconds** total). Enabling ML-KEM adds one
+`netbird status --json` probe, bringing the total to **70 seconds** for
+seven probes, the same as WireGuard. The health path never pulls an
 image (WI#651): a missing image fails the check fast with a pointer at the
 single-flight recovery, which is the path that pulls it under its per-run
 budget. Recovery re-probes an existing sidecar for at
@@ -126,11 +126,10 @@ recovery budget, and its timeout error names the image pull. Final verification
 runs right after recovery, never pulls, and keeps the same probe deadlines as
 the initial check.
 
-Consequently, initial verification, recovery, and final verification can take
-at most **200 seconds for WireGuard** or **180 seconds for NetBird**, image
-present or not: auto-pull no longer extends the per-run chain, because the only
-pull happens inside the recovery budget described above. These
-totals include the full recovery budget. The lifecycle operation lock is
+Initial verification, recovery, and final verification can take at most
+**200 seconds for WireGuard or NetBird with ML-KEM**, or **180 seconds for
+NetBird without ML-KEM**. These totals include the full recovery budget,
+including any image pull. The lifecycle operation lock is
 acquired before that budget starts, and taking it has no timeout of its own: a
 command waits until whatever holds the lock is done. The only holder that can
 be ahead of a recovering command is the cleanup that a cut-off start leaves
@@ -213,13 +212,15 @@ SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90   # must be greater than zero, at most 60
 |---|---|---|
 | `SANDBOX_NETWORK` | `proxy-enforced` on Linux, `none` elsewhere | `tunnel` enables everything on this page |
 | `SANDBOX_TUNNEL_PROVIDER` | `netbird` | `netbird` or `wireguard` (`wg` also accepted); case-insensitive |
-| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.82.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | any image reference; digest form must be `image@sha256:<64 hex characters>` |
+| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.85.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | digest form must be `image@sha256:<64 hex characters>`; the 0.82.0 rollback pin is incompatible with ML-KEM |
 | `SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS` | `90` | integer from 1 through 600 |
 | `SANDBOX_TUNNEL_DNS` | unset | comma-separated unicast IPs; WireGuard only |
 | `SANDBOX_TUNNEL_WIREGUARD_CONFIG` | unset, required for `wireguard` | regular, non-symlink file, at most 1 MiB, no group/other permission bits (normally `0600`), nonempty `PrivateKey` |
 | `SANDBOX_TUNNEL_WIREGUARD_CANARY` | unset | one unicast IP; WireGuard only |
 | `SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL` | unset, required for `netbird` | `https://` URL without userinfo, query, or fragment |
 | `SANDBOX_TUNNEL_NETBIRD_SETUP_KEY` | unset, required for `netbird` | one token without whitespace; secret |
+| `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` | `false` | boolean; NetBird only, experimental upstream; cannot be combined with Rosenpass |
+| `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT` | `false` | boolean; requires the enable above; refuses peers that cannot run ML-KEM |
 | `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` | `false` | boolean; NetBird only, deprecated upstream |
 | `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE` | `false` | boolean; requires the enable above |
 | `SANDBOX_AUTO_PULL` | `true` in the daemon; `false` in mt-admin tenants | boolean |
@@ -229,12 +230,12 @@ consulted: `SANDBOX_TUNNEL_DNS` must be a comma-separated list of valid IPv4 or
 IPv6 addresses, `SANDBOX_TUNNEL_WIREGUARD_CANARY` must be one valid IPv4 or IPv6
 address, and `SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS` must be an integer of at most
 600. A value that fails one of those checks is a configuration error at startup
-even on a `proxy-enforced` or `none` tenant. The boolean keys (the two
-Rosenpass switches) are likewise parsed in every mode, so a bad value is always
+even on a `proxy-enforced` or `none` tenant. The four ML-KEM and Rosenpass
+booleans are likewise parsed in every mode, so a bad value is always
 a startup error. The other five — provider, image reference, management URL,
 setup key, and WireGuard config path/file — and the remaining semantic checks
 (non-unicast resolver or canary addresses, `SANDBOX_TUNNEL_DNS` with NetBird, a
-canary or Rosenpass switch without their prerequisites, and a timeout of zero)
+canary or post-quantum mode without its prerequisites, and a timeout of zero)
 run only when `SANDBOX_NETWORK=tunnel`. A bad value there takes effect at
 the next start once the network mode changes.
 
@@ -305,7 +306,8 @@ enrolled peer, because the image is not part of that volume's identity (see
 NetBird below), and a WireGuard sidecar mounts the same host config file with
 the same private key. The hash covers the provider,
 image reference, resolved image ID, resolver and canary settings, the WireGuard
-config path and contents, the management URL, and the setup key; the published
+config path and contents, the NetBird post-quantum settings, the management URL,
+and the setup key; the published
 label is salted, so it is a drift marker rather than a digest of the key. The
 startup timeout and `SANDBOX_AUTO_PULL` are not hashed: changing either applies
 at the next start without recreating a healthy sidecar.
@@ -370,8 +372,10 @@ SANDBOX_NETWORK=tunnel
 SANDBOX_TUNNEL_PROVIDER=netbird
 SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://netbird.example.com
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=<dedicated-setup-key>
-# Default: NetBird 0.82.0, pinned to its OCI multi-architecture index:
-SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965
+# Default: NetBird 0.85.0, pinned to its OCI multi-architecture index:
+SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d
+# Previous pin (NetBird 0.82.0): requires both ML-KEM options off; see rollback policy below.
+# SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965
 # Or pin your own derivative after installing nftables:
 # SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
 ```
@@ -426,7 +430,7 @@ chain lets onto the uplink. Do not set `NB_USE_LEGACY_ROUTING`,
 `NB_SKIP_SOCKET_MARK` or `NB_DISABLE_CUSTOM_ROUTING` in the sidecar image or
 environment; if the client logs "falling back to legacy routing", the firewall
 blocks its management connection and the health gate fails closed. LunarWing
-sets `NB_DISABLE_FIREWALL=true` because NetBird 0.82.0's interface allower
+sets `NB_DISABLE_FIREWALL=true` because NetBird's interface allower
 otherwise inserts an `iifname "wt0" accept` into LunarWing's own input chain and
 reapplies it through a netlink monitor. Advanced routing remains enabled, while
 LunarWing's exact input/output chains are the only packet filter.
@@ -439,9 +443,10 @@ this sidecar peer. A change that adds any inbound accept there has nothing
 behind it.
 
 Readiness requires `netbird status --check startup` to succeed (management and
-signal connected, plus relay availability when relays are configured). NetBird
-0.82.0 needs `NET_ADMIN`, `NET_RAW`, and `NET_BIND_SERVICE`; `SYS_ADMIN` is not
-granted for optional eBPF features.
+signal connected, plus relay availability when relays are configured). With
+ML-KEM enabled, the sidecar must also [confirm its local mode](#ml-kem-netbird-0850-experimental).
+NetBird 0.85.0 needs `NET_ADMIN`, `NET_RAW`, and `NET_BIND_SERVICE`; `SYS_ADMIN`
+is not granted for optional eBPF features.
 
 Before sidecar creation, a credential-free helper reads the runtime resolver
 from the inspected hashed image ID with `--pull=never`. LunarWing stages that
@@ -499,49 +504,90 @@ release, because the runtime-resolver allowance it used until then is gone.
 Configure a primary nameserver group with an overlay-reachable upstream before
 upgrading to keep public names, or accept peer and match-domain names only.
 
-### Rosenpass (post-quantum key exchange)
+### Post-quantum key exchange
+
+Choose **at most one** mechanism. All four settings default to `false`.
+NetBird retains omitted flags in the enrolled profile, so LunarWing writes
+explicit `true` or `false` values for both mechanisms and their mode flags to
+the private credential file. A change recreates the sidecar and reuses the
+identity volume. The first start after this update also replaces containers
+that used the previous flag format. Neither transition requires re-enrollment.
+
+#### ML-KEM (NetBird 0.85.0, experimental)
+
+NetBird **v0.85.0** added `--enable-pq-mlkem` and `--pq-mlkem-strict` to
+`netbird up`, marked `[Experimental]`. Peers that support it derive the
+WireGuard preshared key from a hybrid X25519 + ML-KEM-1024 exchange; others
+connect classically unless strict mode is on. Enabling it turns Rosenpass off.
+
+```env
+# Optional, default off. Enables the experimental ML-KEM key exchange.
+SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM=true
+# Optional, default off. Blocks traffic to a peer until the ML-KEM key exists.
+SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT=true
+```
+
+The values reach the image entrypoint's `netbird up` as `NB_ENABLE_PQ_MLKEM`
+and `NB_PQ_MLKEM_STRICT`. Strict mode requires ML-KEM to be enabled.
+
+**Enabling ML-KEM alone permits fallback.** A peer that cannot run the
+exchange can still connect over classical WireGuard. Strict mode blocks
+traffic until the ML-KEM key is established. Check peer compatibility before
+enabling strict mode. mt-admin preserves both choices during regeneration.
+
+For every ML-KEM opt-in, including custom images, LunarWing runs
+`netbird status --json` **inside the sidecar** at startup, on adoption and
+before each join. `mlkemEnabled` must be `true` and `mlkemStrict` must match
+the requested boolean. A failed probe, missing or malformed field, or mismatch
+keeps the sidecar unavailable. These fields confirm the local policy only.
+For an individual peer, check its `peers.details[].quantumResistance` on both
+endpoints. A `false` result can mean that strict mode is still waiting for a key.
+
+**Rollback policy:** NetBird 0.82.0 ignores both ML-KEM flags. LunarWing rejects
+the previous digest with either permissive or strict ML-KEM enabled. If policy
+requires ML-KEM, stay on a compatible image or leave the tunnel unavailable.
+If the tenant owner approves reverting to classical WireGuard or separately
+configured Rosenpass, set both `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT` and
+`SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` to `false` before selecting the previous
+pin. Restart the tenant and verify the chosen mode and connectivity.
+
+#### Rosenpass (deprecated upstream)
 
 NetBird deprecated Rosenpass in **v0.82.0** (netbirdio/netbird#8372) and hides
 `--enable-rosenpass` and `--rosenpass-permissive` from `netbird up --help`.
-The switches still work and the client prints its own deprecation warning.
-Upstream says a replacement is in testing; new deployments "should not enable
-it". LunarWing keeps an opt-in so the protection can be used now and the
-replacement swapped in later as a config and plumbing change, not a rewrite.
+The client can print a deprecation warning even when LunarWing passes `false`
+to clear a saved setting. Check the sidecar's top-level `quantumResistance`
+field for the local Rosenpass setting. The replacement (ML-KEM, above) shipped
+in v0.85.0. The legacy controls select Rosenpass and cannot be combined with ML-KEM.
 
 ```env
 # Optional, default off. Enables the deprecated Rosenpass key exchange.
+# Do not combine with SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM; the config rejects it.
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true
 # Optional, default off. Permissive mode while peers run mixed versions.
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=true
 ```
 
-**Permissive is the fleet default and strict partitions the mesh.** A peer with
-Rosenpass enabled talks only to other Rosenpass peers; the connection to a peer
-without it fails. Permissive keeps PSK negotiation where the peer supports it
-and falls back to classical WireGuard for the rest — degraded, not broken. The
-option exists for a herd with mixed NetBird versions. Strict mode is only safe
-when every peer is known to have Rosenpass on.
-
-The values are injected into the credential env file the image entrypoint's
-`netbird up` already reads, as `NB_ENABLE_ROSENPASS` and
-`NB_ROSENPASS_PERMISSIVE`. `NB_ROSENPASS_PERMISSIVE` alone does nothing; it is
-sent only when `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` is on, and the config rejects
-it without the enable. Per-device is the only path — the NetBird dashboard has
-no account-wide Rosenpass switch, and the MDM policy keys
-(`rosenpassEnabled`/`rosenpassPermissive`) do not reach a container image that
-runs its own client. Toggling either setting changes the config hash and
-recreates the sidecar; the peer identity volume does not change, so no re‑enrol
-is spent.
-
-The switch is Rosenpass-specific on purpose. When the replacement lands, point
-these settings (or a new one) at it and lift the deprecation warning at sidecar
-start (`start_fresh`); nothing else in the sandbox path names Rosenpass.
+**Enabling Rosenpass alone is strict.** For mixed deployments where fallback
+is acceptable, explicitly enable permissive mode as shown above. It keeps PSK
+negotiation where the peer supports it and allows classical WireGuard for the
+rest. LunarWing passes the settings as `NB_ENABLE_ROSENPASS` and
+`NB_ROSENPASS_PERMISSIVE`. Validation rejects permissive mode without Rosenpass.
 
 ### NetBird bump checklist
 
 Before moving the pinned NetBird image, confirm each of these against the new
 version; the DNS boundary rests on them:
 
+> **0.82.0 → 0.85.0 (WI#1188) is not live-verified against this list.** WI#600
+> covered 0.82.0. Re-run this checklist on a live 0.85.0 sidecar before rollout.
+> Holding the previous pin requires the rollback policy above.
+
+- **Verify the intended mode on the enrolled sidecar.** Record the image digest,
+  local flags and identified peer results for a compatible pair. Check fallback
+  with a mixed-version pair and traffic refusal under strict mode. Reuse the same
+  identity for strict → permissive → off and any approved rollback. Record
+  gateway host observations separately; its peer list belongs to that host.
 - **The client writes only its own listener into `/etc/resolv.conf` when a
   backup file is present.** NetBird 0.82.0 does this with or without a
   nameserver group (`client/internal/dns/file_unix.go`). If a new version
@@ -966,6 +1012,7 @@ unusable. A skip is not a live-validation pass.
 | `sandbox_unavailable` mentioning the runtime directory | `XDG_RUNTIME_DIR` is unset or not owned by the daemon user; the credential file and label salt are never placed in a shared `/tmp` |
 | sidecar start rejected | image/entrypoint, rootless runtime, `/dev/net/tun` for NetBird, kernel WireGuard module, supported sysctls |
 | NetBird never becomes ready | management URL and setup-key validity, signal/relay reachability, image version's `status --check startup` support |
+| NetBird cannot confirm the requested ML-KEM mode | check the running sidecar's `mlkemEnabled` and `mlkemStrict` booleans, image compatibility and client policy; the previous 0.82.0 image cannot provide ML-KEM |
 | NetBird connects, then loses management after a while | the client fell back to legacy routing (no socket marks): check its log and remove `NB_USE_LEGACY_ROUTING` / `NB_SKIP_SOCKET_MARK` |
 | a fresh provider exceeds the 20-second per-run cap | restart the daemon so recreation uses the full cold-start budget; investigate why the provider is slow |
 | names do not resolve in the sandbox | for NetBird, check that managed DNS is enabled, the staged file names only `wt0`, and the nameserver group is reachable through the overlay; for WireGuard, check the mounted file and overlay resolver reachability, or the runtime resolvers when custom DNS is unset |
