@@ -17,7 +17,7 @@ turned.
 
 - **A security fix for Linux credential storage.** This patch updates `zbus`
   from `6.9.0` to `6.10.0` in the daemon and XMPP bridge. It is the only
-  change to the software since [v2.2.6.0](docs/releases/RELEASE-v2.2.6.0.md).
+  change to the software since [v2.2.6.0](RELEASE-v2.2.6.0.md).
   ([Commit `16e98d031`](https://git.lunarwing.org/lunarwing/lunarwing2/-/commit/16e98d03148fcf5d39a0c66ce7bc91959ab46678).)
 
 ## Security and reliability
@@ -73,7 +73,7 @@ All eleven product manifests checked by the tag guard remain at `2.2.6`.
 
 1. **Back up before upgrading.** If you are upgrading from a version earlier
    than v2.2.6.0, also follow the
-   [v2.2.6.0 upgrade notes](docs/releases/RELEASE-v2.2.6.0.md#upgrade-notes).
+   [v2.2.6.0 upgrade notes](RELEASE-v2.2.6.0.md#upgrade-notes).
 2. **Rebuild and restart the daemon and XMPP bridge** from v2.2.6.1 wherever
    they are deployed. A running v2.2.6.0 binary still uses the affected
    dependency. This patch requires no database migration or configuration change.
@@ -83,7 +83,7 @@ All eleven product manifests checked by the tag guard remain at `2.2.6`.
 
 ## Known limitations
 
-- **The [v2.2.6.0 limitations](docs/releases/RELEASE-v2.2.6.0.md#known-limitations)
+- **The [v2.2.6.0 limitations](RELEASE-v2.2.6.0.md#known-limitations)
   still apply.** Production OMEMO sessions remain classical. DarkIRC live-host
   acceptance remains open, and Stage D and delivery remain disabled.
 

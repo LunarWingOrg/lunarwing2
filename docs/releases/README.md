@@ -1,8 +1,5 @@
 # Release Notes
 
-The [v2.2.6.1 release notes](../../RELEASE-v2.2.6.1.md) live at the
-repository root until the maintainer moves them here after tagging the release.
-
 ## Released versions
 
 Immutable historical release notes for each LunarWing version. Files are named
@@ -12,6 +9,7 @@ are historical snapshots, not the current backlog.
 
 | Release | Codename | Date | Notes |
 |---------|----------|------|-------|
+| [v2.2.6.1](RELEASE-v2.2.6.1.md) | Yamabiko (山彦) | 2026-12-29 | zbus 6.10.0 security patch for RUSTSEC-2026-0740 in the daemon and XMPP bridge |
 | [v2.2.6.0](RELEASE-v2.2.6.0.md) | Yamabiko (山彦) | 2026-12-29 | Deferred worker replies, XMPP polling, Engine V2 skill re-imports, 54 LunarVoice voices and Hermes migration |
 | [v2.2.2.0](RELEASE-v2.2.2.0.md) | Kuran (クラン) | 2026-11-27 | Shell capability manifests, credential-free Git grants, worker container refresh on upgrade, adaptive detached-turn budgets |
 | [v2.2.1.0](RELEASE-v2.2.1.0.md) | Shinobi (忍び) | 2026-11-20 | Crate and security advisory refresh, SELinux sandbox relay labeling, Docker tunnel test coverage |
