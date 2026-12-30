@@ -438,5 +438,101 @@ else
   fail "absent and stopped containers of confirmed lanes are still skipped (rc=$GATE_RC, out: $out)"
 fi
 
+# ── 12. The REAL canonical gate (mt-admin-lib/00-worker-selection.sh) against
+#        the registry shapes the item reproduced. Rows 1-11 drive a three-state
+#        stub; these drive the shipped gate over real registry documents, so the
+#        contract is asserted at the command boundary rather than through a
+#        harness that could drift from production.
+#
+#        `tenant_exists_in_registry` stays stubbed on purpose: a corrupt or
+#        array-shaped registry would otherwise exit 2 as a SETUP failure and
+#        never reach the coverage logic under test.
+#
+#        SCRIPT_DIR is re-assigned by the sourced mt-admin root, so the module
+#        path is derived from MT_ADMIN instead.
+MT_ADMIN_LIB_DIR="$(cd -- "$(dirname -- "$MT_ADMIN")" && pwd)/mt-admin-lib"
+# shellcheck source=../mt-admin-lib/00-worker-selection.sh
+source "$MT_ADMIN_LIB_DIR/00-worker-selection.sh"
+
+write_registry() {  # <fixture-name> <json body> -> prints the path
+  printf '%s\n' "$2" >"$fixture/$1.json"
+  printf '%s' "$fixture/$1.json"
+}
+
+real_gate_run() {  # <registry-path> -> writes $fixture/gate.out, sets GATE_RC
+  PORTS_REGISTRY="$1"
+  reset_fixtures
+  FIXTURE_STATE["lunarwing-pebble-acorn"]=true
+  FIXTURE_EXEC_OUT["lunarwing-pebble-acorn"]='{"status":"ok"}'
+  GATEWAY_MODE=healthy
+  GATE_RC=0
+  postsmoke_probe acorn >"$fixture/gate.out" 2>&1 || GATE_RC=$?
+}
+
+# 12a. Control: a boolean selection probes only the selected lane and exits 0.
+real_gate_run "$(write_registry ok '{"tenants":{"acorn":{"workers":{"pebble":true}}}}')"
+out="$(cat "$fixture/gate.out")"
+probed="$(wc -l < "$EXEC_LOG")"
+if ((GATE_RC == 0)) && ((probed == 1)) \
+    && [[ "$out" == *"post-smoke verdict: HEALTHY"* ]] \
+    && [[ "$out" != *"UNKNOWN:"* ]]; then
+  pass "real gate: a boolean selection probes the selected lane and exits 0"
+else
+  fail "real gate: a boolean selection probes the selected lane and exits 0 (rc=$GATE_RC, probed=$probed, out: $out)"
+fi
+
+# 12b. The reproduction from the item: a string where a boolean belongs. The
+#      confirmed neighbour is still probed, the malformed lane is not, and the
+#      verdict is inconclusive — never HEALTHY / 0.
+real_gate_run "$(write_registry string '{"tenants":{"acorn":{"workers":{"kimi":"true","pebble":true}}}}')"
+out="$(cat "$fixture/gate.out")"
+probed="$(wc -l < "$EXEC_LOG")"
+if ((GATE_RC == 2)) && ((probed == 1)) \
+    && [[ "$out" == *"UNKNOWN:lunarwing-kimi-acorn:lane kimi selection could not be confirmed"* ]] \
+    && [[ "$out" == *"HEALTHY:lunarwing-pebble-acorn"* ]] \
+    && [[ "$out" == *"post-smoke verdict: INCONCLUSIVE"* ]]; then
+  pass "real gate: a string worker flag probes only the confirmed lane and exits 2"
+else
+  fail "real gate: a string worker flag probes only the confirmed lane and exits 2 (rc=$GATE_RC, probed=$probed, out: $out)"
+fi
+
+# 12c. The remaining unconfirmable registry shapes: no lane is probed at all and
+#      none of them may read as a clean pass.
+for shape in \
+  "null:{\"tenants\":{\"acorn\":{\"workers\":{\"pebble\":null}}}}" \
+  "array:{\"tenants\":[]}" \
+  "corrupt:{\"tenants\":{\"acorn\":"; do
+  label="${shape%%:*}"
+  body="${shape#*:}"
+  real_gate_run "$(write_registry "$label" "$body")"
+  out="$(cat "$fixture/gate.out")"
+  probed="$(wc -l < "$EXEC_LOG")"
+  if ((GATE_RC == 2)) && ((probed == 0)) \
+      && [[ "$out" == *"post-smoke verdict: INCONCLUSIVE"* ]] \
+      && [[ "$out" != *"post-smoke verdict: HEALTHY"* ]]; then
+    pass "real gate: a $label registry probes no lane and exits 2"
+  else
+    fail "real gate: a $label registry probes no lane and exits 2 (rc=$GATE_RC, probed=$probed, out: $out)"
+  fi
+done
+
+# 12d. Degraded plus unknown through the real gate: the measured regression
+#      still outranks the inconclusive coverage.
+PORTS_REGISTRY="$(write_registry string '{"tenants":{"acorn":{"workers":{"kimi":"true","pebble":true}}}}')"
+reset_fixtures
+FIXTURE_STATE["lunarwing-pebble-acorn"]=true
+FIXTURE_EXEC_RC["lunarwing-pebble-acorn"]=7
+GATEWAY_MODE=healthy
+GATE_RC=0
+postsmoke_probe acorn >"$fixture/gate.out" 2>&1 || GATE_RC=$?
+out="$(cat "$fixture/gate.out")"
+if ((GATE_RC == 1)) && [[ "$out" == *"post-smoke verdict: REGRESSED"* ]] \
+    && [[ "$out" == *"UNHEALTHY:lunarwing-pebble-acorn"* ]] \
+    && [[ "$out" == *"1 lane(s) NOT probed"* ]]; then
+  pass "real gate: a degraded lane plus an unconfirmed lane exits 1"
+else
+  fail "real gate: a degraded lane plus an unconfirmed lane exits 1 (rc=$GATE_RC, out: $out)"
+fi
+
 (( failures == 0 )) || exit 1
 printf 'ALL TESTS PASSED\n'
