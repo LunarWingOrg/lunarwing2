@@ -223,6 +223,13 @@ post-deployment worker/export/restart evidence.
    error, the `failed to reexec: Permission denied` variant, and the
    system-migrate wrapper; any other podman failure gets only the cheap
    pause.pid cleanup and then fails loudly without stopping the tenant.
+   The post-repair worker-image inventory (`_userns_repair_report_worker_images`)
+   uses the canonical three-state gate (WI#1293/WI#1303): only a **confirmed**
+   unselected lane is skipped silently, while an unconfirmable ports-registry
+   read is reported per lane ("cannot confirm … their images were NOT checked")
+   and named in the completion line, so a registry nobody can read never yields
+   a bare clean `probe OK`. The path stays warn-only — the repair itself
+   succeeded.
 2. **Shared pause.pid hygiene** (`clean_stale_pause_pid`,
    `ic/scripts/mt-admin-lib/05-tenant-build.sh`): extracted from
    `ensure_rootless_prereqs` so provisioning and the repair verb use the same
@@ -266,6 +273,10 @@ post-deployment worker/export/restart evidence.
   failure, unknown/transitional systemd states, persistent runtime failure,
   surviving writers, stale deselected OpenRC supervisors, and ordinary
   stop/export remaining fail-closed.
+- `ic/scripts/tests/test-worker-selection-unknown.sh` (WI#1303 rows): the
+  post-repair image inventory against crafted/corrupt/absent registries — must
+  report cannot-confirm and never end in a bare clean verdict — plus the
+  confirmed-selection control and the confirmed-unselected silent-skip guard.
 - `ic/scripts/check-mt-admin.sh` (shellcheck over root + all modules) green.
 
 Re-verified on 2026-12-20 (revision `39fac98a1`): status unchanged —
