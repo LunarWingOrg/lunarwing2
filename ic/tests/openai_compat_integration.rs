@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rust_decimal::Decimal;
+use serde_json::{Value, json};
 
 use lunarwing::channels::web::server::{GatewayState, start_server};
 use lunarwing::channels::web::sse::SseManager;
@@ -27,7 +28,14 @@ const AUTH_TOKEN: &str = "test-openai-token";
 #[derive(Default)]
 struct MockLlmState {
     completion_models: tokio::sync::Mutex<Vec<Option<String>>>,
-    tool_completion_models: tokio::sync::Mutex<Vec<Option<String>>>,
+    tool_requests: tokio::sync::Mutex<Vec<ToolCompletionRequest>>,
+}
+
+impl MockLlmState {
+    async fn assert_no_dispatch(&self) {
+        assert!(self.completion_models.lock().await.is_empty());
+        assert!(self.tool_requests.lock().await.is_empty());
+    }
 }
 
 struct MockLlmProvider {
@@ -82,19 +90,19 @@ impl LlmProvider for MockLlmProvider {
         &self,
         req: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, LlmError> {
-        self.state
-            .tool_completion_models
-            .lock()
-            .await
-            .push(req.model.clone());
+        let tool_name = req
+            .tools
+            .first()
+            .filter(|_| req.tool_choice.as_deref() != Some("none"))
+            .map(|tool| tool.name.clone());
+        self.state.tool_requests.lock().await.push(req);
 
-        // If tools are provided, return a tool call
-        if let Some(tool) = req.tools.first() {
+        if let Some(name) = tool_name {
             Ok(ToolCompletionResponse {
                 content: None,
                 tool_calls: vec![lunarwing::llm::ToolCall {
                     id: "call_mock_001".to_string(),
-                    name: tool.name.clone(),
+                    name,
                     arguments: serde_json::json!({"test": true}),
                     reasoning: None,
                 }],
@@ -108,7 +116,7 @@ impl LlmProvider for MockLlmProvider {
             })
         } else {
             Ok(ToolCompletionResponse {
-                content: Some("No tools available".to_string()),
+                content: Some("Mock response without a tool call".to_string()),
                 tool_calls: vec![],
                 reasoning: None,
                 input_tokens: 10,
@@ -374,8 +382,10 @@ async fn test_chat_completions_with_tools() {
     assert_eq!(tool_calls[0]["type"], "function");
     assert_eq!(tool_calls[0]["function"]["name"], "get_weather");
 
-    let models = mock_state.tool_completion_models.lock().await;
-    assert_eq!(*models, vec![Some("mock-model-v1".to_string())]);
+    let requests = mock_state.tool_requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model.as_deref(), Some("mock-model-v1"));
+    assert_eq!(requests[0].tool_choice, None);
 }
 
 #[tokio::test]
@@ -823,4 +833,208 @@ async fn test_chat_completions_body_too_large() {
 
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), 413);
+}
+
+// ---------------------------------------------------------------------------
+// Chat completion history and request options (WI#1319)
+// ---------------------------------------------------------------------------
+
+fn assistant_tool_call_history(arguments: &str) -> Value {
+    json!([
+        {"role": "user", "content": "What's the weather?"},
+        {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": arguments}
+            }]
+        },
+        {
+            "role": "tool",
+            "name": "get_weather",
+            "tool_call_id": "call_1",
+            "content": "sunny"
+        },
+        {"role": "user", "content": "And tomorrow?"}
+    ])
+}
+
+async fn post_chat(addr: SocketAddr, stream: bool, mut request: Value) -> reqwest::Response {
+    request["model"] = json!("mock-model-v1");
+    request["stream"] = json!(stream);
+    if request.get("messages").is_none() {
+        request["messages"] = json!([{"role": "user", "content": "Hi"}]);
+    }
+    client()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .bearer_auth(AUTH_TOKEN)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_malformed_tool_call_arguments() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        let messages = assistant_tool_call_history("{\"location\": \"Paris\"");
+        let resp = post_chat(addr, stream, json!({"messages": messages})).await;
+
+        assert_eq!(
+            resp.status(),
+            400,
+            "stream={} must reject malformed arguments",
+            stream
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let message = body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("not valid JSON"),
+            "stream={} unexpected message: {}",
+            stream,
+            message
+        );
+
+        assert!(message.contains("messages[1].tool_calls[0]"));
+        mock_state.assert_no_dispatch().await;
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_accepts_empty_object_tool_call_arguments() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        let messages = assistant_tool_call_history("{}");
+        let resp = post_chat(addr, stream, json!({"messages": messages})).await;
+
+        assert_eq!(
+            resp.status(),
+            200,
+            "stream={} must accept a valid empty argument object",
+            stream
+        );
+        assert_eq!(
+            *mock_state.completion_models.lock().await,
+            vec![Some("mock-model-v1".to_string())]
+        );
+    }
+}
+
+fn two_function_tools() -> Value {
+    json!([
+        {"type": "function", "function": {"name": "get_weather"}},
+        {"type": "function", "function": {"name": "get_time"}}
+    ])
+}
+
+async fn assert_invalid_option(resp: reqwest::Response, field: &str) {
+    assert_eq!(resp.status(), 400, "expected rejection of {field}");
+    assert!(!resp.headers().contains_key("x-lunarwing-streaming"));
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"].as_str().unwrap().contains(field),
+        "expected {field} in {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_unsupported_stop_shape() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        for tools in [json!([]), two_function_tools()] {
+            let resp = post_chat(addr, stream, json!({"tools": tools, "stop": ["STOP", 7]})).await;
+            assert_invalid_option(resp, "stop[1]").await;
+        }
+        mock_state.assert_no_dispatch().await;
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_unsupported_tool_choice_shape() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        for choice in [
+            json!(42),
+            json!("unsupported"),
+            json!({"type": "unsupported"}),
+            json!({"type": "function"}),
+            json!({"function": null}),
+            json!({"type": "required", "function": null}),
+            // A request for the second function must never allow the first.
+            json!({"type": "function", "function": {"name": "get_time"}}),
+        ] {
+            let request = json!({"tools": two_function_tools(), "tool_choice": choice});
+            let resp = post_chat(addr, stream, request).await;
+            assert_invalid_option(resp, "tool_choice").await;
+        }
+        mock_state.assert_no_dispatch().await;
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_tool_choice_without_function_tools() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        for request in [
+            json!({"tool_choice": "unsupported"}),
+            json!({"tool_choice": "required"}),
+            json!({"tools": [], "tool_choice": "auto"}),
+            json!({
+                "tools": [{"type": "other", "function": {"name": "get_time"}}],
+                "tool_choice": {"type": "required"}
+            }),
+        ] {
+            let resp = post_chat(addr, stream, request).await;
+            assert_invalid_option(resp, "tool_choice").await;
+        }
+        mock_state.assert_no_dispatch().await;
+
+        let resp = post_chat(addr, stream, json!({"tool_choice": "none"})).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(mock_state.completion_models.lock().await.len(), 1);
+        assert!(mock_state.tool_requests.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_chat_completions_accepts_supported_stop_and_tool_choice() {
+    for stream in [false, true] {
+        let (addr, _state, mock_state) = start_test_server().await;
+        let cases = [
+            (json!("auto"), Some("auto")),
+            (json!("required"), Some("required")),
+            (json!("none"), Some("none")),
+            (json!({"type": "none"}), Some("none")),
+            (Value::Null, None),
+        ];
+        for (i, (choice, expected)) in cases.into_iter().enumerate() {
+            let request = json!({
+                "messages": assistant_tool_call_history(r#"{"location":"Paris"}"#),
+                "tools": two_function_tools(),
+                "tool_choice": choice,
+                "stop": ["STOP", "END"]
+            });
+            let resp = post_chat(addr, stream, request).await;
+            assert_eq!(resp.status(), 200, "stream={stream}, choice={choice}");
+            assert_eq!(resp.headers().contains_key("x-lunarwing-streaming"), stream);
+
+            let requests = mock_state.tool_requests.lock().await;
+            assert_eq!(requests.len(), i + 1);
+            let req = &requests[i];
+            assert_eq!(req.model.as_deref(), Some("mock-model-v1"));
+            assert_eq!(req.tool_choice.as_deref(), expected);
+            assert_eq!(req.stop_sequences, Some(vec!["STOP".into(), "END".into()]));
+            assert_eq!(req.tools.len(), 2);
+            assert_eq!(req.tools[0].name, "get_weather");
+            assert_eq!(req.tools[1].name, "get_time");
+            let calls = req.messages[1].tool_calls.as_ref().unwrap();
+            assert_eq!(calls[0].arguments, json!({"location": "Paris"}));
+        }
+        assert!(mock_state.completion_models.lock().await.is_empty());
+    }
 }

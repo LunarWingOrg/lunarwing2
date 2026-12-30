@@ -201,6 +201,31 @@ fn parse_role(s: &str) -> Result<Role, String> {
     }
 }
 
+fn convert_assistant_tool_calls(
+    tool_calls: &[OpenAiToolCall],
+    message_index: usize,
+) -> Result<Vec<ToolCall>, String> {
+    tool_calls
+        .iter()
+        .enumerate()
+        .map(|(j, tc)| {
+            let arguments: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                .map_err(|e| {
+                    format!(
+                        "messages[{}].tool_calls[{}]: 'function.arguments' is not valid JSON for tool '{}': {}",
+                        message_index, j, tc.function.name, e
+                    )
+                })?;
+            Ok(ToolCall {
+                id: tc.id.clone(),
+                name: tc.function.name.clone(),
+                arguments,
+                reasoning: None,
+            })
+        })
+        .collect()
+}
+
 pub fn convert_messages(messages: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, String> {
     messages
         .iter()
@@ -224,16 +249,7 @@ pub fn convert_messages(messages: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, 
                 }
                 Role::Assistant => {
                     if let Some(ref tcs) = m.tool_calls {
-                        let calls: Vec<ToolCall> = tcs
-                            .iter()
-                            .map(|tc| ToolCall {
-                                id: tc.id.clone(),
-                                name: tc.function.name.clone(),
-                                arguments: serde_json::from_str(&tc.function.arguments)
-                                    .unwrap_or(serde_json::Value::Object(Default::default())),
-                                reasoning: None,
-                            })
-                            .collect();
+                        let calls = convert_assistant_tool_calls(tcs, i)?;
                         Ok(ChatMessage::assistant_with_tool_calls(
                             m.content.clone(),
                             calls,
@@ -297,20 +313,19 @@ pub fn finish_reason_str(reason: FinishReason) -> String {
     }
 }
 
-fn normalize_tool_choice(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Object(obj) => {
-            // { "type": "function", "function": { "name": "foo" } } → "required"
-            if obj.contains_key("function") {
-                Some("required".to_string())
-            } else {
-                obj.get("type")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            }
+/// The provider accepts three modes. Keep the gateway's single-key `type`
+/// shorthand, but never widen a named function selection to `required`.
+fn normalize_tool_choice(val: &serde_json::Value) -> Result<Option<String>, String> {
+    let mode = match val {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Object(obj) if obj.len() == 1 => {
+            obj.get("type").and_then(serde_json::Value::as_str)
         }
-        _ => None,
+        _ => val.as_str(),
+    };
+    match mode {
+        Some(mode @ ("auto" | "required" | "none")) => Ok(Some(mode.to_owned())),
+        _ => Err("tool_choice must be 'auto', 'required', or 'none'; named function selection is unsupported".to_string()),
     }
 }
 
@@ -408,24 +423,63 @@ fn validate_model_name(model: &str) -> Result<(), String> {
 }
 
 /// Extract stop sequences from the flexible `stop` field.
-fn parse_stop(val: &serde_json::Value) -> Option<Vec<String>> {
+///
+/// Returns an error when the field carries entries this gateway cannot honor,
+/// so a mixed array is never silently truncated to its string members.
+fn parse_stop(val: &serde_json::Value) -> Result<Option<Vec<String>>, String> {
     match val {
-        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(vec![s.clone()])),
         serde_json::Value::Array(arr) => {
-            let strs: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            if strs.is_empty() { None } else { Some(strs) }
+            if arr.is_empty() {
+                return Ok(None);
+            }
+            let mut strs = Vec::with_capacity(arr.len());
+            for (i, v) in arr.iter().enumerate() {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("stop[{}] must be a string", i))?;
+                strs.push(s.to_string());
+            }
+            Ok(Some(strs))
         }
-        _ => None,
+        _ => Err("stop must be a string or an array of strings".to_string()),
     }
+}
+
+struct ToolOptions {
+    tools: Vec<ToolDefinition>,
+    choice: Option<String>,
+}
+
+/// Validate against the tools we can actually forward, before selecting a
+/// response path. A plain completion already satisfies an explicit `none`.
+fn tool_options(req: &OpenAiChatRequest) -> Result<Option<ToolOptions>, String> {
+    let choice = req
+        .tool_choice
+        .as_ref()
+        .map(normalize_tool_choice)
+        .transpose()?
+        .flatten();
+    let tools = convert_tools(req.tools.as_deref().unwrap_or_default());
+    if tools.is_empty() {
+        if matches!(choice.as_deref(), Some("auto" | "required")) {
+            return Err("tool_choice 'auto' or 'required' needs at least one function tool".into());
+        }
+        return Ok(None);
+    }
+    Ok(Some(ToolOptions { tools, choice }))
+}
+
+/// Parse the optional `stop` field, rejecting shapes this gateway cannot honor.
+fn stop_sequences(stop: Option<&serde_json::Value>) -> Result<Option<Vec<String>>, String> {
+    stop.map(parse_stop).transpose().map(Option::flatten)
 }
 
 fn build_completion_request(
     req: &OpenAiChatRequest,
     messages: Vec<ChatMessage>,
-) -> CompletionRequest {
+) -> Result<CompletionRequest, String> {
     let mut comp_req = CompletionRequest::new(messages).with_model(req.model.clone());
     if let Some(t) = req.temperature {
         comp_req = comp_req.with_temperature(t);
@@ -433,31 +487,32 @@ fn build_completion_request(
     if let Some(mt) = req.max_tokens {
         comp_req = comp_req.with_max_tokens(mt);
     }
-    if let Some(stops) = req.stop.as_ref().and_then(parse_stop) {
+    if let Some(stops) = stop_sequences(req.stop.as_ref())? {
         comp_req.stop_sequences = Some(stops);
     }
-    comp_req
+    Ok(comp_req)
 }
 
 fn build_tool_request(
     req: &OpenAiChatRequest,
     messages: Vec<ChatMessage>,
-) -> ToolCompletionRequest {
-    let tools = convert_tools(req.tools.as_deref().unwrap_or(&[]));
-    let mut tool_req = ToolCompletionRequest::new(messages, tools).with_model(req.model.clone());
+    options: ToolOptions,
+) -> Result<ToolCompletionRequest, String> {
+    let mut tool_req =
+        ToolCompletionRequest::new(messages, options.tools).with_model(req.model.clone());
     if let Some(t) = req.temperature {
         tool_req = tool_req.with_temperature(t);
     }
     if let Some(mt) = req.max_tokens {
         tool_req = tool_req.with_max_tokens(mt);
     }
-    if let Some(stops) = req.stop.as_ref().and_then(parse_stop) {
+    if let Some(stops) = stop_sequences(req.stop.as_ref())? {
         tool_req = tool_req.with_stop_sequences(stops);
     }
-    if let Some(choice) = req.tool_choice.as_ref().and_then(normalize_tool_choice) {
+    if let Some(choice) = options.choice {
         tool_req = tool_req.with_tool_choice(choice);
     }
-    tool_req
+    Ok(tool_req)
 }
 
 // ---------------------------------------------------------------------------
@@ -500,12 +555,13 @@ pub async fn chat_completions_handler(
         ));
     }
 
-    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let options = tool_options(&req)
+        .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
     let stream = req.stream.unwrap_or(false);
     let requested_model = req.model.clone();
 
     if stream {
-        return handle_streaming(llm.clone(), req, has_tools)
+        return handle_streaming(llm.clone(), req, options)
             .await
             .map(IntoResponse::into_response);
     }
@@ -517,8 +573,9 @@ pub async fn chat_completions_handler(
     let id = chat_completion_id();
     let created = unix_timestamp();
 
-    if has_tools {
-        let tool_req = build_tool_request(&req, messages);
+    if let Some(options) = options {
+        let tool_req = build_tool_request(&req, messages, options)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
 
         let resp = llm
             .complete_with_tools(tool_req)
@@ -557,7 +614,8 @@ pub async fn chat_completions_handler(
 
         Ok(Json(response).into_response())
     } else {
-        let comp_req = build_completion_request(&req, messages);
+        let comp_req = build_completion_request(&req, messages)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
 
         let resp = llm.complete(comp_req).await.map_err(map_llm_error)?;
         let model_name = llm.effective_model_name(Some(requested_model.as_str()));
@@ -599,7 +657,7 @@ pub async fn chat_completions_handler(
 async fn handle_streaming(
     llm: Arc<dyn crate::llm::LlmProvider>,
     req: OpenAiChatRequest,
-    has_tools: bool,
+    options: Option<ToolOptions>,
 ) -> Result<Response, (StatusCode, Json<OpenAiErrorResponse>)> {
     let messages = convert_messages(&req.messages)
         .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
@@ -616,15 +674,17 @@ async fn handle_streaming(
         WithTools(crate::llm::ToolCompletionResponse),
     }
 
-    let llm_result = if has_tools {
-        let tool_req = build_tool_request(&req, messages);
+    let llm_result = if let Some(options) = options {
+        let tool_req = build_tool_request(&req, messages, options)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
         LlmResult::WithTools(
             llm.complete_with_tools(tool_req)
                 .await
                 .map_err(map_llm_error)?,
         )
     } else {
-        let comp_req = build_completion_request(&req, messages);
+        let comp_req = build_completion_request(&req, messages)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
         LlmResult::Simple(llm.complete(comp_req).await.map_err(map_llm_error)?)
     };
     let model_name = llm.effective_model_name(Some(requested_model.as_str()));
@@ -976,21 +1036,35 @@ mod tests {
 
     #[test]
     fn test_normalize_tool_choice() {
-        // String variant
-        let v = serde_json::json!("auto");
-        assert_eq!(normalize_tool_choice(&v), Some("auto".to_string()));
+        for mode in ["auto", "required", "none"] {
+            for choice in [serde_json::json!(mode), serde_json::json!({"type": mode})] {
+                assert_eq!(normalize_tool_choice(&choice), Ok(Some(mode.to_owned())));
+            }
+        }
 
-        // Object with function
-        let v = serde_json::json!({"type": "function", "function": {"name": "foo"}});
-        assert_eq!(normalize_tool_choice(&v), Some("required".to_string()));
+        assert_eq!(normalize_tool_choice(&serde_json::Value::Null), Ok(None));
+    }
 
-        // Object with type only
-        let v = serde_json::json!({"type": "none"});
-        assert_eq!(normalize_tool_choice(&v), Some("none".to_string()));
-
-        // Null
-        let v = serde_json::Value::Null;
-        assert_eq!(normalize_tool_choice(&v), None);
+    #[test]
+    fn test_normalize_tool_choice_rejects_unsupported_shapes() {
+        for v in [
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["auto"]),
+            serde_json::json!("unsupported"),
+            serde_json::json!(" required "),
+            serde_json::json!({"foo": "bar"}),
+            serde_json::json!({"type": 7}),
+            serde_json::json!({"type": "unsupported"}),
+            serde_json::json!({"type": "function"}),
+            serde_json::json!({"function": null}),
+            serde_json::json!({"type": "auto", "function": null}),
+            serde_json::json!({"type": "none", "extra": true}),
+            serde_json::json!({"type": "function", "function": {"name": "foo"}}),
+        ] {
+            let err = normalize_tool_choice(&v).unwrap_err();
+            assert!(err.contains("tool_choice"), "{v}: {err}");
+        }
     }
 
     #[test]
@@ -1095,7 +1169,7 @@ mod tests {
     #[test]
     fn test_parse_stop_string() {
         let v = serde_json::json!("STOP");
-        assert_eq!(parse_stop(&v), Some(vec!["STOP".to_string()]));
+        assert_eq!(parse_stop(&v), Ok(Some(vec!["STOP".to_string()])));
     }
 
     #[test]
@@ -1103,14 +1177,85 @@ mod tests {
         let v = serde_json::json!(["STOP", "END"]);
         assert_eq!(
             parse_stop(&v),
-            Some(vec!["STOP".to_string(), "END".to_string()])
+            Ok(Some(vec!["STOP".to_string(), "END".to_string()]))
         );
     }
 
     #[test]
     fn test_parse_stop_null() {
         let v = serde_json::Value::Null;
-        assert_eq!(parse_stop(&v), None);
+        assert_eq!(parse_stop(&v), Ok(None));
+    }
+
+    #[test]
+    fn test_parse_stop_empty_array_is_absent() {
+        let v = serde_json::json!([]);
+        assert_eq!(parse_stop(&v), Ok(None));
+    }
+
+    #[test]
+    fn test_parse_stop_rejects_mixed_array() {
+        // A mixed array must not be silently truncated to its string members.
+        let v = serde_json::json!(["STOP", 7]);
+        let err = parse_stop(&v).unwrap_err();
+        assert!(err.contains("stop[1]"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_parse_stop_rejects_unsupported_shape() {
+        let err = parse_stop(&serde_json::json!(7)).unwrap_err();
+        assert!(err.contains("stop must be"), "got: {}", err);
+    }
+
+    fn assistant_tool_call_message(arguments: &str) -> OpenAiMessage {
+        OpenAiMessage {
+            role: "assistant".to_string(),
+            content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![OpenAiToolCall {
+                id: "call_1".to_string(),
+                call_type: "function".to_string(),
+                function: OpenAiToolCallFunction {
+                    name: "search".to_string(),
+                    arguments: arguments.to_string(),
+                },
+            }]),
+        }
+    }
+
+    #[test]
+    fn test_convert_messages_rejects_malformed_tool_call_arguments() {
+        let msgs = vec![assistant_tool_call_message("{\"q\": \"rust\"")];
+        let err = convert_messages(&msgs).unwrap_err();
+        assert!(err.contains("messages[0].tool_calls[0]"), "got: {}", err);
+        assert!(err.contains("not valid JSON"), "got: {}", err);
+        assert!(err.contains("search"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_convert_messages_accepts_empty_object_arguments() {
+        // The control case: a valid `{}` is still a legitimate no-argument call.
+        let msgs = vec![assistant_tool_call_message("{}")];
+        let converted = convert_messages(&msgs).unwrap();
+        assert_eq!(converted.len(), 1);
+        let calls = converted[0]
+            .tool_calls
+            .as_ref()
+            .expect("assistant message keeps its tool calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn test_convert_messages_preserves_valid_tool_call_arguments() {
+        let msgs = vec![assistant_tool_call_message("{\"q\": \"rust\"}")];
+        let converted = convert_messages(&msgs).unwrap();
+        let calls = converted[0]
+            .tool_calls
+            .as_ref()
+            .expect("assistant message keeps its tool calls");
+        assert_eq!(calls[0].arguments, serde_json::json!({"q": "rust"}));
     }
 
     #[test]
