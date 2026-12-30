@@ -258,7 +258,11 @@ test("entrypoint CLI mode forces print and stream-json", () => {
   // baked into the image PATH root resolves through.
   assert.match(entrypoint, /SETPRIV_FLAGS=\(--reuid="\$KIMI_TASK_UID" --regid="\$KIMI_TASK_GID" --clear-groups --ambient-caps=-all --inh-caps=-all --no-new-privs\)/)
   assert.match(entrypoint, /exec setpriv "\$\{SETPRIV_FLAGS\[@\]\}"/)
-  assert.match(entrypoint, /env -u AGENT_AUTH_TOKEN -u AGENT_AUTH_TOKEN_FILE HOME=\/home\/kimi PATH="\$TASK_PATH" \\?\n?\s*kimi -p "\$\*" --output-format stream-json/)
+  // WI#1312: the prompt is carried in the --prompt= equals form, because at
+  // 2.11.1 -p takes an optional value and a dash-leading prompt word would
+  // otherwise be parsed as an option.
+  assert.match(entrypoint, /env -u AGENT_AUTH_TOKEN -u AGENT_AUTH_TOKEN_FILE HOME=\/home\/kimi PATH="\$TASK_PATH" \\?\n?\s*kimi "--prompt=\$\*" --output-format stream-json/)
+  assert.match(entrypoint, /kimi "--prompt=\$\*" --output-format stream-json/)
 })
 
 test("entrypoint moves the hub credential into a root-only file before spawning (WI#400)", () => {
