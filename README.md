@@ -61,6 +61,43 @@ LunarWing is a self-hosted, privacy-focused AI agent runtime written in Rust. It
 
 **Model providers.** Local Ollama and OpenAI-compatible endpoints (including gateways like TensorZero), with declarative provider overrides, response caching, failover, and bounded retry budgets. Browser and Wingtip clients can opt into streamed reasoning updates.
 
+## What's new since v2.2.4.0
+
+Everything below landed in v2.2.5.0 through v2.2.6.1 and is present on the v2.2.7 development line. Inventory checked against revision `1747d267f`. Full detail, upgrade notes, and known limitations live in the [release notes](docs/releases/README.md).
+
+**Chat keeps moving while a worker runs.** A routed `wait=true` job reserves space for its reply before dispatch and releases the chat turn, so you can keep chatting and switch threads; the result arrives once, as a live notice on the original thread. Jobs with an explicit write-back policy still wait inline. Chat history keeps the original turn and has no separate row for the live result, so clients should hold that response across view switches. See the [gateway chat API](docs/guides/GATEWAY_CHAT_API.md).
+
+**Deterministic conversation history.** PostgreSQL gains a `write_order` identity column and a unique composite index (migration V29); full reads and cursor windows order on `(created_at, write_order)`, so equal timestamps no longer make a page boundary ambiguous. Mission notices are allocated a server-generated UUID before broadcast and keep it as their message id, so a newly delivered notice appears as its own history entry instead of displacing the answer to a nearby question. That covers new writes read together with their turn; older rows are not re-paired.
+
+**Migrations that check before they act.** The [Kawarimi adapter](hermes_kawarimi/README.md) imports a Hermes agent end to end — memory markdown, conversations, credentials, skills, and Mem0/Enfold facts — into a fresh tenant, and a replaced workspace document now retires its search chunks instead of leaving stale ones behind. DarkIRC export asks the key manager whether a contact is migration-ready rather than blocking on a verified Stage A record alone, and still refuses while an activation or verification intent is open; the export carries installed contacts' local private keys, so protect it as an owner-only credential archive. Tenant port allocation validates out-of-range and duplicate worker reservations before it writes the registry and preserves the original file when it refuses — it does not renumber tenants that already collided.
+
+**Honest failure reporting.** Self-repair separates a policy refusal from a tool failure, so a refusal raised before execution no longer counts against a tool. Engine V2 terminal and recovery paths no longer turn a completed explanation into a persistent authentication prompt, or report a failed recovery as a completed one. Mission restart and retry are bounded: an attempt is stamped on its thread at birth, and a missing or failed attempt read stops retry instead of reopening attempt 1.
+
+**Smaller surfaces that stopped leaking or lying.** DM pairing diagnostics record the sender and whether the request was new, without the code — it still reaches the requester in the pairing reply and the operator through `lunarwing pairing list <channel>`. Worker job events are scoped to the job owner with private errors kept out of the broadcast, and `GET /api/jobs/{id}/events` is bound to one cursor page. Multica HTTP error bodies no longer reach poll logs and reply errors, the WeeChat `on_broadcast` 401 loop is fixed, and the WASM channel host no longer drops the guest's own log records.
+
+**Security work in this window.**
+
+- OMEMO enforces stricter refusal: with `hybrid-required`, a failed post-quantum negotiation now stops the exchange. Production sessions remain classical and only one interoperability gate is complete — see the [OMEMO PQ plan](docs/plans/OMEMO_PQ_EXTENSION_PLAN.md).
+- Linux credential storage moved to `secret-service 6.0.0` on a current `zbus`, which removed the `zvariant` 4 and `zbus_names` 3 chains from the daemon and XMPP bridge; a later patch fixed a D-Bus denial of service (RUSTSEC-2026-0740).
+- Server-sent events use `eventsource-stream 0.2.3` with the RUSTSEC-2026-0733 fix backported in both the daemon and XMPP bridge.
+- Wasmtime and `wasmtime-wasi` are at `48.0.12`.
+- Imported assistant prose is neutralized on replay: chat-template role markers in imported assistant text are escaped at the provider boundary before the text goes back to the model, so no re-import is needed.
+- Secret-history scanning is optional. The blocking history check and its commit-bound baseline are retired; `secret-history-advisory` and a synthetic-fixture regression job are non-blocking. Current-tree secret detection is unchanged.
+
+**Operator-facing changes.**
+
+- Worker selection now distinguishes an unselected worker from an unknown one. When mt-admin cannot confirm a tenant's choices in the ports registry it names the affected lanes and refuses operations that depend on them, including route removal and container refresh.
+- DarkIRC tenant units start the daemon through `lunarwing-darkirc-exec`, which opens the tenant configuration read-only and replaces itself with the selected executable. mt-admin refuses to start a tenant whose unit is stale and tells you to run `render-units <tenant>`; a restart is needed after an atomic configuration replacement.
+- Upgrade recovery is inspectable: `last-stop-phase <tenant>` distinguishes a pre-stop refusal from a partial stop, `last-build-stage <tenant>` reports the build stage, and `worker-failure-log` reports repeated connection refusals with task-container and service state.
+- Ports registry v19 records `vision.mode = "disabled"` for tenants that provably run no managed LunarVision sidecar, so the health pipeline stops probing a port nothing listens on. See the [worker containers guide](docs/ops/WORKER-CONTAINERS.md).
+
+**Tools and workers.**
+
+- The GitLab WASM tool accepts `assignee_ids` on `update_issue`, and a search hit with a string in a numeric field no longer drops a whole `search_blobs` page.
+- [LunarVoice](projects/voice-sidecar/README.md) supports all 54 `kokoro-multi-lang-v1_0` voices. Omitting `voice` selects `af_heart` (speaker 3); an unknown name returns HTTP 400 `unknown_voice`.
+- Engine V2 matches skills by name on re-import: a changed budget or exclusion updates the existing skill in place, a replaced body leaves one active copy, identical imports write nothing, and locally edited, archived, and demoted skills keep their changes.
+- Worker pins are held at Kimi Code 2.9.0, OpenCode v1.19.6 and v2.5.1, on shared Debian snapshot `20261219T084158Z`. A completed worker image push survives a lost BuildKit connection.
+
 ## Getting started
 
 The browser-based onboarding console is the recommended setup path for beginners. It wraps the multi-tenant admin scripts and shows configuration, output, validation, and recovery guidance in one local interface. Run from the repository root. The demo needs no privileges; the doctor check and the real console need root/sudo
