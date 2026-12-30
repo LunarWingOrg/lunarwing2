@@ -135,4 +135,5 @@ line cap.
   tools).
 - Vision capability detection (`ic/src/llm/vision_models.rs`) is stale and
   unused. A per-model capability flag would let the daemon choose
-  `TOOL_RESULT_IMAGES` automatically.
+  `TOOL_RESULT_IMAGES` automatically. Recorded as a candidate under #1082;
+  not scoped by that item, so no code change here.
