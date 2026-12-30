@@ -313,6 +313,9 @@ SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://nb.example.test
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=fixture-setup-key-not-real
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=1
+# WI#1188: both mechanisms are present only to prove verbatim preservation of
+# every false-default boolean. The daemon rejects the combination at start
+# (ML-KEM displaces Rosenpass); regeneration must not silently drop either key.
 SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM=true
 SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT=1
 SANDBOX_TUNNEL_WIREGUARD_CONFIG=/etc/lunarwing/tenants/fixture-tenant/wg0.conf
