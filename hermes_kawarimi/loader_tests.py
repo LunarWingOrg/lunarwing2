@@ -300,5 +300,140 @@ class RunImportSequenceTest(unittest.TestCase):
         self.assertEqual(result.counts, {"memory_docs": 1, "secrets": 3})
 
 
+class BackendSelectionTest(unittest.TestCase):
+    """The env check decides which backend can be populated, and why not."""
+
+    def _env(self, **overrides: str) -> dict[str, str]:
+        env = {
+            "DATABASE_BACKEND": "postgres",
+            "DATABASE_URL": "postgres://example",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+        env.update(overrides)
+        return env
+
+    def test_postgres_is_accepted(self) -> None:
+        self.assertIsNone(loader._check_tenant_env(self._env()))
+        self.assertEqual(loader._backend(self._env()), "postgres")
+
+    def test_postgres_without_url_is_refused(self) -> None:
+        env = self._env(DATABASE_URL="")
+        self.assertIn("DATABASE_URL", loader._check_tenant_env(env) or "")
+
+    def test_libsql_aliases_resolve(self) -> None:
+        for raw in ("libsql", "turso", "sqlite"):
+            self.assertEqual(loader._backend({"DATABASE_BACKEND": raw}), "libsql")
+
+    def test_libsql_is_accepted_with_a_local_path(self) -> None:
+        env = self._env(DATABASE_BACKEND="libsql", LIBSQL_PATH="/srv/t/lunarwing.db")
+        self.assertIsNone(loader._check_tenant_env(env))
+
+    def test_libsql_without_a_path_or_base_dir_is_refused(self) -> None:
+        env = self._env(DATABASE_BACKEND="libsql")
+        env.pop("DATABASE_URL")
+        self.assertIn("libsql tenant env is unusable", loader._check_tenant_env(env) or "")
+
+    def test_libsql_relative_path_is_refused(self) -> None:
+        env = self._env(DATABASE_BACKEND="libsql", LIBSQL_PATH="lunarwing.db")
+        self.assertIn("not absolute", loader._check_tenant_env(env) or "")
+
+    def test_remote_replica_is_refused_not_guessed(self) -> None:
+        env = self._env(
+            DATABASE_BACKEND="libsql",
+            LIBSQL_PATH="/srv/t/lunarwing.db",
+            LIBSQL_URL="libsql://example.turso.io",
+        )
+        self.assertIn("libsql-remote-replica", loader._check_tenant_env(env) or "")
+
+    def test_unknown_backend_is_refused(self) -> None:
+        env = self._env(DATABASE_BACKEND="mysql")
+        self.assertIn("neither postgres nor libsql", loader._check_tenant_env(env) or "")
+
+    def test_missing_owner_scope_is_refused(self) -> None:
+        env = self._env(LUNARWING_OWNER_ID="")
+        self.assertIn("LUNARWING_OWNER_ID", loader._check_tenant_env(env) or "")
+
+
+class LibsqlImportSequenceTest(unittest.TestCase):
+    """A libSQL tenant has no PostgreSQL: start-pg must not be issued."""
+
+    def _run_phases(self, env: dict[str, str]) -> list[str]:
+        verbs: list[str] = []
+
+        def fake_run_command(args, **_kw):  # noqa: ANN001, ANN202
+            verbs.append(args[1])
+            return PhaseResult(name=args[1], returncode=0)
+
+        with (
+            mock.patch("hermes_kawarimi.loader.ensure_mt_admin", return_value="mt"),
+            mock.patch(
+                "hermes_kawarimi.loader.run_command", side_effect=fake_run_command
+            ),
+            mock.patch.object(loader.secrets_ops, "parse_tenant_env", return_value=env),
+            mock.patch("hermes_kawarimi.loader._wait_for_schema"),
+            mock.patch("hermes_kawarimi.loader._populate_libsql", return_value={}),
+        ):
+            result = loader.run_import(
+                ImportPlan(tenant="t1", apply=True), MappedAgent()
+            )
+        self.assertTrue(result.ok, result.error)
+        return verbs
+
+    def test_start_pg_is_not_issued_for_libsql(self) -> None:
+        env = {
+            "DATABASE_BACKEND": "libsql",
+            "LIBSQL_PATH": "/srv/t/lunarwing.db",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+        verbs = self._run_phases(env)
+        self.assertNotIn("start-pg", verbs)
+        self.assertEqual(
+            verbs,
+            [
+                "add-tenant",
+                "build-tenant",
+                "install-wasm",
+                "start-tenant",
+                "stop-writers",
+                "stop-tenant",
+            ],
+        )
+
+    def test_populate_failure_does_not_try_to_stop_postgres(self) -> None:
+        env = {
+            "DATABASE_BACKEND": "libsql",
+            "LIBSQL_PATH": "/srv/t/lunarwing.db",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+        verbs: list[str] = []
+
+        def fake_run_command(args, **_kw):  # noqa: ANN001, ANN202
+            verbs.append(args[1])
+            return PhaseResult(name=args[1], returncode=0)
+
+        with (
+            mock.patch("hermes_kawarimi.loader.ensure_mt_admin", return_value="mt"),
+            mock.patch(
+                "hermes_kawarimi.loader.run_command", side_effect=fake_run_command
+            ),
+            mock.patch.object(loader.secrets_ops, "parse_tenant_env", return_value=env),
+            mock.patch("hermes_kawarimi.loader._wait_for_schema"),
+            mock.patch(
+                "hermes_kawarimi.loader._populate_libsql",
+                side_effect=RuntimeError("db down"),
+            ),
+        ):
+            result = loader.run_import(
+                ImportPlan(tenant="t1", apply=True), MappedAgent()
+            )
+        self.assertFalse(result.ok)
+        self.assertIn("populate failed", result.error or "")
+        self.assertNotIn("stop-pg", verbs)
+        self.assertNotIn("start-pg", verbs)
+
+
 if __name__ == "__main__":
     unittest.main()

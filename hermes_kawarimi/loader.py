@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from hermes_kawarimi import libsql_store
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.embeddings import (
     EmbeddingError,
@@ -191,23 +192,23 @@ def run_import(
     if env_error:
         result.error = env_error
         return result
-    db_url = env["DATABASE_URL"]
     master_key = env["SECRETS_MASTER_KEY"]
     owner_id = env["LUNARWING_OWNER_ID"]
+    backend = _backend(env)
 
     # 2. create the schema by booting the daemon once, then 3. quiesce writers
     # and 4. stop the tenant. stop-writers verifies writer quiescence
     # (tenant_writers_active) and fails if any writer survived — without it,
     # OpenRC restart policies / -sup babysitters can respawn writer containers
-    # during the PG-only populate window (WI#133/#134). stop-tenant performs
-    # the same verification itself; since WI#137 both paths poll over a
-    # bounded window (supervise-daemon teardown is asynchronous).
+    # during the populate window (WI#133/#134). stop-tenant performs the same
+    # verification itself; since WI#137 both paths poll over a bounded window
+    # (supervise-daemon teardown is asynchronous).
     if not phase([mt, "start-tenant", plan.tenant]):
         result.error = "start-tenant failed (needed to create the DB schema)"
         return result
     try:
-        _wait_for_schema(db_url)
-    except TimeoutError as exc:
+        _wait_for_schema(env, backend)
+    except (TimeoutError, ValueError) as exc:
         result.error = str(exc)
         return result
     if not phase([mt, "stop-writers", plan.tenant]):
@@ -217,17 +218,19 @@ def run_import(
         result.error = "stop-tenant failed (before populate)"
         return result
     # mt-admin's stop-tenant also stops PostgreSQL. Bring PG back up PG-only
-    # (daemon stays down) so populate can connect with nothing racing.
-    if not phase([mt, "start-pg", plan.tenant]):
-        result.error = "start-pg failed (populate needs PostgreSQL up, daemon down)"
-        return result
-
-    # This import owns the PG-only start until a successful result deliberately
-    # leaves the tenant staged or transfers control to start-tenant.
-    postgres_owned = True
+    # (daemon stays down) so populate can connect with nothing racing. A libSQL
+    # tenant has no PostgreSQL to bring back: its file is written directly.
+    postgres_owned = False
+    if backend == "postgres":
+        if not phase([mt, "start-pg", plan.tenant]):
+            result.error = "start-pg failed (populate needs PostgreSQL up, daemon down)"
+            return result
+        # This import owns the PG-only start until a successful result
+        # deliberately leaves the tenant staged or hands over to start-tenant.
+        postgres_owned = True
     try:
         populate_error = _populate_and_install(
-            env, plan, mapped, result, db_url, master_key, owner_id
+            env, plan, mapped, result, backend, master_key, owner_id
         )
         if populate_error:
             result.error = populate_error
@@ -248,17 +251,39 @@ def run_import(
             _stop_owned_postgres(mt, plan.tenant, result, on_output)
 
 
+def _backend(env: dict[str, str]) -> str:
+    """``postgres`` or ``libsql`` — ``DatabaseBackend`` accepts a few aliases."""
+    raw = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
+    return "libsql" if raw in ("libsql", "turso", "sqlite") else raw
+
+
 def _check_tenant_env(env: dict[str, str]) -> str | None:
     """Return why this tenant cannot be populated, or ``None`` when it can."""
-    backend = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
-    if backend != "postgres":
+    backend = _backend(env)
+    if backend not in ("postgres", "libsql"):
         return (
-            f"DATABASE_BACKEND={backend}: v1 supports postgres only "
-            "(libsql import is future work) — leaving tenant provisioned but unpopulated"
+            f"DATABASE_BACKEND={backend} is neither postgres nor libsql — "
+            "leaving the tenant provisioned but unpopulated"
         )
-    for key in ("DATABASE_URL", "SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
+    for key in ("SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
         if not env.get(key):
             return f"tenant env missing {key} after provisioning"
+    if backend == "postgres":
+        if not env.get("DATABASE_URL"):
+            return "tenant env missing DATABASE_URL after provisioning"
+        return None
+    try:
+        path = libsql_store.resolve_path(env)
+    except ValueError as exc:
+        return f"libsql tenant env is unusable: {exc}"
+    if libsql_store.remote_replica_requested(env):
+        return (
+            "LIBSQL_URL is set: a remote replica is only populated if the daemon "
+            "is built with the libsql-remote-replica feature, which this importer "
+            "cannot verify — leaving the tenant provisioned but unpopulated"
+        )
+    if not path.is_absolute():
+        return f"libsql path {path} is not absolute"
     return None
 
 
@@ -267,7 +292,7 @@ def _populate_and_install(
     plan: ImportPlan,
     mapped: MappedAgent,
     result: ImportResult,
-    db_url: str,
+    backend: str,
     master_key: str,
     owner_id: str,
 ) -> str | None:
@@ -276,17 +301,43 @@ def _populate_and_install(
     if not embeddings.usable and embeddings.enabled:
         result.warnings.append(f"embeddings not regenerated at import: {embeddings.unsupported}")
     try:
-        counts = _populate(
-            db_url, owner_id, mapped, embeddings=embeddings, warnings=result.warnings
-        )
-        result.counts = counts  # set before _insert_secrets adds counts["secrets"]
-        _insert_secrets(db_url, master_key, owner_id, mapped, result)
-    except Exception as exc:  # psycopg2 / crypto errors
+        if backend == "libsql":
+            counts = _populate_libsql(env, owner_id, mapped, embeddings, result)
+        else:
+            counts = _populate(
+                env["DATABASE_URL"],
+                owner_id,
+                mapped,
+                embeddings=embeddings,
+                warnings=result.warnings,
+            )
+            result.counts = counts  # set before _insert_secrets adds counts["secrets"]
+            _insert_secrets(env["DATABASE_URL"], master_key, owner_id, mapped, result)
+    except Exception as exc:  # psycopg2 / sqlite / crypto errors
         return f"populate failed: {exc}"
 
     # Still daemon-down, so discovery cannot race a half-written skill tree.
     _install_skills(env, plan, mapped, result)
     return None
+
+
+def _populate_libsql(
+    env: dict[str, str],
+    owner_id: str,
+    mapped: MappedAgent,
+    embeddings: EmbeddingSettings,
+    result: ImportResult,
+) -> dict[str, int]:
+    """Write rows and secrets into a libSQL tenant's database file."""
+    path = libsql_store.resolve_path(env)
+    counts = libsql_store.populate(
+        path, owner_id, mapped, embeddings=embeddings, warnings=result.warnings
+    )
+    result.counts = counts
+    stored, warnings = libsql_store.insert_secrets(path, env["SECRETS_MASTER_KEY"], owner_id, mapped)
+    result.counts["secrets"] = stored
+    result.warnings.extend(warnings)
+    return counts
 
 
 # --------------------------------------------------------------------------- #
@@ -533,10 +584,17 @@ def _build_flags(plan: ImportPlan) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
-def _wait_for_schema(db_url: str) -> None:
+def _wait_for_schema(env: dict[str, str], backend: str) -> None:
     """Poll until the core schema exists (daemon migrations finished)."""
+    if backend == "libsql":
+        libsql_store.wait_for_schema(
+            libsql_store.resolve_path(env), _schema_wait_seconds()
+        )
+        return
+
     import psycopg2
 
+    db_url = env["DATABASE_URL"]
     wait_seconds = _schema_wait_seconds()
     deadline = time.monotonic() + wait_seconds
     last_exc: Exception | None = None
