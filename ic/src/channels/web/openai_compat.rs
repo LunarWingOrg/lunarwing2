@@ -313,20 +313,26 @@ pub fn finish_reason_str(reason: FinishReason) -> String {
     }
 }
 
-fn normalize_tool_choice(val: &serde_json::Value) -> Option<String> {
+/// Normalize the flexible `tool_choice` field into the provider's string form.
+///
+/// Returns an error for shapes this gateway cannot honor, so an unsupported
+/// choice is never silently dropped back to the provider default.
+fn normalize_tool_choice(val: &serde_json::Value) -> Result<Option<String>, String> {
     match val {
-        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s.clone())),
         serde_json::Value::Object(obj) => {
-            // { "type": "function", "function": { "name": "foo" } } → "required"
             if obj.contains_key("function") {
-                Some("required".to_string())
-            } else {
-                obj.get("type")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
+                return Ok(Some("required".to_string()));
+            }
+            match obj.get("type").and_then(|v| v.as_str()) {
+                Some(t) => Ok(Some(t.to_string())),
+                None => Err(
+                    "tool_choice object must contain 'function' or a string 'type'".to_string(),
+                ),
             }
         }
-        _ => None,
+        _ => Err("tool_choice must be a string or an object".to_string()),
     }
 }
 
@@ -424,18 +430,39 @@ fn validate_model_name(model: &str) -> Result<(), String> {
 }
 
 /// Extract stop sequences from the flexible `stop` field.
-fn parse_stop(val: &serde_json::Value) -> Option<Vec<String>> {
+///
+/// Returns an error when the field carries entries this gateway cannot honor,
+/// so a mixed array is never silently truncated to its string members.
+fn parse_stop(val: &serde_json::Value) -> Result<Option<Vec<String>>, String> {
     match val {
-        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(vec![s.clone()])),
         serde_json::Value::Array(arr) => {
-            let strs: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            if strs.is_empty() { None } else { Some(strs) }
+            if arr.is_empty() {
+                return Ok(None);
+            }
+            let mut strs = Vec::with_capacity(arr.len());
+            for (i, v) in arr.iter().enumerate() {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("stop[{}] must be a string", i))?;
+                strs.push(s.to_string());
+            }
+            Ok(Some(strs))
         }
-        _ => None,
+        _ => Err("stop must be a string or an array of strings".to_string()),
     }
+}
+
+/// Validate the request fields that feed the provider request builders.
+fn validate_request_options(req: &OpenAiChatRequest) -> Result<(), String> {
+    if let Some(stop) = req.stop.as_ref() {
+        parse_stop(stop)?;
+    }
+    if let Some(choice) = req.tool_choice.as_ref() {
+        normalize_tool_choice(choice)?;
+    }
+    Ok(())
 }
 
 fn build_completion_request(
@@ -449,7 +476,7 @@ fn build_completion_request(
     if let Some(mt) = req.max_tokens {
         comp_req = comp_req.with_max_tokens(mt);
     }
-    if let Some(stops) = req.stop.as_ref().and_then(parse_stop) {
+    if let Some(stops) = req.stop.as_ref().map(parse_stop).transpose()?.flatten() {
         comp_req.stop_sequences = Some(stops);
     }
     comp_req
@@ -467,10 +494,16 @@ fn build_tool_request(
     if let Some(mt) = req.max_tokens {
         tool_req = tool_req.with_max_tokens(mt);
     }
-    if let Some(stops) = req.stop.as_ref().and_then(parse_stop) {
+    if let Some(stops) = req.stop.as_ref().map(parse_stop).transpose()?.flatten() {
         tool_req = tool_req.with_stop_sequences(stops);
     }
-    if let Some(choice) = req.tool_choice.as_ref().and_then(normalize_tool_choice) {
+    if let Some(choice) = req
+        .tool_choice
+        .as_ref()
+        .map(normalize_tool_choice)
+        .transpose()?
+        .flatten()
+    {
         tool_req = tool_req.with_tool_choice(choice);
     }
     tool_req
@@ -519,6 +552,16 @@ pub async fn chat_completions_handler(
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let stream = req.stream.unwrap_or(false);
     let requested_model = req.model.clone();
+
+    // Validate before any provider dispatch on both paths so an unsupported
+    // `stop` / `tool_choice` shape is a loud 400 rather than a silent drop.
+    if let Err(e) = validate_request_options(&req) {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            e,
+            "invalid_request_error",
+        ));
+    }
 
     if stream {
         return handle_streaming(llm.clone(), req, has_tools)
