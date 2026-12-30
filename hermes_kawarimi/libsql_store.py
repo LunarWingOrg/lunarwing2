@@ -241,35 +241,53 @@ def _write_chunks(
         texts = chunk_document(doc.content)
         if not texts:
             continue
-        vectors = _embed_chunks(embeddings, texts, warnings)
-        document_id = cur.execute(
-            "SELECT id FROM memory_documents WHERE user_id = ? AND agent_id IS NULL AND path = ?",
-            (owner_id, doc.path),
-        ).fetchone()
+        document_id = _document_id(cur, owner_id, doc.path)
         if document_id is None:
             continue
-        for index, text in enumerate(texts):
-            vector = vectors[index] if vectors else None
-            cur.execute(
-                "INSERT OR IGNORE INTO memory_chunks (id, document_id, chunk_index, content, "
-                "embedding) VALUES (?, ?, ?, ?, ?)",
-                (
-                    str(uuid.uuid4()),
-                    document_id[0],
-                    index,
-                    text,
-                    _f32_blob(vector) if vector else None,
-                ),
-            )
-            counts["chunks"] += 1
-            if vector:
-                counts["embedded_chunks"] += 1
+        vectors = _embed_chunks(embeddings, texts, warnings)
+        _insert_chunks(cur, document_id, texts, vectors, counts)
+        # Same transaction as the chunks, mirroring replace_chunks: the
+        # projection is current, so the runtime repair sweep must not re-chunk.
         cur.execute(
             "UPDATE memory_documents SET indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
             "WHERE user_id = ? AND agent_id IS NULL AND path = ?",
             (owner_id, doc.path),
         )
     return counts
+
+
+def _document_id(cur: sqlite3.Cursor, owner_id: str, path: str) -> str | None:
+    row = cur.execute(
+        "SELECT id FROM memory_documents WHERE user_id = ? AND agent_id IS NULL AND path = ?",
+        (owner_id, path),
+    ).fetchone()
+    return None if row is None else str(row[0])
+
+
+def _insert_chunks(
+    cur: sqlite3.Cursor,
+    document_id: str,
+    texts: list[str],
+    vectors: list[list[float]] | None,
+    counts: dict[str, int],
+) -> None:
+    """Write one chunk per text; ``vectors`` is None when nothing was embedded."""
+    for index, text in enumerate(texts):
+        vector = vectors[index] if vectors else None
+        cur.execute(
+            "INSERT OR IGNORE INTO memory_chunks (id, document_id, chunk_index, content, "
+            "embedding) VALUES (?, ?, ?, ?, ?)",
+            (
+                str(uuid.uuid4()),
+                document_id,
+                index,
+                text,
+                _f32_blob(vector) if vector else None,
+            ),
+        )
+        counts["chunks"] += 1
+        if vector:
+            counts["embedded_chunks"] += 1
 
 
 def _embed_chunks(
