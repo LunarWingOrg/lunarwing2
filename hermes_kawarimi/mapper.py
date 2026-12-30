@@ -251,47 +251,51 @@ def _success_for(status: str) -> bool | None:
 
 
 def _map_job_events(task: HermesKanbanTask, created: datetime) -> list[MappedJobEvent]:
+    """The card's own fields as one event, then one event per child row."""
     events = [
         MappedJobEvent(
             id=0,
             event_type="hermes_task",
-            data=_clean(
-                {
-                    "task_id": task.id,
-                    "hermes_status": task.status,
-                    "assignee": task.assignee,
-                    "priority": task.priority or None,
-                    "created_by": task.created_by,
-                    "workspace_kind": task.workspace_kind or None,
-                    "workspace_path": task.workspace_path,
-                    "branch_name": task.branch_name,
-                    "project_id": task.project_id,
-                    "tenant": task.tenant,
-                    "result": task.result,
-                    "idempotency_key": task.idempotency_key,
-                    "max_runtime_seconds": task.max_runtime_seconds,
-                    "current_run_id": task.current_run_id,
-                    "workflow_template_id": task.workflow_template_id,
-                    "current_step_key": task.current_step_key,
-                    "skills": task.skills,
-                    "model_override": task.model_override,
-                    "max_retries": task.max_retries,
-                    "goal_mode": task.goal_mode or None,
-                    "goal_max_turns": task.goal_max_turns,
-                    "session_id": task.session_id,
-                    "block_kind": task.block_kind,
-                    "block_recurrences": task.block_recurrences or None,
-                    "claim_lock": task.claim_lock,
-                    "worker_pid": task.worker_pid,
-                    "last_heartbeat_at": task.last_heartbeat_at,
-                    "extra": task.extra or None,
-                }
-            ),
+            data=_clean(_task_event_fields(task)),
             created_at=created,
         )
     ]
     events.extend(_child_events(task))
     return events
+
+
+def _task_event_fields(task: HermesKanbanTask) -> dict[str, object]:
+    """Every modelled card field, with empties dropped so the row stays small."""
+    return {
+        "task_id": task.id,
+        "hermes_status": task.status,
+        "assignee": task.assignee,
+        "priority": task.priority or None,
+        "created_by": task.created_by,
+        "workspace_kind": task.workspace_kind or None,
+        "workspace_path": task.workspace_path,
+        "branch_name": task.branch_name,
+        "project_id": task.project_id,
+        "tenant": task.tenant,
+        "result": task.result,
+        "idempotency_key": task.idempotency_key,
+        "max_runtime_seconds": task.max_runtime_seconds,
+        "current_run_id": task.current_run_id,
+        "workflow_template_id": task.workflow_template_id,
+        "current_step_key": task.current_step_key,
+        "skills": task.skills,
+        "model_override": task.model_override,
+        "max_retries": task.max_retries,
+        "goal_mode": task.goal_mode or None,
+        "goal_max_turns": task.goal_max_turns,
+        "session_id": task.session_id,
+        "block_kind": task.block_kind,
+        "block_recurrences": task.block_recurrences or None,
+        "claim_lock": task.claim_lock,
+        "worker_pid": task.worker_pid,
+        "last_heartbeat_at": task.last_heartbeat_at,
+        "extra": task.extra or None,
+    }
 
 
 def _child_events(task: HermesKanbanTask) -> list[MappedJobEvent]:
