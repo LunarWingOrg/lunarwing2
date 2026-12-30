@@ -582,6 +582,14 @@ version; the DNS boundary rests on them:
 > **0.82.0 → 0.85.0 (WI#1188) is not live-verified against this list.** WI#600
 > covered 0.82.0. Re-run this checklist on a live 0.85.0 sidecar before rollout.
 > Holding the previous pin requires the rollback policy above.
+>
+> WI#1313 partially closed the gap on 2026-12-30: local ML-KEM mode reporting
+> and the mode transitions were live-verified, and the three upstream files
+> behind the DNS items below are byte-identical to 0.82.0. The DNS and routing
+> runs and every peer-dependent case remain unrun. See
+> [WI1313_NETBIRD_0850_LIVE_ACCEPTANCE.md](../ops/WI1313_NETBIRD_0850_LIVE_ACCEPTANCE.md).
+> That record also notes the pinned image ships no `nft`, so the sidecar needs a
+> derivative image before the firewall step can succeed.
 
 - **Verify the intended mode on the enrolled sidecar.** Record the image digest,
   local flags and identified peer results for a compatible pair. Check fallback
