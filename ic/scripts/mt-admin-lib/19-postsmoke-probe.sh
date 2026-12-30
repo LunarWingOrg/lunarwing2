@@ -49,9 +49,15 @@
 # socket healthcheck, not an HTTP endpoint.
 #
 # Exit codes (the harness gates on these):
-#   0  every probed surface healthy
+#   0  every probed surface healthy, and every worker lane's selection confirmed
 #   1  at least one surface degraded/unreachable (post-smoke regression)
-#   2  the probe could not run (bad usage, unknown tenant, no runtime, no jq)
+#   2  the probe could not run (bad usage, unknown tenant, no runtime, no jq),
+#      or worker coverage was inconclusive because a lane's selection could not
+#      be confirmed (WI#1316)
+#
+# Precedence: 1 beats 2 beats 0. A measured regression outranks inconclusive
+# coverage; a run that verified only part of the tenant must never read as a
+# clean pass.
 
 POSTSMOKE_LANES=(pebble opencode opencode2 kimi lunardepth)
 POSTSMOKE_WORKER_HEALTH_PORT="${LUNARWING_MT_POSTSMOKE_WORKER_HEALTH_PORT:-8443}"
