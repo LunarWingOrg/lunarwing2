@@ -465,10 +465,21 @@ fn validate_request_options(req: &OpenAiChatRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// Apply the `stop` field, rejecting shapes this gateway cannot honor.
+fn apply_stop_sequences<T>(
+    stop: Option<&serde_json::Value>,
+    mut apply: impl FnMut(Vec<String>) -> T,
+) -> Result<Option<T>, String> {
+    match stop.map(parse_stop).transpose()?.flatten() {
+        Some(stops) => Ok(Some(apply(stops))),
+        None => Ok(None),
+    }
+}
+
 fn build_completion_request(
     req: &OpenAiChatRequest,
     messages: Vec<ChatMessage>,
-) -> CompletionRequest {
+) -> Result<CompletionRequest, String> {
     let mut comp_req = CompletionRequest::new(messages).with_model(req.model.clone());
     if let Some(t) = req.temperature {
         comp_req = comp_req.with_temperature(t);
@@ -476,16 +487,16 @@ fn build_completion_request(
     if let Some(mt) = req.max_tokens {
         comp_req = comp_req.with_max_tokens(mt);
     }
-    if let Some(stops) = req.stop.as_ref().map(parse_stop).transpose()?.flatten() {
-        comp_req.stop_sequences = Some(stops);
+    if let Some(stops) = apply_stop_sequences(req.stop.as_ref(), |s| Some(s))? {
+        comp_req.stop_sequences = stops;
     }
-    comp_req
+    Ok(comp_req)
 }
 
 fn build_tool_request(
     req: &OpenAiChatRequest,
     messages: Vec<ChatMessage>,
-) -> ToolCompletionRequest {
+) -> Result<ToolCompletionRequest, String> {
     let tools = convert_tools(req.tools.as_deref().unwrap_or(&[]));
     let mut tool_req = ToolCompletionRequest::new(messages, tools).with_model(req.model.clone());
     if let Some(t) = req.temperature {
@@ -494,8 +505,10 @@ fn build_tool_request(
     if let Some(mt) = req.max_tokens {
         tool_req = tool_req.with_max_tokens(mt);
     }
-    if let Some(stops) = req.stop.as_ref().map(parse_stop).transpose()?.flatten() {
-        tool_req = tool_req.with_stop_sequences(stops);
+    if let Some(with_stops) =
+        apply_stop_sequences(req.stop.as_ref(), |s| tool_req.with_stop_sequences(s))?
+    {
+        tool_req = with_stops;
     }
     if let Some(choice) = req
         .tool_choice
@@ -506,7 +519,7 @@ fn build_tool_request(
     {
         tool_req = tool_req.with_tool_choice(choice);
     }
-    tool_req
+    Ok(tool_req)
 }
 
 // ---------------------------------------------------------------------------
@@ -553,15 +566,10 @@ pub async fn chat_completions_handler(
     let stream = req.stream.unwrap_or(false);
     let requested_model = req.model.clone();
 
-    // Validate before any provider dispatch on both paths so an unsupported
-    // `stop` / `tool_choice` shape is a loud 400 rather than a silent drop.
-    if let Err(e) = validate_request_options(&req) {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            e,
-            "invalid_request_error",
-        ));
-    }
+    // Reject unsupported `stop` / `tool_choice` shapes before any provider
+    // dispatch on both paths, so they are a loud 400 rather than a silent drop.
+    validate_request_options(&req)
+        .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
 
     if stream {
         return handle_streaming(llm.clone(), req, has_tools)
@@ -577,7 +585,8 @@ pub async fn chat_completions_handler(
     let created = unix_timestamp();
 
     if has_tools {
-        let tool_req = build_tool_request(&req, messages);
+        let tool_req = build_tool_request(&req, messages)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
 
         let resp = llm
             .complete_with_tools(tool_req)
@@ -616,7 +625,8 @@ pub async fn chat_completions_handler(
 
         Ok(Json(response).into_response())
     } else {
-        let comp_req = build_completion_request(&req, messages);
+        let comp_req = build_completion_request(&req, messages)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
 
         let resp = llm.complete(comp_req).await.map_err(map_llm_error)?;
         let model_name = llm.effective_model_name(Some(requested_model.as_str()));
@@ -676,14 +686,16 @@ async fn handle_streaming(
     }
 
     let llm_result = if has_tools {
-        let tool_req = build_tool_request(&req, messages);
+        let tool_req = build_tool_request(&req, messages)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
         LlmResult::WithTools(
             llm.complete_with_tools(tool_req)
                 .await
                 .map_err(map_llm_error)?,
         )
     } else {
-        let comp_req = build_completion_request(&req, messages);
+        let comp_req = build_completion_request(&req, messages)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
         LlmResult::Simple(llm.complete(comp_req).await.map_err(map_llm_error)?)
     };
     let model_name = llm.effective_model_name(Some(requested_model.as_str()));
