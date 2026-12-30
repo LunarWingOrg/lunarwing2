@@ -28,11 +28,14 @@ You do **not** need to clone DarkFi by hand. `build-darkirc` maintains one fixed
 ## Port Registry Requirements
 
 DarkIRC's three port fields were introduced by schema v7. The current registry
-schema is **v14**: v13 dedicated `extended_ports.coord_admin`, and v14 assigns a
-stable, unique, non-secret `darkirc_scope_id` to every DarkIRC-enabled tenant.
-Normal `lunarwing-mt-admin.sh` mutating commands call `ports_registry_init()` and
-migrate older registries through every version to v14 before operating. Do not
-intentionally leave a production registry at an intermediate version.
+schema is **v19**: v13 dedicated `extended_ports.coord_admin`, v14 assigns a
+stable, unique, non-secret `darkirc_scope_id` to every DarkIRC-enabled tenant,
+and v15 through v19 added LunarVoice, the host-global `health_metrics` slot,
+the OpenCode 2 range, LunarDepth and the `vision.mode` record without changing
+any DarkIRC field. Normal `lunarwing-mt-admin.sh` mutating commands call
+`ports_registry_init()` and migrate older registries through every version to
+v19 before operating. Do not intentionally leave a production registry at an
+intermediate version.
 
 | Historical schema | Adds | Standalone migration |
 |-------------------|------|----------------------|
@@ -76,7 +79,7 @@ Use the admin script rather than stopping at the old DarkIRC-specific v7 step:
 
 ```bash
 sudo ic/scripts/lunarwing-mt-admin.sh list-tenants
-jq -e '.version == 14' /etc/lunarwing/ports.json
+jq -e '.version == 19' /etc/lunarwing/ports.json
 jq -e '
   [.tenants | to_entries[]
    | select(.value.enable_darkirc == true)
@@ -87,7 +90,7 @@ jq -e '
 ```
 
 `list-tenants` calls `ports_registry_init()`, which acquires the registry lock and
-runs the full v2 → v14 migration chain before printing tenants. Other normal
+runs the full v2 → v19 migration chain before printing tenants. Other normal
 admin operations that initialize the registry do the same. Migration fails
 closed if an existing DarkIRC scope ID is invalid or duplicated.
 
@@ -665,7 +668,7 @@ flip `enable_darkirc` manually and leave the other surfaces inconsistent.
 
 For each production tenant:
 
-- [ ] `/etc/lunarwing/ports.json` is current schema v14.
+- [ ] `/etc/lunarwing/ports.json` is current schema v19.
 - [ ] `darkirc_adapter`, `darkirc_irc`, and `darkirc_rpc` exist under `.extended_ports`.
 - [ ] The root-owned DarkFi checkout is clean, non-writable, symlink-free, and at the approved revision.
 - [ ] The locked `lunarwing-build` account and host `cargo`/`make`/`taskset`/`setpriv` toolchain are available.
