@@ -299,8 +299,11 @@ Both providers need a local Linux runtime. Rootless Podman is the primary lane;
 the Docker CLI fallback uses the same namespace-join arguments. Both images must
 provide `nft` and the provider health tools.
 
-- NetBird: the default is NetBird 0.82.0 at OCI index digest
-  `sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965`.
+- NetBird: the default was NetBird 0.82.0 at OCI index digest
+  `sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965`
+  when this design landed. The current default is 0.85.0
+  (`sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d`,
+  WI#1188); see `docs/guides/SANDBOX_TUNNEL_NETWORKING.md` for the live pin.
   The image needs an upstream-compatible `netbird` entrypoint, `/dev/net/tun`,
   and an HTTPS management URL. `NET_ADMIN` supports advanced routing,
   `NET_RAW` its raw sockets, and `NET_BIND_SERVICE` its local resolver on port
