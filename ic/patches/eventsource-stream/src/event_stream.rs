@@ -563,7 +563,7 @@ data: test
 
     // RUSTSEC-2026-0733: a valid stream may begin with a UTF-8 byte order
     // mark. Slicing the first chunk at byte index 1 does not land on a char
-    // boundary, so these two cases panicked before the BOM_LEN fix.
+    // boundary, so the BOM cases below panicked before the BOM_LEN fix.
     #[tokio::test]
     async fn leading_bom_is_skipped() {
         assert_eq!(
@@ -590,8 +590,11 @@ data: test
         );
     }
 
+    // The whole BOM arrives in its own first chunk; the following chunks
+    // carry the event. `Utf8Stream` buffers the incomplete leading sequence
+    // and emits the BOM plus nothing else, so the BOM is still stripped.
     #[tokio::test]
-    async fn leading_bom_split_across_chunks() {
+    async fn leading_bom_in_its_own_chunk() {
         assert_eq!(
             EventStream::new(futures::stream::iter(vec![
                 Ok::<_, ()>("\u{feff}"),
@@ -613,6 +616,32 @@ data: test
                     ..Default::default()
                 },
             ]
+        );
+    }
+
+    // The BOM's three bytes are divided across chunk boundaries, so no chunk
+    // ever holds the whole BOM. `Utf8Stream` reassembles the leading
+    // sequence before `EventStream` sees it; unpatched 0.2.3 still slices
+    // that reassembled string at byte index 1 and panics.
+    #[tokio::test]
+    async fn leading_bom_split_across_byte_chunks() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![
+                Ok::<_, ()>(vec![0xEF]),
+                Ok::<_, ()>(vec![0xBB]),
+                Ok::<_, ()>(vec![
+                    0xBF, b'd', b'a', b't', b'a', b':', b' ', b'f', b'i', b'r', b's', b't',
+                    b'\n', b'\n',
+                ]),
+            ]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![Event {
+                event: "message".to_string(),
+                data: "first".to_string(),
+                ..Default::default()
+            }]
         );
     }
 
