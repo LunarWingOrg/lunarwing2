@@ -7701,3 +7701,301 @@ feedback-bundle entry and provenance-map entry; OpenCode 2 needs replacement
 controls for three removed flags and a disposition for the eight new ones; v1
 had no newer release. No protected candidate, scan or exposure-verification job
 ran for this assessment. Any later bump still needs those results on master.
+
+## v2.2.7.0 worker upstream re-check — WI#1309 (2026-12-30)
+
+**Re-check of the three worker pins against upstream for the v2.2.7.0 cycle.**
+Read at `1747d267f` (the `aragents/kimil00p/v2.2.7.0` head). Every figure below
+was re-derived from upstream between **2026-12-30 06:06Z and 06:20Z**: the npm
+packument for `@moonshot-ai/kimi-code` (`dist-tags`, `time`, `engines`,
+`dist.integrity`), its SLSA provenance statements, `git ls-remote --tags` on
+`anomalyco/opencode` and `MoonshotAI/kimi-code`, the GitHub releases API
+`published_at`, and the upstream source at the exact candidate tags.
+**All three pins stay in place.** No candidate image was built, installed, run
+or adopted, so no protected candidate/scan/exposure-verify job exists for this
+item.
+
+Two facts changed since WI#1292 (2026-12-28), and neither unblocks a lane:
+
+1. **opencode2 has a newer release than the one WI#1292 evaluated.** `v2.7.0`
+   exists and is now the newest `v2.*` tag — but it is **still inside its
+   24-hour herd window**, so it is not eligible for adoption at the time of
+   this check.
+2. **kimi-code has a 2.9.x patch that no prior item evaluated.** `2.9.1` shares
+   the current pin's Node floor, so it is the lowest-risk candidate path — but
+   it still fails closed on the reviewed-bundle gate.
+
+### Lane summary
+
+| Lane | Current pin | Newest upstream | Published | 24-hour window | Decision |
+|---|---|---|---|---|---|
+| kimi-code | **2.9.0** @ `914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58` | **2.11.1** (npm `latest`, unchanged) | 2026-12-27 08:08:13Z | closed 2026-12-28 08:08:13Z | **hold** — shared Node 24 floor is still a maintainer decision; `2.9.1` is a new same-floor candidate but has no reviewed bundle |
+| opencode2 | **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2` | **v2.7.0** @ `0bca64a044e2313bc4120aabb9b7eef995dcee1c` | 2026-12-29 08:51:22Z | **closes 2026-12-30 08:51:22Z — not yet closed** | **hold** — inside the herd window, and the four removed worker controls are still removed |
+| opencode v1 | **v1.19.6** @ `f4e363c8295fa90a03dddc451882fffe8fbce357` | **v1.19.6** (unchanged) | 2026-11-17 07:21:32Z | closed 2026-11-18 07:21:32Z | **hold** — nothing newer; lane left in place |
+
+`git ls-remote --tags` on `anomalyco/opencode` confirms v2.7.0 is the newest
+`v2.*` tag, that v2.6.2 still has no upstream tag, and that v1.19.6 is still
+the newest `v1.*` tag. `npm dist-tags` for `@moonshot-ai/kimi-code` is still
+`latest: 2.11.1`; the newest published version overall is the canary
+`2.12.0-canary.20261230020442-cae91a2`, which is not a release.
+
+### kimi-code — **hold**; the Node floor is unchanged, and 2.9.1 is a new same-floor candidate
+
+`latest` is still **2.11.1**, published 2026-12-27 08:08:13Z, so its window
+closed 2026-12-28 08:08:13Z — the herd doctrine does not block it. The registry
+declares `engines.node: ">=24.15.0"` for **2.10.0, 2.10.1, 2.10.2, 2.11.0 and
+2.11.1**; only the 2.9.x line declares `>=22.19.0`. The lane builds and runs
+on the pinned
+`node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da`.
+The lane sets no `engine-strict`, so this is **not** a demonstrated install
+failure — it is that upstream declares 2.10.x+ unsupported below Node 24.15.0,
+and adopting it on the 22.23.4 base would ship an unsupported package into a
+protected worker image. No install was attempted and no runtime failure is
+claimed.
+
+**Node-floor decision: hold, and do not move the shared base in this item.**
+Nothing about that decision changed since WI#1244 or WI#1292: the digest is
+still shared and cross-checked in five places, so a Node 24 move is not
+lane-local — `.gitlab/ci/defaults.yml` `CI_NODE_IMAGE`, `.gitlab/scripts/validate_config.py`
+(`validate_ci_tool_image_pins` → `cross_check_image_digest` against **both**
+`KIMI_DOCKERFILE` and `LUNARDEPTH_DOCKERFILE`, plus `validate_lunardepth_versions`),
+`lunardepth4lunarwing/Dockerfile`, `.gitlab/ci/containers.yml`, and the
+independent verifier `ic/scripts/mt-admin-lib/17-lunardepth.sh`. WI#1292's
+bail-out clause covers exactly this case: it is recorded as a hold rather than
+expanding scope.
+
+**New since WI#1292 — 2.9.1 is a same-floor candidate.** `2.9.1` was published
+2026-12-07 12:56:08Z (window closed 2026-12-08) and declares
+`engines.node: ">=22.19.0"`, the **same** floor as the current 2.9.0 pin. It
+was never evaluated by WI#1244 or WI#1292, both of which only considered the
+2.10.x+/2.11.x line. It needs no Node-floor decision and no LunarDepth
+coordination, which makes it the lowest-risk upgrade path on this lane. What
+the package checks established:
+
+- **Source commit (bump checklist item 7, kimi version-to-commit tie).** The
+  npm SLSA provenance statement for 2.9.1
+  (`/-/npm/v1/attestations/@moonshot-ai%2fkimi-code@2.9.1`) names `gitCommit`
+  `7216a4ce554d24dc36c6584ff3a763d11369764c` in `resolvedDependencies`, built
+  from `refs/heads/release/2026-12-07`; the upstream tag
+  `@moonshot-ai/kimi-code@2.9.1` peels to the same commit. Both sources agree.
+- **Tarball integrity.** The downloaded 2.9.1 tarball's SHA-512 is
+  `bfe6d474c064797c9e2e81bed7d3959ad4fc77646c7c9abb147fa088f8bf61b8d5fd8cc07f0b4c1382dd76d0a995d38bf490ba05394576a22f6e87a735699f97`,
+  identical to the provenance `subject[].digest.sha512` and to the registry's
+  `dist.integrity` (`sha512-v+bUdMBkeXyeLoG+19OVmtT8d2RsfJq7FH+giPi/YbjV/YzAfwtME4LddtCpldOL9JC6BTlFdqIvboenNWmflw==`).
+- **Feedback-disable patch (`scripts/disable_kimi_feedback.ts`).** 2.9.1's
+  `dist/main.mjs` hashes to SHA-256
+  `0161c51fdc97182ef956798ba042a264a0db16f9b4ef0d1803b2533a0a8ac8a7`, which has
+  **no reviewed entry** — `reviewedBundles` stops at `2.9.0` (`eaafdaec…`) and
+  the patch throws on an unreviewed hash. Run unmodified against a 2.9.1
+  bundle the shipped script fails closed with
+  `Error: Kimi 2.9.1 has no reviewed feedback patch`.
+- **Anchors.** Counted against the 2.9.1 bundle with the patch's own anchor
+  strings: `tuiTarget`, `kapRegistration290`, `kapGateway290` and the exact
+  KAP `feedback: true,` line each occur **exactly once**. Starting lines
+  (1-based, counting LF): `tuiTarget` 309919, `kapRegistration290` 437987,
+  `kapGateway290` 418477, KAP capability 425870 — the 2.9.0 bundle gives the
+  same four anchors exactly once at 309907 / 437966 / 418456 / 425849. The
+  feedback-path symbol census is also unchanged between the two bundles
+  (`registerFeedbackRoutes` 2, `openFeedbackGateway` 4, `FeedbackGateway` 7,
+  `feedbackUrl` 26, `requireFeedbackToken` 3, `resolveTarget(modelAlias` 2,
+  `KIMI_CODE_FEEDBACK_BASE_URL` 1, `feedbackProxy` 8).
+  That is a necessary condition for a reviewed entry, **not** a review: the
+  anchor set already drifted once at 2.9.0 (the KAP registration and gateway
+  signature moved), so a 2.9.1 entry still needs the human re-read of both
+  feedback paths.
+- **Provenance map.** `kimicode4lunarwing/kimi-cli/source-ref.json` carries
+  `releases.2.9.0` only, and `.gitlab/scripts/validate_config.py`
+  (`kimi_source_ref_map_errors`) rejects any `KIMI_CODE_VERSION` absent from
+  that `releases` object and cross-checks the lockfile's installed entry.
+  `kimi-cli/package.json` and its lock both say `2.9.0`.
+
+**Before a 2.9.1 bump (none of it done here):** re-read the TUI and KAP
+feedback call sites at the 2.9.1 bundle, then add the reviewed version and
+bundle hash to `reviewedBundles` and a `releases.2.9.1` entry to
+`source-ref.json`. Update `KIMI_CODE_VERSION`, `KIMI_SOURCE_REF`,
+`kimi-cli/package.json` and its lockfile together. Run the in-image
+`verify-source-ref.mjs`, `npm test` and the real-CLI contract checks, including
+the KAP probe. No Node-floor decision and no LunarDepth change is required for
+this path — which is why it is recorded as the recommended next attempt.
+
+**Before a 2.11.1 bump:** everything above, plus the shared Node base decision
+with LunarDepth. All of it remains outstanding.
+
+### opencode2 — **hold**: v2.7.0 is newer than the evaluated v2.6.7, still inside its window, and the removed controls are still removed
+
+The pin stays at **v2.5.1** @ `d98c6c183c72d0f9aa66108721b2a27c04936df2`.
+
+**v2.7.0 is not yet eligible.** `v2.7.0` `0bca64a044e2313bc4120aabb9b7eef995dcee1c`
+was published 2026-12-29 08:51:22Z (release `created_at` 2026-12-29 06:59:19Z,
+`prerelease: false`), so its 24-hour herd window closes **2026-12-30
+08:51:22Z** — after this check at 06:06Z. Under the standing doctrine it cannot
+be adopted yet regardless of its technical merits. v2.6.7
+`e78283a2217c8c7501c5b45a4687ab1781f8e8c2` (published 2026-12-22 10:06:34Z)
+remains the newest window-eligible release, and the WI#1292 hold on it stands.
+
+**The registry moved twice.** `packages/schema/src/config/flag.ts` at v2.7.0
+hashes to `721936173eac153e8fd1dc70db474700bc80890fc1d7f3ced62f790432654f0d`
+(reviewed v2.5.1 text: `452b4276…`) and the registry is back to **22 keys** —
+the same *count* as v2.5.1 but a different *set*:
+
+- **Removed since v2.5.1 (six):** `compaction_jobs`, `env_secrets`,
+  `identities`, `litellm`, `mcp_skills`, `opencode_api`.
+- **Added since v2.5.1 (six):** `bifrost`, `portkey`, `session_asset`,
+  `side_threads`, `sidebar_multi_select`, `tool_updates`.
+- **Relative to v2.6.7:** `side_threads` and `tool_updates` are new;
+  `codemode_shell_timeout`, `compaction_jobs`, `litellm_gateways`,
+  `no_project`, `opencode_api` and `subagent_join` are gone. The v2.6.7
+  replacement flag `litellm_gateways` did **not** survive to v2.7.0, so it must
+  not be treated as a durable substitute for the removed `litellm`.
+
+**The four controls WI#1292 flagged are all still removed at v2.7.0**, and two
+more joined them. Zero `Flag.enabled("<key>")` read sites remain in
+`packages/{cli,server,schema,core}/src` for `mcp_skills`, `identities`,
+`litellm` or `env_secrets`.
+
+**The bump fails closed before any policy decision is taken.** The
+repository's own gate was run unmodified against a v2.7.0 checkout:
+
+```
+FATAL: packages/core/src/flag/resolve.ts differs from the reviewed v2.5.1 text —
+the wrapper's OPENCODE_FLAGS pin is unverified for this source; re-read the flag
+code and update this anchor in the same commit (checklist item 7). registry keys:
+new: ['bifrost', 'portkey', 'session_asset', 'side_threads',
+'sidebar_multi_select', 'tool_updates'], gone: ['compaction_jobs', 'env_secrets',
+'identities', 'litellm', 'mcp_skills', 'opencode_api']
+```
+
+The same script run unmodified against a v2.5.1 checkout passes clean, so the
+failure is source drift and not a broken harness. `compile_out_remote_tunnel.py`
+stops at `check_flag_pin_anchor` on the first drifted digest, and
+`exposure_policy_assert.py`'s `check_flag_registry` independently rejects any
+wrapper negative that is not a reviewed registry key — so the wrapper pin line,
+both `REVIEWED_FLAGS` copies (asserted identical) and `WRAPPER_CODE_DIGEST` must
+be rewritten in the same commit.
+
+**What still holds at v2.7.0**, checked against the candidate source so the next
+attempt knows what does *not* need re-review:
+
+- `packages/core/src/flag.ts` (`f1f55f45…`) is **byte-identical** to the
+  reviewed v2.5.1 digest.
+- `packages/core/src/flag/resolve.ts` **did** move:
+  `f1ac353f…` → `9c960d9930e663721c10044a2c5836df8e874ca41ed0dfa3fae7eefeca63bd46`.
+  The resolver now reads each `experimental.<key>` from the highest-priority
+  document that sets *that key*, through a `latest(key)` helper, instead of
+  taking one whole `experimental` block. `ConfigFlag.aliases` and the removed
+  aliases export/fallback are still absent (0 occurrences in all three files).
+- `packages/core/src/plugin/provider/opencode.ts` moved
+  (`da506a29…` → `888cbc70…`), but the two-statement Console watch gate is
+  unchanged: both `WATCH_GATE_LINES` are present and there is still exactly one
+  gated and one total `syncWatches(` call.
+- `WATCH_FILE_COUNTS` still measures `OpencodeWatches: 3`,
+  `Flag.Overrides: 1` across the scanned
+  `packages/{cli,server,schema,core}/src` tree — reproduced with the gate's own
+  `scan_sources`, which reports the same counts at v2.5.1 and v2.7.0.
+- The MCP-events compile-out still applies: exactly one `events: true,` in the
+  scanned tree, the reviewed `MCP_CONNECT_BLOCK` occurs once in
+  `packages/core/src/mcp/connection.ts`, and all four
+  `MCP_CLIENT_EVENT_ANCHORS` occur exactly once in
+  `packages/core/src/mcp/client.ts`. Run in isolation against v2.7.0 the stage
+  reports `disabled MCP events in packages/core/src/mcp/connection.ts`.
+- The OpenTunnel stub surface is unchanged: `packages/cli/src/services/remote-tunnel.ts`
+  is present, importers still use exactly `RemoteTunnel.ensure`, `.hostname`
+  and `.run` (nothing beyond `STUB_EXPORTS`), `@opentunnel/client` is still
+  declared, and no file imports an `@opentunnel/*` specifier once stubbed.
+
+**Fate of the six removed controls at v2.7.0** (source-read dispositions, not
+image evidence):
+
+| Flag | v2.5.1 gate | v2.7.0 source | Consequence for the lane |
+|---|---|---|---|
+| `mcp_skills` | `packages/core/src/mcp/index.ts:443` `Flag.enabled("mcp_skills")` | No read remains; `packages/core/src/mcp/index.ts:1057` and `:1218` pass `skills: true` unconditionally (the `mcp_apps` gate survives at `:451`). | The worker can no longer use the flag to exclude skills from configured MCP servers (`context7` and `exa` in `config/opencode2.json`). |
+| `identities` | `packages/core/src/identity.ts:208,304` `flags.enabled("identities")` | No flag read remains in `packages/core/src/identity.ts`; the module still reads configured identities. | The worker loses its flag for disabling use of configured identities in request headers. No remote access to an unconfigured identity's token was demonstrated. |
+| `litellm` | `packages/core/src/plugin/provider/litellm.ts:164` `if (!(yield* Flag.enabled("litellm"))) return` | No flag read remains in the plugin; the `/.well-known/litellm-cli-auth` browser flow remains (`:588`) and the v2.6.7 replacement `litellm_gateways` is itself gone. | The worker loses its flag for disabling LiteLLM sign-in, and no v2.7.0 flag replaces it. |
+| `env_secrets` | Registry key at v2.5.1, pinned off by the wrapper | The experiment was **removed**: `packages/core/src/env-secret/sql.ts:6` is `@deprecated`/unused. | The surface is gone upstream, so the negative is now a no-op — but it still has to leave the wrapper pin, `REVIEWED_FLAGS` and `PINNED_OFF_FLAGS` together. |
+| `opencode_api` | `packages/core/src/session/context.ts:184`, `packages/core/src/plugin/skill.ts:34` `Flag.enabled("opencode_api")` | No flag read remains; the gate became a **permission action** — `PermissionPolicy.isActionDenied(policy, "opencode_api")` in `packages/core/src/plugin/skill.ts:46`, with a deny pushed at `packages/core/src/plugin/plan.ts:36` and checks in `packages/core/src/codemode/{fetch,api}.ts`. | A managed-config `permissions` deny is a plausible replacement for the lost flag — **new since WI#1292** and worth evaluating. The lane's `config/opencode2.json` `permissions` array currently carries only three `shell` denies. |
+| `compaction_jobs` | `packages/core/src/session/compaction.ts:519,966` `flags.enabled("compaction_jobs")` | The key is entirely absent from the scanned tree. | The feature is unconditional upstream; there is no flag left to pin off. |
+
+**New flags at v2.7.0** (read sites in the scanned tree; UI-only flags have none):
+
+| Flag | Read sites | Surface |
+|---|---|---|
+| `bifrost` | `packages/core/src/plugin/provider/bifrost.ts:97` | Provider/gateway connect surface — candidate for pinning off. |
+| `portkey` | `packages/core/src/plugin/provider/portkey.ts:73` | Provider/gateway connect surface — candidate for pinning off. |
+| `session_asset` | `packages/server/src/handlers/session.ts:62` | Server-side session asset index — persistence surface, candidate for pinning off. |
+| `tool_updates` | `packages/core/src/session/model-request.ts:552`, `packages/core/src/model-resolver.ts:676` | Mid-conversation tool replacement; not an exposure surface. |
+| `side_threads` | none | Session forking; no read site in the scanned tree. |
+| `sidebar_multi_select` | none | Desktop/web sidebar UI; no read site in the scanned tree. |
+
+**What a v2.7.0 bump would require** (none of it is done here):
+
+1. Wait for the herd window to close at 2026-12-30 08:51:22Z, then re-run
+   this source read — v2.7.1 or later may already be out.
+2. Replace the still-live lost controls before updating the registry and digest
+   checks: `mcp_skills` needs an MCP-skills compile-out or a managed-policy
+   denial in the image; `identities` needs an identity-service compile-out or a
+   config-layer denial; `litellm` needs the plugin compiled out or a provider
+   deny; `opencode_api` is the one with a candidate replacement, since upstream
+   moved it to a permission action that the lane's managed `permissions` array
+   could deny. Updating `REVIEWED_FLAGS` alone would leave the wrapper
+   referencing four unknown keys and the source digest check failing.
+3. Re-review the six new flags and pin off any that is an instruction,
+   credential, provider, relay or persistence surface — `session_asset`,
+   `portkey` and `bifrost` at minimum.
+4. Rewrite the wrapper pin line and re-review `WRAPPER_CODE_DIGEST`, both
+   `REVIEWED_FLAGS` copies, the two assert fixtures, the
+   `FLAG_FILE_DIGESTS` anchor for the drifted resolver and registry, and the
+   tunnel-registry prose in the same commit.
+5. Re-run `scripts/console_policy_eval.py` against a **built candidate image**
+   (it needs the real binary and a loopback fake Console; it cannot run against
+   a source checkout, and this item has no image).
+6. Re-check `exposure_policy_assert.py --binary` / `--image-filesystem`,
+   `scripts/runtime_smoke.py` and the SDK-surface gate against the candidate,
+   since `@opencode/client` types move with the tag.
+
+### opencode v1 — re-checked, left in place
+
+`git ls-remote --tags` lists **v1.19.6** as the newest `v1.*` tag (published
+2026-11-17 07:21:32Z) and the pin
+`f4e363c8295fa90a03dddc451882fffe8fbce357` did not move. Per the standing
+position (maintainer, 2026-11-01) the lane was neither retired nor reviewed
+toward retirement, and nothing in `opencode4lunarwing/` changed.
+
+### Applicable protected jobs for a future bump
+
+No image changed in this item, so no job ran. Recorded so the next bump knows
+which gates apply to which lane (from `.gitlab/ci/containers.yml` and
+`.gitlab/ci/security.yml`, with the promotion `needs` enforced by
+`.gitlab/scripts/validate_config.py`):
+
+| Lane | Candidate | Scan | SSH probe | SSH negative control | Exposure verify |
+|---|---|---|---|---|---|
+| opencode2 | `worker-opencode2-candidate` | `worker-opencode2-scan` | `worker-opencode2-ssh-probe` | `worker-opencode2-ssh-negative-control` | `worker-opencode2-exposure-verify` + `worker-buildkit-parser-policy-guard` |
+| kimi | `worker-kimi-candidate` | `worker-kimi-scan` | `worker-kimi-ssh-probe` | none — kimi is excluded from the socket (WI#1128) | none lane-specific; `worker-exposure-policy-guard` covers the shell lane |
+| opencode v1 | `worker-opencode-candidate` | `worker-opencode-scan` | `worker-opencode-ssh-probe` | `worker-opencode-ssh-negative-control` | none lane-specific |
+
+Image promotion and tenant operations stay separate: a bump must not run
+`worker-*-promote` and a tenant build/upgrade in the same change.
+
+### Scope of this assessment
+
+- **All three lanes hold** — recorded as decisions, with the evidence needed to
+  take them later. No pin, Dockerfile, wrapper, checker or lockfile moved.
+- **Herd doctrine** — the opencode2 candidate read happened *inside* its window
+  (v2.7.0 closes 2026-12-30 08:51:22Z); the kimi candidates were both read
+  after theirs closed. No build, execution or adoption took place.
+- **Workers must never self-expose (WI#357)** — the v2.5.1 controls remain in
+  place; a future candidate must pass the full compile-out and image checks.
+- **Kimi's in-image `npm test` gate** — no candidate image was built, so the
+  gate was not run.
+
+### Consequence for the acceptance criteria
+
+Keep the existing pins. Kimi has two distinct paths: `2.9.1` needs only a
+reviewed feedback-bundle entry and a `source-ref.json` entry (no Node-floor
+decision, no LunarDepth coordination) and is the recommended next attempt;
+`2.11.1` additionally needs the shared Node decision. OpenCode 2 needs
+replacement controls for the removed flags — with `opencode_api` now a
+permission action rather than a flag — plus dispositions for the six new flags,
+and v2.7.0 is not window-eligible until 2026-12-30 08:51:22Z. v1 had no newer
+release. No protected candidate, scan or exposure-verification job ran for this
+assessment; any later bump still needs those results on master.
