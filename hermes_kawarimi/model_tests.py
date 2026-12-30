@@ -11,6 +11,8 @@ from hermes_kawarimi.model import (
     HermesSession,
     MappedAgent,
     MappedConversation,
+    MappedJob,
+    MappedJobEvent,
     MappedMemoryDoc,
     MappedMessage,
 )
@@ -50,12 +52,24 @@ class MappedCountsTest(unittest.TestCase):
                 "memory_docs": 1,
                 "conversations": 1,
                 "messages": 1,
+                "jobs": 0,
+                "job_events": 0,
                 "secrets": 0,
                 "settings": 0,
                 "skills": 0,
                 "provider_facts": 0,
             },
         )
+
+    def test_job_events_are_summed_across_jobs(self) -> None:
+        job = MappedJob(id="j1", title="t", description="d", status="pending")
+        job.events = [
+            MappedJobEvent(id=1, event_type="hermes_task", data={}),
+            MappedJobEvent(id=2, event_type="hermes_comment", data={}),
+        ]
+        agent = MappedAgent(jobs=[job])
+        self.assertEqual(agent.counts()["jobs"], 1)
+        self.assertEqual(agent.counts()["job_events"], 2)
 
     def test_provider_facts_are_summed_per_provider(self) -> None:
         agent = MappedAgent(provider_facts={"mem0": 7062, "enfold": 6})

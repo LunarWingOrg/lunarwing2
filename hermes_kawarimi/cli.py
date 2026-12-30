@@ -12,9 +12,10 @@ tenant and writes to it, so it needs root on a LunarWing host.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 
-from hermes_kawarimi import __version__
+from hermes_kawarimi import __version__, workspace_files
 from hermes_kawarimi.config import ImportPlan, ImportPlanFormatError
 from hermes_kawarimi.extract import extract
 from hermes_kawarimi.mapper import map_agent
@@ -52,7 +53,7 @@ except Exception:  # rich not installed
 # --------------------------------------------------------------------------- #
 
 
-def _render_report(source: str, mapped: MappedAgent) -> None:
+def _render_report(source: str, mapped: MappedAgent, extra: list[str] | None = None) -> None:
     counts = mapped.counts()
     out(f"[bold]Hermes agent:[/bold] {source}")
     out("")
@@ -60,6 +61,8 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
     out(f"  memory documents : {counts['memory_docs']}")
     out(f"  conversations    : {counts['conversations']}")
     out(f"  messages         : {counts['messages']}")
+    out(f"  agent jobs       : {counts['jobs']}")
+    out(f"  job events       : {counts['job_events']}")
     out(f"  secrets          : {counts['secrets']}")
     out(f"  settings         : {counts['settings']}")
     out(f"  skills           : {counts['skills']}")
@@ -70,7 +73,7 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
         out("[bold]Memory providers[/bold] (facts -> memory_documents, one row each):")
         for provider in sorted(mapped.provider_facts):
             out(f"  - {provider}: {mapped.provider_facts[provider]} fact(s)")
-        out("  [dim]Vectors are not imported; LunarWing re-embeds in-runtime.[/dim]")
+        out("  [dim]Vectors are regenerated when tenant embeddings are enabled.[/dim]")
 
     if mapped.memory_docs:
         out("")
@@ -89,6 +92,8 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
 
     if mapped.skills:
         _render_skills(mapped.skills)
+
+    _render_workspace_copy(source, extra)
 
     if mapped.warnings:
         out("")
@@ -174,6 +179,21 @@ def _render_skills(skills: list[MappedSkill]) -> None:
             out(f"  … and {total - shown} more")
 
 
+def _render_workspace_copy(source: str, extra: list[str] | None) -> None:
+    """Report the plain files the copy phase would carry."""
+    from pathlib import Path
+
+    roots = workspace_files.source_roots(Path(source), extra)
+    if not roots:
+        return
+    out("")
+    out("[bold]Workspace files[/bold] (copied into <base>/workspace):")
+    for report in workspace_files.plan_copy(roots).reports:
+        out(f"  - {report.source} ({report.files_planned} file(s), {len(report.skipped)} skipped)")
+    out("  [dim]Row-owned names (SOUL.md, memories/, skills/, SQLite stores) and "
+        "plaintext credentials are skipped.[/dim]")
+
+
 def _dry_run_unreachable(skill: MappedSkill) -> str | None:
     """Preview the mapped skill under stock limits; flag unavailable checks."""
     body = prompt_content(skill.skill_md)
@@ -193,9 +213,13 @@ def _dry_run_unreachable(skill: MappedSkill) -> str | None:
 
 
 def _extract_and_map(
-    source: str | None, include_archived: bool = False
+    source: str | None,
+    include_archived: bool = False,
+    mem0_api_base: str = "",
 ) -> tuple[str, MappedAgent]:
-    snap = extract(source, include_archived=include_archived)
+    snap = extract(
+        source, include_archived=include_archived, mem0_api_base=mem0_api_base
+    )
     mapped = map_agent(snap)
     return snap.source_path, mapped
 
@@ -207,29 +231,60 @@ def _extract_and_map(
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     source_path, mapped = _extract_and_map(
-        args.source, include_archived=getattr(args, "include_archived", False)
+        args.source,
+        include_archived=getattr(args, "include_archived", False),
+        mem0_api_base=getattr(args, "mem0_api_base", ""),
     )
     _render_report(source_path, mapped)
     return 0
 
 
-def _cmd_import(args: argparse.Namespace) -> int:
-    try:
-        plan = _plan_from_args(args)
-    except (ImportPlanFormatError, OSError, ValueError) as exc:
-        out(f"[red]error:[/red] {exc}")
-        return 2
-    err = plan.validate()
-    if err:
-        out(f"[red]error:[/red] {err}")
-        return 2
+def _cmd_wizard(args: argparse.Namespace) -> int:
+    """Guided import: ask for every choice, validate, then run or save."""
+    from hermes_kawarimi import wizard
 
-    source_path, mapped = _extract_and_map(
-        plan.source or None, include_archived=plan.include_archived
-    )
-    _render_report(source_path, mapped)
-    out("")
-    out(f"[bold]Target tenant:[/bold] {plan.tenant}  (owner scope = tenant)")
+    try:
+        result = wizard.run_wizard(_plan_from_args(args), save_path=args.save, out=out)
+    except (KeyboardInterrupt, EOFError):
+        out("[yellow]Cancelled. Nothing written.[/yellow]")
+        return 130
+
+    if not result.validation.ok:
+        out("")
+        out("[red]Not running:[/red]")
+        for error in result.validation.errors:
+            out(f"  x {error}")
+        return 2
+    if not result.confirmed:
+        out("")
+        out("[bold cyan]Cancelled. Nothing written.[/bold cyan]")
+        return 0
+
+    args.save = result.save_path
+    return _cmd_import(args, plan=result.plan, mapped=result.mapped)
+
+
+def _cmd_import(
+    args: argparse.Namespace,
+    *,
+    plan: ImportPlan | None = None,
+    mapped: MappedAgent | None = None,
+) -> int:
+    if plan is None:
+        plan = _plan_from_args(args)
+        err = plan.validate()
+        if err:
+            out(f"[red]error:[/red] {err}")
+            return 2
+
+        source_path, mapped = _extract_and_map(
+            plan.source or None,
+            include_archived=plan.include_archived,
+            mem0_api_base=plan.mem0_api_base,
+        )
+        _render_report(source_path, mapped, plan.copy_dir_list())
+        out("")
+        out(f"[bold]Target tenant:[/bold] {plan.tenant}  (owner scope = tenant)")
 
     if args.save:
         plan.to_json(args.save)
@@ -237,7 +292,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
     if not plan.apply:
         out("")
-        out("[bold cyan]DRY RUN[/bold cyan] — no changes made. Planned steps on --apply:")
+        out("[bold cyan]DRY RUN[/bold cyan] — no tenant changes. Planned steps on --apply:")
         for step in _planned_steps(plan):
             out(f"  {step}")
         out("")
@@ -280,8 +335,10 @@ def _planned_steps(plan: ImportPlan) -> list[str]:
         f"1. add-tenant {plan.tenant} --no-health (+ workers) + build-tenant + install-wasm",
         "2. start-tenant (create DB schema via migrations)",
         "3. stop-writers (verified writer quiescence) then stop-tenant",
-        "4. populate memory_documents / conversations / settings + encrypt secrets",
-        f"5. {final}",
+        ("4. populate PostgreSQL documents / conversations / agent_jobs / settings "
+         "+ encrypt secrets + index chunks (embeddings if configured)"),
+        "5. install skills + copy workspace files",
+        f"6. {final}",
     ]
 
 
@@ -294,7 +351,8 @@ def _plan_from_args(args: argparse.Namespace) -> ImportPlan:
         plan.source = args.source
     if args.tenant:
         plan.tenant = args.tenant
-    plan.apply = plan.apply or bool(args.apply)
+    # A saved plan describes a previous decision, not consent for this run.
+    plan.apply = bool(args.apply)
     plan.start = plan.start or bool(args.start)
     plan.force = plan.force or bool(args.force)
     plan.docker_group = plan.docker_group or bool(args.docker_group)
@@ -308,6 +366,14 @@ def _plan_from_args(args: argparse.Namespace) -> ImportPlan:
         plan.tensorzero_url = args.tensorzero_url
     if args.llm_model:
         plan.llm_model = args.llm_model
+    if getattr(args, "mem0_api_base", ""):
+        plan.mem0_api_base = args.mem0_api_base
+    elif args.command != "wizard" and plan.mem0_api_base:
+        out("Skipping saved Mem0 URL; supply --mem0-api-base to authorize this read.")
+        plan.mem0_api_base = ""
+    copy_dirs = [d for d in getattr(args, "copy_dirs", []) if d and d.strip()]
+    if copy_dirs:
+        plan.copy_dirs = json.dumps(copy_dirs)
     return plan
 
 
@@ -331,9 +397,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also import retired skills from dot-dirs (.archive/, ...)",
     )
+    insp.add_argument(
+        "--mem0-api-base",
+        default="",
+        help="read an API-backed Mem0 store from this base URL "
+        "(default: no API read; the home's own MEM0_HOST is never used)",
+    )
     insp.set_defaults(func=_cmd_inspect)
 
     imp = sub.add_parser("import", help="import a Hermes agent (dry-run unless --apply)")
+    _add_import_flags(imp)
+    imp.set_defaults(func=_cmd_import)
+    wiz = sub.add_parser("wizard", help="guided import with a preview and confirmation")
+    _add_import_flags(wiz)
+    wiz.set_defaults(func=_cmd_wizard)
+    return parser
+
+
+def _add_import_flags(imp: argparse.ArgumentParser) -> None:
     imp.add_argument("--source", help="Hermes home dir (default: $HERMES_HOME or ~/.hermes)")
     imp.add_argument("--tenant", help="target LunarWing tenant name (also the owner scope)")
     imp.add_argument("--apply", action="store_true", help="execute (default: dry-run)")
@@ -354,11 +435,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also import retired skills from dot-dirs (.archive/, ...)",
     )
-    imp.set_defaults(func=_cmd_import)
-    return parser
+    imp.add_argument(
+        "--mem0-api-base",
+        default="",
+        help="read an API-backed Mem0 store from this base URL "
+        "(default: no API read; the home's own MEM0_HOST is never used)",
+    )
+    imp.add_argument(
+        "--copy-dir",
+        action="append",
+        default=[],
+        dest="copy_dirs",
+        help="extra source directory to copy into the tenant workspace (repeatable)",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (ImportPlanFormatError, OSError, ValueError, workspace_files.WorkspaceCopyError) as exc:
+        out(f"[red]error:[/red] {exc}")
+        return 2
