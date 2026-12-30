@@ -157,6 +157,14 @@ def embed_batch(settings: EmbeddingSettings, texts: list[str]) -> list[list[floa
         return []
     if not settings.usable:
         raise EmbeddingError(settings.unsupported or "embeddings are not enabled")
+    _reject_oversized(texts)
+
+    payload = {"model": settings.model, "input": texts}
+    data = _post(_embed_url(settings), payload, settings.api_key)
+    return _check_vectors(_vectors_from(settings, data), texts, settings.dimension)
+
+
+def _reject_oversized(texts: list[str]) -> None:
     for text in texts:
         if len(text) > MAX_INPUT_LENGTH:
             raise EmbeddingError(
@@ -164,26 +172,33 @@ def embed_batch(settings: EmbeddingSettings, texts: list[str]) -> list[list[floa
                 "the provider rejects it"
             )
 
-    if settings.provider == "ollama":
-        payload = {"model": settings.model, "input": texts}
-        data = _post(f"{settings.base_url}/api/embed", payload, settings.api_key)
-        vectors = data.get("embeddings")
-    else:
-        payload = {"model": settings.model, "input": texts}
-        data = _post(f"{settings.base_url}/v1/embeddings", payload, settings.api_key)
-        items = data.get("data")
-        vectors = (
-            [item.get("embedding") for item in items] if isinstance(items, list) else None
-        )
 
+def _embed_url(settings: EmbeddingSettings) -> str:
+    """The endpoint the runtime's provider would call for these settings."""
+    if settings.provider == "ollama":
+        return f"{settings.base_url}/api/embed"
+    return f"{settings.base_url}/v1/embeddings"
+
+
+def _vectors_from(settings: EmbeddingSettings, data: dict[str, object]) -> object:
+    """Pull the vector list out of whichever envelope this provider returns."""
+    if settings.provider == "ollama":
+        return data.get("embeddings")
+    items = data.get("data")
+    if not isinstance(items, list):
+        return None
+    return [item.get("embedding") for item in items if isinstance(item, dict)]
+
+
+def _check_vectors(
+    vectors: object, texts: list[str], dimension: int
+) -> list[list[float]]:
     if not isinstance(vectors, list) or len(vectors) != len(texts):
         raise EmbeddingError("provider returned no usable embedding list")
     for vector in vectors:
-        if not isinstance(vector, list) or len(vector) != settings.dimension:
-            raise EmbeddingError(
-                f"provider returned {len(vector) if isinstance(vector, list) else '?'} dims, "
-                f"expected {settings.dimension}"
-            )
+        if not isinstance(vector, list) or len(vector) != dimension:
+            got = len(vector) if isinstance(vector, list) else "?"
+            raise EmbeddingError(f"provider returned {got} dims, expected {dimension}")
     return [[float(value) for value in vector] for vector in vectors]
 
 
