@@ -12,11 +12,12 @@ tenant and writes to it, so it needs root on a LunarWing host.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 
 from hermes_kawarimi import __version__
 from hermes_kawarimi.config import ImportPlan, ImportPlanFormatError
-from hermes_kawarimi.extract import extract
+from hermes_kawarimi.extract import extract, resolve_source
 from hermes_kawarimi.mapper import map_agent
 from hermes_kawarimi.model import MappedAgent, MappedSkill
 from hermes_kawarimi.skills_install import (
@@ -60,6 +61,8 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
     out(f"  memory documents : {counts['memory_docs']}")
     out(f"  conversations    : {counts['conversations']}")
     out(f"  messages         : {counts['messages']}")
+    out(f"  agent jobs       : {counts['jobs']}")
+    out(f"  job events       : {counts['job_events']}")
     out(f"  secrets          : {counts['secrets']}")
     out(f"  settings         : {counts['settings']}")
     out(f"  skills           : {counts['skills']}")
@@ -89,6 +92,8 @@ def _render_report(source: str, mapped: MappedAgent) -> None:
 
     if mapped.skills:
         _render_skills(mapped.skills)
+
+    _render_workspace_copy(source, mapped)
 
     if mapped.warnings:
         out("")
@@ -174,6 +179,29 @@ def _render_skills(skills: list[MappedSkill]) -> None:
             out(f"  … and {total - shown} more")
 
 
+def _render_workspace_copy(source: str, mapped: MappedAgent) -> None:
+    """Report the plain files the copy phase would carry."""
+    from pathlib import Path
+
+    from hermes_kawarimi import workspace_files
+
+    try:
+        roots = workspace_files.source_roots(Path(source))
+    except workspace_files.WorkspaceCopyError as exc:
+        out("")
+        out(f"[bold yellow]Workspace files:[/bold yellow] {exc}")
+        return
+    if not roots:
+        return
+    out("")
+    out("[bold]Workspace files[/bold] (copied into <base>/workspace):")
+    for root in roots:
+        files = sum(1 for path in root.rglob("*") if path.is_file() and not path.is_symlink())
+        out(f"  - {root} ({files} file(s))")
+    out("  [dim]Row-owned names (SOUL.md, memories/, skills/, SQLite stores) and "
+        "plaintext credentials are skipped.[/dim]")
+
+
 def _dry_run_unreachable(skill: MappedSkill) -> str | None:
     """Preview the mapped skill under stock limits; flag unavailable checks."""
     body = prompt_content(skill.skill_md)
@@ -219,22 +247,64 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_import(args: argparse.Namespace) -> int:
-    try:
-        plan = _plan_from_args(args)
-    except (ImportPlanFormatError, OSError, ValueError) as exc:
-        out(f"[red]error:[/red] {exc}")
-        return 2
-    err = plan.validate()
-    if err:
-        out(f"[red]error:[/red] {err}")
-        return 2
+def _cmd_wizard(args: argparse.Namespace) -> int:
+    """Guided import: ask for every choice, validate, then run or save."""
+    from hermes_kawarimi import wizard
 
-    source_path, mapped = _extract_and_map(
-        plan.source or None,
-        include_archived=plan.include_archived,
-        mem0_api_base=plan.mem0_api_base,
-    )
+    try:
+        result = wizard.run_wizard(out=out)
+    except KeyboardInterrupt:
+        out("[yellow]cancelled[/yellow]")
+        return 130
+
+    if not result.validation.ok:
+        out("")
+        out("[red]Not running:[/red]")
+        for error in result.validation.errors:
+            out(f"  x {error}")
+        return 2
+    if not result.confirmed:
+        out("")
+        out("[bold cyan]Nothing written.[/bold cyan] Re-run with the saved plan to execute.")
+        return 0
+
+    args.source = result.plan.source
+    args.tenant = result.plan.tenant
+    args.apply = result.plan.apply
+    args.start = result.plan.start
+    args.force = result.plan.force
+    args.mem0_api_base = result.plan.mem0_api_base
+    args.include_archived = result.plan.include_archived
+    return _cmd_import(args, plan=result.plan, mapped=result.mapped)
+
+
+def _cmd_import(
+    args: argparse.Namespace,
+    *,
+    plan: ImportPlan | None = None,
+    mapped: MappedAgent | None = None,
+) -> int:
+    if plan is None:
+        try:
+            plan = _plan_from_args(args)
+        except (ImportPlanFormatError, OSError, ValueError) as exc:
+            out(f"[red]error:[/red] {exc}")
+            return 2
+        err = plan.validate()
+        if err:
+            out(f"[red]error:[/red] {err}")
+            return 2
+
+        source_path, mapped = _extract_and_map(
+            plan.source or None,
+            include_archived=plan.include_archived,
+            mem0_api_base=plan.mem0_api_base,
+        )
+    else:
+        # The wizard already extracted, mapped and validated this agent;
+        # redoing it would double the work and could drift from what the
+        # operator confirmed.
+        source_path = resolve_source(plan.source or None)
     _render_report(source_path, mapped)
     out("")
     out(f"[bold]Target tenant:[/bold] {plan.tenant}  (owner scope = tenant)")
@@ -284,13 +354,35 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 def _planned_steps(plan: ImportPlan) -> list[str]:
     final = f"start-tenant {plan.tenant}" if plan.start else "leave STAGED (stopped)"
+    backend = "libSQL file" if plan_uses_libsql(plan) else "PostgreSQL"
     return [
         f"1. add-tenant {plan.tenant} --no-health (+ workers) + build-tenant + install-wasm",
         "2. start-tenant (create DB schema via migrations)",
         "3. stop-writers (verified writer quiescence) then stop-tenant",
-        "4. populate memory_documents / conversations / settings + encrypt secrets",
-        f"5. {final}",
+        f"4. populate memory_documents / conversations / agent_jobs / settings "
+        f"+ encrypt secrets + regenerate chunk embeddings ({backend})",
+        "5. install skills + copy workspace files",
+        f"6. {final}",
     ]
+
+
+def plan_uses_libsql(plan: ImportPlan) -> bool:
+    """True when the tenant env names a libSQL backend.
+
+    The backend lives in the tenant's env file, which only exists after
+    provisioning, so this is a best-effort read used for the dry-run wording
+    only — the loader resolves it authoritatively.
+    """
+    if not plan.tenant:
+        return False
+    try:
+        from lunarwing_mt_onboard import secrets_ops
+
+        env = secrets_ops.parse_tenant_env(plan.tenant)
+    except Exception:  # not provisioned, no root, no mt-admin
+        return False
+    backend = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
+    return backend in ("libsql", "turso", "sqlite")
 
 
 def _plan_from_args(args: argparse.Namespace) -> ImportPlan:
@@ -318,6 +410,9 @@ def _plan_from_args(args: argparse.Namespace) -> ImportPlan:
         plan.llm_model = args.llm_model
     if getattr(args, "mem0_api_base", ""):
         plan.mem0_api_base = args.mem0_api_base
+    copy_dirs = [d for d in getattr(args, "copy_dirs", []) if d and d.strip()]
+    if copy_dirs:
+        plan.copy_dirs = json.dumps(copy_dirs)
     return plan
 
 
@@ -376,7 +471,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="read an API-backed Mem0 store from this base URL "
         "(default: no API read; the home's own MEM0_HOST is never used)",
     )
+    imp.add_argument(
+        "--copy-dir",
+        action="append",
+        default=[],
+        dest="copy_dirs",
+        help="extra source directory to copy into the tenant workspace (repeatable)",
+    )
     imp.set_defaults(func=_cmd_import)
+
+    wiz = sub.add_parser(
+        "wizard", help="guided import: ask for every choice, validate, then run or save"
+    )
+    wiz.add_argument("--source", help="pre-fill the Hermes home directory")
+    wiz.add_argument("--tenant", help="pre-fill the target tenant name")
+    wiz.add_argument("--apply", action="store_true", help="pre-fill: execute instead of dry-run")
+    wiz.add_argument("--start", action="store_true", help="pre-fill: start after import")
+    wiz.add_argument("--force", action="store_true", help="pre-fill: reuse an existing tenant")
+    wiz.add_argument("--mem0-api-base", default="", help="pre-fill the Mem0 API base URL")
+    wiz.add_argument("--save", help="write the resolved import plan to this JSON file")
+    wiz.add_argument("--resume", help="load an import plan from this JSON file")
+    wiz.add_argument("--include-archived", action="store_true")
+    wiz.add_argument(
+        "--copy-dir",
+        action="append",
+        default=[],
+        dest="copy_dirs",
+        help="extra source directory to copy (repeatable)",
+    )
+    wiz.set_defaults(func=_cmd_wizard)
     return parser
 
 
