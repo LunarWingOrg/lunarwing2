@@ -14,7 +14,7 @@ The shell snippets use four variables. Set them once per session; the defaults a
 |---|---|---|
 | `REVIEW_CHECKOUT` | `/var/lib/paseo/wt` | the shared checkout (usually on the target branch, often dirty; read-only for a review) |
 | `REVIEW_SCRATCH` | `/var/lib/paseo/.paseo/tmp` | where per-run working files go (`$REVIEW_SCRATCH/run<N>/`); any private, writable directory works |
-| `REVIEW_TARGET` | `aragents/kimil00p/v2.2.6.0` | the release branch under review (also `review.py --target`); the default moves at each release (§4.5) |
+| `REVIEW_TARGET` | `aragents/kimil00p/v2.2.7.0` | the release branch under review (also `review.py --target`); the default moves at each release (§4.5) |
 | `GITLAB_TOKEN_FILE` | (none) | a file holding an `api`-scope token (`GITLAB_TOKEN` in the environment also works) |
 
 "Background" means whatever the harness offers: a background job of the harness, `tmux new-session -d`, or `nohup … &`. Record the PID of anything started in the background so it can be stopped by PID. "The operator" is the maintainer who runs the agent; "the agents" are the autonomous authors of the MRs (Applejack, Rarity and SweetieBot when this was written; the maintainer adds and pauses agents).
@@ -28,7 +28,7 @@ One run = one bounded pass over the open merge requests that target the current 
 - a 20-minute watch for pushes that arrive during the run;
 - a report file and an updated state file at the end.
 
-Scope: non-draft MRs whose `target_branch` is the review target. MRs against `master` are out of scope: SweetieBot's `sweetiebot/test-*` inttest MRs, the maintainer's `wip:` branches, the old drafts. The target moves at each release (`v2.1.5.0` → `v2.1.6.0` → `v2.1.7.0` → `v2.1.8.0` → `v2.1.9.0` → `v2.2.0.0` → `v2.2.1.0` → `v2.2.2.0` → `v2.2.3.0` → `v2.2.4.0` → `v2.2.5.0` → `v2.2.6.0`); the review prefix sequence continues across releases.
+Scope: non-draft MRs whose `target_branch` is the review target. MRs against `master` are out of scope: SweetieBot's `sweetiebot/test-*` inttest MRs, the maintainer's `wip:` branches, the old drafts. The target moves at each release (`v2.1.5.0` → `v2.1.6.0` → `v2.1.7.0` → `v2.1.8.0` → `v2.1.9.0` → `v2.2.0.0` → `v2.2.1.0` → `v2.2.2.0` → `v2.2.3.0` → `v2.2.4.0` → `v2.2.5.0` → `v2.2.6.0` → `v2.2.7.0`); the review prefix sequence continues across releases.
 
 The deliverable the maintainer reads is the GitLab note. The report and state file are for the next run, whoever runs it.
 
@@ -62,7 +62,7 @@ cd "${REVIEW_CHECKOUT:-/var/lib/paseo/wt}"
 N=$(( $(python3 -c "import json;print(json.load(open('docs/reviews/open-mr-review-state.json'))['last_run'])") + 1 ))
 S="${REVIEW_SCRATCH:-/var/lib/paseo/.paseo/tmp}/run$N" && mkdir -p "$S"
 date -u +%FT%TZ | tee "$S/start.txt"                       # run start; the window is 20 min from here
-git fetch -q origin && git ls-remote origin "refs/heads/${REVIEW_TARGET:-aragents/kimil00p/v2.2.6.0}" refs/heads/master
+git fetch -q origin && git ls-remote origin "refs/heads/${REVIEW_TARGET:-aragents/kimil00p/v2.2.7.0}" refs/heads/master
 docs/reviews/tools/review.py status                        # NEW / CHANGED / UNCHANGED per open MR
 docs/reviews/tools/watch-refs.sh -m 20 "$S/baseline.txt" > "$S/watch.log" 2>&1 &   # in the background; keep the PID
 ```
@@ -137,10 +137,11 @@ Then re-arm the watcher on a **fresh baseline file** for the remainder of the wi
 | Documentation refresh | #915 | #1030 | revalidate `docs/architecture` and `docs/ops` |
 | Worker upstream upgrades | #916 | #1031 | kimi-code, opencode2 and opencode v1 pins |
 | Release codename + artistic text | #919 | #1056 | kanji + English gloss + the verse block |
-| Pre-tag secret-history baseline refresh | #1038 (as v2.2.3.1) | #1057 | re-run the baseline draft/review/accept flow **before** the tag |
 | Debian snapshot refresh | — | #1040 | sandbox and worker snapshot pins |
 
-Labels: release-management items take `<version>` + `cluster-release-mgmt`; the codename item adds `cluster-feature-horizon` + `medium`; the security audit and the pre-tag baseline add `security`; the release notes add `documentation` + `release`; the standing pipeline check adds `ci`.
+Labels: release-management items take `<version>` + `cluster-release-mgmt`; the codename item takes `<version>` + `cluster-feature-horizon` + `medium`; the security audit adds `security`; the release notes add `documentation` + `release`; the standing pipeline check adds `ci`.
+
+**Retired in v2.2.5.1:** skip the pre-tag secret-history baseline refresh. The [decision to remove the blocking gate](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1233#note_34249) also retired its baseline tooling. The optional `secret-history-advisory` job (#1238) needs no baseline.
 
 **Do not copy #1028's premise into a new cycle.** It assumes a standing `master-ci` cron schedule exists. It does not: `GET /pipeline_schedules` returns `[]` and no pipeline on either branch carries `source=schedule` across the last 100, so #1028's two acceptance boxes are unsatisfiable as written. Either create the schedule, or write the successor against master **push**-pipeline health, which is what actually runs.
 
