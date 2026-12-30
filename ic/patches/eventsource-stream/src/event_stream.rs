@@ -630,8 +630,8 @@ data: test
                 Ok::<_, ()>(vec![0xEF]),
                 Ok::<_, ()>(vec![0xBB]),
                 Ok::<_, ()>(vec![
-                    0xBF, b'd', b'a', b't', b'a', b':', b' ', b'f', b'i', b'r', b's', b't',
-                    b'\n', b'\n',
+                    0xBF, b'd', b'a', b't', b'a', b':', b' ', b'f', b'i', b'r', b's', b't', b'\n',
+                    b'\n',
                 ]),
             ]))
             .try_collect::<Vec<_>>()
