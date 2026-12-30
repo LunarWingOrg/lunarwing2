@@ -873,8 +873,12 @@ async fn post_history(
 async fn test_chat_completions_rejects_malformed_tool_call_arguments() {
     for stream in [false, true] {
         let (addr, _state, mock_state) = start_test_server().await;
-        let resp = post_history(addr, assistant_tool_call_history("{\"location\": \"Paris\""), stream)
-            .await;
+        let resp = post_history(
+            addr,
+            assistant_tool_call_history("{\"location\": \"Paris\""),
+            stream,
+        )
+        .await;
 
         assert_eq!(
             resp.status(),

@@ -327,9 +327,9 @@ fn normalize_tool_choice(val: &serde_json::Value) -> Result<Option<String>, Stri
             }
             match obj.get("type").and_then(|v| v.as_str()) {
                 Some(t) => Ok(Some(t.to_string())),
-                None => Err(
-                    "tool_choice object must contain 'function' or a string 'type'".to_string(),
-                ),
+                None => {
+                    Err("tool_choice object must contain 'function' or a string 'type'".to_string())
+                }
             }
         }
         _ => Err("tool_choice must be a string or an object".to_string()),
