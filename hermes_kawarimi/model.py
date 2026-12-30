@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from hermes_kawarimi.kanban import HermesKanbanBoard
 from hermes_kawarimi.memory_providers import ProviderStore
 
 # --------------------------------------------------------------------------- #
@@ -118,6 +119,8 @@ class HermesAgentSnapshot:
     skills: list[HermesSkill] = field(default_factory=list)
     # Memory-provider stores (Mem0 / Enfold) read from the home.
     memory_providers: list[ProviderStore] = field(default_factory=list)
+    # The agent's kanban board (``kanban.db``), or None when it has none.
+    kanban: HermesKanbanBoard | None = None
     # Non-fatal problems encountered while reading (surfaced in reports).
     warnings: list[str] = field(default_factory=list)
 
@@ -169,6 +172,46 @@ class MappedConversation:
     # Source ids to delete on re-import: folded results and obsolete raw
     # assistant call rows without usable calls or prose. Never orphan results.
     retired_message_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class MappedJobEvent:
+    """A row for ``job_events`` (the audit trail hanging off one job)."""
+
+    id: int  # source event id; the loader assigns its own on re-import
+    event_type: str
+    data: dict[str, Any]
+    created_at: datetime
+
+
+@dataclass
+class MappedJob:
+    """A row for ``agent_jobs``.
+
+    ``source`` is always ``"hermes"``: the runtime lists ``source='direct'``
+    jobs as live agent work and ``source='sandbox'`` jobs as sandbox work, so
+    an imported board must be neither. A ``direct`` row would put a card with
+    no scheduler runtime behind a live job id — a cancellation would fail with
+    "no active scheduler runtime" and a restart would try to dispatch a worker
+    for work that was never LunarWing's. Imported cards are history: visible to
+    ``get_job`` (the detail view) and to job analytics, inert to the scheduler.
+    """
+
+    id: str  # UUID
+    title: str
+    description: str
+    status: str
+    source: str = "hermes"
+    category: str | None = None
+    job_mode: str = "worker"
+    estimated_time_secs: int | None = None
+    repair_attempts: int = 0
+    success: bool | None = None
+    failure_reason: str | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.min)
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    events: list[MappedJobEvent] = field(default_factory=list)
 
 
 @dataclass
@@ -226,6 +269,7 @@ class MappedAgent:
 
     memory_docs: list[MappedMemoryDoc] = field(default_factory=list)
     conversations: list[MappedConversation] = field(default_factory=list)
+    jobs: list[MappedJob] = field(default_factory=list)
     secrets: list[MappedSecret] = field(default_factory=list)
     settings: list[MappedSetting] = field(default_factory=list)
     skills: list[MappedSkill] = field(default_factory=list)
@@ -237,12 +281,18 @@ class MappedAgent:
     def message_count(self) -> int:
         return sum(len(c.messages) for c in self.conversations)
 
+    @property
+    def job_event_count(self) -> int:
+        return sum(len(job.events) for job in self.jobs)
+
     def counts(self) -> dict[str, int]:
         """Summary counts for the dry-run/inspect report."""
         return {
             "memory_docs": len(self.memory_docs),
             "conversations": len(self.conversations),
             "messages": self.message_count,
+            "jobs": len(self.jobs),
+            "job_events": self.job_event_count,
             "secrets": len(self.secrets),
             "settings": len(self.settings),
             "skills": len(self.skills),

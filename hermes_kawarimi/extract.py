@@ -24,6 +24,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from hermes_kawarimi.kanban import read_kanban
 from hermes_kawarimi.memory_providers import read_providers
 from hermes_kawarimi.model import (
     HermesAgentSnapshot,
@@ -64,7 +65,22 @@ def extract(
     _read_auth(home / "auth.json", snap)
     extract_skills(home, snap, include_archived=include_archived)
     _read_memory_providers(home, snap)
+    _read_kanban(home, snap)
     return snap
+
+
+def _read_kanban(home: Path, snap: HermesAgentSnapshot) -> None:
+    """Read the agent's kanban board, if it has one.
+
+    A board that exists but cannot be read is recorded with a warning rather
+    than dropped, so the report says the jobs were not carried instead of
+    implying a complete import.
+    """
+    board = read_kanban(home)
+    if board is None:
+        return
+    snap.kanban = board
+    snap.warnings.extend(f"kanban: {w}" for w in board.warnings)
 
 
 def _read_memory_providers(home: Path, snap: HermesAgentSnapshot) -> None:
