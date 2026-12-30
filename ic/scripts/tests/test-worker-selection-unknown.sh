@@ -740,6 +740,94 @@ else
   pass 'status: confirmed selections still report "not selected" and image state'
 fi
 
+# ── 16-17. WI#1303: the userns repair image check must not fail open ────────
+# _repair_tenant_podman_userns_locked's post-repair image inventory was a
+# fourth `tenant_worker_enabled ... || continue` sink, outside the three sites
+# WI#1300 named. On an unconfirmable registry every lane was skipped and the
+# repair still printed a bare "probe OK". The repair itself succeeded, so the
+# warn-only shape stays — but the verdict must stop claiming a clean pass.
+# The inventory is exercised through the real helper so the loop and the gate
+# stay one implementation.
+userns_repair_probe() (  # <registry> <image-inspect-rc>
+  PORTS_REGISTRY="$1"
+  local inspect_rc="$2" out rc=0
+  # The harness-wide `say` appends to a log; this probe reads the verdict, so
+  # capture the helper's own output instead.
+  say() { printf '%s\n' "$*"; }
+  _ctr_probe() { return "$inspect_rc"; }
+  out="$(_userns_repair_report_worker_images drifty 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  return "$rc"
+)
+
+# 16. an unconfirmable registry must never end in a bare clean verdict.
+for shape in crafted corrupt; do
+  repair_rc=0
+  repair_body="$(userns_repair_probe "$fixture/$shape.json" 0)" || repair_rc=$?
+  if [[ "$repair_rc" -ne 0 ]]; then
+    fail "userns repair: $shape registry turned a warn-only path into a failure (rc=$repair_rc)"
+  elif ! grep -q 'cannot confirm whether worker lane(s)' <<<"$repair_body"; then
+    fail "userns repair: $shape registry did not report the unconfirmable lanes: $repair_body"
+  elif ! grep -q 'images were NOT checked' <<<"$repair_body"; then
+    fail "userns repair: $shape registry did not say the image inventory was skipped: $repair_body"
+  elif grep -q 'repair complete for drifty (probe OK)$' <<<"$repair_body"; then
+    fail "userns repair: $shape registry still printed a bare clean verdict: $repair_body"
+  elif ! grep -q 'worker selection unconfirmed' <<<"$repair_body"; then
+    fail "userns repair: $shape registry verdict did not name the unconfirmed selection: $repair_body"
+  else
+    pass "userns repair: $shape registry reports cannot-confirm instead of a silent clean verdict"
+  fi
+done
+
+# An absent registry file is the negative control: jq cannot read it at all,
+# so every lane is unconfirmable and a bare "probe OK" would be a lie.
+repair_rc=0
+repair_body="$(userns_repair_probe "$fixture/absent-registry.json" 0)" || repair_rc=$?
+if [[ "$repair_rc" -ne 0 ]]; then
+  fail "userns repair: an absent registry turned a warn-only path into a failure (rc=$repair_rc)"
+elif grep -q 'repair complete for drifty (probe OK)$' <<<"$repair_body"; then
+  fail "userns repair: an absent registry still printed a bare clean verdict: $repair_body"
+elif ! grep -q 'cannot confirm whether worker lane(s)' <<<"$repair_body"; then
+  fail "userns repair: an absent registry did not report the unconfirmable lanes: $repair_body"
+else
+  pass 'userns repair: an absent registry never yields a bare clean verdict'
+fi
+
+# 17. control rows: a confirmed selection is unchanged, and a confirmed
+# unselected lane must stay silent.
+repair_body="$(userns_repair_probe "$fixture/known.json" 0)"
+if ! grep -q 'repair complete for drifty (probe OK)$' <<<"$repair_body"; then
+  fail "userns repair: a confirmable selection lost its plain probe OK: $repair_body"
+elif grep -q 'cannot confirm' <<<"$repair_body"; then
+  fail "userns repair: a confirmable selection reported cannot-confirm noise: $repair_body"
+elif grep -q 'worker image(s) missing' <<<"$repair_body"; then
+  fail "userns repair: present images were reported missing: $repair_body"
+else
+  pass 'userns repair: a confirmed selection with all images present reports a plain probe OK'
+fi
+
+repair_body="$(userns_repair_probe "$fixture/known.json" 1)"
+if ! grep -q 'worker image(s) missing from drifty' <<<"$repair_body"; then
+  fail "userns repair: an absent image was not reported: $repair_body"
+elif ! grep -q 'repair complete for drifty (probe OK; worker image(s) missing)$' <<<"$repair_body"; then
+  fail "userns repair: the missing-image verdict changed: $repair_body"
+elif ! grep -q 'lunarwing-worker-pebble:latest' <<<"$repair_body" \
+    || grep -q 'lunarwing-worker-kimi:latest' <<<"$repair_body"; then
+  fail "userns repair: a confirmed-unselected lane was inspected or reported: $repair_body"
+else
+  pass 'userns repair: a confirmed-unselected lane skips silently and a selected one reports missing'
+fi
+
+# The parent must delegate to the shared helper, not keep its own gate loop.
+if grep -q '_userns_repair_report_worker_images "\$name"' \
+     "$SCRIPTS_DIR/mt-admin-lib/04-tenant-lifecycle.sh" &&
+   ! awk '/^_repair_tenant_podman_userns_locked\(\)/,/^}/' \
+     "$SCRIPTS_DIR/mt-admin-lib/04-tenant-lifecycle.sh" | grep -q 'tenant_worker_enabled'; then
+  pass 'userns repair: the parent delegates to the shared image-inventory helper'
+else
+  fail 'userns repair: the parent still owns a worker-selection gate loop'
+fi
+
 printf '\nTests run: %d  Failures: %d\n' "$total" "$failures"
 if [[ "$failures" -eq 0 ]]; then
   printf 'ALL TESTS PASSED\n'
