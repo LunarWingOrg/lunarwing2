@@ -226,9 +226,10 @@ suites. CI invokes aggregate once through `.gitlab/scripts/shell-harnesses.sh`.
 > `ORDER` list, the pipeline scripts, and the coverage table are unchanged.
 >
 > **Update (2026-12-30, v2.2.7.0):** the 21-suite statement above is superseded.
-> `bash tests/run-all.sh --list` now registers **24** suites: the 21-suite list
-> plus `notifications` (WI#1133) and `xmpp` (WI#1135), which landed on
-> 2026-12-11 and shipped in v2.2.4.0, and `extension-artifacts` (WI#1085).
+> `bash tests/run-all.sh --list` now registers **24** suites. Three additions
+> shipped in v2.2.4.0. They reached `master` on these dates (UTC):
+> `extension-artifacts` (WI#1085) on 2026-12-08, `notifications` (WI#1133) on
+> 2026-12-11 and `xmpp` (WI#1135) on 2026-12-12.
 > `git log 9c96220bb2..HEAD -- ic-infrastructure-health-check/` is therefore no
 > longer empty. No file under `ic-infrastructure-health-check/` has changed
 > since v2.2.6.1 (`git log 190e979fa..HEAD -- ic-infrastructure-health-check/`

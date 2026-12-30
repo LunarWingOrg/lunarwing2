@@ -106,10 +106,12 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   codename (WI#1232) and release notes (WI#1229) are closed and published.
 - **Published releases as of 2026-12-29: v2.2.6.1** (tag `8e0a44fe2`, commit
   `190e979fa`, cut 2026-12-29) and **v2.2.6.0** (tag `1ca02222c`, commit
-  `e5dd40cc0`, also cut 2026-12-29). v2.2.6.0 carries the codename Yamabiko
-  (山彦) and its
-  [release notes](../releases/RELEASE-v2.2.6.0.md); v2.2.6.1 is a patch on top
-  of it and has no separate release-notes page. They follow v2.2.5.1 (tag
+  `e5dd40cc0`, also cut 2026-12-29). The
+  [v2.2.6.1 release notes](https://git.lunarwing.org/lunarwing/lunarwing2/-/releases/v2.2.6.1)
+  explain the `zbus` security fix, why both the daemon and XMPP bridge need a
+  rebuild and restart, and the risk of rolling back to v2.2.6.0. For the base
+  release, see the [v2.2.6.0 Yamabiko (山彦) release notes](../releases/RELEASE-v2.2.6.0.md).
+  These releases follow v2.2.5.1 (tag
   `084732319`, commit `bee7c73b4`, cut 2026-12-19), which immediately follows
   v2.2.5.0 (tag `d236a1e2c`, commit `ae394c0f4`, also cut 2026-12-19). See the
   [v2.2.5.1 release notes](../releases/RELEASE-v2.2.5.1.md),
@@ -140,7 +142,7 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
 ## Archive boundary
 
 Completed release evidence, superseded roadmaps, review snapshots, and old
-checklists are in [`history/`](history/README.md). Versioned release notes live
+checklists are in [`history/`](history/README.md). Archived release notes live
 in [`../releases/`](../releases/). Do not add new raw CI transcripts, assistant
 session output, or one-line placeholders; use the CI job or Git history as the
 source of record. Previously committed, cited excerpts in the archive are

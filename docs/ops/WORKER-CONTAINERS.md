@@ -9,13 +9,15 @@ See [`NANOCODE-REMOVAL.md`](NANOCODE-REMOVAL.md) for upgrade behavior.
 
 Master pipeline 6719's four worker scans each found CVE-2026-111497 in
 `libbrotli1`. The four original Dockerfiles and `CI_DEBIAN_SNAPSHOT` moved to
-`20261105T082236Z` for that fix: bookworm selects `1.0.9-2+deb12u1`, trixie
-`1.1.0-2+deb13u1`. The shared pin has since advanced to `20261219T084158Z`
-(WI#1234, WI#1226) and those two package versions are unchanged there — see
-[Snapshot apt time bounds](#snapshot-apt-time-bounds-wi559-2026-11-05-install-bound-raised-wi1176-2026-12-14)
-and the snapshot section below. The validator binds every worker's snapshot to
-CI and rejects older snapshots. The three existing scan suppressions were
-re-checked against these indexes and Debian's tracker; Brotli is not suppressed.
+`20261105T082236Z` for that fix: Bookworm selected `1.0.9-2+deb12u1` and
+Trixie `1.1.0-2+deb13u1`. The three existing scan suppressions were re-checked
+against those indexes and Debian's tracker; Brotli is not suppressed.
+
+On 2026-12-19, WI#1234 moved the shared pin to `20261219T084158Z` without
+changing either `libbrotli1` version. See
+[APT transport, retry, and client hardening](#apt-transport-retry-and-client-hardening-wi561-2026-11-05)
+for the current pin. The validator requires every worker's snapshot to match CI
+and rejects older snapshots.
 
 The bundled decoders need separate pins because an OS-package scan does not
 cover them. Kimi's builder/runtime and `CI_NODE_IMAGE` use Node `22.23.4`

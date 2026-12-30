@@ -107,13 +107,16 @@ sudo LUNARWING_SERVICE_MANAGER=openrc LUNARWING_CONTAINER_RUNTIME=podman \
   ic/scripts/lunarwing-mt-admin.sh start-tenant luna1
 ```
 
-Manual fallback (the boot-persistence part mt-admin already covers, if wiring a unit by hand):
+If startup fails, check the tenant's OpenRC service states and daemon logs:
 
 ```bash
-rc-update add lunarwing-luna1 default
-rc-service lunarwing-luna1 start
-rc-service lunarwing-luna1 status
+sudo ic/scripts/lunarwing-mt-admin.sh status luna1
+sudo -u luna1 tail -n 50 /home/luna1/lunarwing/logs/lunarwing.{log,err}
 ```
+
+Fix the reported problem, then rerun the `start-tenant luna1` command above.
+Starting the daemon directly skips the tenant lifecycle lock, dependency
+health checks and boot registration.
 
 ## 4. Verify it's live
 
@@ -122,23 +125,17 @@ sudo ic/scripts/lunarwing-mt-admin.sh status luna1        # ports + pg/worker co
 sudo ic/scripts/lunarwing-mt-admin.sh list-tenants        # all tenants + port allocations
 sudo ic/scripts/lunarwing-mt-admin.sh tokens luna1        # gateway auth token for the web UI
 
-rc-service lunarwing-luna1 status
-rc-service lunarwing-pg-luna1 status
-rc-service lunarwing-vision-luna1 status
-rc-service lunarwing-vision-luna1-sup status
+# Only a local LunarVision sidecar serves the reserved health port.
+vision_health_port="$(jq -er '.tenants.luna1 | select((.vision.mode // "local") == "local")
+  | .extended_ports.vision_health' /etc/lunarwing/ports.json)" &&
+  curl --fail "http://127.0.0.1:${vision_health_port}/health"
 
-# Probe the dedicated LunarVision health publication from the registry.
-vision_health_port="$(jq -r '.tenants.luna1.extended_ports.vision_health' /etc/lunarwing/ports.json)"
-curl --fail "http://127.0.0.1:${vision_health_port}/health"
-
-# First tenant on an empty registry => gateway port 10000, but read the real value from status/list-tenants
-curl -sS -o /dev/null -w 'gateway HTTP %{http_code}\n' http://127.0.0.1:10000/
+gateway_port="$(jq -er '.tenants.luna1.ports.gateway' /etc/lunarwing/ports.json)" &&
+  curl -sS -o /dev/null -w 'gateway HTTP %{http_code}\n' "http://127.0.0.1:${gateway_port}/"
 
 # Optional re-run of the dependency/health gate
 sudo LUNARWING_SERVICE_MANAGER=openrc LUNARWING_CONTAINER_RUNTIME=podman \
   ic/scripts/lunarwing-mt-admin.sh doctor
-
-tail -f /home/luna1/lunarwing/logs/lunarwing.log
 ```
 
 > Any HTTP code (`200`/`401`) = gateway up; connection-refused = not live. Log in by pasting the `tokens luna1` value into `http://127.0.0.1:<gateway-port>`.
@@ -151,7 +148,7 @@ tail -f /home/luna1/lunarwing/logs/lunarwing.log
 - **Ports** auto-allocate through `/etc/lunarwing/ports.json`. `nanocode_wss=base+7` remains a reserved legacy slot and is never reallocated; `pebble_wss=base+8` remains active. Always read actual numbers from `status`/`list-tenants`.
 - **Base dir / layout** for `luna1`: home `/home/luna1`; LunarWing root `/home/luna1/lunarwing`; repo clone `/home/luna1/lunarwing/ic`; env dir `/home/luna1/lunarwing/env` (holds `lunarwing.env`, `pg.secret`, and `pebble.env` if configured); **state dir = `LUNARWING_BASE_DIR` = `/home/luna1/lunarwing/state`**; logs `/home/luna1/lunarwing/logs`; run/pids `/home/luna1/lunarwing/run`.
 - **Init-system / runtime selection** — no `--init-system` flag. Selection is the env override `LUNARWING_SERVICE_MANAGER=openrc|systemd` (else autodetected: `/run/openrc/softlevel` ⇒ openrc) and `LUNARWING_CONTAINER_RUNTIME=podman|docker` (else autodetected). Exporting both, as in step 0, makes the run deterministic. With podman the script sets `MT_ROOTLESS=true`: all per-tenant pg/worker containers run as the tenant user against their own rootless store (override with `LUNARWING_MT_ROOTLESS` if ever needed). Per-tenant image cleanup later lives in `/home/luna1/.local/share/containers`, **not** root's store.
-- **OpenRC vs systemd caveat** — on OpenRC the units are **system-level** init scripts in `/etc/init.d/` using `supervise-daemon` with `command_user=<tenant>`; logs go to `/home/luna1/lunarwing/logs/lunarwing.log` (tail it, there is no `journalctl --user`). Boot persistence is `rc-update add lunarwing-luna1 default` (already done by `start-tenant`). The systemd-only concepts in the docs — `~/.config/systemd/user/` units, `loginctl enable-linger`, podman Quadlet `.container` files — do **not** apply here. One overlap: `add-tenant` still calls `loginctl enable-linger luna1`, which works under elogind to keep the rootless runtime dir across reboots (not a systemd dependency).
+- **OpenRC** — mt-admin manages system-level scripts in `/etc/init.d/` that run the daemon as the tenant under `supervise-daemon`. `start-tenant` adds running services to the `default` runlevel. Use `status luna1` for service states and `/home/luna1/lunarwing/logs/` for logs. On hosts with elogind, `add-tenant` also enables linger to keep the rootless runtime directory available across reboots.
 - **cgroup v2 containment (OpenRC)** — `add-tenant` automatically provisions the pre-delegated tenant subtree (`/sys/fs/cgroup/lunarwing-<name>/{session,build}`; see `docs/ops/PREDELEGATED_SUBTREE_CGROUPS.md`): a PAM session hook (`/usr/local/sbin/lunarwing-cgroup-login`, wired into `system-login`/`sshd`/`su`/`login` — never `sudo`) places tenant login shells into `session/`, `/etc/local.d/lunarwing-cgroups.start` recreates the layout at boot, and `build-tenant` runs each build inside `build/` with the `BUILD_MEMORY_*` ceilings via root-side `setpriv` migration (no tenant-side cgroup write access needed; falls back to a nice'd build if cgroup v2 is unavailable). For hosts/tenants provisioned before this support, run `sudo ic/scripts/lunarwing-mt-admin.sh setup-cgroups` once — it installs the hook, wires PAM, renders the boot script, and upgrades every registered tenant.
   Host prerequisites for bounding (missing any → builds log `cgroup v2 bounding unavailable ... running nice-only`, current mt-admin prints the specific reason first):
   1. **`setpriv` installed** — Gentoo gates it behind the `caps` USE flag on `sys-apps/util-linux`; a plain `emerge util-linux` without `caps` does **not** provide it. Set `sys-apps/util-linux caps` in `/etc/portage/package.use/` and rebuild, then verify with `command -v setpriv`.
