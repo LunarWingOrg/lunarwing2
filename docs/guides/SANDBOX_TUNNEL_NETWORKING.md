@@ -213,13 +213,15 @@ SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90   # must be greater than zero, at most 60
 |---|---|---|
 | `SANDBOX_NETWORK` | `proxy-enforced` on Linux, `none` elsewhere | `tunnel` enables everything on this page |
 | `SANDBOX_TUNNEL_PROVIDER` | `netbird` | `netbird` or `wireguard` (`wg` also accepted); case-insensitive |
-| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.82.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | any image reference; digest form must be `image@sha256:<64 hex characters>` |
+| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.85.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | any image reference; digest form must be `image@sha256:<64 hex characters>` |
 | `SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS` | `90` | integer from 1 through 600 |
 | `SANDBOX_TUNNEL_DNS` | unset | comma-separated unicast IPs; WireGuard only |
 | `SANDBOX_TUNNEL_WIREGUARD_CONFIG` | unset, required for `wireguard` | regular, non-symlink file, at most 1 MiB, no group/other permission bits (normally `0600`), nonempty `PrivateKey` |
 | `SANDBOX_TUNNEL_WIREGUARD_CANARY` | unset | one unicast IP; WireGuard only |
 | `SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL` | unset, required for `netbird` | `https://` URL without userinfo, query, or fragment |
 | `SANDBOX_TUNNEL_NETBIRD_SETUP_KEY` | unset, required for `netbird` | one token without whitespace; secret |
+| `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` | `false` | boolean; NetBird only, experimental upstream; cannot be combined with Rosenpass |
+| `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT` | `false` | boolean; requires the enable above; refuses peers that cannot run ML-KEM |
 | `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` | `false` | boolean; NetBird only, deprecated upstream |
 | `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE` | `false` | boolean; requires the enable above |
 | `SANDBOX_AUTO_PULL` | `true` in the daemon; `false` in mt-admin tenants | boolean |
@@ -370,8 +372,10 @@ SANDBOX_NETWORK=tunnel
 SANDBOX_TUNNEL_PROVIDER=netbird
 SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://netbird.example.com
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=<dedicated-setup-key>
-# Default: NetBird 0.82.0, pinned to its OCI multi-architecture index:
-SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965
+# Default: NetBird 0.85.0, pinned to its OCI multi-architecture index:
+SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d
+# Rollback to the previous pin (NetBird 0.82.0):
+# SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965
 # Or pin your own derivative after installing nftables:
 # SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
 ```
@@ -426,7 +430,7 @@ chain lets onto the uplink. Do not set `NB_USE_LEGACY_ROUTING`,
 `NB_SKIP_SOCKET_MARK` or `NB_DISABLE_CUSTOM_ROUTING` in the sidecar image or
 environment; if the client logs "falling back to legacy routing", the firewall
 blocks its management connection and the health gate fails closed. LunarWing
-sets `NB_DISABLE_FIREWALL=true` because NetBird 0.82.0's interface allower
+sets `NB_DISABLE_FIREWALL=true` because NetBird's interface allower
 otherwise inserts an `iifname "wt0" accept` into LunarWing's own input chain and
 reapplies it through a netlink monitor. Advanced routing remains enabled, while
 LunarWing's exact input/output chains are the only packet filter.
@@ -440,7 +444,7 @@ behind it.
 
 Readiness requires `netbird status --check startup` to succeed (management and
 signal connected, plus relay availability when relays are configured). NetBird
-0.82.0 needs `NET_ADMIN`, `NET_RAW`, and `NET_BIND_SERVICE`; `SYS_ADMIN` is not
+0.85.0 needs `NET_ADMIN`, `NET_RAW`, and `NET_BIND_SERVICE`; `SYS_ADMIN` is not
 granted for optional eBPF features.
 
 Before sidecar creation, a credential-free helper reads the runtime resolver
@@ -499,17 +503,57 @@ release, because the runtime-resolver allowance it used until then is gone.
 Configure a primary nameserver group with an overlay-reachable upstream before
 upgrading to keep public names, or accept peer and match-domain names only.
 
-### Rosenpass (post-quantum key exchange)
+### Post-quantum key exchange
+
+NetBird ships two mechanisms and LunarWing plumbs both as explicit opt-ins.
+Enable **one at a time**: ML-KEM displaces Rosenpass, and the config rejects
+the combination.
+
+#### ML-KEM (NetBird 0.85.0, experimental)
+
+NetBird **v0.85.0** added `--enable-pq-mlkem` and `--pq-mlkem-strict` to
+`netbird up`, marked `[Experimental]`. Peers that support it derive the
+WireGuard preshared key from a hybrid X25519 + ML-KEM-1024 exchange; others
+connect classically unless strict mode is on. Enabling it turns Rosenpass off.
+
+```env
+# Optional, default off. Enables the experimental ML-KEM key exchange.
+SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM=true
+# Optional, default off. Blocks traffic to a peer until the ML-KEM key exists.
+SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT=true
+```
+
+The values reach the image entrypoint's `netbird up` as `NB_ENABLE_PQ_MLKEM`
+and `NB_PQ_MLKEM_STRICT`. `NB_PQ_MLKEM_STRICT` alone does nothing; it is sent
+only when `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` is on, and the config rejects it
+without the enable.
+
+**Permissive is the default and strict refuses mixed-version peers.** With
+strict off, a peer that cannot run the exchange still connects over classical
+WireGuard — degraded, not broken. With strict on, traffic to that peer is
+blocked until the ML-KEM key is established, so a herd with mixed NetBird
+versions loses connectivity. Never enable strict fleet-wide.
+
+Note that permissive ML-KEM is **not** the same as enabling Rosenpass alone:
+they are different mechanisms with different peer-compatibility behaviour.
+Both knobs are false-default and are preserved verbatim across an mt-admin env
+re-render, so a regeneration never silently flips an operator's choice.
+
+A rollback to the 0.82.0 image is safe: `SetFlagsFromEnvVars` only visits flags
+the command actually defines, so an older `netbird up` ignores both ML-KEM
+names instead of failing.
+
+#### Rosenpass (deprecated upstream)
 
 NetBird deprecated Rosenpass in **v0.82.0** (netbirdio/netbird#8372) and hides
 `--enable-rosenpass` and `--rosenpass-permissive` from `netbird up --help`.
-The switches still work and the client prints its own deprecation warning.
-Upstream says a replacement is in testing; new deployments "should not enable
-it". LunarWing keeps an opt-in so the protection can be used now and the
-replacement swapped in later as a config and plumbing change, not a rewrite.
+The switches still work and the client prints its own deprecation warning. The
+replacement (ML-KEM, above) shipped in v0.85.0, so new deployments should
+prefer it; the Rosenpass opt-in is kept as an alias for one release.
 
 ```env
 # Optional, default off. Enables the deprecated Rosenpass key exchange.
+# Do not combine with SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM; the config rejects it.
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true
 # Optional, default off. Permissive mode while peers run mixed versions.
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=true
