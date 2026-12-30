@@ -465,15 +465,9 @@ fn validate_request_options(req: &OpenAiChatRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Apply the `stop` field, rejecting shapes this gateway cannot honor.
-fn apply_stop_sequences<T>(
-    stop: Option<&serde_json::Value>,
-    mut apply: impl FnMut(Vec<String>) -> T,
-) -> Result<Option<T>, String> {
-    match stop.map(parse_stop).transpose()?.flatten() {
-        Some(stops) => Ok(Some(apply(stops))),
-        None => Ok(None),
-    }
+/// Parse the optional `stop` field, rejecting shapes this gateway cannot honor.
+fn stop_sequences(stop: Option<&serde_json::Value>) -> Result<Option<Vec<String>>, String> {
+    stop.map(parse_stop).transpose().map(Option::flatten)
 }
 
 fn build_completion_request(
@@ -487,8 +481,8 @@ fn build_completion_request(
     if let Some(mt) = req.max_tokens {
         comp_req = comp_req.with_max_tokens(mt);
     }
-    if let Some(stops) = apply_stop_sequences(req.stop.as_ref(), |s| Some(s))? {
-        comp_req.stop_sequences = stops;
+    if let Some(stops) = stop_sequences(req.stop.as_ref())? {
+        comp_req.stop_sequences = Some(stops);
     }
     Ok(comp_req)
 }
@@ -505,10 +499,8 @@ fn build_tool_request(
     if let Some(mt) = req.max_tokens {
         tool_req = tool_req.with_max_tokens(mt);
     }
-    if let Some(with_stops) =
-        apply_stop_sequences(req.stop.as_ref(), |s| tool_req.with_stop_sequences(s))?
-    {
-        tool_req = with_stops;
+    if let Some(stops) = stop_sequences(req.stop.as_ref())? {
+        tool_req = tool_req.with_stop_sequences(stops);
     }
     if let Some(choice) = req
         .tool_choice
