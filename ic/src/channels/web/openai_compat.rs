@@ -313,26 +313,19 @@ pub fn finish_reason_str(reason: FinishReason) -> String {
     }
 }
 
-/// Normalize the flexible `tool_choice` field into the provider's string form.
-///
-/// Returns an error for shapes this gateway cannot honor, so an unsupported
-/// choice is never silently dropped back to the provider default.
+/// The provider accepts three modes. Keep the gateway's single-key `type`
+/// shorthand, but never widen a named function selection to `required`.
 fn normalize_tool_choice(val: &serde_json::Value) -> Result<Option<String>, String> {
-    match val {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::String(s) => Ok(Some(s.clone())),
-        serde_json::Value::Object(obj) => {
-            if obj.contains_key("function") {
-                return Ok(Some("required".to_string()));
-            }
-            match obj.get("type").and_then(|v| v.as_str()) {
-                Some(t) => Ok(Some(t.to_string())),
-                None => {
-                    Err("tool_choice object must contain 'function' or a string 'type'".to_string())
-                }
-            }
+    let mode = match val {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Object(obj) if obj.len() == 1 => {
+            obj.get("type").and_then(serde_json::Value::as_str)
         }
-        _ => Err("tool_choice must be a string or an object".to_string()),
+        _ => val.as_str(),
+    };
+    match mode {
+        Some(mode @ ("auto" | "required" | "none")) => Ok(Some(mode.to_owned())),
+        _ => Err("tool_choice must be 'auto', 'required', or 'none'; named function selection is unsupported".to_string()),
     }
 }
 
@@ -454,15 +447,28 @@ fn parse_stop(val: &serde_json::Value) -> Result<Option<Vec<String>>, String> {
     }
 }
 
-/// Validate the request fields that feed the provider request builders.
-fn validate_request_options(req: &OpenAiChatRequest) -> Result<(), String> {
-    if let Some(stop) = req.stop.as_ref() {
-        parse_stop(stop)?;
+struct ToolOptions {
+    tools: Vec<ToolDefinition>,
+    choice: Option<String>,
+}
+
+/// Validate against the tools we can actually forward, before selecting a
+/// response path. A plain completion already satisfies an explicit `none`.
+fn tool_options(req: &OpenAiChatRequest) -> Result<Option<ToolOptions>, String> {
+    let choice = req
+        .tool_choice
+        .as_ref()
+        .map(normalize_tool_choice)
+        .transpose()?
+        .flatten();
+    let tools = convert_tools(req.tools.as_deref().unwrap_or_default());
+    if tools.is_empty() {
+        if matches!(choice.as_deref(), Some("auto" | "required")) {
+            return Err("tool_choice 'auto' or 'required' needs at least one function tool".into());
+        }
+        return Ok(None);
     }
-    if let Some(choice) = req.tool_choice.as_ref() {
-        normalize_tool_choice(choice)?;
-    }
-    Ok(())
+    Ok(Some(ToolOptions { tools, choice }))
 }
 
 /// Parse the optional `stop` field, rejecting shapes this gateway cannot honor.
@@ -490,9 +496,10 @@ fn build_completion_request(
 fn build_tool_request(
     req: &OpenAiChatRequest,
     messages: Vec<ChatMessage>,
+    options: ToolOptions,
 ) -> Result<ToolCompletionRequest, String> {
-    let tools = convert_tools(req.tools.as_deref().unwrap_or(&[]));
-    let mut tool_req = ToolCompletionRequest::new(messages, tools).with_model(req.model.clone());
+    let mut tool_req =
+        ToolCompletionRequest::new(messages, options.tools).with_model(req.model.clone());
     if let Some(t) = req.temperature {
         tool_req = tool_req.with_temperature(t);
     }
@@ -502,13 +509,7 @@ fn build_tool_request(
     if let Some(stops) = stop_sequences(req.stop.as_ref())? {
         tool_req = tool_req.with_stop_sequences(stops);
     }
-    if let Some(choice) = req
-        .tool_choice
-        .as_ref()
-        .map(normalize_tool_choice)
-        .transpose()?
-        .flatten()
-    {
+    if let Some(choice) = options.choice {
         tool_req = tool_req.with_tool_choice(choice);
     }
     Ok(tool_req)
@@ -554,17 +555,13 @@ pub async fn chat_completions_handler(
         ));
     }
 
-    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let options = tool_options(&req)
+        .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
     let stream = req.stream.unwrap_or(false);
     let requested_model = req.model.clone();
 
-    // Reject unsupported `stop` / `tool_choice` shapes before any provider
-    // dispatch on both paths, so they are a loud 400 rather than a silent drop.
-    validate_request_options(&req)
-        .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
-
     if stream {
-        return handle_streaming(llm.clone(), req, has_tools)
+        return handle_streaming(llm.clone(), req, options)
             .await
             .map(IntoResponse::into_response);
     }
@@ -576,8 +573,8 @@ pub async fn chat_completions_handler(
     let id = chat_completion_id();
     let created = unix_timestamp();
 
-    if has_tools {
-        let tool_req = build_tool_request(&req, messages)
+    if let Some(options) = options {
+        let tool_req = build_tool_request(&req, messages, options)
             .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
 
         let resp = llm
@@ -660,7 +657,7 @@ pub async fn chat_completions_handler(
 async fn handle_streaming(
     llm: Arc<dyn crate::llm::LlmProvider>,
     req: OpenAiChatRequest,
-    has_tools: bool,
+    options: Option<ToolOptions>,
 ) -> Result<Response, (StatusCode, Json<OpenAiErrorResponse>)> {
     let messages = convert_messages(&req.messages)
         .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
@@ -677,8 +674,8 @@ async fn handle_streaming(
         WithTools(crate::llm::ToolCompletionResponse),
     }
 
-    let llm_result = if has_tools {
-        let tool_req = build_tool_request(&req, messages)
+    let llm_result = if let Some(options) = options {
+        let tool_req = build_tool_request(&req, messages, options)
             .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, "invalid_request_error"))?;
         LlmResult::WithTools(
             llm.complete_with_tools(tool_req)
@@ -1039,41 +1036,35 @@ mod tests {
 
     #[test]
     fn test_normalize_tool_choice() {
-        // String variant
-        let v = serde_json::json!("auto");
-        assert_eq!(normalize_tool_choice(&v), Ok(Some("auto".to_string())));
+        for mode in ["auto", "required", "none"] {
+            for choice in [serde_json::json!(mode), serde_json::json!({"type": mode})] {
+                assert_eq!(normalize_tool_choice(&choice), Ok(Some(mode.to_owned())));
+            }
+        }
 
-        // Object with function
-        let v = serde_json::json!({"type": "function", "function": {"name": "foo"}});
-        assert_eq!(normalize_tool_choice(&v), Ok(Some("required".to_string())));
-
-        // Object with type only
-        let v = serde_json::json!({"type": "none"});
-        assert_eq!(normalize_tool_choice(&v), Ok(Some("none".to_string())));
-
-        // Null
-        let v = serde_json::Value::Null;
-        assert_eq!(normalize_tool_choice(&v), Ok(None));
+        assert_eq!(normalize_tool_choice(&serde_json::Value::Null), Ok(None));
     }
 
     #[test]
     fn test_normalize_tool_choice_rejects_unsupported_shapes() {
-        // Number / bool / array shapes must not silently fall back to default.
         for v in [
             serde_json::json!(42),
             serde_json::json!(true),
             serde_json::json!(["auto"]),
+            serde_json::json!("unsupported"),
+            serde_json::json!(" required "),
+            serde_json::json!({"foo": "bar"}),
+            serde_json::json!({"type": 7}),
+            serde_json::json!({"type": "unsupported"}),
+            serde_json::json!({"type": "function"}),
+            serde_json::json!({"function": null}),
+            serde_json::json!({"type": "auto", "function": null}),
+            serde_json::json!({"type": "none", "extra": true}),
+            serde_json::json!({"type": "function", "function": {"name": "foo"}}),
         ] {
             let err = normalize_tool_choice(&v).unwrap_err();
-            assert!(err.contains("tool_choice must be"), "got: {}", err);
+            assert!(err.contains("tool_choice"), "{v}: {err}");
         }
-
-        // Object without 'function' and without a string 'type'.
-        let err = normalize_tool_choice(&serde_json::json!({"foo": "bar"})).unwrap_err();
-        assert!(err.contains("'function'"), "got: {}", err);
-
-        let err = normalize_tool_choice(&serde_json::json!({"type": 7})).unwrap_err();
-        assert!(err.contains("'function'"), "got: {}", err);
     }
 
     #[test]
