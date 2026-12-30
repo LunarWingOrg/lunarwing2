@@ -372,23 +372,23 @@ SANDBOX_NETWORK=tunnel
 SANDBOX_TUNNEL_PROVIDER=netbird
 SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://netbird.example.com
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=<dedicated-setup-key>
-# Default: NetBird 0.85.0, pinned to its OCI multi-architecture index:
-SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d
+# Default upstream base (NetBird 0.85.0); the Linux amd64 image lacks nft:
+# SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d
 # Previous pin (NetBird 0.82.0): requires both ML-KEM options off; see rollback policy below.
 # SANDBOX_TUNNEL_IMAGE=docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965
-# Or pin your own derivative after installing nftables:
-# SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
+# For an authorized test, pin the derivative containing nftables:
+SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
 ```
 
 The management URL must be HTTPS and cannot contain userinfo, a query, or a
 fragment. The setup key must be one nonempty token without whitespace.
 
-The default is the upstream-compatible NetBird client image. If its version does
-not ship `nft`, derive an image by installing `nftables` with that image's
-package manager (for example `apk add --no-cache nftables` on Alpine, or the
-`nftables` package on Debian) without replacing its `netbird` entrypoint. Pin the
-result by digest or an operator-controlled tag for production. LunarWing checks
-for the tool rather than assuming a package manager.
+The inspected Linux amd64 images for both upstream pins lack `nft`. Build a
+derivative with the base image's package manager (for example,
+`apk add --no-cache nftables` on Alpine or the `nftables` package on Debian).
+Preserve the `netbird` entrypoint. For acceptance testing, pin the result by
+digest and record it separately from the upstream base digest, including for
+an approved rollback.
 
 The image's entrypoint starts the NetBird daemon and runs `netbird up` with
 `NB_MANAGEMENT_URL` and `NB_SETUP_KEY` supplied through a randomly named,
@@ -579,17 +579,18 @@ rest. LunarWing passes the settings as `NB_ENABLE_ROSENPASS` and
 Before moving the pinned NetBird image, confirm each of these against the new
 version; the DNS boundary rests on them:
 
-> **0.82.0 → 0.85.0 (WI#1188) is not live-verified against this list.** WI#600
-> covered 0.82.0. Re-run this checklist on a live 0.85.0 sidecar before rollout.
-> Holding the previous pin requires the rollback policy above.
+> **0.82.0 → 0.85.0 (WI#1188): rollout remains on hold.** WI#600 covered
+> 0.82.0. Re-run this checklist on an enrolled 0.85.0 sidecar before rollout.
+> Keeping the previous pin requires the rollback policy above.
 >
-> WI#1313 partially closed the gap on 2026-12-30: local ML-KEM mode reporting
-> and the mode transitions were live-verified, and the three upstream files
-> behind the DNS items below are byte-identical to 0.82.0. The DNS and routing
-> runs and every peer-dependent case remain unrun. See
-> [WI1313_NETBIRD_0850_LIVE_ACCEPTANCE.md](../ops/WI1313_NETBIRD_0850_LIVE_ACCEPTANCE.md).
-> That record also notes the pinned image ships no `nft`, so the sidecar needs a
-> derivative image before the firewall step can succeed.
+> The [partial WI#1313 record](../ops/WI1313_NETBIRD_0850_LIVE_ACCEPTANCE.md)
+> (2026-12-30) covers local ML-KEM status on an **unenrolled** 0.85.0 client
+> with a reused state volume. The 0.82.0 client omitted both ML-KEM fields.
+> Configuration tests confirmed that LunarWing rejects the old pin with ML-KEM
+> enabled. The three DNS source files listed below matched byte-for-byte.
+> Enrolled startup, adoption and join, tenant regeneration, saved profile and
+> identity continuity, peer traffic, live DNS and routing, and authorized
+> rollback still need verification before rollout.
 
 - **Verify the intended mode on the enrolled sidecar.** Record the image digest,
   local flags and identified peer results for a compatible pair. Check fallback

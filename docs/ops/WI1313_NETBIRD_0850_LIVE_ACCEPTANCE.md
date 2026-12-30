@@ -1,11 +1,11 @@
-# WI#1313 — NetBird 0.85.0 live sidecar acceptance (ML-KEM, DNS isolation, rollback)
+# WI#1313 — NetBird 0.85.0 sidecar acceptance: partial evidence
 
 Evidence record for [work item #1313](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1313),
 the live-acceptance follow-up to [#1188](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1188)
 and !3593 (merged as `d7ad6f0d5`).
 
-Recorded 2026-12-30 by SweetieBot. **This item authorizes no production rollout or
-fleet-wide policy change; nothing here was rolled out.**
+Recorded 2026-12-30 by SweetieBot. **All six acceptance cases remain open.**
+This item authorizes no production rollout or fleet-wide policy change.
 
 ## Run identity
 
@@ -17,159 +17,138 @@ fleet-wide policy change; nothing here was rolled out.**
 | Sidecar image (pinned index) | `docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d` |
 | Sidecar client version (in-image) | `0.85.0` |
 | Sidecar local image id (amd64) | `960b9411239a0ecb5263848dfbe2a5894f539e239a7ecb8062a16a5d9f44d225` |
-| Rollback image under test | `docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965` (`0.82.0`) |
-| Test identifiers | redacted; no tenant on this host runs `SANDBOX_TUNNEL_PROVIDER=netbird` |
+| Older client inspected separately | `docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965` (`0.82.0`) |
+| Local test identifiers | redacted |
 
-**Peer versions: unavailable.** The only enrolled peer on this host runs client
-`0.83.1`, which predates ML-KEM. No `0.85.0` peer, no compatible pair and no
-mixed-version pair could be enrolled (see *Blocked prerequisites*). Every
-peer-dependent case below is therefore reported **unknown**, not pass.
+**Test peer versions and identifiers: unavailable.** The host's enrolled
+`0.83.1` peer was outside the test. The containers had no enrollment, so all
+peer-dependent outcomes are **unknown**.
 
 ## What "live" means in this record
 
-Two distinct kinds of evidence appear below and are never mixed:
-
-- **Live** — observed from a running 0.85.0 sidecar container on this host.
-- **Source** — read from the `v0.85.0` tag of `netbirdio/netbird` and diffed
-  against the locally held `v0.82.0` tree. Source evidence is *not* a substitute
-  for a live DNS/routing run and is labelled as such.
+The live observations cover the unenrolled clients' local status, the final
+saved profile and the older client's help output. The LunarWing lifecycle
+paths below come from source inspection. Configuration tests and a comparison
+of three upstream DNS files provide separate evidence. The experiment did
+not exercise startup, adoption or a sandbox join with an enrolled sidecar.
 
 ## Results by acceptance case
 
-### Case 1 — default-off, and opted-in local mode at startup / adoption / join — **PASS (local mode), BLOCKED (peer identifiers)**
+### Case 1 — local modes observed; enrolled startup, adoption and join blocked
 
-Live, one container per mode, `netbird status --json` read inside the sidecar:
+One unenrolled 0.85.0 container per mode reported these top-level fields
+through `netbird status --json`:
 
-| Requested (`NB_ENABLE_PQ_MLKEM` / `NB_PQ_MLKEM_STRICT`) | `mlkemEnabled` | `mlkemStrict` | `quantumResistance` | Result |
+| Requested (`NB_ENABLE_PQ_MLKEM` / `NB_PQ_MLKEM_STRICT`) | `mlkemEnabled` | `mlkemStrict` | `quantumResistance` | Local result |
 |---|---|---|---|---|
 | both unset (default) | `false` | `false` | `false` | pass — default is off |
 | `true` / `false` (permissive) | `true` | `false` | `false` | pass |
 | `true` / `true` (strict) | `true` | `true` | `false` | pass |
 | `false` / `false` (explicit off) | `false` | `false` | `false` | pass |
 
-The sidecar reports both fields as real booleans in every mode, so LunarWing's
-`verify_netbird_mlkem` probe (`ic/src/sandbox/tunnel_sidecar.rs:1963`) has the
-fields it requires. `quantumResistance` stayed `false` throughout: it is the
-Rosenpass field, and ML-KEM correctly does not set it.
+Both ML-KEM fields were booleans. Top-level `quantumResistance` reports the
+local Rosenpass setting. No `peers.details[].quantumResistance` was observed.
 
-Probe coverage at the three documented points is confirmed in code, not just in
-the guide:
+**Source inspection** (`ic/src/sandbox/tunnel_sidecar.rs` at `cf879f440`):
 
-- **startup** — `start_fresh` → `wait_provider_ready` →
-  `provider_and_resolver_ready` → `provider_health` → `verify_netbird_mlkem`.
-- **adoption** — `ensure_healthy` (`tunnel_sidecar.rs:1536`) calls
-  `provider_health` at line 1559.
-- **join** — `container_for_run` (line 1349) calls `ensure_healthy` before every
-  run, and again after bounded recovery.
+- **Startup:** `start_fresh` → `wait_provider_ready` →
+  `provider_and_resolver_ready` → `provider_health` (lines 1663, 1751, 1765).
+- **Adoption:** for a matching container, `start_or_adopt` → `wait_healthy` →
+  `wait_healthy_until` → `provider_health` (lines 1505–1506, 1791–1815).
+- **Join:** `container_for_run` → `ensure_healthy` → `provider_health`
+  (lines 1349–1359, 1536–1559). The join path repeats `ensure_healthy`
+  after successful bounded recovery.
 
-The `tracing::warn!` at `tunnel_sidecar.rs:1668` that logs "confirmed its local
-experimental ML-KEM settings" fires only after `wait_provider_ready` returned
-`Ok`, so the log cannot precede a real verification.
+For an opted-in NetBird sidecar, `provider_health` calls `verify_netbird_mlkem`
+only after the provider check succeeds (lines 1941–1944). The local status
+reads above did not exercise these paths.
 
-**Blocked part:** the case also asks for both peer versions and redacted test
-identifiers. No test peers exist on this host, so those are recorded as
-unavailable above.
+### Case 2 — compatible peer traffic and status blocked
 
-### Case 2 — compatible pair, traffic, and `quantumResistance` on both ends — **BLOCKED (unknown)**
+No compatible (0.85.0 ↔ 0.85.0) pair could be enrolled. Traffic and the
+identified peer's `quantumResistance` on both ends remain unknown. Neither
+the local flags in case 1 nor the gateway host's peer list can establish them.
 
-Not attempted: no compatible (0.85.0 ↔ 0.85.0) pair could be enrolled. Local
-`mlkemEnabled` / `mlkemStrict` observations from case 1 are kept separate from
-peer evidence and must not be read as a peer result. Gateway-host observations
-are likewise not claimed — the host's own peer list belongs to that host.
+### Case 3 — mixed-version traffic in permissive and strict modes blocked
 
-### Case 3 — mixed-version pair, permissive connects / strict refuses — **BLOCKED (unknown)**
+No mixed-version test pair was available. Both modes require observed traffic
+outcomes; a pending key alone cannot establish whether traffic was refused.
 
-Not attempted: requires two enrolled peers at different client versions. Per the
-work item, a pending key alone cannot establish this result, and no traffic
-outcome was observed, so no result is claimed either way.
+### Case 4 — local modes on a reused volume; enrolled transitions blocked
 
-### Case 4 — same enrollment through strict → permissive → off — **PASS (local policy + saved profile), BLOCKED (connectivity)**
+An unenrolled 0.85.0 client reused one `/var/lib/netbird` volume across four
+container starts. Only `NB_ENABLE_PQ_MLKEM` and `NB_PQ_MLKEM_STRICT` changed:
 
-Live, one persistent `/var/lib/netbird` volume reused across four container
-starts, changing only the two ML-KEM env vars:
-
-| Step | Requested | Reported | Result |
+| Step | Requested | Reported | Local result |
 |---|---|---|---|
 | 1 | strict | `mlkemEnabled=true`, `mlkemStrict=true` | pass |
 | 2 | permissive | `mlkemEnabled=true`, `mlkemStrict=false` | pass |
 | 3 | off | `mlkemEnabled=false`, `mlkemStrict=false` | pass |
-| 4 | strict again | `mlkemEnabled=true`, `mlkemStrict=true` | pass — no stale-profile carry-over |
+| 4 | strict again | `mlkemEnabled=true`, `mlkemStrict=true` | pass |
 
-The saved profile follows the requested choice: after the run, the volume's
-`default.json` carried `MLKEMEnabled`, `MLKEMStrict`, `RosenpassEnabled` and
-`RosenpassPermissive` as explicit booleans. Step 4 is the load-bearing one — a
-profile that retained a previous mode would have reported the old value.
+Each local status matched the requested mode. After the final start,
+`default.json` contained explicit booleans for `MLKEMEnabled`, `MLKEMStrict`,
+`RosenpassEnabled` and `RosenpassPermissive`. The run did not exercise tenant
+regeneration, retention of an enrolled identity, the saved profile at each
+enrolled transition or connectivity under each policy.
 
-**Blocked part:** "connectivity matches the selected policy" needs an enrolled
-peer, so no traffic claim is made.
+### Case 5 — three upstream files compared; live DNS and routing blocked
 
-### Case 5 — gated NetBird lane, DNS and routing checks — **BLOCKED (lane not runnable); DNS checklist verified at source level**
+The [gated NetBird lane](../guides/SANDBOX_TUNNEL_NETWORKING.md#netbird-live-validation-wi592)
+requires the tunnel and NetBird gates, one runtime gate, a suitable image, an
+isolated management URL and a reusable test setup-key file. The test
+`tunnel_sidecar_netbird_live` **starts its own plain second peer** with the
+same image and key (`ic/tests/podman_sandbox_tunnel_integration.rs`,
+lines 2483–2497 and 2541–2544). Case 3 still needs a separate mixed-version
+pair. No setup key was available, so the lane did not run.
 
-The lane (`ic/tests/podman_sandbox_tunnel_integration.rs`,
-`tunnel_sidecar_netbird_live`) requires `LUNARWING_E2E_NETBIRD_TESTS=1`, a
-management URL, a reusable setup-key file and a second enrolled peer. **No
-setup key exists on this host**, so the lane was not run and no DNS or routing
-result is claimed. Specifically *not* claimed: the sidecar-only resolver
-behaviour, the expected public-lookup result, and zero uplink DNS traffic.
-
-What *was* established is the source-level precondition the guide's bump
-checklist rests on. Each item was read from the `v0.85.0` tag and diffed against
-the locally held `v0.82.0` tree:
+**Source comparison:** the first three rows compare `netbirdio/netbird`
+at `v0.85.0` with the locally held `v0.82.0` tree.
 
 | Checklist item | v0.85.0 finding | Diff vs v0.82.0 |
 |---|---|---|
 | Client writes only its own listener into `/etc/resolv.conf` | `file_unix.go` `updateConfig` passes `[]string{nbNameserverIP.String()}` — one nameserver, no appended upstreams | **0 lines changed** |
 | Listener binds the `wt0` address on port 53 | `service_listener.go` `evalListenAddress` → `testFreePort(DefaultPort)`, candidate order starts with `s.wgInterface.Address().IP`; `DefaultPort = 53` (`service.go:12`) | **0 lines changed** |
-| Resolver sockets are not marked | `upstream_general.go` uses a plain `dns.Client{Timeout: ClientTimeout}` with `ExchangeWithFallback`; no `SO_MARK` / `SetMark` anywhere in the package | **0 lines changed** |
-| Advanced routing stays on | `NB_USE_LEGACY_ROUTING`, `NB_SKIP_SOCKET_MARK`, `NB_DISABLE_CUSTOM_ROUTING` do not appear in `build_sidecar_args` — all three stay unset | n/a (LunarWing side) |
+| Resolver socket marking | `upstream_general.go` uses a plain `dns.Client{Timeout: ClientTimeout}` with `ExchangeWithFallback` | **0 lines changed** |
+| Advanced routing settings | LunarWing's `build_sidecar_args` omits `NB_USE_LEGACY_ROUTING`, `NB_SKIP_SOCKET_MARK` and `NB_DISABLE_CUSTOM_ROUTING` | n/a (LunarWing side) |
 
-The three upstream files are byte-identical between the two versions, so the
-0.82.0-proven DNS boundary is not disturbed by the bump. This is strong
-precondition evidence, **not** a live DNS pass.
+Only `file_unix.go`, `service_listener.go` and `upstream_general.go` were
+compared byte-for-byte. They matched. DNS isolation and routing on a running
+0.85.0 sidecar remain unverified.
 
-### Case 6 — refusal of the 0.82.0 rollback pin while ML-KEM is requested — **PASS (refusal), BLOCKED (authorized rollback exercise)**
+### Case 6 — configuration refusal tested; authorized rollback blocked
 
-**Refusal, live.** With `NB_ENABLE_PQ_MLKEM=true` and
-`NB_PQ_MLKEM_STRICT=true` set on a 0.82.0 sidecar:
+**Client observation.** With `NB_ENABLE_PQ_MLKEM=true` and
+`NB_PQ_MLKEM_STRICT=true`, the unenrolled 0.82.0 client's `netbird status --json`
+omitted both `mlkemEnabled` and `mlkemStrict`. Neither field reported `false`.
+`netbird up --help` listed no ML-KEM flags.
 
-- `netbird status --json` contains **no** `mlkemEnabled` and **no**
-  `mlkemStrict` key at all — not `false`, absent. LunarWing's probe requires
-  `Some(true)` and a matching strict boolean, so it fails closed on this image
-  exactly as documented.
-- `netbird up --help` on 0.82.0 has zero ML-KEM flags and no
-  `NB_ENABLE_PQ_MLKEM` override, confirming the flags are ignored rather than
-  honoured silently.
+**LunarWing configuration check.** With ML-KEM enabled, `validate_netbird`
+rejects the known 0.82.0 pin before startup (`tunnel_sidecar.rs:370–376`).
+`is_netbird_rollback_image` recognizes the old index digest and the
+`netbird:0.82.0` and `netbird:v0.82.0` tags (lines 383–390).
 
-The up-front config gate is present in code and unit-tested:
-`is_netbird_rollback_image` (`tunnel_sidecar.rs:383`) rejects both the 0.82.0
-digest and the `netbird:0.82.0` / `netbird:v0.82.0` tags whenever
-`SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` is set, with coverage at
-`tunnel_sidecar.rs:5128`.
+[CI job 292146](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/292146)
+at `cf879f440` passed `netbird_rollback_pin_requires_mlkem_opt_out` for that
+check. A separate test, `netbird_mlkem_custom_image_must_confirm_the_requested_local_mode`,
+passed with a simulated runtime. The 0.82.0 client observation provides no
+evidence of a live LunarWing refusal.
 
-**Blocked part:** exercising an actual rollback requires a test tenant
-explicitly authorized to opt out. No such tenant and no such approval exists
-here, so per the work item this case stays open and blocked. The test baseline
-was not touched, because no tenant was modified.
+**Blocked:** no test tenant had authorization to opt out. No rollback,
+connectivity check or restoration was performed.
 
-## Blocking prerequisite found: the pinned image has no `nft`
+## Image prerequisite: both upstream images lack `nft`
 
-Independent of the missing setup key, the pinned 0.85.0 image **does not
-contain the `nft` binary** (verified: `/usr/sbin/nft`, `/sbin/nft` and
-`/usr/bin/nft` all absent; `iptables` and `libnftnl` are present). The 0.82.0
-image has the same gap.
+The inspected Linux amd64 images for 0.85.0 and 0.82.0 lack the `nft`
+executable. The 0.85.0 image had `iptables` and `libnftnl`, but no `nft` at
+`/usr/sbin/nft`, `/sbin/nft` or `/usr/bin/nft`.
+LunarWing calls `install_egress_firewall` after provider readiness
+and requires `nft` inside the sidecar (`tunnel_sidecar.rs:1663–1675,2076–2092`).
+The local status reads in cases 1 and 4 did not reach that step.
 
-`install_egress_firewall` (`tunnel_sidecar.rs:2077`) shells out to `nft` inside
-the sidecar and fails with *"egress firewall setup failed; the sidecar image
-must provide nftables"*. So the default pin cannot reach a healthy sidecar on
-its own — it needs the derivative image the guide mentions at
-`SANDBOX_TUNNEL_NETWORKING.md:380` ("pin your own derivative after installing
-nftables"), and no such derivative is built or committed in this tree.
-
-This did not affect the case 1 and case 4 results: ML-KEM mode reporting is
-independent of the firewall, and `install_egress_firewall` runs only after
-`wait_provider_ready`, which an unenrolled sidecar never passes. It does mean a
-future live run needs a nft-bearing derivative image **and** a setup key before
-the full sidecar lifecycle can be exercised.
+For an authorized test, use a [digest-pinned derivative with `nft`](../guides/SANDBOX_TUNNEL_NETWORKING.md#netbird)
+and the required provider tools. Record the derivative's actual digest
+separately from the upstream base digest, including for any approved rollback.
 
 ## Blocked prerequisites (summary)
 
@@ -177,30 +156,44 @@ the full sidecar lifecycle can be exercised.
 |---|---|
 | Authorized test tenant opted into NetBird | missing — no tenant on this host sets `SANDBOX_TUNNEL_PROVIDER=netbird` |
 | NetBird setup key | missing — no setup-key file, and no admin token to mint one |
-| Two enrolled test peers (compatible pair) | missing |
-| A 0.83.1 or older peer for the mixed-version pair | host peer is 0.83.1 but is not a disposable test peer |
-| nft-bearing derivative sidecar image | not built in this tree |
+| Controlled peers for cases 2 and 3 | compatible and mixed-version pairs unavailable; the host peer is outside the test |
+| Digest-pinned test image with `nft` | unavailable for this run |
 | Approval to exercise a rollback opt-out | not granted |
 
 ## Rollout recommendation (separate from any deployment decision)
 
-**Do not roll out yet.** The local-policy half of the acceptance is solid: the
-0.85.0 sidecar reports `mlkemEnabled` / `mlkemStrict` correctly in all four
-modes, transitions cleanly on a reused enrollment, writes both choices
-explicitly into the saved profile, and the 0.82.0 rollback pin is refused both
-by the config gate and by the live probe. The upstream DNS boundary is
-byte-identical to the 0.82.0-proven version.
+**Do not roll out yet.** The unenrolled 0.85.0 client reported the requested
+local modes on a reused state volume. The 0.82.0 client omitted both status
+fields. Configuration tests confirmed that LunarWing rejects the old pin with
+ML-KEM enabled. The three DNS source files compared in case 5 matched. The
+enrolled lifecycle, tenant regeneration, peer traffic, live DNS and routing,
+and authorized rollback remain unverified.
 
-That is not enough for rollout. Every peer-dependent claim — `quantumResistance`
-on both ends, permissive-versus-strict traffic outcomes on a mixed pair,
-policy-matched connectivity across a mode transition — is still unobserved, and
-the DNS and routing checks have never run against a live 0.85.0 sidecar. Those
-are the exact cases this work item exists to close.
+## Outstanding acceptance checks
 
-To unblock, in order: build and commit a nft-bearing derivative of the pinned
-0.85.0 image; provision a disposable test tenant with a revocable setup key;
-enroll one 0.85.0 peer and one pre-0.85.0 peer; then re-run cases 2, 3, 4
-(connectivity half), 5 and 6 against it.
+Use an authorized disposable test tenant, the image prerequisites above and
+`ic/scripts/lunarwing-mt-admin.sh` for tenant operations. On #1313, record
+the date, outcome (pass, fail or blocked), redacted evidence and any linked
+defects for each case:
+
+1. Record the revision, UTC time, image digests, both peer versions and
+   redacted identifiers. Verify default-off behavior and the opted-in local
+   mode inside the enrolled sidecar at startup, adoption and join.
+2. Verify traffic on a compatible pair and record the identified peer's
+   `quantumResistance` on both ends, separately from local and gateway status.
+3. On a controlled mixed-version pair, verify classical connectivity in
+   permissive mode and traffic refusal in strict mode.
+4. Keep the same enrollment through strict → permissive → off. At each step
+   check that tenant regeneration preserves the requested settings, the saved
+   profile matches them and connectivity follows the selected policy.
+5. Run the gated lane and the [DNS and routing checklist](../guides/SANDBOX_TUNNEL_NETWORKING.md#netbird-bump-checklist).
+   Record the sidecar-only resolver, expected public lookup result and zero
+   uplink DNS traffic.
+6. Keep the configuration refusal evidence separate from the
+   [rollback exercise](../guides/SANDBOX_TUNNEL_NETWORKING.md#ml-kem-netbird-0850-experimental).
+   Only with explicit tenant-owner approval to opt out, verify the approved
+   mode and connectivity after rollback, then restore the test baseline.
+   Without approval or any prerequisite, leave the exercise blocked.
 
 ## Hygiene
 
