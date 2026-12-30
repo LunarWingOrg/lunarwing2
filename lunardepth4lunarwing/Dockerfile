@@ -6,7 +6,7 @@ ARG LUNARDEPTH_PROFILE_SCHEMA_VERSION=1
 ARG DEBIAN_SNAPSHOT=20261230T083227Z
 ARG SOURCE_REVISION=unknown
 
-FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS builder
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS builder
 ARG LUNARDEPTH_REPOSITORY
 ARG LUNARDEPTH_REF
 ARG LUNARDEPTH_COMPATIBILITY_REF
@@ -127,7 +127,7 @@ RUN set -eu; \
     find /opt/lunardepth -type f \( -name pnpm-lock.yaml -o -name pnpm-workspace.yaml -o -name .npmrc \) -delete; \
     rm -rf /opt/lunardepth/node_modules/.bin /src /root/.cache /root/.local/share/pnpm /root/.npm
 
-FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS runtime
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 ARG LUNARDEPTH_REF
 ARG LUNARDEPTH_PROFILE_SCHEMA_VERSION
 ARG DEBIAN_SNAPSHOT
@@ -202,9 +202,15 @@ RUN set -eu; \
     test -z "$(find -L /app /opt/lunardepth /opt/lunardepth-templates \( ! -uid 0 -o -perm /6222 \) -print)"
 
 # The runtime roles run built artifacts from /opt/lunardepth; nothing here
-# invokes a package manager. node:22.23.4 bundles npm 10.9.9, whose
-# node_modules/cross-spawn is 7.0.6 (CVE-2026-137199), so npm is removed
-# instead of upgraded. corepack ships no cross-spawn and stays.
+# invokes a package manager, so the image's npm/npx stay removed. The reason
+# changed with the base: node:22.23.4 bundled npm 10.9.9, whose
+# node_modules/cross-spawn was 7.0.6 (CVE-2026-137199), whereas node:24.24.0
+# bundles npm 11.21.3, which carries no cross-spawn at all (checked against
+# the published npm-11.21.3 tarball). The removal is now defense in depth
+# rather than a CVE workaround; corepack ships no cross-spawn and stays. The
+# assert_cross_spawn_fixed.py scan below still fails the build on any
+# cross-spawn below 7.1.1 (6.0.8 on the 6.x line) in /opt/lunardepth, /app or
+# /usr/local/lib/node_modules, so the floor survives the base change.
 RUN set -eu; \
     rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx; \
     test ! -e /usr/local/lib/node_modules/npm; \

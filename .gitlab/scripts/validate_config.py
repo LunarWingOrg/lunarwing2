@@ -695,8 +695,8 @@ def validate_lunardepth_exposure_verify(merged: dict, errors: list[str]) -> None
         errors.append("worker-lunardepth-exposure-verify is missing")
         return
     expected_image = (
-        "docker.io/library/node:22.23.4-bookworm-slim@sha256:"
-        "4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da"
+        "docker.io/library/node:24.24.0-bookworm-slim@sha256:"
+        "57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
     )
     if image_name(job.get("image")) != expected_image:
         errors.append("worker-lunardepth-exposure-verify must use the pinned Node image")
@@ -3405,7 +3405,7 @@ def validate_lunardepth_versions(errors: list[str]) -> None:
             errors.append(f"build-worker-image.sh LunarDepth block must carry {name}={value}")
     if block is None or "source_ref=8f89753706848b079ed39820c8e6f49ec3fe456e" not in block:
         errors.append("build-worker-image.sh LunarDepth source_ref must equal LUNARDEPTH_REF")
-    if "pnpm@11.7.0" not in dockerfile or "22.23.4-bookworm-slim" not in dockerfile:
+    if "pnpm@11.7.0" not in dockerfile or "24.24.0-bookworm-slim" not in dockerfile:
         errors.append("LunarDepth Node/pnpm pins drifted")
     if "RUN --network=none set -eu" not in dockerfile:
         errors.append("LunarDepth network-isolated split-role smoke is missing")

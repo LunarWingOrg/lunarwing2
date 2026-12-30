@@ -22,7 +22,7 @@ ARG SOURCE_REVISION=unknown
 # ──────────────────────────────
 # Stage 1: build the bridge + tests
 # ──────────────────────────────
-FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS builder
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS builder
 
 ARG DEBIAN_SNAPSHOT
 WORKDIR /build
@@ -108,7 +108,7 @@ RUN --network=none KIMI_WORKER_TEST_BUNDLE=/opt/kimi-cli/node_modules/@moonshot-
 # ──────────────────────────────
 # Stage 2: runtime image
 # ──────────────────────────────
-FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS runtime
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 
 ARG DEBIAN_SNAPSHOT
 ARG SOURCE_REVISION
