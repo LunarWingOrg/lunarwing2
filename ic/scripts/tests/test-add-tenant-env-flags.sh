@@ -313,6 +313,8 @@ SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://nb.example.test
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=fixture-setup-key-not-real
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true
 SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=1
+SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM=true
+SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT=1
 SANDBOX_TUNNEL_WIREGUARD_CONFIG=/etc/lunarwing/tenants/fixture-tenant/wg0.conf
 SANDBOX_TUNNEL_WIREGUARD_CANARY=100.100.0.1
 SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=45
@@ -381,6 +383,11 @@ assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_ROSENPASS" \
   "$(envval SANDBOX_TUNNEL_NETBIRD_ROSENPASS)" "true"
 assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE" \
   "$(envval SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE)" "1"
+# WI#1188: the ML-KEM opt-in and strict mode are false-default booleans too.
+assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM" \
+  "$(envval SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM)" "true"
+assert_eq "rerun preserves SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT" \
+  "$(envval SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT)" "1"
 assert_eq "rerun preserves SANDBOX_TUNNEL_WIREGUARD_CONFIG" \
   "$(envval SANDBOX_TUNNEL_WIREGUARD_CONFIG)" "/etc/lunarwing/tenants/fixture-tenant/wg0.conf"
 assert_eq "rerun preserves SANDBOX_TUNNEL_WIREGUARD_CANARY" \
@@ -388,7 +395,7 @@ assert_eq "rerun preserves SANDBOX_TUNNEL_WIREGUARD_CANARY" \
 assert_eq "rerun preserves SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS" \
   "$(envval SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS)" "45"
 assert_eq "tunnel knobs are rendered once each" \
-  "$(grep -c '^SANDBOX_TUNNEL_' "$MT_FIXTURE/env/lunarwing.env")" "10"
+  "$(grep -c '^SANDBOX_TUNNEL_' "$MT_FIXTURE/env/lunarwing.env")" "12"
 
 echo "=== sandbox git grant env preservation tests (WI#860, ALM-3) ==="
 # The git grant is opt-in: nothing is rendered until an operator sets it.
