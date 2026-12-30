@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "weechat-relay-channel"
-version = "2.2.6"
+version = "2.2.7"
 dependencies = [
  "serde",
  "serde_json",
