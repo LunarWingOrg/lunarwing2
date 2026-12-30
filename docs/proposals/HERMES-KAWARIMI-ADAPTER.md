@@ -87,7 +87,10 @@ start. No owner-scope rekey, no silent amnesia.
 | `skills/**/SKILL.md` + sidecars | `skills/<name>/` | flattened, frontmatter translated, installed on `--apply` (Phase 2 — done) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` | one row per fact; vectors dropped (Phase 2 — done) |
 | `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` | current facts only; `hrr_vector` dropped (Phase 2 — done) |
-| `kanban.db`, embeddings | — | Phase 2 |
+| `kanban.db` `tasks` | `agent_jobs` (`source='hermes'`, `uuid5("kanban-task:<id>")`) | child tables → `job_events` (Phase 2 — done) |
+| imported documents | `memory_chunks` + embeddings | rebuilt at import for changed documents (Phase 2 — done) |
+| `<home>/workspace/**`, `--copy-dir` | `<LUNARWING_BASE_DIR>/workspace/**` | plain files; symlinks copied as links (Phase 2 — done) |
+| Mem0 platform / self-hosted API | `memory_documents` `imported/hermes-memory/mem0/<id>` | via `--mem0-api-base` (Phase 2 — done) |
 
 `memory_documents.agent_id` = NULL (shared for the owner). Because
 `UNIQUE(user_id, agent_id, path)` treats NULL as distinct, memory docs are
@@ -101,10 +104,16 @@ hermes_kawarimi/
 ├── model.py     HermesAgentSnapshot IR + Mapped* row dataclasses
 ├── extract.py   $HERMES_HOME -> snapshot (read-only, schema-drift tolerant)
 ├── mapper.py    snapshot -> MappedAgent (pure, deterministic uuid5)
-├── loader.py    --apply: provision + populate live DB + secrets
+├── kanban.py    <home>/kanban.db -> HermesKanbanTask IR (read-only)
+├── memory_providers.py / mem0_api.py   Mem0 (disk / API) + Enfold -> ProviderFact
+├── embeddings.py    chunker port + openai/ollama embedding calls
+├── libsql_store.py  libSQL tenants: same rows, SQLite dialect
+├── workspace_files.py  <home>/workspace -> <base>/workspace
+├── loader.py    --apply: provision + populate live DB + secrets + files
+├── wizard.py    guided flow + pre-write validation
 ├── config.py    ImportPlan (JSON save/resume)
-├── cli.py       `inspect` (read-only) + `import` (dry-run default)
-└── *_tests.py   model / extract / mapper unit tests
+├── cli.py       `inspect` + `import` (dry-run default) + `wizard`
+└── *_tests.py   unit tests for every module above
 ```
 
 **Reused (not reinvented):** `lunarwing_mt_onboard.secrets_ops`
@@ -117,8 +126,11 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
 - **Dry-run default.** Writes only on `--apply`; `--start` is a separate opt-in.
   The live path (psycopg2/root) is imported lazily so dry-run needs neither.
 - **Owner-scope continuity is inherent** (all rows minted under the tenant owner).
-- **Postgres-only in v1**, fails closed on libsql (Kawarimi precedent,
-  `export-tenant.sh:84`).
+- **Both backends are populated.** PostgreSQL keeps the start-pg populate
+  window; a `DATABASE_BACKEND=libsql` tenant is written in SQLite dialect at
+  its own database path. A `LIBSQL_URL` remote replica is **refused** rather
+  than written blind — it needs a daemon built with `libsql-remote-replica`,
+  which the importer cannot verify.
 - **Secrets never on argv**; reuse the runtime-matching crypto; secret names
   validated (`^[a-zA-Z0-9_/-]+$`).
 - **Idempotent** re-import: deterministic `uuid5` + `ON CONFLICT DO UPDATE`
@@ -174,11 +186,36 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   `memory_providers.py`. Qdrant points are decoded with a restricted opcode
   reader, never `pickle.load`, and every provider path is confined to the Hermes
   home before it is opened.
-- **Phase 2 — deferred:** `kanban.db` → `agent_jobs`; Hermes `skills/`
-  (executable) → LunarWing wasm tools; `memory_chunks` embeddings (regenerate
-  in-runtime); libsql tenants; state-dir/workspace file copy; interactive wizard;
-  secret decrypt-verify in the loader; Mem0 platform / self-hosted API stores
-  (no local copy to read).
+- **Phase 2 — kanban (done):** `kanban.db` cards → `agent_jobs` with
+  `source='hermes'` (never `direct`/`sandbox`, so an imported card is inert
+  history rather than work the scheduler would try to run), and every child
+  table — comments, runs, events, attachments, notify subs, links — as
+  `job_events` rows, replaced wholesale on re-import.
+- **Phase 2 — embeddings (done):** `memory_chunks` projections rebuilt and
+  re-embedded at import for the documents a run actually changed, using a port
+  of `chunker.rs::chunk_document` and the runtime's own provider endpoints.
+  Chunks and the `indexed_at` stamp share one transaction, mirroring
+  `replace_chunks`, so the boot repair sweep does not redo them. Every failure
+  degrades to NULL vectors for the runtime's `backfill_embeddings`.
+- **Phase 2 — libsql (done):** libSQL tenants populated in SQLite dialect
+  (TEXT timestamps in `fmt_ts` form, TEXT JSON, rowid message order,
+  little-endian f32 embedding blobs, `secrets_ops` crypto); a remote replica is
+  refused rather than guessed.
+- **Phase 2 — workspace files (done):** `<home>/workspace` plus `--copy-dir`
+  roots copied into `<LUNARWING_BASE_DIR>/workspace`. Symlinks are copied as
+  links and never followed, symlinked directories are not descended, row-owned
+  names and plaintext credentials are skipped, and the copy is content-hashed
+  and idempotent.
+- **Phase 2 — wizard (done):** `hermes_kawarimi wizard` asks for every choice
+  against the real source counts and validates before anything is written
+  (home exists, tenant name valid and unused, vision refused, empty source
+  rejected), then either runs the confirmed import or saves a plan.
+- **Phase 2 — Mem0 API (done):** platform / self-hosted stores read over HTTP
+  through the operator-supplied `--mem0-api-base`; the home's own `MEM0_HOST`
+  is never dialled and plaintext HTTP is refused off loopback.
+- **Still deferred:** Hermes `skills/` (executable) → LunarWing wasm tools;
+  secret decrypt-verify in the loader; a live tenant rehearsal of skill
+  selection.
 
 ## 8. Open questions
 
