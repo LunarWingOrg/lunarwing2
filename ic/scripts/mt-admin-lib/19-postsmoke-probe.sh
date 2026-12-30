@@ -126,8 +126,9 @@ postsmoke_probe_worker_container() {  # <tenant> <lane> <container>
 }
 
 # Probe one selected worker lane from inside its container.
-# Prints one `HEALTHY:` / `SKIPPED:` / `UNHEALTHY:` line, or none when the
-# container is absent or stopped. Returns 1 when the lane is degraded.
+# Prints one `HEALTHY:` / `SKIPPED:` / `UNHEALTHY:` line and returns 1 when the
+# lane is degraded. The absent/stopped/inspect-failure policy is unchanged from
+# the loop this was split out of.
 #
 # Split out of postsmoke_probe_workers (WI#1316) so the three-state selection
 # gate can be resolved before any lane is touched and each function stays
@@ -167,7 +168,7 @@ postsmoke_probe_worker_lane() {  # <tenant> <lane>
 # unconfirmable lane (rc=2) is named on an `UNKNOWN:` line and still blocks a
 # clean verdict in postsmoke_probe. Confirmed selections are probed as before.
 postsmoke_probe_workers() {  # <tenant>
-  local name="$1" lane selection_rc=0 degraded=0 unknown=0
+  local name="$1" lane selection_rc=0 degraded=0
   for lane in "${POSTSMOKE_LANES[@]}"; do
     # Only lanes the tenant actually selected: an unselected lane has no
     # container and must not read as a failure.
@@ -179,7 +180,6 @@ postsmoke_probe_workers() {  # <tenant>
     if ((selection_rc != 0)); then
       printf 'UNKNOWN:%s:lane %s selection could not be confirmed in the ports registry (gate rc=%d); this lane was NOT probed\n' \
         "lunarwing-${lane}-${name}" "$lane" "$selection_rc"
-      unknown=$((unknown + 1))
       continue
     fi
     if ! postsmoke_probe_worker_lane "$name" "$lane"; then
