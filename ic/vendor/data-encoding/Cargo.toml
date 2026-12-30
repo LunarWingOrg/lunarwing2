@@ -13,7 +13,7 @@
 edition = "2018"
 rust-version = "1.48"
 name = "data-encoding"
-version = "2.11.1"
+version = "2.12.0"
 build = false
 include = [
     "Cargo.toml",
@@ -55,13 +55,13 @@ name = "data_encoding"
 path = "src/lib.rs"
 
 [lints.clippy]
-undocumented-unsafe-blocks = "warn"
+undocumented_unsafe_blocks = "warn"
 
 [lints.rust]
-elided-lifetimes-in-paths = "warn"
-let-underscore-drop = "warn"
-missing-debug-implementations = "warn"
-missing-docs = "warn"
-unreachable-pub = "warn"
-unsafe-op-in-unsafe-fn = "warn"
-unused-results = "warn"
+elided_lifetimes_in_paths = "warn"
+let_underscore_drop = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_results = "warn"

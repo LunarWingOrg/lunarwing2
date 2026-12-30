@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "72f6cd09781c5000b3b784eff546c0b1027b40fd"
+    "sha1": "1fdeaa8ce17ae029fc4daaa761cb28fe42e23775"
   },
   "path_in_vcs": "crates/async-compression"
 }

@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.71"
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.95"
 authors = ["David Tolnay <dtolnay@gmail.com>"]
 build = false
 exclude = ["build.rs"]
@@ -88,5 +88,5 @@ version = "0.1.40"
 version = "0.1.27"
 
 [dev-dependencies.trybuild]
-version = "1.0.108"
+version = "1.0.125"
 features = ["diff"]

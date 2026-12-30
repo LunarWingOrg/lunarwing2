@@ -2,9 +2,57 @@ extern crate std;
 use crate as zstd_safe;
 
 use self::std::vec::Vec;
+#[cfg(feature = "seekable")]
+use zstd_safe::zstd_sys::ZSTD_ErrorCode;
 
 const INPUT: &[u8] = b"Rust is a multi-paradigm system programming language focused on safety, especially safe concurrency. Rust is syntactically similar to C++, but is designed to provide better memory safety while maintaining high performance.";
 const LONG_CONTENT: &str = include_str!("lib.rs");
+
+#[test]
+fn write_from_slice_stops_at_capacity() {
+    let mut dst = *b"abcde";
+    let mut out = zstd_safe::OutBuffer::around_pos(&mut dst[..], 1);
+    assert_eq!(out.write_from_slice(b"12"), 2);
+    assert_eq!(out.write_from_slice(b""), 0);
+    assert_eq!(out.pos(), 3);
+    assert_eq!(out.write_from_slice(b"345"), 2);
+    assert_eq!(out.write_from_slice(b"6"), 0);
+    assert_eq!(out.pos(), 5);
+    assert_eq!(&dst, b"a1234");
+}
+
+#[test]
+fn write_from_slice_accepts_an_empty_destination() {
+    let mut dst = [];
+    let mut out = zstd_safe::OutBuffer::around(&mut dst[..]);
+    assert_eq!(out.write_from_slice(b"abc"), 0);
+    assert_eq!(out.pos(), 0);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn write_from_slice_uses_spare_capacity() {
+    let mut dst = Vec::with_capacity(8);
+    dst.push(1);
+    let mut out = zstd_safe::OutBuffer::around_pos(&mut dst, 3);
+    assert_eq!(out.write_from_slice(&[2, 3]), 2);
+    assert_eq!(out.pos(), 5);
+    assert_eq!(dst, [1, 0, 0, 2, 3]);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn write_from_slice_respects_cursor_offset() {
+    let mut cursor = std::io::Cursor::new(b"abcdef".to_vec());
+    cursor.set_position(2);
+    let mut out = zstd_safe::OutBuffer::around(&mut cursor);
+    assert_eq!(out.write_from_slice(b"xy"), 2);
+    assert_eq!(cursor.get_ref(), b"abxy");
+
+    let mut out = zstd_safe::OutBuffer::around(&mut cursor);
+    assert_eq!(out.write_from_slice(b""), 0);
+    assert_eq!(cursor.into_inner(), b"ab");
+}
 
 #[cfg(feature = "std")]
 #[test]
@@ -158,6 +206,7 @@ fn test_cctx_cycle() {
     assert_eq!(INPUT, decompressed);
 }
 
+#[cfg(feature = "zdict_builder")]
 #[test]
 fn test_dictionary() {
     // Prepare some content to train the dictionary.
@@ -211,6 +260,7 @@ fn test_dictionary() {
     assert_eq!(bytes, decompressed);
 }
 
+#[cfg(feature = "zdict_builder")]
 #[test]
 #[should_panic(expected = "sample sizes don't add up")]
 fn test_train_from_buffer_overflowing_sizes() {
@@ -590,42 +640,10 @@ fn test_init_using_dictionaries_clears_the_poison() {
 
 #[cfg(feature = "seekable")]
 fn new_seekable_archive(input: &[u8]) -> Vec<u8> {
-    use crate::{seekable::SeekableCStream, InBuffer, OutBuffer};
-
-    // Make sure the buffer is big enough
-    // The buffer needs to be bigger as the uncompressed data here as the seekable archive has
-    // more meta data than actual compressed data because the input is really small and we use
-    // a max_frame_size of 64, which is way to small for real-world usages.
-    let mut buffer = std::vec![0u8; 512];
-    let mut cstream = SeekableCStream::create();
-    cstream
-        .init(3, true, 64)
-        .map_err(zstd_safe::get_error_name)
-        .unwrap();
-    let mut in_buffer = InBuffer::around(input);
-    let mut out_buffer = OutBuffer::around(&mut buffer[..]);
-
-    // This could get stuck if the buffer is too small
-    while in_buffer.pos() < in_buffer.src.len() {
-        cstream
-            .compress_stream(&mut out_buffer, &mut in_buffer)
-            .map_err(zstd_safe::get_error_name)
-            .unwrap();
-    }
-
-    // Make sure everything is flushed to out_buffer
-    loop {
-        if cstream
-            .end_stream(&mut out_buffer)
-            .map_err(zstd_safe::get_error_name)
-            .unwrap()
-            == 0
-        {
-            break;
-        }
-    }
-
-    Vec::from(out_buffer.as_slice())
+    // A max_frame_size of 64 is way too small for real-world usages, but
+    // gives several frames for a small input.
+    let mut cstream = crate::seekable::SeekableCStream::create();
+    seekable_archive(&mut cstream, input, 64)
 }
 
 /// Nothing keeps the public `InBuffer::pos` within `src`, and
@@ -655,6 +673,324 @@ fn test_seekable_cstream_input_pos_out_of_bounds() {
 
     // A full frame would have been written had the rest of `INPUT` been read.
     assert_eq!(out_buffer.pos(), 0);
+}
+
+/// A call that fails may have ended a frame whose last bytes the caller does
+/// not get, or have dropped the frames logged so far. Either way, what the
+/// stream would write next does not match the seek table it ends with.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_error_is_sticky() {
+    use crate::seekable::{Seekable, SeekableCStream};
+    use crate::{InBuffer, OutBuffer};
+
+    let mut buffer = [0u8; 512];
+    let mut output = OutBuffer::around(&mut buffer[..]);
+    let mut cstream = SeekableCStream::create();
+    cstream.init(3, true, 0).unwrap();
+    cstream
+        .compress_stream(&mut output, &mut InBuffer::around(&INPUT[..50]))
+        .unwrap();
+    assert_eq!(cstream.end_frame(&mut output), Ok(0));
+    cstream
+        .compress_stream(&mut output, &mut InBuffer::around(&INPUT[50..]))
+        .unwrap();
+
+    // This frame size is refused, but only once the first frame is no longer
+    // in the log, and with the second one still in progress.
+    let error = cstream.init(3, true, u32::MAX).unwrap_err();
+    let written = output.pos();
+    let mut input = InBuffer::around(INPUT);
+    assert_eq!(cstream.compress_stream(&mut output, &mut input), Err(error));
+    assert_eq!(cstream.end_frame(&mut output), Err(error));
+    assert_eq!(cstream.end_stream(&mut output), Err(error));
+    assert_eq!((input.pos(), output.pos()), (0, written));
+
+    // Until a new operation starts.
+    let mut output = OutBuffer::around(&mut buffer[..]);
+    cstream.init(3, true, 0).unwrap();
+    cstream.compress_stream(&mut output, &mut input).unwrap();
+    assert_eq!(cstream.end_stream(&mut output), Ok(0));
+
+    let mut seekable = Seekable::create();
+    seekable.init_buff(output.as_slice()).unwrap();
+    assert_eq!(seekable.num_frames(), 1);
+    let mut decoded = std::vec![0u8; INPUT.len()];
+    let written = seekable.decompress_frame(&mut decoded[..], 0).unwrap();
+    assert_eq!(&decoded[..written], INPUT);
+}
+
+/// Asserts that `res` failed with an error of this kind.
+#[cfg(feature = "seekable")]
+#[track_caller]
+fn assert_error_kind(res: crate::SafeResult, kind: ZSTD_ErrorCode) {
+    match res {
+        Err(code) if zstd_safe::is_error_kind(code, kind) => {}
+        _ => panic!("expected {:?}, got {:?}", kind, res),
+    }
+}
+
+/// Runs `step` with room for 3 more bytes of `buffer` after `*pos`, so that
+/// each end has data left to flush, and moves `*pos` past them.
+#[cfg(feature = "seekable")]
+fn small_step(
+    buffer: &mut [u8],
+    pos: &mut usize,
+    step: impl FnOnce(&mut crate::OutBuffer<'_, [u8]>) -> crate::SafeResult,
+) -> crate::SafeResult {
+    let mut output =
+        crate::OutBuffer::around_pos(&mut buffer[..*pos + 3], *pos);
+    let res = step(&mut output);
+    *pos = output.pos();
+    res
+}
+
+/// Compresses `input` into a seekable archive, with frames of at most
+/// `max_frame_size` bytes (0: the default size).
+#[cfg(feature = "seekable")]
+fn seekable_archive(
+    cstream: &mut crate::seekable::SeekableCStream,
+    input: &[u8],
+    max_frame_size: u32,
+) -> Vec<u8> {
+    let mut buffer = std::vec![0u8; 2 * input.len() + 1024];
+    let mut output = crate::OutBuffer::around(&mut buffer[..]);
+    let mut input = crate::InBuffer::around(input);
+    cstream.init(3, true, max_frame_size).unwrap();
+    while input.pos() < input.src.len() {
+        cstream.compress_stream(&mut output, &mut input).unwrap();
+    }
+    while cstream.end_stream(&mut output).unwrap() != 0 {}
+    let written = output.pos();
+    buffer.truncate(written);
+    buffer
+}
+
+/// Decompresses a whole seekable archive, and checks its frame count.
+#[cfg(feature = "seekable")]
+fn seekable_contents(archive: &[u8], num_frames: u32) -> Vec<u8> {
+    let mut seekable = crate::seekable::Seekable::create();
+    seekable.init_buff(archive).unwrap();
+    assert_eq!(seekable.num_frames(), num_frames);
+    let last = num_frames - 1;
+    let offset = seekable.frame_decompressed_offset(last).unwrap();
+    let size =
+        offset as usize + seekable.frame_decompressed_size(last).unwrap();
+    let mut decoded = std::vec![0u8; size];
+    let written = seekable.decompress(&mut decoded[..], 0).unwrap();
+    decoded.truncate(written);
+    decoded
+}
+
+/// zstd itself would write an empty frame per call before the first `init()`,
+/// and append to the archive once its seek table is out.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_needs_init() {
+    use crate::seekable::{Seekable, SeekableCStream};
+    use crate::{InBuffer, OutBuffer};
+
+    const INIT_MISSING: ZSTD_ErrorCode =
+        ZSTD_ErrorCode::ZSTD_error_init_missing;
+
+    let mut buffer = std::vec![0u8; 512];
+    let mut cstream = SeekableCStream::create();
+    let archive = {
+        let mut output = OutBuffer::around(&mut buffer[..]);
+        let mut input = InBuffer::around(INPUT);
+
+        // A stream that was never initialized has no archive to write to.
+        let res = cstream.compress_stream(&mut output, &mut input);
+        assert_error_kind(res, INIT_MISSING);
+        let res = cstream.end_frame(&mut output);
+        assert_error_kind(res, INIT_MISSING);
+        let res = cstream.end_stream(&mut output);
+        assert_error_kind(res, INIT_MISSING);
+        assert_eq!((input.pos(), output.pos()), (0, 0));
+
+        // Write a whole archive, the way the methods document.
+        cstream.init(3, true, 64).unwrap();
+        while input.pos() < input.src.len() {
+            cstream.compress_stream(&mut output, &mut input).unwrap();
+        }
+        while cstream.end_stream(&mut output).unwrap() != 0 {}
+        let archive = output.pos();
+
+        // Reusing the stream from there needs another `init()`: these bytes
+        // would land past the seek table, where no reader of it looks.
+        let mut input = InBuffer::around(INPUT);
+        let res = cstream.compress_stream(&mut output, &mut input);
+        assert_error_kind(res, INIT_MISSING);
+        let res = cstream.end_frame(&mut output);
+        assert_error_kind(res, INIT_MISSING);
+        // Ending the archive again has nothing left to do.
+        assert_eq!(cstream.end_stream(&mut output), Ok(0));
+        assert_eq!((input.pos(), output.pos()), (0, archive));
+
+        archive
+    };
+
+    // So the archive still reads back as what was written to it.
+    let mut seekable = Seekable::create();
+    seekable.init_buff(&buffer[..archive]).unwrap();
+    let mut decoded = std::vec![0u8; INPUT.len()];
+    let written = seekable.decompress(&mut decoded[..], 0).unwrap();
+    assert_eq!(&decoded[..written], INPUT);
+}
+
+/// Input given while a frame or the archive is still being flushed would land
+/// after the end of that frame, or inside the seek table.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_refuses_input_while_ending() {
+    use crate::seekable::{Seekable, SeekableCStream};
+    use crate::InBuffer;
+
+    const STAGE_WRONG: ZSTD_ErrorCode = ZSTD_ErrorCode::ZSTD_error_stage_wrong;
+
+    let mut buffer = std::vec![0u8; 1024];
+    let mut pos = 0;
+    let mut cstream = SeekableCStream::create();
+    cstream.init(3, true, 0).unwrap();
+    let mut input = InBuffer::around(INPUT);
+    while input.pos() < input.src.len() {
+        small_step(&mut buffer, &mut pos, |o| {
+            cstream.compress_stream(o, &mut input)
+        })
+        .unwrap();
+    }
+
+    // The first frame is ending: no input until it is out.
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o));
+    assert_ne!(res, Ok(0));
+    let mut more = InBuffer::around(INPUT);
+    let res = small_step(&mut buffer, &mut pos, |o| {
+        cstream.compress_stream(o, &mut more)
+    });
+    assert_error_kind(res, STAGE_WRONG);
+    assert_eq!(more.pos(), 0);
+    while small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o)).unwrap()
+        != 0
+    {}
+
+    // A second frame, ended with the archive: no input and no other frame end
+    // until the seek table is out.
+    while more.pos() < more.src.len() {
+        small_step(&mut buffer, &mut pos, |o| {
+            cstream.compress_stream(o, &mut more)
+        })
+        .unwrap();
+    }
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_stream(o));
+    assert_ne!(res, Ok(0));
+    let mut late = InBuffer::around(INPUT);
+    let res = small_step(&mut buffer, &mut pos, |o| {
+        cstream.compress_stream(o, &mut late)
+    });
+    assert_error_kind(res, STAGE_WRONG);
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o));
+    assert_error_kind(res, STAGE_WRONG);
+    assert_eq!(late.pos(), 0);
+    while small_step(&mut buffer, &mut pos, |o| cstream.end_stream(o)).unwrap()
+        != 0
+    {}
+
+    let mut seekable = Seekable::create();
+    seekable.init_buff(&buffer[..pos]).unwrap();
+    assert_eq!(seekable.num_frames(), 2);
+    let mut decoded = std::vec![0u8; 2 * INPUT.len()];
+    let written = seekable.decompress(&mut decoded[..], 0).unwrap();
+    assert_eq!(&decoded[..written], [INPUT, INPUT].concat());
+}
+
+/// `end_stream()` also completes a frame end that is still flushing.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_end_stream_during_frame_end() {
+    use crate::seekable::SeekableCStream;
+    use crate::InBuffer;
+
+    let mut buffer = std::vec![0u8; 1024];
+    let mut pos = 0;
+    let mut cstream = SeekableCStream::create();
+    cstream.init(3, true, 0).unwrap();
+    let mut input = InBuffer::around(INPUT);
+    while input.pos() < input.src.len() {
+        small_step(&mut buffer, &mut pos, |o| {
+            cstream.compress_stream(o, &mut input)
+        })
+        .unwrap();
+    }
+    let res = small_step(&mut buffer, &mut pos, |o| cstream.end_frame(o));
+    assert_ne!(res, Ok(0));
+    while small_step(&mut buffer, &mut pos, |o| cstream.end_stream(o)).unwrap()
+        != 0
+    {}
+
+    assert_eq!(seekable_contents(&buffer[..pos], 1), INPUT);
+}
+
+/// `init()` starts a new archive from any stage of the last one.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_init_from_any_stage() {
+    use crate::seekable::SeekableCStream;
+    use crate::{InBuffer, OutBuffer, SafeResult};
+
+    type End =
+        fn(&mut SeekableCStream, &mut OutBuffer<'_, [u8]>) -> SafeResult;
+    let ends: [End; 2] =
+        [SeekableCStream::end_frame, SeekableCStream::end_stream];
+    for end in ends {
+        for is_flushed in [false, true] {
+            let mut buffer = std::vec![0u8; 1024];
+            let mut pos = 0;
+            let mut cstream = SeekableCStream::create();
+            cstream.init(3, true, 0).unwrap();
+            let mut input = InBuffer::around(INPUT);
+            while input.pos() < input.src.len() {
+                small_step(&mut buffer, &mut pos, |o| {
+                    cstream.compress_stream(o, &mut input)
+                })
+                .unwrap();
+            }
+            let res =
+                small_step(&mut buffer, &mut pos, |o| end(&mut cstream, o));
+            assert_ne!(res, Ok(0));
+            if is_flushed {
+                while small_step(&mut buffer, &mut pos, |o| {
+                    end(&mut cstream, o)
+                })
+                .unwrap()
+                    != 0
+                {}
+            }
+
+            let archive = seekable_archive(&mut cstream, INPUT, 0);
+            assert_eq!(seekable_contents(&archive, 1), INPUT);
+        }
+    }
+}
+
+/// An archive with more frames than the frame log first has room for, which
+/// zstd grows with `realloc`.
+#[cfg(feature = "seekable")]
+#[test]
+fn test_seekable_cstream_many_frames() {
+    use crate::seekable::SeekableCStream;
+
+    // Not a divisor of the input size: when the last frame is full, zstd
+    // adds an empty one.
+    const FRAME_SIZE: u32 = 100;
+    let input = INPUT.repeat(32);
+    let frame_size = FRAME_SIZE as usize;
+    assert_ne!(input.len() % frame_size, 0);
+    let num_frames = ((input.len() + frame_size - 1) / frame_size) as u32;
+    assert!(num_frames > 64);
+
+    let mut cstream = SeekableCStream::create();
+    let archive = seekable_archive(&mut cstream, &input, FRAME_SIZE);
+    assert_eq!(seekable_contents(&archive, num_frames), input);
 }
 
 #[cfg(feature = "seekable")]
@@ -1255,6 +1591,85 @@ fn test_empty_multithreaded_frame() {
     assert_eq!(zstd_safe::decompress(&mut decompressed, &buffer), Ok(0));
 }
 
+/// A frame that was pledged a size is held to it from the first call on,
+/// also when that call brings no input and `NbWorkers` is set: the
+/// `ZSTD_e_end` that follows must not be the call that starts the frame, or
+/// zstd takes the size of its input in place of the pledged one.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_pledged_size_of_a_frame_started_without_input() {
+    use crate::Pledge;
+    use zstd_safe::zstd_sys::ZSTD_EndDirective::{
+        ZSTD_e_continue, ZSTD_e_end, ZSTD_e_flush,
+    };
+    use zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong;
+    use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
+
+    let data = words(1 << 20, 2);
+    let mut compressed =
+        Vec::with_capacity(zstd_safe::compress_bound(data.len()));
+    let mut decompressed = Vec::with_capacity(data.len());
+    for workers in [0, 2] {
+        let mut cctx = CCtx::create();
+        cctx.set_parameter(CParameter::NbWorkers(workers)).unwrap();
+        for start in [ZSTD_e_continue, ZSTD_e_flush] {
+            // The frame is ended with less than was pledged (nothing at
+            // all), or with more.
+            for (pledged, given) in [(data.len(), 0), (1000, 0), (0, 1000)] {
+                cctx.set_pledged_src_size(Some(pledged as u64)).unwrap();
+                compressed.clear();
+                let mut output = OutBuffer::around(&mut compressed);
+                let mut input = InBuffer::around(&[]);
+                cctx.compress_stream2(&mut output, &mut input, start)
+                    .unwrap();
+                let mut input = InBuffer::around(&data[..given]);
+                let code = cctx
+                    .compress_stream2(&mut output, &mut input, ZSTD_e_end)
+                    .unwrap_err();
+                assert!(zstd_safe::is_error_kind(
+                    code,
+                    ZSTD_error_srcSize_wrong
+                ));
+                // With workers on a pledge too big for one job, ending the
+                // frame without input is refused before zstd sees it, so
+                // zstd is still in the frame: zstd up to 1.5.7 would hand an
+                // empty job to a worker.
+                let is_long = Pledge::of(pledged as u64) == Pledge::Long;
+                assert_eq!(
+                    cctx.3.pending,
+                    workers > 0 && given == 0 && is_long
+                );
+                // The frame is lost, as it is without workers.
+                assert_eq!(cctx.end_stream(&mut output), Err(code));
+                cctx.reset(ResetDirective::SessionOnly).unwrap();
+            }
+
+            // With the size that was pledged, the frame is compressed.
+            for size in [data.len(), 1000, 0] {
+                cctx.set_pledged_src_size(Some(size as u64)).unwrap();
+                compressed.clear();
+                let mut output = OutBuffer::around(&mut compressed);
+                let mut input = InBuffer::around(&[]);
+                cctx.compress_stream2(&mut output, &mut input, start)
+                    .unwrap();
+                let mut input = InBuffer::around(&data[..size]);
+                while cctx
+                    .compress_stream2(&mut output, &mut input, ZSTD_e_end)
+                    .unwrap()
+                    != 0
+                {}
+                assert_eq!(
+                    zstd_safe::get_frame_content_size(&compressed).unwrap(),
+                    Some(size as u64)
+                );
+                decompressed.clear();
+                zstd_safe::decompress(&mut decompressed, &compressed).unwrap();
+                assert!(decompressed == data[..size]);
+            }
+        }
+    }
+}
+
 /// zstd resets the session without waiting for the jobs when a frame it was
 /// asked to end is given more input: that is refused first.
 #[cfg(all(feature = "std", feature = "zstdmt"))]
@@ -1395,6 +1810,68 @@ fn test_failed_multithreaded_job_found_by_compress2() {
     assert!(cctx.compress2(&mut buffer, b"hello").is_err());
     cctx.set_parameter(CParameter::NbWorkers(0)).unwrap();
     cctx.compress2(&mut buffer, b"hello").unwrap();
+}
+
+/// From zstd 1.6.0 on, a source of the wrong size is refused on the calling
+/// thread whichever call notices it: no job failed, so the workers stay
+/// usable, also when the frame had already taken input for them.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_wrong_pledged_size_after_jobs() {
+    use zstd_safe::zstd_sys::ZSTD_EndDirective::{
+        ZSTD_e_continue, ZSTD_e_end,
+    };
+    use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer};
+
+    if !refuses_unpledged_input() {
+        return;
+    }
+    let data = words(4 << 20, 2);
+    let (head, tail) = data.split_at(2 << 20);
+    let mut cctx = CCtx::create();
+    cctx.set_parameter(CParameter::NbWorkers(2)).unwrap();
+    cctx.set_parameter(CParameter::JobSize(1 << 20)).unwrap();
+    let mut compressed =
+        Vec::with_capacity(zstd_safe::compress_bound(data.len()));
+    // The frame is ended after one byte, before zstd made any job. Then,
+    // with jobs handed out, it is ended too early, and given too much.
+    let wrong: [(&[u8], &[u8], _); 3] = [
+        (&head[..1], &[], ZSTD_e_end),
+        (head, &[], ZSTD_e_end),
+        (head, tail, ZSTD_e_continue),
+    ];
+    for (start, rest, end_op) in wrong {
+        cctx.set_pledged_src_size(Some(3 << 20)).unwrap();
+        compressed.clear();
+        let mut output = OutBuffer::around(&mut compressed);
+        let mut input = InBuffer::around(start);
+        while input.pos() < start.len() {
+            cctx.compress_stream2(&mut output, &mut input, ZSTD_e_continue)
+                .unwrap();
+        }
+        let code = cctx
+            .compress_stream2(&mut output, &mut InBuffer::around(rest), end_op)
+            .unwrap_err();
+        assert!(zstd_safe::is_error_kind(
+            code,
+            zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong
+        ));
+        // The frame is lost, and still in progress until a reset.
+        assert_eq!(cctx.end_stream(&mut output), Err(code));
+        assert!(cctx.set_parameter(CParameter::NbWorkers(4)).is_err());
+        cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+
+        // The workers take the next frames.
+        cctx.set_parameter(CParameter::NbWorkers(4)).unwrap();
+        assert_eq!(cctx.frame_workers(), 4);
+        compressed.clear();
+        cctx.compress2(&mut compressed, &data).unwrap();
+        for frame in [&compressed, &stream_frame(&mut cctx, &data)] {
+            let mut decompressed = Vec::with_capacity(data.len());
+            zstd_safe::decompress(&mut decompressed, frame).unwrap();
+            assert!(decompressed == data);
+        }
+    }
 }
 
 /// An error before any job was handed out leaves the workers usable.
@@ -2189,18 +2666,19 @@ fn test_compress2_tracks_its_frame_before_write_buf_panics() {
 #[cfg(feature = "std")]
 #[test]
 fn test_pledged_size_dropped_with_the_session() {
+    use crate::Pledge;
     use zstd_safe::CCtx;
 
     let mut cctx = CCtx::create();
     cctx.set_pledged_src_size(Some(100)).unwrap();
-    assert!(cctx.3.pledged_short);
+    assert_eq!(cctx.3.pledge, Pledge::Short);
     let mut buffer = Vec::with_capacity(1024);
     cctx.compress2(&mut buffer, INPUT).unwrap();
-    assert!(!cctx.3.pledged_short);
+    assert_eq!(cctx.3.pledge, Pledge::Unknown);
 
     cctx.set_pledged_src_size(Some(100)).unwrap();
     cctx.init(1).unwrap();
-    assert!(!cctx.3.pledged_short);
+    assert_eq!(cctx.3.pledge, Pledge::Unknown);
 }
 
 /// zstd clamps `NbWorkers` to its bounds: the context counts the workers it
@@ -3277,6 +3755,95 @@ fn test_block_api_decodes_against_its_own_session_only() {
         Ok(text.len())
     );
     dctx.reset(crate::ResetDirective::SessionOnly).unwrap();
+    assert_eq!(
+        unsafe { dctx.decompress_block(second, &second_block) },
+        Ok(runs.len())
+    );
+    assert!(&out[..text.len()] == text);
+    assert!(out[text.len()..] == runs[..]);
+}
+
+// The `init` methods start with a session reset, and a one-shot call ends
+// the block session even when its destination panics before zstd runs: the
+// next block starts a new session, rather than carry on one whose buffers
+// the caller may have released since.
+#[cfg(all(feature = "std", feature = "experimental"))]
+#[test]
+#[allow(deprecated)] // Exercises the deprecated block API.
+fn test_dctx_init_and_one_shot_end_the_block_session() {
+    use crate::{CCtx, DCtx, DDict};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let text = &LONG_CONTENT.as_bytes()[..4096];
+    // The second block repeats the first, and so refers to it.
+    let blocks = compress_blocks(None, &[text, text]);
+    let dict = noise(2048);
+    let ddict = DDict::create(&dict);
+    #[derive(Debug)]
+    enum SessionEnd {
+        Init,
+        InitUsingDict,
+        InitUsingDDict,
+        PanickingOneShot,
+    }
+    for case in [
+        SessionEnd::Init,
+        SessionEnd::InitUsingDict,
+        SessionEnd::InitUsingDDict,
+        SessionEnd::PanickingOneShot,
+    ] {
+        let mut out = std::vec![0u8; 2 * text.len()];
+        let (first, second) = out.split_at_mut(text.len());
+        let mut dctx = DCtx::create();
+        assert_eq!(
+            unsafe { dctx.decompress_block(first, &blocks[0]) },
+            Ok(text.len()),
+            "{:?}",
+            case
+        );
+        match case {
+            SessionEnd::Init => assert!(dctx.init().is_ok()),
+            SessionEnd::InitUsingDict => {
+                assert!(dctx.init_using_dict(&dict).is_ok())
+            }
+            SessionEnd::InitUsingDDict => {
+                assert!(dctx.init_using_ddict(&ddict).is_ok())
+            }
+            SessionEnd::PanickingOneShot => {
+                // A cursor past the end of its buffer panics in `write_from`.
+                let mut dst = std::io::Cursor::new(std::vec![0u8; 1]);
+                dst.set_position(2);
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    dctx.decompress(&mut dst, b"")
+                }));
+                assert!(res.is_err(), "{:?}", case);
+            }
+        }
+        // The first block is not part of this session: it must fail, rather
+        // than read it.
+        let res = unsafe { dctx.decompress_block(second, &blocks[1]) };
+        assert!(res.is_err(), "{:?}: {:?}", case, res);
+    }
+
+    // An encoder and a decoder that both call `init` between two blocks
+    // stay in step, as with `reset`.
+    let mut runs = std::vec![b'a'; 3000];
+    runs.extend_from_slice(&text[..200]);
+    runs.extend(std::vec![b'b'; 3000]);
+    let mut cctx = CCtx::create();
+    let mut first_block = Vec::with_capacity(8 << 10);
+    unsafe { cctx.compress_block(&mut first_block, text) }.unwrap();
+    cctx.init(3).unwrap();
+    let mut second_block = Vec::with_capacity(8 << 10);
+    unsafe { cctx.compress_block(&mut second_block, &runs) }.unwrap();
+    let mut dctx = DCtx::create();
+    let mut out = std::vec![0u8; text.len() + runs.len()];
+    let (first, second) = out.split_at_mut(text.len());
+    assert_eq!(
+        unsafe { dctx.decompress_block(first, &first_block) },
+        Ok(text.len())
+    );
+    dctx.init().unwrap();
     assert_eq!(
         unsafe { dctx.decompress_block(second, &second_block) },
         Ok(runs.len())

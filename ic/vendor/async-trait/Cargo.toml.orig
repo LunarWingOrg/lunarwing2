@@ -1,6 +1,6 @@
 [package]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.95"
 authors = ["David Tolnay <dtolnay@gmail.com>"]
 categories = ["asynchronous", "no-std"]
 description = "Type erasure for async trait methods"
@@ -25,7 +25,7 @@ futures = "0.3.30"
 rustversion = "1.0.13"
 tracing = "0.1.40"
 tracing-attributes = "0.1.27"
-trybuild = { version = "1.0.108", features = ["diff"] }
+trybuild = { version = "1.0.125", features = ["diff"] }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 authors = ["Sean McArthur <sean@seanmonstar.com>"]
 build = false
 autolib = false
@@ -56,6 +56,7 @@ client-legacy = [
     "client",
     "tokio/sync",
     "dep:futures-util",
+    "futures-util/alloc",
     "dep:httparse",
     "dep:sync_wrapper",
     "dep:libc",
@@ -262,7 +263,7 @@ version = "1.4.0"
 features = ["full"]
 
 [dev-dependencies.pretty_env_logger]
-version = "0.5"
+version = "0.6"
 
 [dev-dependencies.tokio]
 version = "1"
@@ -276,6 +277,10 @@ features = [
 
 [dev-dependencies.tokio-test]
 version = "0.4"
+
+[dev-dependencies.tokio-util]
+version = "0.7"
+features = ["rt"]
 
 [dev-dependencies.tower-test]
 version = "0.4"

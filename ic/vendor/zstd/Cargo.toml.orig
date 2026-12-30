@@ -7,7 +7,7 @@ categories = ["compression", "api-bindings"]
 license = "BSD-3-Clause"
 name = "zstd"
 repository = "https://github.com/gyscos/zstd-rs"
-version = "0.14.5"
+version = "0.14.6"
 exclude = ["assets/*.zst", "/.github", "/bench"]
 readme = "Readme.md"
 edition = "2018"
@@ -17,13 +17,13 @@ rust-version = "1.64"
 features = ["experimental", "zstdmt", "zdict_builder", "doc-cfg"]
 
 [dependencies]
-zstd-safe = { path = "zstd-safe", version = "8.4.0", default-features = false, features = ["std"] }
+zstd-safe = { path = "zstd-safe", version = "8.5.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 clap = {version = "4.0", features=["derive"]}
 humansize = "2.0"
 partial-io = "0.5"
-walkdir = "2.2"
+walkdir = "3.1"
 
 [features]
 default = ["legacy", "arrays", "zdict_builder"]

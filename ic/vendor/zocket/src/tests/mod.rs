@@ -29,9 +29,8 @@ fn is_cloexec(fd: &impl AsFd) -> bool {
 ))]
 fn has_nosigpipe(fd: &impl AsFd) -> bool {
     // SAFETY: The option is an `int`, which any bytes make a valid value of.
-    let nosigpipe = unsafe {
-        crate::options::getsockopt::<libc::c_int>(fd.as_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE)
-    };
+    let nosigpipe: io::Result<libc::c_int> =
+        unsafe { crate::Socket::new(fd).option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE) };
 
     nosigpipe.unwrap() != 0
 }

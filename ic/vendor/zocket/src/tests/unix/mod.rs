@@ -3,7 +3,7 @@
 use std::{
     io::{self, IoSlice},
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{
             fs::MetadataExt,
             net::{UnixDatagram, UnixStream},
@@ -12,100 +12,105 @@ use std::{
 };
 
 use super::is_cloexec;
-use crate::{MAX_FDS, recvmsg, recvmsg_without_fds, sendmsg, sendmsg_to};
+use crate::{Message, Socket};
 
 mod connect;
+mod message;
 mod options;
 mod peer;
+mod room;
 
 /// The bytes of all the buffers of a send come out in order, with the file descriptors that went
 /// along, in the order that they were sent.
 #[test]
 fn file_descriptors_go_along_with_the_bytes() {
-    let (client, server) = UnixStream::pair().unwrap();
+    let (client, server) = stream_pair();
     let (first, second) = (pipe(), pipe());
 
     let bufs = [IoSlice::new(b"he"), IoSlice::new(b"llo")];
-    let sent = sendmsg(&client, &bufs, &[first.as_fd(), second.as_fd()]).unwrap();
+    let sent = client
+        .send(&Message::vectored(&bufs).with_fds(&[first.as_fd(), second.as_fd()]))
+        .unwrap();
     assert_eq!(sent, 5);
-    let sent = sendmsg(&client, &[IoSlice::new(b", world")], &[]).unwrap();
+    let sent = send(&client, b", world", &[]).unwrap();
     assert_eq!(sent, 7);
 
     let mut buffer = [0; 5];
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"hello");
-    let inodes: Vec<_> = received.fds.iter().map(inode).collect();
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"hello");
+    let inodes: Vec<_> = received.fds().iter().map(inode).collect();
     assert_eq!(inodes, [inode(&first), inode(&second)]);
-    assert!(!received.truncated);
-    assert!(!received.control_truncated);
+    assert!(!received.is_truncated());
+    assert!(!received.is_control_truncated());
     let mut buffer = [0; 16];
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b", world");
-    assert!(received.fds.is_empty());
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b", world");
+    assert!(received.fds().is_empty());
 }
 
 /// A read without file descriptors takes the bytes that came along with some, and tells that some
 /// came along.
 #[test]
 fn a_read_without_file_descriptors_takes_the_bytes_alone() {
-    let (client, server) = UnixStream::pair().unwrap();
+    let (client, server) = stream_pair();
     let fd = pipe();
 
-    sendmsg(&client, &[IoSlice::new(b"hello")], &[fd.as_fd(); 8]).unwrap();
-    sendmsg(&client, &[IoSlice::new(b", world")], &[]).unwrap();
+    send(&client, b"hello", &[fd.as_fd(); 8]).unwrap();
+    send(&client, b", world", &[]).unwrap();
 
     // On macOS and FreeBSD, the first read can also take bytes of the second write, so it has room
     // for the five bytes sent with the file descriptors alone.
     let mut buffer = [0; 5];
-    let received = recvmsg_without_fds(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"hello");
-    assert!(received.fds.is_empty());
-    assert!(received.control_truncated);
+    let received = server.recv_without_fds(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"hello");
+    assert!(received.fds().is_empty());
+    assert!(received.is_control_truncated());
     let mut buffer = [0; 16];
-    let received = recvmsg_without_fds(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b", world");
-    assert!(!received.control_truncated);
+    let received = server.recv_without_fds(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b", world");
+    assert!(!received.is_control_truncated());
 }
 
 /// The file descriptors that a read receives are close-on-exec, whatever they were in the sender.
 #[test]
 fn received_file_descriptors_are_close_on_exec() {
-    let (client, server) = UnixStream::pair().unwrap();
+    let (client, server) = stream_pair();
     let fd = pipe();
     set_cloexec(&fd, false);
 
-    sendmsg(&client, &[IoSlice::new(b"x")], &[fd.as_fd()]).unwrap();
-    let received = recvmsg(&server, &mut [0; 1]).unwrap();
+    send(&client, b"x", &[fd.as_fd()]).unwrap();
+    let mut buffer = [0; 1];
+    let received = server.recv(&mut buffer).unwrap();
 
-    assert_eq!(received.fds.len(), 1);
-    assert!(is_cloexec(&received.fds[0]));
+    assert_eq!(received.fds().len(), 1);
+    assert!(is_cloexec(&received.fds()[0]));
 }
 
 /// A datagram longer than the buffer of a read is truncated, and the rest of it lost, whereas the
 /// bytes of a stream that don't fit wait for the next read.
 #[test]
 fn a_read_truncates_datagrams_alone() {
-    let (client, server) = UnixDatagram::pair().unwrap();
-    sendmsg(&client, &[IoSlice::new(b"hello")], &[]).unwrap();
-    sendmsg(&client, &[IoSlice::new(b"words")], &[]).unwrap();
+    let (client, server) = datagram_pair();
+    send(&client, b"hello", &[]).unwrap();
+    send(&client, b"words", &[]).unwrap();
 
     let mut buffer = [0; 4];
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"hell");
-    assert!(received.truncated);
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"word");
-    assert!(received.truncated);
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"hell");
+    assert!(received.is_truncated());
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"word");
+    assert!(received.is_truncated());
 
-    let (client, server) = UnixStream::pair().unwrap();
-    sendmsg(&client, &[IoSlice::new(b"hello")], &[]).unwrap();
+    let (client, server) = stream_pair();
+    send(&client, b"hello", &[]).unwrap();
 
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"hell");
-    assert!(!received.truncated);
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"o");
-    assert!(!received.truncated);
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"hell");
+    assert!(!received.is_truncated());
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"o");
+    assert!(!received.is_truncated());
 }
 
 /// A read fails with `WouldBlock` on a non-blocking socket that has nothing to read, and is 0
@@ -113,18 +118,19 @@ fn a_read_truncates_datagrams_alone() {
 #[test]
 fn a_read_waits_only_as_the_socket_does() {
     let server = {
-        let (_client, server) = UnixStream::pair().unwrap();
-        server.set_nonblocking(true).unwrap();
+        let (_client, server) = stream_pair();
+        server.get_ref().set_nonblocking(true).unwrap();
 
-        let e = recvmsg(&server, &mut [0; 16]).unwrap_err();
+        let e = server.recv(&mut [0; 16]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
 
         server
     };
 
-    let received = recvmsg(&server, &mut [0; 16]).unwrap();
-    assert_eq!(received.len, 0);
-    assert!(received.fds.is_empty());
+    let mut buffer = [0; 16];
+    let received = server.recv(&mut buffer).unwrap();
+    assert!(received.bytes().is_empty());
+    assert!(received.fds().is_empty());
 }
 
 /// On Linux, a read of a stream socket fails with `ECONNRESET` once the peer closed its end with
@@ -134,19 +140,39 @@ fn a_read_waits_only_as_the_socket_does() {
 #[test]
 fn a_stream_peer_that_closed_with_bytes_unread_is_the_end_of_the_input() {
     let client = {
-        let (client, server) = UnixStream::pair().unwrap();
-        sendmsg(&client, &[IoSlice::new(b"unread")], &[]).unwrap();
-        sendmsg(&server, &[IoSlice::new(b"last")], &[]).unwrap();
+        let (client, server) = stream_pair();
+        send(&client, b"unread", &[]).unwrap();
+        send(&server, b"last", &[]).unwrap();
 
         client
     };
 
     let mut buffer = [0; 16];
-    let received = recvmsg(&client, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"last");
-    let received = recvmsg(&client, &mut buffer).unwrap();
-    assert_eq!(received.len, 0);
-    assert!(received.fds.is_empty());
+    let received = client.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"last");
+    let received = client.recv(&mut buffer).unwrap();
+    assert!(received.bytes().is_empty());
+    assert!(received.fds().is_empty());
+}
+
+/// A reset of a TCP connection can lose bytes that the peer sent. So a read then fails, rather than
+/// tell the end of the input.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_reset_of_a_tcp_connection_is_an_error() {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    {
+        let (server, _) = listener.accept().unwrap();
+        send(&client, b"unread", &[]).unwrap();
+        // The peer closes its end only once the bytes came, so that it resets the connection.
+        assert_eq!(server.peek(&mut [0; 1]).unwrap(), 1);
+    }
+
+    let e = Socket::new(&client).recv(&mut [0; 16]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
 }
 
 /// On Linux, a read of a socket of datagrams in sequence fails with `ECONNRESET` once the peer
@@ -157,22 +183,22 @@ fn a_stream_peer_that_closed_with_bytes_unread_is_the_end_of_the_input() {
 fn a_reset_comes_before_the_datagrams_of_the_peer() {
     let socket = {
         let (peer, socket) = seqpacket_pair();
-        sendmsg(&peer, &[IoSlice::new(b"one")], &[]).unwrap();
-        sendmsg(&peer, &[IoSlice::new(b"two")], &[]).unwrap();
-        sendmsg(&socket, &[IoSlice::new(b"unread")], &[]).unwrap();
+        send(&peer, b"one", &[]).unwrap();
+        send(&peer, b"two", &[]).unwrap();
+        send(&socket, b"unread", &[]).unwrap();
 
         socket
     };
 
     let mut buffer = [0; 16];
-    let e = recvmsg(&socket, &mut buffer).unwrap_err();
+    let e = socket.recv(&mut buffer).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
-    let received = recvmsg(&socket, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"one");
-    let received = recvmsg(&socket, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"two");
-    let received = recvmsg(&socket, &mut buffer).unwrap();
-    assert_eq!(received.len, 0);
+    let received = socket.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"one");
+    let received = socket.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"two");
+    let received = socket.recv(&mut buffer).unwrap();
+    assert!(received.bytes().is_empty());
 }
 
 /// A write to a peer that closed its end fails with `EPIPE`, and raises no `SIGPIPE`, which ends a
@@ -193,8 +219,8 @@ fn a_write_to_a_peer_that_closed_its_end_raises_no_sigpipe() {
         assert_eq!(ret, 0);
 
         // The peer's end is dropped at the end of the statement.
-        let (client, _) = UnixStream::pair().unwrap();
-        let e = sendmsg(&client, &[IoSlice::new(b"x")], &[]).unwrap_err();
+        let (client, _) = stream_pair();
+        let e = send(&client, b"x", &[]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
 
         let mut pending = MaybeUninit::<libc::sigset_t>::uninit();
@@ -223,15 +249,15 @@ fn a_write_to_a_peer_that_closed_its_end_raises_no_sigpipe() {
 /// A send of more file descriptors than a read has room for fails, and sends nothing.
 #[test]
 fn a_send_takes_no_more_file_descriptors_than_a_read_has_room_for() {
-    let (client, server) = UnixStream::pair().unwrap();
-    server.set_nonblocking(true).unwrap();
+    let (client, server) = stream_pair();
+    server.get_ref().set_nonblocking(true).unwrap();
     let fd = pipe();
 
-    let fds = vec![fd.as_fd(); MAX_FDS + 1];
-    let e = sendmsg(&client, &[IoSlice::new(b"x")], &fds).unwrap_err();
+    let fds = vec![fd.as_fd(); Message::MAX_FDS + 1];
+    let e = send(&client, b"x", &fds).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
 
-    let e = recvmsg(&server, &mut [0; 16]).unwrap_err();
+    let e = server.recv(&mut [0; 16]).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
 }
 
@@ -241,29 +267,33 @@ fn a_send_takes_no_more_file_descriptors_than_a_read_has_room_for() {
 #[test]
 fn file_descriptors_go_along_with_bytes_alone() {
     let fd = pipe();
-    let (client, server) = UnixStream::pair().unwrap();
-    server.set_nonblocking(true).unwrap();
+    let (client, server) = stream_pair();
+    server.get_ref().set_nonblocking(true).unwrap();
 
-    let e = sendmsg(&client, &[], &[fd.as_fd()]).unwrap_err();
+    let e = send(&client, b"", &[fd.as_fd()]).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-    let e = sendmsg(&client, &[IoSlice::new(&[])], &[fd.as_fd()]).unwrap_err();
+    let e = client
+        .send(&Message::vectored(&[]).with_fds(&[fd.as_fd()]))
+        .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(sendmsg(&client, &[], &[]).unwrap(), 0);
+    assert_eq!(send(&client, b"", &[]).unwrap(), 0);
+    assert_eq!(client.send(&Message::vectored(&[])).unwrap(), 0);
 
-    let e = recvmsg(&server, &mut [0; 16]).unwrap_err();
+    let e = server.recv(&mut [0; 16]).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
 
-    let (client, server) = UnixDatagram::pair().unwrap();
-    server.set_nonblocking(true).unwrap();
+    let (client, server) = datagram_pair();
+    server.get_ref().set_nonblocking(true).unwrap();
 
-    let e = sendmsg(&client, &[], &[fd.as_fd()]).unwrap_err();
+    let e = send(&client, b"", &[fd.as_fd()]).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(sendmsg(&client, &[], &[]).unwrap(), 0);
+    assert_eq!(send(&client, b"", &[]).unwrap(), 0);
 
-    let received = recvmsg(&server, &mut [0; 16]).unwrap();
-    assert_eq!(received.len, 0);
-    assert!(received.fds.is_empty());
-    let e = recvmsg(&server, &mut [0; 16]).unwrap_err();
+    let mut buffer = [0; 16];
+    let received = server.recv(&mut buffer).unwrap();
+    assert!(received.bytes().is_empty());
+    assert!(received.fds().is_empty());
+    let e = server.recv(&mut buffer).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
 }
 
@@ -276,11 +306,11 @@ fn bytes_alone_go_over_a_tcp_socket() {
     };
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let client = Socket::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
     let (mut server, _) = listener.accept().unwrap();
 
     let bufs = [IoSlice::new(b"he"), IoSlice::new(b"llo")];
-    assert_eq!(sendmsg(&client, &bufs, &[]).unwrap(), 5);
+    assert_eq!(client.send(&Message::vectored(&bufs)).unwrap(), 5);
 
     let mut buffer = [0; 5];
     server.read_exact(&mut buffer).unwrap();
@@ -291,24 +321,20 @@ fn bytes_alone_go_over_a_tcp_socket() {
 #[test]
 fn a_datagram_goes_to_its_address() {
     let dir = TempDir::new();
-    let server = UnixDatagram::bind(dir.0.join("socket")).unwrap();
-    let client = UnixDatagram::unbound().unwrap();
+    let server = Socket::new(UnixDatagram::bind(dir.0.join("socket")).unwrap());
+    let client = Socket::new(UnixDatagram::unbound().unwrap());
     let fd = pipe();
 
-    let address = server.local_addr().unwrap();
-    let sent = sendmsg_to(
-        &client,
-        &[IoSlice::new(b"READY=1")],
-        &[fd.as_fd()],
-        &address,
-    )
-    .unwrap();
+    let address = server.get_ref().local_addr().unwrap();
+    let sent = client
+        .send_to(&Message::new(b"READY=1").with_fds(&[fd.as_fd()]), &address)
+        .unwrap();
     assert_eq!(sent, 7);
 
     let mut buffer = [0; 16];
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"READY=1");
-    let inodes: Vec<_> = received.fds.iter().map(inode).collect();
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"READY=1");
+    let inodes: Vec<_> = received.fds().iter().map(inode).collect();
     assert_eq!(inodes, [inode(&fd)]);
 }
 
@@ -320,24 +346,26 @@ fn a_datagram_goes_to_its_abstract_address() {
 
     let name = format!("zocket-test-{}", std::process::id());
     let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
-    let server = UnixDatagram::bind_addr(&address).unwrap();
-    let client = UnixDatagram::unbound().unwrap();
+    let server = Socket::new(UnixDatagram::bind_addr(&address).unwrap());
+    let client = Socket::new(UnixDatagram::unbound().unwrap());
 
-    sendmsg_to(&client, &[IoSlice::new(b"hello")], &[], &address).unwrap();
+    client.send_to(&Message::new(b"hello"), &address).unwrap();
 
     let mut buffer = [0; 16];
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"hello");
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"hello");
 }
 
 /// A datagram can't go to an unnamed address, which names no socket.
 #[test]
 fn a_datagram_goes_to_no_unnamed_address() {
-    let client = UnixDatagram::unbound().unwrap();
+    let client = Socket::new(UnixDatagram::unbound().unwrap());
     let address = UnixDatagram::unbound().unwrap().local_addr().unwrap();
     assert!(address.is_unnamed());
 
-    let e = sendmsg_to(&client, &[IoSlice::new(b"hello")], &[], &address).unwrap_err();
+    let e = client
+        .send_to(&Message::new(b"hello"), &address)
+        .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -347,55 +375,138 @@ fn a_datagram_goes_to_no_unnamed_address() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn credentials_go_along_with_messages_to_a_socket_that_asks_for_them() {
-    use crate::{Credentials, sendmsg_with_credentials, set_pass_credentials};
+    use crate::Credentials;
 
-    let (client, server) = UnixStream::pair().unwrap();
+    let (client, server) = stream_pair();
     let ours = own_credentials();
+    let mut buffer = [0; 16];
 
-    sendmsg(&client, &[IoSlice::new(b"before")], &[]).unwrap();
-    let received = recvmsg(&server, &mut [0; 6]).unwrap();
-    assert_eq!(received.credentials, None);
+    send(&client, b"before", &[]).unwrap();
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(received.credentials(), None);
 
-    set_pass_credentials(&server, true).unwrap();
-    sendmsg(&client, &[IoSlice::new(b"after")], &[]).unwrap();
-    let received = recvmsg(&server, &mut [0; 5]).unwrap();
-    assert_eq!(received.credentials, Some(ours));
+    server.set_pass_credentials(true).unwrap();
+    send(&client, b"after", &[]).unwrap();
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(received.credentials(), Some(ours));
 
     let fd = pipe();
-    sendmsg_with_credentials(&client, &[IoSlice::new(b"given")], &[fd.as_fd()], &ours).unwrap();
-    let received = recvmsg(&server, &mut [0; 5]).unwrap();
-    assert_eq!(received.credentials, Some(ours));
-    assert_eq!(received.fds.len(), 1);
+    client
+        .send(
+            &Message::new(b"given")
+                .with_fds(&[fd.as_fd()])
+                .with_credentials(ours),
+        )
+        .unwrap();
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(received.credentials(), Some(ours));
+    assert_eq!(received.fds().len(), 1);
 
     let no_pid = Credentials { pid: None, ..ours };
-    let e = sendmsg_with_credentials(&client, &[IoSlice::new(b"x")], &[], &no_pid).unwrap_err();
+    let e = client
+        .send(&Message::new(b"x").with_credentials(no_pid))
+        .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
 
-    sendmsg(&client, &[IoSlice::new(b"fds")], &[fd.as_fd()]).unwrap();
-    let received = recvmsg_without_fds(&server, &mut [0; 3]).unwrap();
-    assert_eq!(received.credentials, Some(ours));
-    assert!(received.fds.is_empty());
-    assert!(received.control_truncated);
+    send(&client, b"fds", &[fd.as_fd()]).unwrap();
+    let received = server.recv_without_fds(&mut buffer).unwrap();
+    assert_eq!(received.credentials(), Some(ours));
+    assert!(received.fds().is_empty());
+    assert!(received.is_control_truncated());
+}
+
+/// On Linux, a message claims no process that doesn't exist, whether it goes to the peer of its
+/// socket or to an address.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_message_claims_no_process_that_doesnt_exist() {
+    let dir = TempDir::new();
+    let server = UnixDatagram::bind(dir.0.join("socket")).unwrap();
+    let address = server.local_addr().unwrap();
+    let client = Socket::new(UnixDatagram::unbound().unwrap());
+    let message = Message::new(b"x").with_credentials(crate::Credentials {
+        // Linux gives no process an ID above 2^22.
+        pid: crate::Pid::from_raw(i32::MAX.unsigned_abs()),
+        ..own_credentials()
+    });
+    let assert_refused = |sent: io::Result<usize>| {
+        let e = sent.unwrap_err();
+        // The kernel looks for the process only if this one may claim others, as root may.
+        assert!(
+            matches!(e.raw_os_error(), Some(libc::EPERM | libc::ESRCH)),
+            "{e}"
+        );
+    };
+
+    assert_refused(client.send_to(&message, &address));
+    client.get_ref().connect_addr(&address).unwrap();
+    assert_refused(client.send(&message));
 }
 
 /// On FreeBSD and DragonFly, the credentials of the process go along with a message as the kernel
-/// attaches them, and its reader reads the bytes all the same.
+/// attaches them. Its reader reads the bytes all the same.
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
 #[test]
 fn own_credentials_go_along_with_a_message() {
-    use crate::sendmsg_with_own_credentials;
+    let (client, server) = stream_pair();
 
-    let (client, server) = UnixStream::pair().unwrap();
-    let fd = pipe();
+    send(&client, b"\0", &[]).unwrap();
+    assert!(server.borrowed().recv_credentials().is_none());
 
-    let sent = sendmsg_with_own_credentials(&client, &[IoSlice::new(b"\0")], &[fd.as_fd()]);
-    assert_eq!(sent.unwrap(), 1);
+    let message = Message::new(b"\0").with_own_credentials();
+    client.send(&message).unwrap();
+    let credentials = server.borrowed().recv_credentials().unwrap();
+    assert_eq!(credentials.cmcred_pid.unsigned_abs(), std::process::id());
 
+    client.send(&message).unwrap();
     let mut buffer = [1; 4];
-    let received = recvmsg(&server, &mut buffer).unwrap();
-    assert_eq!(&buffer[..received.len], b"\0");
-    assert_eq!(received.fds.len(), 1);
-    assert!(!received.control_truncated);
+    let received = server.recv(&mut buffer).unwrap();
+    assert_eq!(&*received.bytes(), b"\0");
+    assert!(!received.is_control_truncated());
+}
+
+/// On FreeBSD, both file descriptors and the credentials of the process go along with a message.
+#[cfg(target_os = "freebsd")]
+#[test]
+fn file_descriptors_go_along_with_own_credentials() {
+    let (client, server) = stream_pair();
+    let fd = pipe();
+    let fds = [fd.as_fd()];
+    let message = Message::new(b"\0").with_fds(&fds).with_own_credentials();
+
+    client.send(&message).unwrap();
+    assert!(server.borrowed().recv_credentials().is_some());
+
+    client.send(&message).unwrap();
+    let mut buffer = [1; 4];
+    let received = server.recv(&mut buffer).unwrap();
+    let inodes: Vec<_> = received.fds().iter().map(inode).collect();
+    assert_eq!(inodes, [inode(&fd)]);
+    assert!(!received.is_control_truncated());
+}
+
+/// On DragonFly, a message with both file descriptors and the credentials of the process goes
+/// neither to the peer of its socket nor to an address: the kernel would drop the credentials.
+#[cfg(target_os = "dragonfly")]
+#[test]
+fn no_file_descriptors_go_along_with_own_credentials() {
+    let dir = TempDir::new();
+    let server = Socket::new(UnixDatagram::bind(dir.0.join("socket")).unwrap());
+    server.get_ref().set_nonblocking(true).unwrap();
+    let address = server.get_ref().local_addr().unwrap();
+    let client = Socket::new(UnixDatagram::unbound().unwrap());
+    let fd = pipe();
+    let fds = [fd.as_fd()];
+    let message = Message::new(b"\0").with_fds(&fds).with_own_credentials();
+
+    let e = client.send_to(&message, &address).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    client.get_ref().connect_addr(&address).unwrap();
+    let e = client.send(&message).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+
+    let e = server.recv(&mut [1; 4]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
 }
 
 /// On Linux, the credentials of this process, as they go along with its messages.
@@ -411,10 +522,29 @@ fn own_credentials() -> crate::Credentials {
     }
 }
 
+/// Sends `bytes` over `socket`, with `fds` along with them.
+fn send(socket: impl AsFd, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    Socket::new(socket).send(&Message::new(bytes).with_fds(fds))
+}
+
+/// A pair of connected stream sockets.
+fn stream_pair() -> (Socket<UnixStream>, Socket<UnixStream>) {
+    let (first, second) = UnixStream::pair().unwrap();
+
+    (Socket::new(first), Socket::new(second))
+}
+
+/// A pair of connected sockets of datagrams.
+fn datagram_pair() -> (Socket<UnixDatagram>, Socket<UnixDatagram>) {
+    let (first, second) = UnixDatagram::pair().unwrap();
+
+    (Socket::new(first), Socket::new(second))
+}
+
 /// A pair of connected sockets of datagrams in sequence (`SOCK_SEQPACKET`), which std doesn't
 /// make.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
+fn seqpacket_pair() -> (Socket<OwnedFd>, Socket<OwnedFd>) {
     use std::os::fd::FromRawFd;
 
     let mut fds = [0; 2];
@@ -430,7 +560,9 @@ fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
     assert_eq!(ret, 0, "{}", io::Error::last_os_error());
 
     // SAFETY: The call opened both file descriptors for this process, and nothing else owns them.
-    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    let (first, second) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+    (Socket::new(first), Socket::new(second))
 }
 
 /// The set of signals that holds `signal` alone.

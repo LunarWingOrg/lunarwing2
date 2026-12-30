@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{TempDir, is_cloexec};
-use crate::connect_nonblocking;
+use crate::Connection;
 
 /// A connection goes to the listener at its address, over a socket that is non-blocking and
 /// close-on-exec, and that has `SO_NOSIGPIPE` set where std sets it on its sockets.
@@ -19,7 +19,7 @@ fn a_connection_goes_to_the_listener() {
     let path = dir.0.join("socket");
     let listener = UnixListener::bind(&path).unwrap();
 
-    let connection = connect_nonblocking(&SocketAddr::from_pathname(&path).unwrap()).unwrap();
+    let connection = Connection::unix(&SocketAddr::from_pathname(&path).unwrap()).unwrap();
     // The platforms that make a connection to a unix socket at once, as the docs say they do.
     #[cfg(any(
         target_os = "linux",
@@ -52,12 +52,12 @@ fn a_socket_that_no_one_listens_on_refuses_connections() {
     let dir = TempDir::new();
     let path = dir.0.join("socket");
     let address = SocketAddr::from_pathname(&path).unwrap();
-    let error = connect_nonblocking(&address).unwrap_err();
+    let error = Connection::unix(&address).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
     // A listener that goes leaves its file behind.
     let _ = UnixListener::bind(&path).unwrap();
-    let error = connect_nonblocking(&address).unwrap_err();
+    let error = Connection::unix(&address).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
 }
 
@@ -84,7 +84,7 @@ fn a_connection_waits_for_no_listener() {
 
     let mut waiting = Vec::new();
     let error = loop {
-        match connect_nonblocking(&address) {
+        match Connection::unix(&address) {
             Ok(client) => waiting.push(client),
             Err(e) => break e,
         }
@@ -100,7 +100,7 @@ fn a_connection_waits_for_no_listener() {
     assert!(!waiting.is_empty());
 
     listener.accept().unwrap();
-    connect_nonblocking(&address).unwrap();
+    Connection::unix(&address).unwrap();
 }
 
 /// An unnamed address names no socket to connect to.
@@ -109,7 +109,7 @@ fn a_connection_goes_to_no_unnamed_address() {
     let address = UnixDatagram::unbound().unwrap().local_addr().unwrap();
     assert!(address.is_unnamed());
 
-    let error = connect_nonblocking(&address).unwrap_err();
+    let error = Connection::unix(&address).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 

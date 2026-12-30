@@ -555,4 +555,220 @@ mod tests {
         assert!(schedule.includes(included));
         assert!(!schedule.includes(not_included));
     }
+
+    struct CronIterationTestCase {
+        name: &'static str,
+        timezone: Tz,
+        cron: &'static str,
+        expected: &'static [&'static str],
+    }
+
+    fn parse_expected_in_tz(timezone: Tz, expected: &str) -> DateTime<Tz> {
+        DateTime::parse_from_rfc3339(expected)
+            .unwrap()
+            .with_timezone(&timezone)
+    }
+
+    fn dst_iteration_cases() -> Vec<CronIterationTestCase> {
+        vec![
+            CronIterationTestCase {
+                name: "hourly_fall_back_los_angeles",
+                timezone: "America/Los_Angeles".parse().unwrap(),
+                cron: "0 0 * * * * *",
+                expected: &[
+                    "2022-11-06T01:00:00-07:00",
+                    "2022-11-06T01:00:00-08:00",
+                    "2022-11-06T02:00:00-08:00",
+                    "2022-11-06T03:00:00-08:00",
+                    "2022-11-06T04:00:00-08:00",
+                ],
+            },
+            CronIterationTestCase {
+                name: "hourly_spring_forward_los_angeles",
+                timezone: "America/Los_Angeles".parse().unwrap(),
+                cron: "0 0 * * * * *",
+                expected: &[
+                    "2022-03-13T01:00:00-08:00",
+                    "2022-03-13T03:00:00-07:00",
+                    "2022-03-13T04:00:00-07:00",
+                    "2022-03-13T05:00:00-07:00",
+                ],
+            },
+            CronIterationTestCase {
+                name: "subhourly_fall_back_los_angeles",
+                timezone: "America/Los_Angeles".parse().unwrap(),
+                cron: "0 0/30 * * * * *",
+                expected: &[
+                    "2022-11-06T01:00:00-07:00",
+                    "2022-11-06T01:30:00-07:00",
+                    "2022-11-06T01:00:00-08:00",
+                    "2022-11-06T01:30:00-08:00",
+                    "2022-11-06T02:00:00-08:00",
+                    "2022-11-06T02:30:00-08:00",
+                ],
+            },
+            CronIterationTestCase {
+                name: "subhourly_spring_forward_los_angeles",
+                timezone: "America/Los_Angeles".parse().unwrap(),
+                cron: "0 0/30 * * * * *",
+                expected: &[
+                    "2022-03-13T01:30:00-08:00",
+                    "2022-03-13T03:00:00-07:00",
+                    "2022-03-13T03:30:00-07:00",
+                    "2022-03-13T04:00:00-07:00",
+                ],
+            },
+            CronIterationTestCase {
+                name: "daily_across_fall_back_los_angeles",
+                timezone: "America/Los_Angeles".parse().unwrap(),
+                cron: "0 0 2 * * * *",
+                expected: &["2022-11-06T02:00:00-08:00", "2022-11-07T02:00:00-08:00"],
+            },
+            CronIterationTestCase {
+                name: "daily_across_spring_forward_los_angeles",
+                timezone: "America/Los_Angeles".parse().unwrap(),
+                cron: "0 0 2 * * * *",
+                expected: &["2022-03-14T02:00:00-07:00", "2022-03-15T02:00:00-07:00"],
+            },
+            CronIterationTestCase {
+                name: "monthly_across_spring_forward_los_angeles",
+                timezone: "America/Los_Angeles".parse().unwrap(),
+                cron: "0 0 2 13 * * *",
+                expected: &["2022-04-13T02:00:00-07:00", "2022-05-13T02:00:00-07:00"],
+            },
+            CronIterationTestCase {
+                name: "every_15_minutes_repeats_full_hour_during_fall_back",
+                timezone: "Europe/Berlin".parse().unwrap(),
+                cron: "0 0/15 * * * * *",
+                expected: &[
+                    "2022-10-30T02:00:00+02:00",
+                    "2022-10-30T02:15:00+02:00",
+                    "2022-10-30T02:30:00+02:00",
+                    "2022-10-30T02:45:00+02:00",
+                    "2022-10-30T02:00:00+01:00",
+                    "2022-10-30T02:15:00+01:00",
+                    "2022-10-30T02:30:00+01:00",
+                    "2022-10-30T02:45:00+01:00",
+                    "2022-10-30T03:00:00+01:00",
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn test_dst_iteration_cases_forward() {
+        for case in dst_iteration_cases() {
+            let schedule = Schedule::from_str(case.cron).unwrap();
+            let start = parse_expected_in_tz(case.timezone, case.expected[0]);
+
+            let mut actual = vec![start.to_rfc3339()];
+            actual.extend(
+                schedule
+                    .after(&start)
+                    .take(case.expected.len().saturating_sub(1))
+                    .map(|dt| dt.to_rfc3339()),
+            );
+
+            let expected = case
+                .expected
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "forward case {}", case.name);
+        }
+    }
+
+    #[test]
+    fn test_dst_iteration_cases_backward() {
+        for case in dst_iteration_cases() {
+            let schedule = Schedule::from_str(case.cron).unwrap();
+            let last = parse_expected_in_tz(case.timezone, case.expected[case.expected.len() - 1]);
+
+            let mut actual = vec![last.to_rfc3339()];
+            actual.extend(
+                schedule
+                    .after(&last)
+                    .rev()
+                    .take(case.expected.len().saturating_sub(1))
+                    .map(|dt| dt.to_rfc3339()),
+            );
+
+            let expected_reversed = case
+                .expected
+                .iter()
+                .rev()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected_reversed, "backward case {}", case.name);
+        }
+    }
+
+    #[test]
+    fn test_zero_step_is_an_error_not_a_panic() {
+        // Regression test for #105: a step of zero used to panic in `step_by`.
+        for expression in [
+            "1/0 * * * * *",
+            "0/0 * * * * *",
+            "* 1/0 * * * *",
+            "* * */0 * * *",
+            "* * * 1-10/0 * *",
+            "* * * * 1/0 *",
+            "* * * * * 1/0",
+            "0 0 0 1 1 * 2020/0",
+        ] {
+            let result = std::panic::catch_unwind(|| Schedule::from_str(expression));
+            assert!(
+                matches!(result, Ok(Err(_))),
+                "{expression:?} should be rejected without panicking"
+            );
+        }
+    }
+
+    #[test]
+    fn test_after_is_strictly_increasing_across_repeated_hour() {
+        // Regression test for #156: in Africa/Ceuta the clock went back from
+        // 03:00 +02:00 to 02:00 +01:00 on 2019-10-27. The two passes through
+        // the repeated hour must not be interleaved.
+        let tz: Tz = "Africa/Ceuta".parse().unwrap();
+        let start = Utc
+            .with_ymd_and_hms(2019, 10, 26, 1, 0, 0)
+            .unwrap()
+            .with_timezone(&tz);
+        let end = Utc.with_ymd_and_hms(2019, 10, 28, 1, 0, 0).unwrap();
+        let schedule = Schedule::from_str("0 */15 * * * *").unwrap();
+        let times: Vec<_> = schedule
+            .after(&start)
+            .take_while(|t| t.with_timezone(&Utc) <= end)
+            .collect();
+
+        // 48 elapsed hours, four times per hour, with no gaps or duplicates.
+        assert_eq!(times.len(), 48 * 4);
+        for w in times.windows(2) {
+            assert_eq!(w[1] - w[0], TimeDelta::minutes(15));
+        }
+        if let Some(i) = times.windows(2).position(|w| w[1] <= w[0]) {
+            panic!("{} is followed by {}", times[i], times[i + 1]);
+        }
+
+        // Both passes through 02:xx are present: first +02:00, then +01:00.
+        let repeated: Vec<_> = times
+            .iter()
+            .filter(|t| t.date_naive() == NaiveDate::from_ymd_opt(2019, 10, 27).unwrap())
+            .filter(|t| t.hour() == 2)
+            .map(|t| t.to_rfc3339())
+            .collect();
+        assert_eq!(
+            repeated,
+            [
+                "2019-10-27T02:00:00+02:00",
+                "2019-10-27T02:15:00+02:00",
+                "2019-10-27T02:30:00+02:00",
+                "2019-10-27T02:45:00+02:00",
+                "2019-10-27T02:00:00+01:00",
+                "2019-10-27T02:15:00+01:00",
+                "2019-10-27T02:30:00+01:00",
+                "2019-10-27T02:45:00+01:00",
+            ]
+        );
+    }
 }

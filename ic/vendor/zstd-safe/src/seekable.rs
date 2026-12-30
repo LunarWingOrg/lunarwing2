@@ -8,6 +8,7 @@ use core::{marker::PhantomData, ptr::NonNull};
 use crate::{
     parse_code, ptr_mut, ptr_void, CompressionLevel, ErrorCode, InBuffer,
     OutBuffer, Poison, SafeResult, WriteBuf, SEEKABLE_FRAMEINDEX_TOOLARGE,
+    STAGE_WRONG_ERROR,
 };
 
 /// The error code zstd itself uses for a context that should have been
@@ -38,7 +39,59 @@ impl core::fmt::Display for FrameIndexTooLargeError {
 ///
 /// Streaming objects are reusable to avoid allocation and deallocation,
 /// to start a new compression operation call `init()`.
-pub struct SeekableCStream(NonNull<zstd_sys::ZSTD_seekable_CStream>);
+///
+/// A stream with no operation in progress, one that was never initialized or
+/// whose archive `end_stream()` finished, refuses to write with an
+/// `init_missing` error. While `end_frame()` or `end_stream()` still has data
+/// to flush, the calls that would add to the archive fail with a `stage_wrong`
+/// error, and leave the stream as it was.
+///
+/// Once an operation fails, the stream refuses to carry on, and hands the same
+/// error back until `init()` starts a new one.
+pub struct SeekableCStream(NonNull<zstd_sys::ZSTD_seekable_CStream>, Stage);
+
+/// How far a `SeekableCStream` got in writing its archive.
+///
+/// zstd accepts every call in every stage and reports success, and the calls
+/// that this refuses leave an archive that does not hold what was written:
+/// - Without a frame size to fill, before the first `init()`, it writes an
+///   empty frame per call and reads no input.
+/// - Input given while a frame is ending goes into that frame after its end.
+/// - Once the seek table is started, frames land in or after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// Never initialized.
+    Idle,
+    /// Initialized, taking input.
+    Writing,
+    /// `end_frame()` has data left to flush.
+    EndingFrame,
+    /// `end_stream()` has data left to flush.
+    EndingStream,
+    /// `end_stream()` returned 0: the archive is complete.
+    Finished,
+    /// A call failed with this error.
+    ///
+    /// A call that fails may have written to the output first, and counted
+    /// these bytes as part of the frame: `ZSTD_seekable_endFrame()` ends the
+    /// frame, and only then fails to log it. The position of the output is
+    /// put back for a failed call, so the bytes are lost, and the frames that
+    /// follow would not be where the seek table says.
+    Failed(ErrorCode),
+}
+
+impl Stage {
+    /// The error for a call that this stage does not allow.
+    fn refusal(self) -> ErrorCode {
+        match self {
+            Stage::Idle | Stage::Finished => INIT_MISSING_ERROR,
+            Stage::Writing | Stage::EndingFrame | Stage::EndingStream => {
+                STAGE_WRONG_ERROR
+            }
+            Stage::Failed(code) => code,
+        }
+    }
+}
 
 // Safety: the stream is an owned heap allocation with no thread-local state,
 // and every method that advances it takes `&mut self`.
@@ -57,9 +110,10 @@ impl SeekableCStream {
     /// Returns `None` if zstd returns a NULL pointer - may happen if allocation fails.
     pub fn try_create() -> Option<Self> {
         // Safety: Just FFI
-        Some(SeekableCStream(NonNull::new(unsafe {
-            zstd_sys::ZSTD_seekable_createCStream()
-        })?))
+        Some(SeekableCStream(
+            NonNull::new(unsafe { zstd_sys::ZSTD_seekable_createCStream() })?,
+            Stage::Idle,
+        ))
     }
 
     /// Creates a new `SeekableCStream`.
@@ -86,6 +140,8 @@ impl SeekableCStream {
     ///   checksums on the uncompressed data for verification.
     ///
     /// Returns a size hint for input to provide for compression, or an error code.
+    ///
+    /// This starts a new archive in any stage, also after an error.
     pub fn init(
         &mut self,
         compression_level: CompressionLevel,
@@ -101,7 +157,9 @@ impl SeekableCStream {
                 max_frame_size,
             )
         };
-        parse_code(code)
+        // Only the last initialization counts: a failed one has already
+        // dropped the frames logged so far, but not the frame in progress.
+        self.record(parse_code(code), |_| Stage::Writing)
     }
 
     /// Wraps the `ZSTD_seekable_compressStream()` function.
@@ -113,11 +171,17 @@ impl SeekableCStream {
     /// Returns a size hint, preferred number of bytes to use as input for the next call
     /// or an error code. Note that it's just a hint, to help latency a little, any other
     /// value will work fine.
+    ///
+    /// Fails without consuming input before `init()`, after `end_stream()`,
+    /// and while `end_frame()` has data left to flush.
     pub fn compress_stream<C: WriteBuf + ?Sized>(
         &mut self,
         output: &mut OutBuffer<'_, C>,
         input: &mut InBuffer<'_>,
     ) -> SafeResult {
+        if self.1 != Stage::Writing {
+            return Err(self.1.refusal());
+        }
         let mut output = output.wrap();
         let mut input = input.wrap();
         // Safety: Just FFI
@@ -129,16 +193,28 @@ impl SeekableCStream {
             )
         };
         let res = output.check(parse_code(code));
-        input.check(res)
+        // A frame that this call ended, once full, may have data left to
+        // flush: the next call flushes it before it takes more input.
+        self.record(input.check(res), |_| Stage::Writing)
     }
 
     /// Wraps the `ZSTD_seekable_endFrame()` function.
     ///
     /// Call this any time to end the current frame and start a new one.
+    ///
+    /// Returns a number > 0 if it was unable to flush all the necessary data
+    /// to `output`. In this case, call it again until it returns 0, before any
+    /// other input.
+    ///
+    /// Fails before `init()`, and once `end_stream()` was called.
     pub fn end_frame<C: WriteBuf + ?Sized>(
         &mut self,
         output: &mut OutBuffer<'_, C>,
     ) -> SafeResult {
+        match self.1 {
+            Stage::Writing | Stage::EndingFrame => {}
+            stage => return Err(stage.refusal()),
+        }
         let mut output = output.wrap();
         // Safety: Just FFI
         let code = unsafe {
@@ -147,7 +223,10 @@ impl SeekableCStream {
                 ptr_mut(&mut output),
             )
         };
-        output.check(parse_code(code))
+        self.record(output.check(parse_code(code)), |left| match left {
+            0 => Stage::Writing,
+            _ => Stage::EndingFrame,
+        })
     }
 
     /// Wraps the `ZSTD_seekable_endStream()` function.
@@ -158,10 +237,19 @@ impl SeekableCStream {
     /// Returns a number > 0 if it was unable to flush all the necessary data to `output`.
     /// In this case, it should be called again until all remaining data is flushed out and
     /// 0 is returned.
+    ///
+    /// Once it returned 0, the archive is complete: calling it again returns 0
+    /// and writes nothing, and the stream needs `init()` to write another one.
+    /// Fails before `init()`.
     pub fn end_stream<C: WriteBuf + ?Sized>(
         &mut self,
         output: &mut OutBuffer<'_, C>,
     ) -> SafeResult {
+        match self.1 {
+            Stage::Writing | Stage::EndingFrame | Stage::EndingStream => {}
+            Stage::Finished => return Ok(0),
+            stage => return Err(stage.refusal()),
+        }
         let mut output = output.wrap();
         // Safety: Just FFI
         let code = unsafe {
@@ -170,7 +258,24 @@ impl SeekableCStream {
                 ptr_mut(&mut output),
             )
         };
-        output.check(parse_code(code))
+        self.record(output.check(parse_code(code)), |left| match left {
+            0 => Stage::Finished,
+            _ => Stage::EndingStream,
+        })
+    }
+
+    /// Moves to the stage that `res` leads to, and passes it through: `next`
+    /// gives the stage for a success, from the value it returns.
+    fn record(
+        &mut self,
+        res: SafeResult,
+        next: impl FnOnce(usize) -> Stage,
+    ) -> SafeResult {
+        self.1 = match res {
+            Ok(value) => next(value),
+            Err(code) => Stage::Failed(code),
+        };
+        res
     }
 }
 
