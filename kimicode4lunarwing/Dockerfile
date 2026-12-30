@@ -1,10 +1,10 @@
 # Keep release inputs immutable: the CLI version is cross-checked against the
 # committed npm lock, and package indexes come from one Debian snapshot.
-ARG KIMI_CODE_VERSION=2.9.0
-# WI#1159: the lane's commit pin. 2.9.0 is an npm version, not a commit, so
+ARG KIMI_CODE_VERSION=2.11.1
+# WI#1159: the lane's commit pin. 2.11.1 is an npm version, not a commit, so
 # KIMI_CODE_VERSION alone could not satisfy "every lane pin is a commit SHA".
-# This is the commit the published 2.9.0 tarball was built from: the upstream
-# tag @moonshot-ai/kimi-code@2.9.0 peels to it and the npm SLSA provenance
+# This is the commit the published 2.11.1 tarball was built from: the upstream
+# tag @moonshot-ai/kimi-code@2.11.1 peels to it and the npm SLSA provenance
 # statement names the same gitCommit. The installed tarball stays pinned by
 # kimi-cli/package-lock.json's integrity hash; this ARG records the source
 # commit and is validated as a full 40-hex commit by validate_config.py.
@@ -15,7 +15,7 @@ ARG KIMI_CODE_VERSION=2.9.0
 # KIMI_SOURCE_REF=<x> is a real build input and the shipped image carries the
 # commit. validate_config.py ties this value to KIMI_CODE_VERSION through
 # kimi-cli/source-ref.json.
-ARG KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58
+ARG KIMI_SOURCE_REF=bb7aaadbc5bc666ec0753274acc8097ed8203462
 ARG DEBIAN_SNAPSHOT=20261230T083227Z
 ARG SOURCE_REVISION=unknown
 

@@ -79,6 +79,21 @@ const reviewedBundles = new Map([
       kapGateway: kapGateway290,
     },
   ],
+  [
+    // WI#1312: reviewed against the published 2.11.1 tarball. All four anchors
+    // (TUI resolveTarget, KAP route registration, KAP capability, KAP gateway)
+    // are byte-identical to the 2.9.0 shapes and each occurs exactly once in
+    // dist/main.mjs, so the 2.9.0 anchor pair still applies. The KAP probe was
+    // re-read: the registration still names feedbackProxy and the capability
+    // still advertises feedback, so feedback stays disabled on both paths.
+    "2.11.1",
+    {
+      sha256: "bbb02168aadb468d9021451514de22f756431fc29dbc7de024ce88b4679d4f16",
+      kapFeedback: true,
+      kapRegistration: kapRegistration290,
+      kapGateway: kapGateway290,
+    },
+  ],
 ])
 const refusal = 'Feedback is disabled in LunarWing workers (WI#916).'
 
