@@ -141,19 +141,20 @@ sudo LUNARWING_SERVICE_MANAGER=systemd LUNARWING_CONTAINER_RUNTIME=podman \
   ic/scripts/lunarwing-mt-admin.sh start-tenant luna1
 ```
 
-Boot persistence is `systemctl --user enable` (units are
-`WantedBy=default.target`) plus linger keeping the user manager alive across
-reboot — both already covered by `add-tenant`/`start-tenant`; there is no
-`rc-update` equivalent.
+`add-tenant` enables linger so the tenant's user manager starts at boot.
+`start-tenant` enables the user units under `default.target`.
 
-Manual fallback — **always through the tenant's user bus, never the system bus**
-(bare `systemctl` against tenant units false-fails healthy tenants):
+If startup fails, check the tenant's status and user journal:
 
 ```bash
+sudo ic/scripts/lunarwing-mt-admin.sh status luna1
 uid="$(id -u luna1)"
-sudo -u luna1 XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user enable --now lunarwing-luna1.service
-sudo -u luna1 XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user status lunarwing-luna1.service
+sudo -u luna1 XDG_RUNTIME_DIR="/run/user/$uid" journalctl --user -u lunarwing-luna1.service -n 50 --no-pager
 ```
+
+Fix the reported problem, then rerun the `start-tenant luna1` command above.
+Starting the daemon directly skips the tenant lifecycle lock, user manager
+recovery and dependency health checks.
 
 ## 4. Verify it's live
 
@@ -162,23 +163,17 @@ sudo ic/scripts/lunarwing-mt-admin.sh status luna1        # ports + pg/worker co
 sudo ic/scripts/lunarwing-mt-admin.sh list-tenants        # all tenants + port allocations
 sudo ic/scripts/lunarwing-mt-admin.sh tokens luna1        # gateway auth token for the web UI
 
-uid="$(id -u luna1)"
-sudo -u luna1 XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active \
-  lunarwing-luna1.service xmpp-bridge-luna1.service lunarwing-pg-luna1.service
-sudo -u luna1 XDG_RUNTIME_DIR="/run/user/$uid" journalctl --user -u lunarwing-luna1.service -f
+# Only a local LunarVision sidecar serves the reserved health port.
+vision_health_port="$(jq -er '.tenants.luna1 | select((.vision.mode // "local") == "local")
+  | .extended_ports.vision_health' /etc/lunarwing/ports.json)" &&
+  curl --fail "http://127.0.0.1:${vision_health_port}/health"
 
-# Probe the dedicated LunarVision health publication from the registry.
-vision_health_port="$(jq -r '.tenants.luna1.extended_ports.vision_health' /etc/lunarwing/ports.json)"
-curl --fail "http://127.0.0.1:${vision_health_port}/health"
-
-# First tenant on an empty registry => gateway port 10000, but read the real value from status/list-tenants
-curl -sS -o /dev/null -w 'gateway HTTP %{http_code}\n' http://127.0.0.1:10000/
+gateway_port="$(jq -er '.tenants.luna1.ports.gateway' /etc/lunarwing/ports.json)" &&
+  curl -sS -o /dev/null -w 'gateway HTTP %{http_code}\n' "http://127.0.0.1:${gateway_port}/"
 
 # Optional re-run of the dependency/health gate (linger gates now pass)
 sudo LUNARWING_SERVICE_MANAGER=systemd LUNARWING_CONTAINER_RUNTIME=podman \
   ic/scripts/lunarwing-mt-admin.sh doctor
-
-tail -f /home/luna1/lunarwing/logs/lunarwing.log
 ```
 
 > Any HTTP code (`200`/`401`) = gateway up; connection-refused = not live. Log in by pasting the `tokens luna1` value into `http://127.0.0.1:<gateway-port>`.
@@ -187,11 +182,11 @@ tail -f /home/luna1/lunarwing/logs/lunarwing.log
 
 ## Notes / placeholders
 
-- **Tenant name** is lowercased and sanitized to `[a-z0-9-]`. Reserved prefixes `pg-*`, `proxy-*`, `nanocode-*`, `pebble-*`, `opencode-*`, `kimi-*`, and `weechat-*` are rejected. `nanocode-*` remains reserved for legacy-unit collision safety.
+- **Tenant name** is lowercased and sanitized to `[a-z0-9-]`. Reserved prefixes `pg-*`, `proxy-*`, `nanocode-*`, `pebble-*`, `opencode-*`, `opencode2-*`, `kimi-*`, `lunardepth-*`, and `weechat-*` are rejected (`weechat-*` also covers `weechat-adapter-*`). `nanocode-*` remains reserved for legacy-unit collision safety.
 - **Ports** auto-allocate through `/etc/lunarwing/ports.json`. `nanocode_wss=base+7` remains a reserved legacy slot and is never reallocated; `pebble_wss=base+8` remains active. Always read actual numbers from `status`/`list-tenants`.
 - **Base dir / layout** for `luna1`: home `/home/luna1`; LunarWing root `/home/luna1/lunarwing`; repo clone `/home/luna1/lunarwing/ic`; env dir `/home/luna1/lunarwing/env` (holds `lunarwing.env`, `pg.secret`, and `pebble.env` if configured); **state dir = `LUNARWING_BASE_DIR` = `/home/luna1/lunarwing/state`**; logs `/home/luna1/lunarwing/logs`; run/pids `/home/luna1/lunarwing/run`.
 - **Init-system / runtime selection** — no `--init-system` flag. Selection is the env override `LUNARWING_SERVICE_MANAGER=systemd|openrc` (else autodetected: `/run/systemd/system` ⇒ systemd) and `LUNARWING_CONTAINER_RUNTIME=podman|docker` (else autodetected; an explicit choice is persisted in `/etc/lunarwing/container-runtime`). Exporting both, as in step 0, makes the run deterministic. With podman the script sets `MT_ROOTLESS=true`: all per-tenant pg/worker containers run as the tenant user against their own rootless store (override with `LUNARWING_MT_ROOTLESS` if ever needed). Per-tenant image cleanup later lives in `/home/luna1/.local/share/containers`, **not** root's store.
-- **systemd vs OpenRC caveat** — on Fedora the units are **user-level** units in `/home/luna1/.config/systemd/user/`, running on the tenant's own `systemd --user` manager (`XDG_RUNTIME_DIR=/run/user/<uid>`); they are never system-bus units. Boot persistence is `systemctl --user enable` + `loginctl enable-linger luna1` (done by `add-tenant`), which also keeps `/run/user/<uid>` alive across reboots. Logs: `journalctl --user -u <unit>` (the file logs under `/home/luna1/lunarwing/logs/` also still exist). The OpenRC-only concepts in the Gentoo sister guide — `/etc/init.d/` scripts, `supervise-daemon`, `rc-update`, `-sup` crash-supervisor services — do **not** apply here.
+- **systemd user manager** — on Fedora, mt-admin manages the units in `/home/luna1/.config/systemd/user/` through the tenant's user bus (`XDG_RUNTIME_DIR=/run/user/<uid>`). A system-bus query can report a healthy tenant as down. Use `status luna1` for service states and the tenant's user journal for logs.
 - **Quadlet containers** — with rootless podman on systemd, PostgreSQL, LunarVision, LunarVoice, and selected workers are Quadlet `.container` files at `/home/luna1/.config/containers/systemd/` that the podman user-generator turns into `.service` units at `daemon-reload` (pg gets `Restart=on-failure` + `HealthCmd=pg_isready`). This needs podman ≥ 4.6 — trivially true on current Fedora; on an older podman mt-admin falls back to a managed user unit plus a `podman wait` babysitter. Generated units are started/health-gated by their owning `start_tenant_*` path and are intentionally **not** in the `systemctl enable` list (`enable` fails on generated units).
 - **Resource bounds** — systemd tenants additionally get `lunarwing-workloads.slice` and `lunarwing-build.slice` cgroup bounds around agent-spawned workloads and operator builds; OpenRC has no equivalent.
 - **TensorZero proxy** is opt-in with `--enable-proxy` and is **not** a container — when selected, it runs as the tenant-owned user unit `lunarwing-proxy-luna1.service` (`python3 .../tensorzero-proxy-configurations/lunarwing-proxy.py` with `EnvironmentFile=…/env/proxy.env`). PostgreSQL, LunarVision, and selected workers are rootless Podman Quadlet containers.

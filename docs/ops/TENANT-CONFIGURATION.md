@@ -735,11 +735,20 @@ SANDBOX_TUNNEL_PROVIDER=netbird
 SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>  # nft + provider tools
 SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://netbird.example.com
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=<dedicated-setup-key>  # secret
-SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true   # opt-in post-quantum KEX; false when unset
+SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM=true   # opt-in ML-KEM post-quantum KEX (0.85.0, experimental); false when unset
+# SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT=true  # refuse peers without ML-KEM; never fleet-wide
+# SANDBOX_TUNNEL_NETBIRD_ROSENPASS=true  # deprecated alternative; cannot be combined with ML-KEM
 # SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=true  # also accept non-Rosenpass peers
 SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90  # 1-600 seconds
 # SANDBOX_TUNNEL_DNS stays unset; use NetBird nameserver groups instead.
 ```
+
+All four post-quantum settings default to `false`. Choose at most one
+mechanism. Enabling ML-KEM alone permits fallback; enabling Rosenpass alone
+requires Rosenpass peers. A custom image must report the requested ML-KEM
+mode in the sidecar's `netbird status --json`. The previous 0.82.0 pin
+requires an [explicit rollback decision](../guides/SANDBOX_TUNNEL_NETWORKING.md#post-quantum-key-exchange)
+for a tenant using ML-KEM.
 
 **Upgrade note for a NetBird tenant already on `SANDBOX_NETWORK=tunnel`.**
 Before 2.2.0.0, which moved NetBird sandboxes to NetBird's managed resolver,

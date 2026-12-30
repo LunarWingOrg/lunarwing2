@@ -1478,6 +1478,7 @@ write_tenant_lunarwing_env() {
   # is a secret; the env file is written mode 0600.
   local sandbox_tunnel_provider sandbox_tunnel_image sandbox_tunnel_dns sandbox_tunnel_netbird_management_url
   local sandbox_tunnel_netbird_setup_key sandbox_tunnel_netbird_rosenpass sandbox_tunnel_netbird_rosenpass_permissive
+  local sandbox_tunnel_netbird_pq_mlkem sandbox_tunnel_netbird_pq_mlkem_strict
   local sandbox_tunnel_wireguard_config sandbox_tunnel_wireguard_canary sandbox_tunnel_startup_timeout_secs
   sandbox_tunnel_provider="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_PROVIDER)"
   sandbox_tunnel_image="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_IMAGE)"
@@ -1488,6 +1489,11 @@ write_tenant_lunarwing_env() {
   # drop on re-render silently disables the operator's opt-in.
   sandbox_tunnel_netbird_rosenpass="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_NETBIRD_ROSENPASS)"
   sandbox_tunnel_netbird_rosenpass_permissive="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE)"
+  # WI#1188: the ML-KEM opt-in and its strict mode are false-default booleans
+  # too, so they are preserved verbatim for the same reason. An operator who
+  # has not set them must never have them switched on by a re-render.
+  sandbox_tunnel_netbird_pq_mlkem="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM)"
+  sandbox_tunnel_netbird_pq_mlkem_strict="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT)"
   sandbox_tunnel_wireguard_config="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_WIREGUARD_CONFIG)"
   sandbox_tunnel_wireguard_canary="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_WIREGUARD_CANARY)"
   sandbox_tunnel_startup_timeout_secs="$(_env_existing "$env_snapshot" SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS)"
@@ -1973,7 +1979,7 @@ ENVEOF
   # Sandbox tunnel sidecar (WI#248): rendered only when the operator opted in;
   # every value is carried verbatim so a re-render never leaves a tunnel-mode
   # tenant without its provider settings.
-  if [[ -n "${sandbox_tunnel_provider}${sandbox_tunnel_image}${sandbox_tunnel_dns}${sandbox_tunnel_netbird_management_url}${sandbox_tunnel_netbird_setup_key}${sandbox_tunnel_netbird_rosenpass}${sandbox_tunnel_netbird_rosenpass_permissive}${sandbox_tunnel_wireguard_config}${sandbox_tunnel_wireguard_canary}${sandbox_tunnel_startup_timeout_secs}" ]]; then
+  if [[ -n "${sandbox_tunnel_provider}${sandbox_tunnel_image}${sandbox_tunnel_dns}${sandbox_tunnel_netbird_management_url}${sandbox_tunnel_netbird_setup_key}${sandbox_tunnel_netbird_rosenpass}${sandbox_tunnel_netbird_rosenpass_permissive}${sandbox_tunnel_netbird_pq_mlkem}${sandbox_tunnel_netbird_pq_mlkem_strict}${sandbox_tunnel_wireguard_config}${sandbox_tunnel_wireguard_canary}${sandbox_tunnel_startup_timeout_secs}" ]]; then
     printf '\n# Sandbox tunnel sidecar (WI#248, SANDBOX_NETWORK=tunnel); preserved on re-render.\n# See docs/guides/SANDBOX_TUNNEL_NETWORKING.md. The setup key is a secret.\n' >> "$staged_env"
     [[ -z "$sandbox_tunnel_provider" ]] \
       || printf 'SANDBOX_TUNNEL_PROVIDER=%s\n' "$sandbox_tunnel_provider" >> "$staged_env"
@@ -1989,6 +1995,10 @@ ENVEOF
       || printf 'SANDBOX_TUNNEL_NETBIRD_ROSENPASS=%s\n' "$sandbox_tunnel_netbird_rosenpass" >> "$staged_env"
     [[ -z "$sandbox_tunnel_netbird_rosenpass_permissive" ]] \
       || printf 'SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE=%s\n' "$sandbox_tunnel_netbird_rosenpass_permissive" >> "$staged_env"
+    [[ -z "$sandbox_tunnel_netbird_pq_mlkem" ]] \
+      || printf 'SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM=%s\n' "$sandbox_tunnel_netbird_pq_mlkem" >> "$staged_env"
+    [[ -z "$sandbox_tunnel_netbird_pq_mlkem_strict" ]] \
+      || printf 'SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT=%s\n' "$sandbox_tunnel_netbird_pq_mlkem_strict" >> "$staged_env"
     [[ -z "$sandbox_tunnel_wireguard_config" ]] \
       || printf 'SANDBOX_TUNNEL_WIREGUARD_CONFIG=%s\n' "$(_quote_env_value "$sandbox_tunnel_wireguard_config")" >> "$staged_env"
     [[ -z "$sandbox_tunnel_wireguard_canary" ]] \

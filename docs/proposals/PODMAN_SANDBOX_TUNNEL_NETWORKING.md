@@ -155,13 +155,14 @@ inbound filter. Overlay membership is not application auth.
 - Startup validates provider settings and resolves the local image ID with
   `<runtime> image inspect --format '{{.Id}}'`; that ID is part of the drift
   hash on start and every health check. NetBird's default is the digest-pinned
-  0.82.0 OCI index, and `image@sha256:<64 hex>` overrides are accepted. The
+  0.85.0 OCI index. The previous 0.82.0 pin requires ML-KEM off. The
   WireGuard default is an operator-built local `latest` tag; mutable references
   warn when auto-pull is enabled. With `SANDBOX_AUTO_PULL=false` the image must
   already be present locally. A separate mt-admin image-build command is a
   documented won't-fix for this item in favor of the existing per-tenant manual
   build/load path.
-- NetBird readiness is `netbird status --check startup` followed by the strict
+- NetBird readiness requires `netbird status --check startup`, confirmation of
+  any requested ML-KEM mode via `netbird status --json`, and the strict
   staged-resolver check within the same provider deadline. Peerless WireGuard
   readiness is `wg0` presence; with peers it is a nonzero handshake at most 180
   seconds old, or a successful `SANDBOX_TUNNEL_WIREGUARD_CANARY` ICMP probe
@@ -196,15 +197,15 @@ inbound filter. Overlay membership is not application auth.
   Per-command recovery gives a fresh provider at most 20 seconds (or the lower
   configured timeout) and has a 60-second budget. A provider that needs longer
   after recreation requires a daemon restart, which the returned error names.
-  Initial and final health verification use their individual probe deadlines
-  without a second aggregate ceiling: seven probes totaling 70 seconds for
-  WireGuard, six totaling 60 for NetBird. The health paths never pull an image
+  Initial and final health verification each allow 10 seconds per probe:
+  seven probes totaling 70 seconds for WireGuard or NetBird with ML-KEM,
+  six totaling 60 for NetBird without ML-KEM. The health paths never pull an image
   (WI#651): a missing image fails the check fast and the single-flight recovery
   pulls it under its per-run budget, using the smaller of the configured
   startup timeout and the remaining recovery budget, with a pull-specific
-  timeout diagnostic. Initial verification,
-  recovery, and final verification therefore total at most 200 and 180 seconds,
-  image present or not, plus the wait for the lifecycle lock, which precedes
+  timeout diagnostic. Initial verification, recovery, and final verification
+  therefore total at most 200 seconds (180 for NetBird without ML-KEM),
+  plus the wait for the lifecycle lock, which precedes
   the recovery budget and has no timeout of its own. Only the queued cleanup
   of a cut-off start can hold it ahead of a command, for up to about 40
   seconds (45 with a retried spawner probe). The 30-second failure back-off
@@ -299,8 +300,11 @@ Both providers need a local Linux runtime. Rootless Podman is the primary lane;
 the Docker CLI fallback uses the same namespace-join arguments. Both images must
 provide `nft` and the provider health tools.
 
-- NetBird: the default is NetBird 0.82.0 at OCI index digest
-  `sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965`.
+- NetBird: the default was NetBird 0.82.0 at OCI index digest
+  `sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965`
+  when this design landed. The current default is 0.85.0
+  (`sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d`,
+  WI#1188); see `docs/guides/SANDBOX_TUNNEL_NETWORKING.md` for the live pin.
   The image needs an upstream-compatible `netbird` entrypoint, `/dev/net/tun`,
   and an HTTPS management URL. `NET_ADMIN` supports advanced routing,
   `NET_RAW` its raw sockets, and `NET_BIND_SERVICE` its local resolver on port

@@ -17,7 +17,7 @@ implementation for exactly that reason.
 |---|---|
 | Client | monocles chat **v2.3.2**, release commit `f2bfba88dbf229b6d65f490d9aba8c7a41efe590` (2026-12-07), F-Droid version code `20804` |
 | Session implementation | [`monocles/pq-omemo-2`](https://codeberg.org/monocles/pq-omemo-2), a libsignal fork; the `deps/libsignal` submodule of the same client commit |
-| proto-XEP revision | **0.0.16** (`docs/proto-xep-omemo-pqxdh.md`) |
+| proto-XEP revision | **0.0.16** ([`docs/proto-xep-omemo-pqxdh.md` in the pinned monocles commit](https://codeberg.org/monocles/monocles_chat/src/commit/f2bfba88dbf229b6d65f490d9aba8c7a41efe590/docs/proto-xep-omemo-pqxdh.md)) |
 | PEP nodes | device list `urn:monocles:omemo-pq:1:devices` (item id `current`); per-device bundle `urn:monocles:omemo-pq:1:bundles` (item id = device ID) |
 
 The client version and the proto-XEP revision are different things: the release

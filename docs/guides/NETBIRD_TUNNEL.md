@@ -40,13 +40,27 @@ netbird status --check startup
 netbird expose --help
 ```
 
-Rosenpass is irrelevant to this path: `netbird expose` rides an already-enrolled
-peer, and LunarWing never runs `netbird up`, so the Rosenpass switch cannot be
-set from here. Enable it on the host's own client configuration if wanted —
-upstream deprecated it in v0.82.0, see the
-[sandbox tunnel guide](SANDBOX_TUNNEL_NETWORKING.md#rosenpass-post-quantum-key-exchange).
+Post-quantum key exchange is configured on the host's own client, not from
+here: `netbird expose` rides an already-enrolled peer and LunarWing never runs
+`netbird up` on this path. Enable ML-KEM (`--enable-pq-mlkem`, NetBird 0.85.0,
+experimental) or the deprecated Rosenpass in the host client configuration if
+wanted — see the
+[sandbox tunnel guide](SANDBOX_TUNNEL_NETWORKING.md#post-quantum-key-exchange).
 The sandbox sidecar is different: it *does* run `netbird up` inside its own
-container and carries `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` for exactly that.
+container and carries `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` (or the older
+`SANDBOX_TUNNEL_NETBIRD_ROSENPASS`) for exactly that.
+
+The gateway logs `peer_quantum="unknown"` for the exposure. `netbird expose`
+returns a public URL without identifying the peer that carries it. Even one
+connected host peer is insufficient to identify the exposure's peer.
+
+At startup LunarWing records the enrolled host's local `rosenpass`, `mlkem`,
+`mlkem_strict` and `wireguard_psk` settings, using `unknown` for unavailable
+observations. Only PSK presence is logged. When `netbird status --json`
+includes `peers.details`, a separate summary counts all connected host peers
+before exposure: `established`, `not_established` and `unknown`. A peer with
+`quantumResistance=false` may still be waiting for a key under strict mode.
+Missing or non-boolean results count as `unknown`.
 
 Set up Reverse Proxy, DNS, certificates and Peer Expose for a dedicated peer
 group using the upstream instructions for your deployed NetBird version:
