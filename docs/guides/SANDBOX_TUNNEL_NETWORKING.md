@@ -577,14 +577,27 @@ runs its own client. Toggling either setting changes the config hash and
 recreates the sidecar; the peer identity volume does not change, so no re‑enrol
 is spent.
 
-The switch is Rosenpass-specific on purpose. When the replacement lands, point
-these settings (or a new one) at it and lift the deprecation warning at sidecar
-start (`start_fresh`); nothing else in the sandbox path names Rosenpass.
+The Rosenpass switch stays as an alias. Its replacement shipped in 0.85.0 and
+is plumbed separately as `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` (see above); the
+`start_fresh` warning now names the shipped replacement instead of claiming it
+is still in testing.
 
 ### NetBird bump checklist
 
 Before moving the pinned NetBird image, confirm each of these against the new
 version; the DNS boundary rests on them:
+
+> **0.82.0 → 0.85.0 (WI#1188) is not live-verified against this list.** The pin
+> moved with the ML-KEM opt-in, because on an older image `SetFlagsFromEnvVars`
+> never visits `NB_ENABLE_PQ_MLKEM` and the new opt-in would silently do
+> nothing — an operator would believe they had post-quantum protection that was
+> never negotiated. The items below were confirmed against 0.82.0 only (WI#600),
+> and 0.85.0 still registers both deprecated Rosenpass flags, so an existing
+> Rosenpass tenant keeps working. Re-run this checklist against a live 0.85.0
+> sidecar before rolling the new default pin to tenants; until then an operator
+> can hold the previous pin with an explicit `SANDBOX_TUNNEL_IMAGE`. A version
+> that breaks any item fails closed (the sidecar never becomes healthy) rather
+> than opening the DNS boundary.
 
 - **The client writes only its own listener into `/etc/resolv.conf` when a
   backup file is present.** NetBird 0.82.0 does this with or without a
