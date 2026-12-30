@@ -93,19 +93,26 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   (`4473ae365`); [`AGENT_GOALS_2.2.0.0.md`](AGENT_GOALS_2.2.0.0.md) is kept
   as history only. Check the open work items labelled for the release, their
   assignees, and their notes before opening an MR.
-- **Development cycle: v2.2.6.0** (`ic/Cargo.toml` declares daemon version
-  `2.2.6`, bumped by WI#1226). The 2026-12-13 crate security audit for WI#1156 is
+- **Development cycle: v2.2.7.0** (`ic/Cargo.toml` declares daemon version
+  `2.2.7`, bumped by WI#1304). The 2026-12-13 crate security audit for WI#1156 is
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/a7dae1e7efcd33dc72daceea461ba2cd4cb8e7d3/docs/ops/v2.2.5.0_CARGO_DENY_AUDIT.md)
   ([!3263](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3263));
-  the v2.2.6.0 sweep follow-up audit is tracked by
-  [WI #1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227).
+  the v2.2.6.0 sweep follow-up audit is
+  [`v2.2.6.0_CARGO_DENY_AUDIT.md`](v2.2.6.0_CARGO_DENY_AUDIT.md)
+  ([WI #1227](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1227)).
   The maintainer-chosen codename and its release-notes
   text for v2.2.5.0 are recorded in
   [`v2.2.5.0_CODENAME.md`](v2.2.5.0_CODENAME.md) (WI#1160); the v2.2.6.0
-  codename (WI#1232) and release notes (WI#1229) are still open.
-- **Published release as of 2026-12-19: v2.2.5.1** (tag `084732319`, cut
-  2026-12-19). It immediately follows v2.2.5.0 (tag `ae394c0f4`, also cut
-  2026-12-19). See the [v2.2.5.1 release notes](../releases/RELEASE-v2.2.5.1.md),
+  codename (WI#1232) and release notes (WI#1229) are closed and published.
+- **Published releases as of 2026-12-29: v2.2.6.1** (tag `8e0a44fe2`, commit
+  `190e979fa`, cut 2026-12-29) and **v2.2.6.0** (tag `1ca02222c`, commit
+  `e5dd40cc0`, also cut 2026-12-29). v2.2.6.0 carries the codename Yamabiko
+  (山彦) and its
+  [release notes](../releases/RELEASE-v2.2.6.0.md); v2.2.6.1 is a patch on top
+  of it and has no separate release-notes page. They follow v2.2.5.1 (tag
+  `084732319`, commit `bee7c73b4`, cut 2026-12-19), which immediately follows
+  v2.2.5.0 (tag `d236a1e2c`, commit `ae394c0f4`, also cut 2026-12-19). See the
+  [v2.2.5.1 release notes](../releases/RELEASE-v2.2.5.1.md),
   the [v2.2.5.0 release notes](../releases/RELEASE-v2.2.5.0.md), and
   [`v2.2.5.0_CARGO_DENY_AUDIT.md`](v2.2.5.0_CARGO_DENY_AUDIT.md) (dependency
   advisory audit and accepted-findings dispositions, WI#1156). Older release
