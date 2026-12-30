@@ -595,7 +595,7 @@ def run_task_drop_argv(worker):
         # MV-2: the opencode entrypoint's root PATH appends
         # /usr/local/bun-node-fallback-bin (MI-2/WI#454), and TASK_PATH
         # inherits $PATH, so the setpriv argv carries it.  Kimi's
-        # node:22 base does not need the fallback.
+        # Node base does not need the fallback.
         if worker != "kimi":
             pinned_path = pinned_path + ":/usr/local/bun-node-fallback-bin"
         # The harness's /home/<user>/ relocation also rewrites the
@@ -608,7 +608,7 @@ def run_task_drop_argv(worker):
             expected = flags + (
                 "<env><-u><AGENT_AUTH_TOKEN><-u><AGENT_AUTH_TOKEN_FILE>"
                 "<HOME=/home/kimi><PATH=" + task_path + ">"
-                "<kimi><-p><probe prompt><--output-format><stream-json>"
+                "<kimi><--prompt=probe prompt><--output-format><stream-json>"
             )
         else:
             task_path = (

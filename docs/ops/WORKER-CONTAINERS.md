@@ -8039,11 +8039,12 @@ assessment; any later bump still needs those results on master.
 
 ## WI#1312 implementation (2026-12-30)
 
-Scope: the shared Node.js 24 runtime and the Kimi Code 2.11.1 upgrade are
-implemented here. **OpenCode v2 is not** — see "OpenCode v2 blocked at v2.7.0"
-below. Check times are 2026-12-30 18:00–18:35 UTC.
+[!3605](https://git.lunarwing.org/lunarwing/lunarwing2/-/merge_requests/3605)
+covers Kimi Code 2.11.1 and the shared Node.js 24 runtime. WI#1312 remains open
+for the OpenCode v2 upgrade and protected image verification. The source checks
+below ran on 2026-12-30 18:00–18:35 UTC.
 
-### Shipped: shared Node.js 24 runtime
+### Shared Node.js 24 runtime
 
 | Lane | Was | Now |
 |---|---|---|
@@ -8072,7 +8073,7 @@ bundled npm 10.9.9, whose `node_modules/cross-spawn` was 7.0.6
 `rm -rf …/npm …/npx` step and the `assert_cross_spawn_fixed.py` floor therefore
 stay as defense in depth rather than as a CVE workaround.
 
-### Shipped: Kimi Code 2.9.0 → 2.11.1
+### Kimi Code 2.9.0 → 2.11.1
 
 | Field | Value |
 |---|---|
@@ -8114,22 +8115,47 @@ alongside `--prompt` still fails naming `--yolo`; the MCP handshake still spawns
 the `mcp.json` server with the parent env and completes
 `initialize` → `tools/list`.
 
-**Rollback.** The known-good image is the `2.9.0` / `node:22.23.4` pair. To
-roll back, revert the four commits of this item (or re-pin
-`ARG KIMI_CODE_VERSION=2.9.0`, `ARG KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58`,
-the `kimi-cli/` manifest/lock/`source-ref.json` 2.11.1 entry and the Node
-`22.23.4` digest), rebuild `worker-kimi` and `worker-lunardepth`, and re-run the
-candidate, scan, SSH-probe and exposure-verify jobs before promoting. A promoted
-image digest must be recorded before any tenant operation; image promotion and
-tenant operations stay separate.
+### Image verification and rollback
+
+**Before promotion**, run `worker-kimi-candidate` and `worker-lunardepth-candidate`
+on the integrated commit. For both images, require a matching clean rebuild
+digest and passing scans, SSH probes and any applicable negative controls.
+LunarDepth must also pass its split-role smoke test and the independent
+`worker-lunardepth-exposure-verify` check. Record versions, verified digests and
+job links in [WI#1307](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1307).
+Record the promoted digests before any separate tenant operation.
+
+**Image rollback.** Use deployment records to confirm the previous image digest
+for each worker on the affected tenant before restoring it.
+[WI#1311 note 38576](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1311#note_38576)
+records these verified Node `22.23.4` **candidates** from pipeline `10845`;
+that run did not promote or deploy them.
+
+| Worker | Verified candidate digest |
+|---|---|
+| Kimi Code `2.9.0` | `sha256:1caf43f66590bef54dedbc175aa8699aef2134f879385be6485767bd0bfaa398` |
+| LunarDepth | `sha256:2da18f71161a875cf3796636fea42b84da9f2214770a6a57c26c9c6a1ca2534e` |
+
+**Source rollback.** Revert !3605 in full, including the Kimi executor,
+entrypoint, guard and tests. Before rebuilding both images and repeating the
+checks above, verify that these pins moved back together:
+
+- `KIMI_CODE_VERSION=2.9.0` and `KIMI_SOURCE_REF=914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58`
+  in the Kimi Dockerfile and `.gitlab/scripts/build-worker-image.sh` (including
+  `source_ref`). Check the matching `kimi-cli/` manifest, lock, `source-ref.json`
+  and reviewed feedback bundle in `disable_kimi_feedback.ts`.
+- The Node `22.23.4` digest in both stages of both Dockerfiles, `CI_NODE_IMAGE`,
+  the `worker-lunardepth-exposure-verify` job and mt-admin's `17-lunardepth.sh`.
+  Restore the matching `validate_config.py`, LunarDepth source policy and
+  Python and Go test fixtures.
 
 ### OpenCode v2 blocked at v2.7.0
 
 `v2.7.0` at `0bca64a044e2313bc4120aabb9b7eef995dcee1c` is window-eligible
 (published 2026-12-29T08:51:22Z, checked 2026-12-30 18:30 UTC) and was analysed
-against the pinned `v2.5.1` source. It is **not** a hash or flag-name refresh:
-four of the switches the worker wrapper pins off no longer exist as switches,
-and the features behind them are now unconditional.
+against the pinned `v2.5.1` source. Upstream removed the `env_secrets`
+experiment. Three other features remain but lost the switches the worker
+used to disable them: MCP skills, configured identities and LiteLLM sign-in.
 
 | Registry key | v2.5.1 | v2.7.0 | Wrapper pinned it off | Replacement off-switch |
 |---|---|---|---|---|
@@ -8141,9 +8167,8 @@ and the features behind them are now unconditional.
 | `compaction_jobs` | flag | **removed** | no | none |
 | `bifrost`, `portkey`, `session_asset`, `side_threads`, `sidebar_multi_select`, `tool_updates` | — | **added** | n/a | new registry keys needing a disposition each |
 
-Three build-time tripwires in `opencode2.4lunarwing/scripts/compile_out_remote_tunnel.py`
-also fail at this pin, so the image cannot be built even before the policy
-question is answered:
+Three checks in `opencode2.4lunarwing/scripts/compile_out_remote_tunnel.py`
+also block the v2.7.0 image build:
 
 - `FLAG_FILE_DIGESTS`: `packages/core/src/flag/resolve.ts` is
   `9c960d9930e663721c10044a2c5836df8e874ca41ed0dfa3fae7eefeca63bd46`
@@ -8157,21 +8182,18 @@ question is answered:
   `console_watches` gate text in `plugin/provider/opencode.ts` is itself
   unchanged.
 
-The resolver change matters beyond the digest: v2.7.0 resolves
-`experimental.<key>` from the highest-priority document that sets **that key**
-(v2.5.1 used one document's whole `experimental` block), so a project's own
-`experimental` entry no longer inherits a global one. That is a behavioural
-change to how a project document can turn a flag on, and it needs review before
-any pin moves.
+In v2.5.1 the resolver used one document's whole `experimental` block. In
+v2.7.0 `packages/core/src/flag/resolve.ts:45–49` looks up each key in the
+highest-priority document that sets **that key**. For example, if the project
+sets only `experimental.A`, a global `experimental.B` still applies unless
+`OPENCODE_FLAGS` overrides it.
 
-**What is needed to unblock.** A maintainer decision on what replaces each of
-the three lost off-switches (`mcp_skills`, `identities`, `litellm`) — the item
-asks for equivalent worker restrictions wherever upstream removed a switch, and
-at v2.7.0 there is no flag left to pin, so the restriction has to come from
-somewhere else (a managed-config policy, a plugin removal, or a documented
-accepted exposure). The six added flags each need a disposition, `opencode_api`
-needs re-review as a permission action, and the three tripwires above need a
-re-read rather than a hash update. Until then `v2.5.1` at `d98c6c183` stays.
+**What is needed to unblock.** Implement equivalent worker restrictions for
+`mcp_skills`, `identities` and `litellm`. Test them and the inheritance case
+above with the candidate binary, and verify that `env_secrets` is gone. Review
+the six new flags, `opencode_api` as a permission action, the removal of
+`compaction_jobs` and all three build-time checks before updating the pin.
+Until then `v2.5.1` at `d98c6c183` stays.
 
 OpenCode v1 was re-checked: `v1.19.6` at `f4e363c82` is still the newest stable
 v1 tag, so that pin is retained unchanged.

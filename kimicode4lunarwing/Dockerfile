@@ -285,8 +285,8 @@ RUN chmod +x /app/entrypoint.sh /app/entrypoint-split.sh /app/entrypoint-task-se
 ARG KIMI_CODE_VERSION
 ENV KIMI_CODE_IMAGE_VERSION="${KIMI_CODE_VERSION}"
 COPY kimi-cli/package.json kimi-cli/package-lock.json kimi-cli/source-ref.json kimi-cli/verify-source-ref.mjs /opt/kimi-cli/
-# The stock npm bundled in the node base ships node-tar < 7.5.19
-# (CVE-2026-59873); upgrade npm to a pinned release that bundles the fix.
+# Node 24.24.0 ships npm 11.21.3 with tar 7.5.22. The runtime install below
+# pins npm 12.0.2 with tar 7.5.19. Both meet the 7.5.19 floor for CVE-2026-59873.
 # The trailing touch pins the /usr/local directory mtime: this step does not
 # always modify the directory itself, so depending on the run the layer tar
 # records either the base image mtime or SOURCE_DATE_EPOCH (clamped by
