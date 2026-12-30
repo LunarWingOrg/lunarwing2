@@ -208,18 +208,20 @@ test("kimi print-mode prompt values are not service subcommands", () => {
 })
 
 test("a value-taking option cannot hide kimi service mode (WI#845)", () => {
-  // Only -p/--prompt consumed a value, so every other option's value was read
-  // as the subcommand and the real one was allowed.
+  // A value-taking option consumes the next word, so every other option's
+  // value was read as the subcommand and the real one was allowed.
   assertBlocked("kimi --model X server", "kimi service mode")
   assertBlocked("kimi -m X server", "kimi service mode")
   assertBlocked("kimi --output-format stream-json server", "kimi service mode")
   assertBlocked("kimi --agent-file agent.md web", "kimi service mode")
   assertBlocked("kimi -S 1 server", "kimi service mode")
-  // Options the 2.7.2 table does not know are read both ways, so a plausible
-  // value cannot hide the subcommand either.
+  // Options the table does not know are read both ways, so a plausible
+  // value cannot hide the subcommand either. `--stdin` and `--file` are new
+  // at 2.11.1 and stay out of both tables for the same reason.
   assertBlocked("kimi --port 9000 server", "kimi service mode")
   assertBlocked("kimi --host 0.0.0.0 web", "kimi service mode")
   assertBlocked("kimi --debug server", "kimi service mode")
+  assertBlocked("kimi --file /tmp/prompt.txt server", "kimi service mode")
   // The equals forms were already denied; keep them denied.
   assertBlocked("kimi --model=X server", "kimi service mode")
   assertBlocked("kimi --output-format=stream-json server", "kimi service mode")
@@ -233,6 +235,32 @@ test("a value-taking option cannot hide kimi service mode (WI#845)", () => {
   assertBlocked("(kimi --model X server)", "kimi service mode")
   assertBlocked("$(kimi -m X web)", "kimi service mode")
   assertAllowed("(kimi -p server)")
+})
+
+test("an optional-value option cannot hide kimi service mode (WI#1312)", () => {
+  // At 2.11.1 `-p`/`--prompt` takes an OPTIONAL value: a following word is the
+  // prompt only when it does not start with `-`, so a bare `-p` leaves the next
+  // word to be parsed as its own and `server` is reached. Verified against the
+  // real 2.11.1 binary — these spellings all report "Kimi server ready", and
+  // the guard allowed every one of them before this fix.
+  assertBlocked("kimi -p --model X server", "kimi service mode")
+  assertBlocked("kimi --prompt --model X web", "kimi service mode")
+  assertBlocked("kimi -p -- server", "kimi service mode")
+  assertBlocked("kimi -p --yolo server", "kimi service mode")
+  assertBlocked("kimi -p --auto server", "kimi service mode")
+  assertBlocked("kimi -p --output-format stream-json server", "kimi service mode")
+  // `-S`/`--session` was already optional and the old table consumed the next
+  // word anyway, so this spelling started the server at 2.9.0 too.
+  assertBlocked("kimi -S --model X server", "kimi service mode")
+  assertBlocked("kimi -S -- web", "kimi service mode")
+  // The value-consuming reading is still walked, so a prompt that merely names
+  // a service word stays ordinary work.
+  assertAllowed("kimi -p server")
+  assertAllowed("kimi --prompt web")
+  assertAllowed("kimi -S server -p hello")
+  assertAllowed("(kimi -p server)")
+  // An equals form carries its value in the option word, so it cannot hide one.
+  assertBlocked("kimi --prompt=hello server", "kimi service mode")
 })
 
 test("kimi remote control and the visualizer are listeners (WI#852)", () => {
