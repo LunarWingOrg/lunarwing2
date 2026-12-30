@@ -12,6 +12,7 @@ LunarWing is a self-hosted, privacy-focused AI agent runtime written in Rust. It
 
 - [Website](https://lunarwing.org/) · [Blog](https://blog.lunarwing.org/)
 - [Documentation index](docs/README.md)
+- [What's new since v2.2.4.0](#whats-new-since-v2240) · [Release notes](docs/releases/README.md)
 - [Community guide](COMMUNITY.md) · [Project manifesto](MANIFESTO.md)
 - [Canonical source on GitLab](https://git.lunarwing.org/lunarwing/lunarwing2)
 - Companion application Repositories (ALPHA/PRE-ALPHA at time of writing): [LunarWing Desktop](https://git.lunarwing.org/lunarwing/lunarwing2desktop) · [LunarWing Android](https://git.lunarwing.org/lunarwing/lunarwing2droid)
