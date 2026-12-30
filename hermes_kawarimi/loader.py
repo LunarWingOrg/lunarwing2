@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from hermes_kawarimi import libsql_store
+from hermes_kawarimi import extract, libsql_store, workspace_files
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.embeddings import (
     EmbeddingError,
@@ -318,7 +318,46 @@ def _populate_and_install(
 
     # Still daemon-down, so discovery cannot race a half-written skill tree.
     _install_skills(env, plan, mapped, result)
+    _copy_workspace_files(env, plan, result)
     return None
+
+
+def _copy_workspace_files(
+    env: dict[str, str], plan: ImportPlan, result: ImportResult
+) -> None:
+    """Copy the agent's plain workspace files into the tenant's workspace.
+
+    A refused root or a failed file is a warning, never a hard error: the rows
+    are already committed, and the report has to say what did not land rather
+    than abort a populated tenant.
+    """
+    home = extract.resolve_source(plan.source or None)
+    try:
+        roots = workspace_files.source_roots(home, plan.copy_dir_list())
+    except workspace_files.WorkspaceCopyError as exc:
+        result.warnings.append(f"workspace files not copied: {exc}")
+        return
+    if not roots:
+        return
+
+    destination = workspace_files.destination_root(env, plan.tenant)
+    try:
+        reports = workspace_files.copy_roots(roots, destination, owner=plan.tenant)
+    except workspace_files.WorkspaceCopyError as exc:
+        result.warnings.append(f"workspace files not copied: {exc}")
+        return
+
+    result.counts["workspace_files"] = sum(r.files_copied for r in reports)
+    result.counts["workspace_bytes"] = sum(r.bytes_copied for r in reports)
+    for report in reports:
+        result.warnings.extend(f"workspace: {w}" for w in report.warnings)
+        result.warnings.extend(
+            f"workspace: skipped {entry}" for entry in report.skipped[:20]
+        )
+        if len(report.skipped) > 20:
+            result.warnings.append(
+                f"workspace: … and {len(report.skipped) - 20} more skipped entries"
+            )
 
 
 def _populate_libsql(

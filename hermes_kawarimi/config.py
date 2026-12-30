@@ -39,6 +39,9 @@ class ImportPlan:
     tensorzero_url: str = ""
     llm_model: str = ""
     include_archived: bool = False
+    # Extra source directories to copy verbatim (see workspace_files.py).
+    # "" means only the default <home>/workspace; a JSON list is a saved plan.
+    copy_dirs: str = ""
 
     def validate(self) -> str | None:
         if not self.tenant.strip():
@@ -71,7 +74,28 @@ class ImportPlan:
             "tensorzero_url": self.tensorzero_url,
             "llm_model": self.llm_model,
             "include_archived": self.include_archived,
+            "copy_dirs": self.copy_dirs,
         }
+
+    def copy_dir_list(self) -> list[str]:
+        """The ``--copy-dir`` values, parsed from the saved JSON list.
+
+        A plain string is accepted as a single directory so a hand-written plan
+        file stays readable; anything unparseable is an empty list rather than
+        a failed import.
+        """
+        raw = self.copy_dirs.strip()
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return [raw]
+        if isinstance(parsed, str):
+            return [parsed]
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, str) and item.strip()]
+        return []
 
     def to_json(self, path: str | Path) -> None:
         p = Path(path)
@@ -98,6 +122,7 @@ class ImportPlan:
             tensorzero_url=_str(data.get("tensorzero_url", "")),
             llm_model=_str(data.get("llm_model", "")),
             include_archived=_bool(data.get("include_archived", False)),
+            copy_dirs=_str(data.get("copy_dirs", "")),
         )
 
     @classmethod
