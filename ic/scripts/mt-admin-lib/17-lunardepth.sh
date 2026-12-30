@@ -396,7 +396,7 @@ _verify_lunardepth_image_out_of_band() (
   chown -R root:root "$lane" && chmod -R go-w,a+rX "$lane" || return 1
   chown -R "$nobody_uid:$nobody_gid" "$inputs" "$compiled" || return 1
   chmod 0711 "$tmp" && chmod 0700 "$inputs" "$compiled" && chmod 0600 "$archive" "$config" || return 1
-  node_image='docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da'
+  node_image='docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202'
   # The Node image is pinned by digest, so fetching it when it is missing is
   # safe. A BuildKit build keeps its base images in the build cache, not in the
   # image store, and --pull=never then found nothing on a Docker host.

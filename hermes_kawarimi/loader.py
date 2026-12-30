@@ -45,8 +45,23 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from hermes_kawarimi import extract, workspace_files
 from hermes_kawarimi.config import ImportPlan
-from hermes_kawarimi.model import MappedAgent, MappedConversation, MappedMessage
+from hermes_kawarimi.embeddings import (
+    EmbeddingError,
+    EmbeddingSettings,
+    chunk_document,
+    embed_batch,
+    is_search_indexable_path,
+    settings_from_env,
+)
+from hermes_kawarimi.model import (
+    MappedAgent,
+    MappedConversation,
+    MappedJob,
+    MappedMemoryDoc,
+    MappedMessage,
+)
 from hermes_kawarimi.skills_install import (
     SkillInstallError,
     compare_fields,
@@ -123,10 +138,18 @@ def preflight(plan: ImportPlan) -> None:
     err = plan.validate()
     if err:
         raise ImportError_(err)
-    if plan.tenant in secrets_ops.list_tenants() and not plan.force:
-        raise ImportError_(
-            f"tenant '{plan.tenant}' already exists — pass --force to reuse it"
-        )
+    if plan.tenant in secrets_ops.list_tenants():
+        if not plan.force:
+            raise ImportError_(
+                f"tenant '{plan.tenant}' already exists — pass --force to reuse it"
+            )
+        # Check an existing tenant before add-tenant can render a new env.
+        try:
+            problem = _check_tenant_env(secrets_ops.parse_tenant_env(plan.tenant))
+        except OSError as exc:
+            raise ImportError_("cannot verify the existing tenant environment") from exc
+        if problem:
+            raise ImportError_(problem)
     if plan.with_vision:
         raise ImportError_(
             "--with-vision is not supported by mt-admin add-tenant/build-tenant; "
@@ -177,44 +200,17 @@ def run_import(
     if env_error:
         result.error = env_error
         return result
-    db_url = env["DATABASE_URL"]
-    master_key = env["SECRETS_MASTER_KEY"]
-    owner_id = env["LUNARWING_OWNER_ID"]
-
-    # 2. create the schema by booting the daemon once, then 3. quiesce writers
-    # and 4. stop the tenant. stop-writers verifies writer quiescence
-    # (tenant_writers_active) and fails if any writer survived — without it,
-    # OpenRC restart policies / -sup babysitters can respawn writer containers
-    # during the PG-only populate window (WI#133/#134). stop-tenant performs
-    # the same verification itself; since WI#137 both paths poll over a
-    # bounded window (supervise-daemon teardown is asynchronous).
-    if not phase([mt, "start-tenant", plan.tenant]):
-        result.error = "start-tenant failed (needed to create the DB schema)"
+    # 2. create the schema by booting the daemon once, then 3. quiesce writers,
+    # 4. stop the tenant and bring the database back alone.
+    quiesce_error = _quiesce_for_populate(mt, plan, env["DATABASE_URL"], phase)
+    if quiesce_error:
+        result.error = quiesce_error
         return result
-    try:
-        _wait_for_schema(db_url)
-    except TimeoutError as exc:
-        result.error = str(exc)
-        return result
-    if not phase([mt, "stop-writers", plan.tenant]):
-        result.error = "stop-writers failed (writers must be quiesced before populate)"
-        return result
-    if not phase([mt, "stop-tenant", plan.tenant]):
-        result.error = "stop-tenant failed (before populate)"
-        return result
-    # mt-admin's stop-tenant also stops PostgreSQL. Bring PG back up PG-only
-    # (daemon stays down) so populate can connect with nothing racing.
-    if not phase([mt, "start-pg", plan.tenant]):
-        result.error = "start-pg failed (populate needs PostgreSQL up, daemon down)"
-        return result
-
     # This import owns the PG-only start until a successful result deliberately
-    # leaves the tenant staged or transfers control to start-tenant.
+    # leaves the tenant staged or hands over to start-tenant.
     postgres_owned = True
     try:
-        populate_error = _populate_and_install(
-            env, plan, mapped, result, db_url, master_key, owner_id
-        )
+        populate_error = _populate_and_install(env, plan, mapped, result)
         if populate_error:
             result.error = populate_error
             return result
@@ -234,15 +230,46 @@ def run_import(
             _stop_owned_postgres(mt, plan.tenant, result, on_output)
 
 
+def _quiesce_for_populate(
+    mt: str,
+    plan: ImportPlan,
+    db_url: str,
+    phase,
+) -> str | None:
+    """Reach the populate window; return why it could not be reached, or None.
+
+    stop-writers verifies writer quiescence (tenant_writers_active) and fails if
+    any writer survived — without it, OpenRC restart policies / -sup babysitters
+    can respawn writer containers during the populate window (WI#133/#134).
+    stop-tenant performs the same verification itself; since WI#137 both paths
+    poll over a bounded window (supervise-daemon teardown is asynchronous).
+
+    mt-admin's stop-tenant also stops PostgreSQL, so a PostgreSQL tenant needs
+    PG brought back up alone (daemon stays down) for populate to connect with
+    nothing racing.
+    """
+    if not phase([mt, "start-tenant", plan.tenant]):
+        return "start-tenant failed (needed to create the DB schema)"
+    try:
+        _wait_for_schema(db_url)
+    except (TimeoutError, ValueError) as exc:
+        return str(exc)
+    if not phase([mt, "stop-writers", plan.tenant]):
+        return "stop-writers failed (writers must be quiesced before populate)"
+    if not phase([mt, "stop-tenant", plan.tenant]):
+        return "stop-tenant failed (before populate)"
+    if not phase([mt, "start-pg", plan.tenant]):
+        return "start-pg failed (populate needs PostgreSQL up, daemon down)"
+    return None
+
+
 def _check_tenant_env(env: dict[str, str]) -> str | None:
-    """Return why this tenant cannot be populated, or ``None`` when it can."""
-    backend = (env.get("DATABASE_BACKEND") or "postgres").strip().lower()
-    if backend != "postgres":
-        return (
-            f"DATABASE_BACKEND={backend}: v1 supports postgres only "
-            "(libsql import is future work) — leaving tenant provisioned but unpopulated"
-        )
-    for key in ("DATABASE_URL", "SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"):
+    """mt-admin provisions PostgreSQL. SQLite cannot maintain libSQL vector indexes."""
+    if env.get("LIBSQL_URL", "").strip():
+        return "libSQL remote replicas are unsupported; refusing to populate"
+    if env.get("DATABASE_BACKEND", "postgres").strip().lower() != "postgres":
+        return "managed imports require DATABASE_BACKEND=postgres; refusing to populate"
+    for key in ("SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID", "DATABASE_URL"):
         if not env.get(key):
             return f"tenant env missing {key} after provisioning"
     return None
@@ -253,21 +280,58 @@ def _populate_and_install(
     plan: ImportPlan,
     mapped: MappedAgent,
     result: ImportResult,
-    db_url: str,
-    master_key: str,
-    owner_id: str,
 ) -> str | None:
     """Write rows, secrets and skills while the daemon is down. Returns an error."""
+    embeddings = settings_from_env(env)
+    if not embeddings.usable and embeddings.enabled:
+        result.warnings.append(f"embeddings not regenerated at import: {embeddings.unsupported}")
     try:
-        counts = _populate(db_url, owner_id, mapped)
-        result.counts = counts  # set before _insert_secrets adds counts["secrets"]
-        _insert_secrets(db_url, master_key, owner_id, mapped, result)
+        owner_id = env["LUNARWING_OWNER_ID"]
+        result.counts = _populate(
+            env["DATABASE_URL"], owner_id, mapped,
+            embeddings=embeddings, warnings=result.warnings,
+        )
+        _insert_secrets(env["DATABASE_URL"], env["SECRETS_MASTER_KEY"], owner_id, mapped, result)
     except Exception as exc:  # psycopg2 / crypto errors
         return f"populate failed: {exc}"
 
     # Still daemon-down, so discovery cannot race a half-written skill tree.
     _install_skills(env, plan, mapped, result)
+    _copy_workspace_files(env, plan, result)
     return None
+
+
+def _copy_workspace_files(
+    env: dict[str, str], plan: ImportPlan, result: ImportResult
+) -> None:
+    """Copy the agent's plain workspace files into the tenant's workspace.
+
+    A refused root or a failed file is a warning, never a hard error: the rows
+    are already committed, and the report has to say what did not land rather
+    than abort a populated tenant.
+    """
+    try:
+        home = extract.resolve_source(plan.source or None)
+        roots = workspace_files.source_roots(home, plan.copy_dir_list())
+        if not roots:
+            return
+        destination = workspace_files.destination_root(env, plan.tenant)
+        reports = workspace_files.copy_roots(roots, destination, owner=plan.tenant)
+    except workspace_files.WorkspaceCopyError as exc:
+        result.warnings.append(f"workspace copy incomplete (database already committed): {exc}")
+        return
+
+    result.counts["workspace_files"] = sum(r.files_copied for r in reports)
+    result.counts["workspace_bytes"] = sum(r.bytes_copied for r in reports)
+    for report in reports:
+        result.warnings.extend(f"workspace: {w}" for w in report.warnings)
+        result.warnings.extend(
+            f"workspace: skipped {entry}" for entry in report.skipped[:20]
+        )
+        if len(report.skipped) > 20:
+            result.warnings.append(
+                f"workspace: … and {len(report.skipped) - 20} more skipped entries"
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -724,64 +788,30 @@ def _write_messages(cur, conv: MappedConversation) -> None:
         )
 
 
-def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]:
-    """Write memory docs, conversations, and settings in one transaction."""
-    import psycopg2
+def _json(value: object) -> object:
+    """psycopg2's JSONB adapter, imported lazily so a dry run needs no driver."""
     from psycopg2.extras import Json
+
+    return Json(value)
+
+
+def _populate(
+    db_url: str,
+    owner_id: str,
+    mapped: MappedAgent,
+    *,
+    embeddings: EmbeddingSettings | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, int]:
+    """Write memory docs, conversations, jobs, and settings in one transaction."""
+    import psycopg2
 
     conn = psycopg2.connect(db_url)
     try:
         conn.autocommit = False
         cur = conn.cursor()
 
-        for doc in mapped.memory_docs:
-            # V21's UNIQUE NULLS NOT DISTINCT constraint covers agent_id=NULL,
-            # so the conflict-tolerant INSERT below safely distinguishes an
-            # unchanged row (UPDATE matched nothing) from a new row.
-            metadata = {**doc.metadata, "kawarimi_index_version": 1}
-            # WI#1251: memory_chunks is the search projection of
-            # memory_documents and indexed_at (V27) is its outbox marker.
-            # Changed rows clear the marker and retire chunks together. A
-            # fully identical, versioned, indexed row keeps its current
-            # projection instead of re-entering the bounded repair queue.
-            # Unversioned rows deliberately invalidate once even when their
-            # content matches: that includes rows stamped by the pre-fix
-            # importer. indexed_at IS NULL keeps already-stale rows eligible
-            # for chunk retirement too. Boot drains the stale queue in bounded
-            # batches; no tenant heartbeat is required.
-            cur.execute(
-                "UPDATE memory_documents SET content = %s, metadata = %s, "
-                "updated_at = NOW(), indexed_at = NULL "
-                "WHERE user_id = %s AND agent_id IS NULL AND path = %s "
-                "AND (indexed_at IS NULL "
-                "OR (content <> '' AND NOT EXISTS (SELECT 1 FROM memory_chunks "
-                "WHERE document_id = memory_documents.id)) "
-                "OR content IS DISTINCT FROM %s OR metadata IS DISTINCT FROM %s)",
-                (
-                    doc.content,
-                    Json(metadata),
-                    owner_id,
-                    doc.path,
-                    doc.content,
-                    Json(metadata),
-                ),
-            )
-            if cur.rowcount == 0:
-                cur.execute(
-                    "INSERT INTO memory_documents (user_id, agent_id, path, content, metadata) "
-                    "VALUES (%s, NULL, %s, %s, %s) "
-                    "ON CONFLICT (user_id, agent_id, path) DO NOTHING",
-                    (owner_id, doc.path, doc.content, Json(metadata)),
-                )
-            else:
-                # Idempotent: a document with no chunks (never indexed, or
-                # already retired) deletes nothing.
-                cur.execute(
-                    "DELETE FROM memory_chunks WHERE document_id IN ("
-                    "SELECT id FROM memory_documents "
-                    "WHERE user_id = %s AND agent_id IS NULL AND path = %s)",
-                    (owner_id, doc.path),
-                )
+        dirty = _write_memory_docs(cur, owner_id, mapped.memory_docs)
 
         for conv in mapped.conversations:
             cur.execute(
@@ -799,7 +829,7 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
                     conv.thread_id,
                     conv.started_at,
                     conv.last_activity,
-                    Json(conv.metadata),
+                    _json(conv.metadata),
                 ),
             )
             _write_messages(cur, conv)
@@ -809,8 +839,13 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
                 "INSERT INTO settings (user_id, key, value) VALUES (%s, %s, %s) "
                 "ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value, "
                 "updated_at = NOW()",
-                (owner_id, setting.key, Json(setting.value)),
+                (owner_id, setting.key, _json(setting.value)),
             )
+
+        _write_jobs(cur, owner_id, mapped.jobs)
+        chunk_counts = _write_chunks(
+            cur, owner_id, mapped.memory_docs, dirty, embeddings, warnings
+        )
 
         conn.commit()
     except Exception:
@@ -824,7 +859,184 @@ def _populate(db_url: str, owner_id: str, mapped: MappedAgent) -> dict[str, int]
         "conversations": len(mapped.conversations),
         "messages": mapped.message_count,
         "settings": len(mapped.settings),
+        "jobs": len(mapped.jobs),
+        "job_events": mapped.job_event_count,
+        **chunk_counts,
     }
+
+
+def _write_memory_docs(cur, owner_id: str, docs: list[MappedMemoryDoc]) -> list[str]:
+    """Upsert every document; return the paths whose projection is now stale."""
+    dirty: list[str] = []
+    for doc in docs:
+        # V21's UNIQUE NULLS NOT DISTINCT constraint covers agent_id=NULL,
+        # so the conflict-tolerant INSERT below safely distinguishes an
+        # unchanged row (UPDATE matched nothing) from a new row.
+        metadata = {**doc.metadata, "kawarimi_index_version": 1}
+        # WI#1251: memory_chunks is the search projection of
+        # memory_documents and indexed_at (V27) is its outbox marker.
+        # Changed rows clear the marker and retire chunks together. A
+        # fully identical, versioned, indexed row keeps its current
+        # projection instead of re-entering the bounded repair queue.
+        # Unversioned rows deliberately invalidate once even when their
+        # content matches: that includes rows stamped by the pre-fix
+        # importer. indexed_at IS NULL keeps already-stale rows eligible
+        # for chunk retirement too.
+        cur.execute(
+            "UPDATE memory_documents SET content = %s, metadata = %s, "
+            "updated_at = NOW(), indexed_at = NULL "
+            "WHERE user_id = %s AND agent_id IS NULL AND path = %s "
+            "AND (indexed_at IS NULL "
+            "OR (content <> '' AND NOT EXISTS (SELECT 1 FROM memory_chunks "
+            "WHERE document_id = memory_documents.id)) "
+            "OR content IS DISTINCT FROM %s OR metadata IS DISTINCT FROM %s)",
+            (
+                doc.content,
+                _json(metadata),
+                owner_id,
+                doc.path,
+                doc.content,
+                _json(metadata),
+            ),
+        )
+        if cur.rowcount == 0:
+            cur.execute(
+                "INSERT INTO memory_documents (user_id, agent_id, path, content, metadata) "
+                "VALUES (%s, NULL, %s, %s, %s) "
+                "ON CONFLICT (user_id, agent_id, path) DO NOTHING",
+                (owner_id, doc.path, doc.content, _json(metadata)),
+            )
+            # ON CONFLICT reports zero affected rows for an identical re-import.
+            if cur.rowcount:
+                dirty.append(doc.path)
+        else:
+            # Idempotent: a document with no chunks (never indexed, or
+            # already retired) deletes nothing.
+            cur.execute(
+                "DELETE FROM memory_chunks WHERE document_id IN ("
+                "SELECT id FROM memory_documents "
+                "WHERE user_id = %s AND agent_id IS NULL AND path = %s)",
+                (owner_id, doc.path),
+            )
+            dirty.append(doc.path)
+    return dirty
+
+
+def _write_chunks(
+    cur,
+    owner_id: str,
+    docs: list[MappedMemoryDoc],
+    dirty: list[str],
+    embeddings: EmbeddingSettings | None,
+    warnings: list[str] | None,
+) -> dict[str, int]:
+    """Rebuild the chunk projection (and embeddings) for invalidated documents.
+
+    Only rows this run actually changed are re-chunked: re-embedding every
+    unchanged document on a repeat import would cost an embedding call per
+    chunk for nothing. Unchanged rows keep the projection they already have.
+    """
+    if not dirty:
+        return {"chunks": 0, "embedded_chunks": 0}
+
+    dirty_paths = set(dirty)
+    counts = {"chunks": 0, "embedded_chunks": 0}
+    for doc in docs:
+        if doc.path not in dirty_paths or not is_search_indexable_path(doc.path):
+            continue
+        texts = chunk_document(doc.content)
+        if not texts:
+            continue
+        vectors = _embed_chunks(embeddings, texts, warnings)
+        for index, text in enumerate(texts):
+            vector = vectors[index] if vectors else None
+            cur.execute(
+                "INSERT INTO memory_chunks (document_id, chunk_index, content, embedding) "
+                "SELECT id, %s, %s, %s::vector FROM memory_documents "
+                "WHERE user_id = %s AND agent_id IS NULL AND path = %s "
+                "ON CONFLICT (document_id, chunk_index) DO NOTHING",
+                (
+                    index,
+                    text,
+                    _vector_literal(vector) if vector else None,
+                    owner_id,
+                    doc.path,
+                ),
+            )
+            counts["chunks"] += 1
+            if vector:
+                counts["embedded_chunks"] += 1
+        # Same transaction as the chunks, mirroring replace_chunks: the
+        # projection is current, so the runtime repair sweep must not re-chunk.
+        cur.execute(
+            "UPDATE memory_documents SET indexed_at = NOW() "
+            "WHERE user_id = %s AND agent_id IS NULL AND path = %s",
+            (owner_id, doc.path),
+        )
+    return counts
+
+
+def _embed_chunks(
+    settings: EmbeddingSettings | None, texts: list[str], warnings: list[str] | None
+) -> list[list[float]] | None:
+    """Vectors for *texts*, or ``None`` to leave them for the runtime backfill."""
+    if settings is None or not settings.usable:
+        return None
+    try:
+        return embed_batch(settings, texts)
+    except EmbeddingError as exc:
+        if warnings is not None:
+            warnings.append(f"chunks left unembedded: {exc}")
+        return None
+
+
+def _vector_literal(vector: list[float]) -> str:
+    """pgvector text form; psycopg2 has no native adapter for a float list."""
+    return "[" + ",".join(repr(value) for value in vector) + "]"
+
+
+def _write_jobs(cur, owner_id: str, jobs: list[MappedJob]) -> None:
+    """Upsert every imported job and re-import its event trail."""
+    for job in jobs:
+        cur.execute(
+            "INSERT INTO agent_jobs (id, title, description, category, status, source, "
+            "user_id, job_mode, estimated_time_secs, repair_attempts, success, "
+            "failure_reason, created_at, started_at, completed_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, "
+            "description = EXCLUDED.description, category = EXCLUDED.category, "
+            "status = EXCLUDED.status, user_id = EXCLUDED.user_id, "
+            "estimated_time_secs = EXCLUDED.estimated_time_secs, "
+            "repair_attempts = EXCLUDED.repair_attempts, success = EXCLUDED.success, "
+            "failure_reason = EXCLUDED.failure_reason, created_at = EXCLUDED.created_at, "
+            "started_at = EXCLUDED.started_at, completed_at = EXCLUDED.completed_at",
+            (
+                job.id,
+                job.title,
+                job.description,
+                job.category,
+                job.status,
+                job.source,
+                owner_id,
+                job.job_mode,
+                job.estimated_time_secs,
+                job.repair_attempts,
+                job.success,
+                job.failure_reason,
+                job.created_at,
+                job.started_at,
+                job.completed_at,
+            ),
+        )
+        # The event trail is a projection of the source board, so a re-import
+        # replaces it wholesale rather than appending a second copy.
+        cur.execute("DELETE FROM job_events WHERE job_id = %s", (job.id,))
+        for event in job.events:
+            cur.execute(
+                "INSERT INTO job_events (job_id, event_type, data, created_at) "
+                "VALUES (%s, %s, %s, COALESCE(%s, NOW()))",
+                (job.id, event.event_type, _json(event.data), event.created_at),
+            )
 
 
 def _insert_secrets(

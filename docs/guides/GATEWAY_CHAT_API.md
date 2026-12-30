@@ -51,7 +51,9 @@ fields, must treat an unknown `outcome` as "unknown", and must accept
   use query tokens: URLs end up in logs and process listings.
 - Error bodies:
   - auth middleware: plain-text **401** `Invalid or missing auth token`;
-  - chat handlers: plain text;
+  - `/api/chat` handlers: plain text;
+  - [OpenAI-compatible chat completions](#openai-compatible-chat-completions)
+    handler: JSON with `error.type` and `error.message`;
   - axum extractor rejections: plain text (**400** malformed JSON, **413**
     body over the limit, **415** missing `Content-Type: application/json`,
     **422** a field of the wrong shape, for example a non-string
@@ -626,6 +628,27 @@ events), and its events never carry `message_id`/`client_turn_id`. Images
 sent over it are validated like `send`; a rejection answers a WebSocket
 `error` frame with the same text and the message is not forwarded.
 
+## OpenAI-compatible chat completions
+
+`POST /v1/chat/completions` proxies a completion directly to the configured
+LLM provider. These rules apply to every client, with or without streaming.
+The gateway returns HTTP **400** with `error.type: "invalid_request_error"`
+for the following input errors before calling the provider or opening an SSE
+stream:
+
+- **Assistant history:** Each `tool_calls[].function.arguments` string must
+  contain valid JSON. A literal `"{}"` is valid. Malformed JSON now fails with
+  the message and tool-call indices. These calls describe past interactions;
+  the gateway forwards them as history and does not execute them on a worker.
+- **`tool_choice`:** Use `"auto"`, `"required"` or `"none"`. The gateway also
+  accepts a single-key object such as `{"type":"none"}` for these modes.
+  Omission or `null` leaves the provider default in effect. `"auto"` and
+  `"required"` need at least one function tool. Unknown modes, extra keys
+  and named function selections are rejected. A named choice previously
+  became `"required"`, which allowed any listed function.
+- **`stop`:** Use a string or an array of strings. A mixed array fails at
+  the first non-string entry. Omission, `null` and `[]` leave stops unset.
+
 ## Testing
 
 - Golden event file: `ic/src/channels/web/tests/fixtures/sse_current.ndjson`,
@@ -641,5 +664,7 @@ sent over it are validated like `send`; a rejection answers a WebSocket
 - Server tests: `cargo test --lib -- channels::web` (correlation, lifecycle,
   images, capabilities, voice), `--test e2e_turn_lifecycle` and
   `--test e2e_quit_refusal` (`--features libsql`).
+- Chat completions: `taskset -c 0-11 cargo test --test openai_compat_integration`
+  from `ic/` exercises both stream settings with a mock provider.
 - Client tests: `cd tui && bun test` runs the mock gateway in `legacy` and
   `current` modes.

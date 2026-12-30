@@ -13,10 +13,13 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from hermes_kawarimi.kanban import HermesKanbanTask
 from hermes_kawarimi.model import (
     HermesAgentSnapshot,
     MappedAgent,
     MappedConversation,
+    MappedJob,
+    MappedJobEvent,
     MappedMemoryDoc,
     MappedMessage,
     MappedSecret,
@@ -69,6 +72,7 @@ def map_agent(snap: HermesAgentSnapshot) -> MappedAgent:
     _map_memory(snap, out)
     _map_provider_memory(snap, out)
     _map_conversations(snap, out)
+    _map_jobs(snap, out)
     _map_secrets(snap, out)
     _map_settings(snap, out)
     _map_skills(snap, out)
@@ -172,6 +176,161 @@ def _fact_slug(source_id: str) -> str:
         digest = hashlib.sha256(source_id.encode("utf-8", "surrogatepass")).hexdigest()[:8]
         slug = f"{slug[:111]}-{digest}" if slug else digest
     return slug[:120] or "fact"
+
+
+# --------------------------------------------------------------------------- #
+# agent_jobs + job_events (Hermes kanban board)
+# --------------------------------------------------------------------------- #
+
+# Hermes board status -> LunarWing JobState. LunarWing's own state machine has
+# no triage/review/blocked, so those collapse onto the nearest state that
+# cannot be mistaken for work the scheduler should pick up: Pending for a card
+# that has not started, and a terminal state for one that has.
+_KANBAN_STATUS = {
+    "triage": "pending",
+    "todo": "pending",
+    "scheduled": "pending",
+    "ready": "pending",
+    "running": "in_progress",
+    "blocked": "stuck",
+    "review": "completed",
+    "done": "completed",
+    "archived": "cancelled",
+}
+
+# Which statuses the runtime treats as finished work.
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "stuck"})
+
+
+def _map_jobs(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
+    """Map every kanban card into an ``agent_jobs`` row plus its events.
+
+    Everything the board hangs off a card (comments, runs, raw events,
+    attachments, notify subscriptions, parent/child links) becomes
+    ``job_events`` rows: LunarWing has no board, and ``job_events`` is the one
+    durable per-job audit trail it does have.
+    """
+    board = snap.kanban
+    if board is None:
+        return
+    out.warnings.extend(f"kanban: {w}" for w in board.warnings)
+
+    for task in board.tasks:
+        if not task.id:
+            out.warnings.append("kanban: skipped a task with no id")
+            continue
+        out.jobs.append(_map_job(task))
+
+
+def _map_job(task: HermesKanbanTask) -> MappedJob:
+    status = _KANBAN_STATUS.get(task.status, "pending")
+    created = _epoch(task.created_at) or _EPOCH0
+    job = MappedJob(
+        id=_uuid5(f"kanban-task:{task.id}"),
+        title=task.title or f"Hermes task {task.id}",
+        description=task.body or "",
+        status=status,
+        category=task.workspace_kind or None,
+        estimated_time_secs=task.max_runtime_seconds,
+        repair_attempts=task.consecutive_failures,
+        success=_success_for(status),
+        failure_reason=task.last_failure_error,
+        created_at=created,
+        started_at=_epoch(task.started_at),
+        completed_at=_epoch(task.completed_at),
+    )
+    job.events = _map_job_events(task, created)
+    return job
+
+
+def _success_for(status: str) -> bool | None:
+    """Only a finished card has a known outcome; an open one is undecided."""
+    if status not in _TERMINAL_STATUSES:
+        return None
+    return status == "completed"
+
+
+def _map_job_events(task: HermesKanbanTask, created: datetime) -> list[MappedJobEvent]:
+    """The card's own fields as one event, then one event per child row."""
+    events = [
+        MappedJobEvent(
+            id=0,
+            event_type="hermes_task",
+            data=_clean(_task_event_fields(task)),
+            created_at=created,
+        )
+    ]
+    events.extend(_child_events(task))
+    return events
+
+
+def _task_event_fields(task: HermesKanbanTask) -> dict[str, object]:
+    """Every modelled card field, with empties dropped so the row stays small."""
+    return {
+        "task_id": task.id,
+        "hermes_status": task.status,
+        "assignee": task.assignee,
+        "priority": task.priority or None,
+        "created_by": task.created_by,
+        "workspace_kind": task.workspace_kind or None,
+        "workspace_path": task.workspace_path,
+        "branch_name": task.branch_name,
+        "project_id": task.project_id,
+        "tenant": task.tenant,
+        "result": task.result,
+        "idempotency_key": task.idempotency_key,
+        "max_runtime_seconds": task.max_runtime_seconds,
+        "current_run_id": task.current_run_id,
+        "workflow_template_id": task.workflow_template_id,
+        "current_step_key": task.current_step_key,
+        "skills": task.skills,
+        "model_override": task.model_override,
+        "max_retries": task.max_retries,
+        "goal_mode": task.goal_mode or None,
+        "goal_max_turns": task.goal_max_turns,
+        "session_id": task.session_id,
+        "block_kind": task.block_kind,
+        "block_recurrences": task.block_recurrences or None,
+        "claim_lock": task.claim_lock,
+        "worker_pid": task.worker_pid,
+        "last_heartbeat_at": task.last_heartbeat_at,
+        "extra": task.extra or None,
+    }
+
+
+def _child_events(task: HermesKanbanTask) -> list[MappedJobEvent]:
+    """One event per child row, grouped by the table it came from."""
+    events: list[MappedJobEvent] = []
+    groups = (
+        ("hermes_comment", task.comments),
+        ("hermes_run", task.runs),
+        ("hermes_event", task.events),
+        ("hermes_attachment", task.attachments),
+        ("hermes_notify_sub", task.notify_subs),
+    )
+    for event_type, rows in groups:
+        for row in rows:
+            events.append(
+                MappedJobEvent(
+                    id=_as_int(row.get("id")),
+                    event_type=event_type,
+                    data={k: v for k, v in row.items() if _is_scalar(v)},
+                    created_at=_epoch(_as_float(row.get("created_at") or row.get("started_at"))),
+                )
+            )
+    for parent in task.parents:
+        events.append(
+            MappedJobEvent(
+                id=0, event_type="hermes_link_parent", data={"task_id": parent}, created_at=None
+            )
+        )
+    for child in task.children:
+        events.append(
+            MappedJobEvent(
+                id=0, event_type="hermes_link_child", data={"task_id": child}, created_at=None
+            )
+        )
+    return events
 
 
 # --------------------------------------------------------------------------- #
@@ -349,3 +508,21 @@ def _epoch(ts: float | None) -> datetime | None:
 
 def _clean(d: dict[str, object]) -> dict[str, object]:
     return {k: v for k, v in d.items() if v is not None}
+
+
+def _is_scalar(value: object) -> bool:
+    return isinstance(value, (str, int, float, bool)) or value is None
+
+
+def _as_int(value: object) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(value: object) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0

@@ -25,6 +25,7 @@ if "psycopg2" not in sys.modules:
     sys.modules["psycopg2"] = _stub
     sys.modules["psycopg2.extras"] = _extras
 
+from hermes_kawarimi.embeddings import EmbeddingSettings
 from hermes_kawarimi.loader import ImportResult, _insert_secrets, _populate
 from hermes_kawarimi.model import (
     MappedAgent,
@@ -141,7 +142,17 @@ class _FakeCursor:
     def execute(self, sql: str, params: tuple) -> None:
         self.executed.append((sql, params))
         normalized = sql.upper()
-        if "UPDATE MEMORY_DOCUMENTS" in normalized:
+        if normalized.lstrip().startswith("INSERT INTO MEMORY_CHUNKS"):
+            # Chunk insert: `SELECT id ... FROM memory_documents` never
+            # yields a row through this fake, but psycopg2 still reports the
+            # statement as executed. Counted by _write_chunks, not rowcount.
+            self.rowcount = 0
+        elif normalized.lstrip().startswith("UPDATE MEMORY_DOCUMENTS"):
+            if "INDEXED_AT = NOW()" in normalized:
+                # The projection-current stamp _write_chunks issues after
+                # replacing a document's chunks. Not a content update.
+                self.rowcount = 1
+                return
             self._update_document(params)
         elif "INSERT INTO MEMORY_DOCUMENTS" in normalized:
             self._insert_document(params)
@@ -183,6 +194,25 @@ class _FakeConn:
 
 
 class PopulateTest(unittest.TestCase):
+    def test_bad_vectors_leave_searchable_chunks_and_commit_without_embeddings(self) -> None:
+        settings = EmbeddingSettings(enabled=True, provider="ollama", dimension=2)
+        for bad in (None, True, "1", {}, float("nan"), float("inf"), 1e39, 10**500):
+            warnings = []
+            fake = _FakeConn()
+            with (
+                self.subTest(component=bad),
+                mock.patch("psycopg2.connect", return_value=fake),
+                mock.patch("hermes_kawarimi.embeddings._post", return_value={"embeddings": [[bad, 1]]}),
+            ):
+                counts = _populate("dsn", "owner", _mapped(), embeddings=settings, warnings=warnings)
+                self.assertTrue(fake.committed)
+                self.assertFalse(fake.rolled_back)
+                self.assertEqual(counts["chunks"], 1)
+                self.assertEqual(counts["embedded_chunks"], 0)
+                vectors = [p[2] for sql, p in fake._cursor.executed if sql.startswith("INSERT INTO memory_chunks")]
+                self.assertEqual(vectors, [None])
+                self.assertIn("invalid embedding component", warnings[0])
+
     def test_writes_all_rows_and_commits(self) -> None:
         fake = _FakeConn()
         with mock.patch("psycopg2.connect", return_value=fake):
@@ -270,6 +300,9 @@ class PopulateTest(unittest.TestCase):
             sql
             for sql, _ in self._memory_doc_statements(fake)
             if sql.lstrip().upper().startswith("UPDATE MEMORY_DOCUMENTS")
+            # The projection-current stamp _write_chunks issues after writing
+            # chunks is not a content invalidation.
+            and "INDEXED_AT = NOW()" not in sql.upper()
         ]
         self.assertEqual(len(updates), 1)
         normalized = " ".join(updates[0].upper().split())

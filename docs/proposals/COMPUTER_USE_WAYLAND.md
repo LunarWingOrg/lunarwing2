@@ -1,8 +1,11 @@
 # Computer use on GNU/Linux Wayland
 
 Status: **implemented on `master`; live desktop acceptance is tracked in
-#927.** Roadmap row: "Wayland Desktop Computer Use Capability with upgraded
-multimodal capable MCP server" (`docs/ops/ROADMAP_2026.md`).
+#927.** The roadmap row "Polishing of Wayland Desktop Computer Use
+Capability with upgraded multimodal capable MCP server" was removed from
+`docs/ops/ROADMAP_2026.md` by `bb25fbea0` ("items specifically for v2.2.5.0
+added as work items seperate from this roadmap"), so this proposal is
+tracked as work item #1082 rather than by a roadmap row.
 
 The agent sees the user's desktop through screenshots and acts on it with
 pointer and keyboard input. Two pieces make that work:
@@ -132,4 +135,5 @@ line cap.
   tools).
 - Vision capability detection (`ic/src/llm/vision_models.rs`) is stale and
   unused. A per-model capability flag would let the daemon choose
-  `TOOL_RESULT_IMAGES` automatically.
+  `TOOL_RESULT_IMAGES` automatically. Recorded as a candidate under #1082;
+  not scoped by that item, so no code change here.

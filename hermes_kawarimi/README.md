@@ -56,6 +56,11 @@ structurally cannot occur here — there is no restore and no rekey.
 | `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` |
 | `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` |
+| Mem0 platform / self-hosted API (`--mem0-api-base`) | `memory_documents` `imported/hermes-memory/mem0/<id>` |
+| `kanban.db` `tasks` | `agent_jobs` (`source='hermes'`, deterministic `uuid5`) |
+| `kanban.db` comments / runs / events / attachments / notify subs / links | `job_events` (one row per source row) |
+| imported documents | `memory_chunks` for immediate full-text search; vectors when configured |
+| `<home>/workspace/**`, `--copy-dir` | `<LUNARWING_BASE_DIR>/workspace/**` (plain files) |
 
 ## Imported tool calls (WI#1263)
 
@@ -156,12 +161,14 @@ provider would bury every fact behind one path; LunarWing searches and chunks
 per document. The path derives from the source id, so a re-import updates the
 same row instead of appending a copy.
 
-**What is not imported.** Vectors are read but never written: LunarWing
-re-embeds in-runtime, from a different model (the reference home embeds with
-`qwen3-embedding-4b-q8` at 2560 dims). Enfold's `hrr_vector` blob is dropped for
-the same reason. Every other field the store held — `trust_score`,
-`retrieval_count`, `valid_from`, Mem0's `channel`/`user_id`/`agent_id`/`role` —
-survives in the row's `metadata.attributes`.
+**What is not imported.** Vectors are read but never written: the source model
+differs from LunarWing's (the reference home embeds with
+`qwen3-embedding-4b-q8` at 2560 dims). The target tenant supplies the embedding
+model — see [memory_chunks and embeddings](#memory_chunks-and-embeddings).
+Enfold's `hrr_vector` blob is dropped for the same reason. Every other field the
+store held — `trust_score`, `retrieval_count`, `valid_from`, Mem0's
+`channel`/`user_id`/`agent_id`/`role` — survives in the row's
+`metadata.attributes`.
 
 **Enfold history is not current memory.** Rows with `invalid_at` or
 `superseded_by` set are skipped: they are the audit trail of facts that were
@@ -173,7 +180,9 @@ neither is read whole rather than failing the query.
 **API-backed stores are reported, not skipped.** Mem0's `platform` and
 self-hosted (`MEM0_HOST`) modes keep facts behind an API with no local copy, and
 a non-Qdrant vector store is equally unreadable. Those produce a warning saying
-the memory was *not* carried, so the report never implies a complete import.
+the memory was *not* carried, so the report never implies a complete import —
+unless the operator names an endpoint with `--mem0-api-base`, which reads them
+over HTTP (see [Mem0 platform / self-hosted API](#mem0-platform--self-hosted-api)).
 
 **Provider paths are confined to the home.** `--apply` runs as root and a
 Hermes home is untrusted input, so `mem0.json`'s
@@ -205,6 +214,137 @@ container. That matters for `APPEND` in particular: CPython emits
 case, not an edge case. An unreadable point
 is counted in a warning; the rest of the collection still imports. Both readers
 open their database `mode=ro` and never write to the source.
+
+## Kanban board → agent_jobs
+
+Hermes' multi-agent task board lives in `<home>/kanban.db`. LunarWing has no
+board, but `agent_jobs` is its durable record of a unit of agent work, so each
+card becomes one job and everything hanging off the card becomes `job_events`:
+
+| Source | Target |
+|---|---|
+| `tasks` | `agent_jobs` (`id = uuid5("kanban-task:<task-id>")`, `source = 'hermes'`) |
+| `task_comments` / `task_runs` / `task_events` / `task_attachments` / `kanban_notify_subs` | one `job_events` row each (`hermes_comment`, `hermes_run`, …) |
+| `task_links` | `hermes_link_parent` / `hermes_link_child` events |
+| every other card column | the job's own `hermes_task` event (`data.extra` for unmodelled columns) |
+
+**`source='hermes'`, never `'direct'`.** The runtime lists `source='direct'`
+jobs as live agent work and `source='sandbox'` jobs as sandbox work. A
+`direct` row would put a card with no scheduler runtime behind a live job id:
+cancelling it fails with "no active scheduler runtime", restarting it tries to
+dispatch a worker for work that was never LunarWing's, and a `pending` or
+`in_progress` card would look schedulable forever. Imported cards are history —
+visible to `get_job` (the job detail view) and to job analytics, inert to the
+scheduler.
+
+**Statuses collapse onto LunarWing's state machine**, which has no
+triage/review/blocked: `triage`/`todo`/`scheduled`/`ready` → `pending`,
+`running` → `in_progress`, `blocked` → `stuck`, `review`/`done` →
+`completed`, `archived` → `cancelled`, and an unknown status → `pending`.
+`success` is set only for a card that has finished (true for `completed`,
+false for `failed`/`cancelled`/`stuck`) and stays NULL while a card is open —
+a NULL reads as "not yet decided", which is what the source means. The
+original status is always in the job's `hermes_task` event.
+
+**The event trail is replaced, not appended.** A re-import deletes the job's
+`job_events` rows and rewrites them, so repeating an import cannot duplicate a
+board's history. The reader asks SQLite for at most one row beyond each limit:
+100,000 tasks and 1,000 rows per child table or link direction per task. Check
+the report for truncation before accepting the migration.
+
+## memory_chunks and embeddings
+
+The importer rebuilds full-text chunks for new, changed or stale searchable
+documents. It commits the chunks and `indexed_at` together. Full-text search
+works immediately, even with NULL embeddings. An identical indexed re-import
+keeps the existing chunks. Internal engine runtime and mission paths are excluded.
+
+**Managed default:** mt-admin renders a PostgreSQL tenant without embedding
+settings. The importer reads only the provisioned tenant environment. With
+no `EMBEDDING_ENABLED=true`, it makes no embedding requests. Configure the
+tenant's embedding provider and model for runtime backfill, including when
+settings or credentials are stored in the database or require the LunarWing
+Cloud session. Startup processes up to 100 missing vectors per backfill pass.
+Large imports may need multiple passes before vector search covers every chunk.
+
+If the provisioned env explicitly enables embeddings, the importer uses
+`EMBEDDING_MODEL` and `EMBEDDING_DIMENSION` (inferred for known models, e.g.
+384 for `all-minilm`). OpenAI and OpenAI-compatible endpoints receive
+`POST {EMBEDDING_BASE_URL}/v1/embeddings` with `OPENAI_API_KEY`. Ollama
+receives JSON at `POST {OLLAMA_BASE_URL}/api/embed` without that credential.
+Missing credentials, provider errors, malformed vectors and dimension mismatches
+produce warnings and leave NULL vectors for backfill.
+
+## libSQL tenants
+
+**Deferred under #1318.** Managed imports require PostgreSQL. The loader
+refuses `libsql`, `turso`, `sqlite` and remote replicas (`LIBSQL_URL`), even
+with `--force`. Supporting them requires a provisioning path, a writer that
+maintains the runtime's `libsql_vector_idx()` index and verified replica sync.
+Python's standard SQLite driver cannot maintain that index.
+
+## Workspace files
+
+An agent keeps plain files no row represents: data files, mounted volumes, tool
+configuration, generated artifacts. `<home>/workspace` (plus any `--copy-dir`)
+is copied into `<LUNARWING_BASE_DIR>/workspace` — the directory the daemon
+exposes to tools (`lunarwing_workspace_dir`), deliberately **not** the base dir
+itself, which also holds key material.
+
+| Input | Behaviour |
+|---|---|
+| row-owned names (`SOUL.md`, `memories/`, `skills/`, `state.db`, `kanban.db`, `memory_store.db`, `mem0_qdrant/`, `mem0.json`) | skipped — they are imported as rows, and copying them would plant a second, unreferenced database |
+| `.env`, `auth.json` | skipped — encrypted into `secrets` instead, so a plaintext credential never lands in the state dir |
+| SQLite sidecars and locks (`-wal`, `-shm`, `-journal`, `.lock`) | skipped |
+| source symlink (file or directory) | skipped; a linked source root is refused |
+| device / socket / fifo | skipped with a warning |
+| file over 256 MiB, or past the 8 GiB / 200k-file budget | skipped with a warning |
+| destination link, including a linked workspace root or nested directory | refused |
+
+All roots share one budget and destination. Preview lists each selected root,
+eligible files and skips. Resolve duplicate paths and file/directory conflicts
+before applying. Relative extras start at the Hermes home; use an explicit
+absolute directory for an external volume. Parent traversal is refused.
+
+Before creating any workspace file, the copier checks existing destinations.
+Identical files stay in place. A different body at the same path stops the copy,
+including on re-import: back up and reconcile the file manually. Only new
+directories and files get private tenant permissions (`0700` and `0600`).
+The copier writes as the tenant and publishes each complete file separately.
+By this point the database transaction has committed. A late copy failure
+leaves earlier files in place and reports how many were copied. Omit `--start`
+to review warnings and reconcile any collisions before starting the tenant.
+
+## Mem0 platform / self-hosted API
+
+`mode: platform` and a self-hosted deployment behind `MEM0_HOST` keep facts
+behind an HTTP API with no local copy, so the on-disk reader can only report
+the gap. `--mem0-api-base URL` reads them over HTTP instead, so an agent on
+hosted Mem0 imports its memory the way a local-Qdrant agent does.
+
+**The endpoint is operator-supplied, never home-supplied.** The source home is
+untrusted input and `--apply` runs as root, so a `MEM0_HOST` found in
+`mem0.json` or `.env` could point the importer — and the agent's API key — at
+an internal service. Only `--mem0-api-base` decides where the request goes;
+plaintext HTTP is refused unless the host is loopback. The credential
+(`MEM0_API_KEY`, from `mem0.json` or the home's `.env`) is only ever sent to
+that operator-named URL and never appears in a warning, a log line or the
+report.
+
+Set at least one nonempty `user_id`, `agent_id` or `run_id` in `mem0.json`.
+The adapter refuses unscoped reads. The base selects the protocol:
+
+* `https://api.mem0.ai`: `POST /v3/memories/` with `filters`, `Authorization:
+  Token …` and numbered pages of 100. The adapter uses `next` only as a
+  continuation signal, stops on a repeated page, and checks the final count.
+* Self-hosted: `GET /memories` with scoped query parameters, `X-API-Key` and
+  `top_k=1000`. The OSS endpoint has no page cursor. A full result or one
+  without a verifiable total gets an incomplete-read warning.
+
+Requests refuse redirects and limit responses to 16 MiB. Platform reads stop
+at 2,000 requests or 200,000 facts. Check warnings for malformed, duplicate or
+truncated results. Local facts survive failed reads and take precedence when
+the same ID appears in both sources.
 
 ## Skills (Phase 2 — implemented)
 
@@ -389,13 +529,29 @@ sudo python3 -m hermes_kawarimi import --source /path/to/hermes/home \
 # Execute and start the tenant
 sudo python3 -m hermes_kawarimi import --source /path/to/hermes/home \
   --tenant kageho --apply --start
+
+# Guided preview, with optional save
+python3 -m hermes_kawarimi wizard
+
+# Apply only after reviewing and confirming the resolved plan
+sudo python3 -m hermes_kawarimi wizard --resume plan.json --apply
 ```
 
 `--source` defaults to `$HERMES_HOME`, then `~/.hermes` (matching Hermes' own
 resolution). Import flags: `--apply`, `--start`, `--force` (reuse an existing
 tenant name), `--with-pebble/--with-opencode/--with-kimi`, `--with-toolchains`
-(build-tenant only), `--docker-group`,
-`--tensorzero-url`, `--llm-model`, `--save FILE` / `--resume FILE`.
+(build-tenant only), `--docker-group`, `--tensorzero-url`, `--llm-model`,
+`--mem0-api-base URL` (read an API-backed Mem0 store), `--copy-dir DIR`
+(repeatable; extra directories subject to the same workspace rules), `--save FILE` /
+`--resume FILE`.
+
+The **wizard** uses the same flags as `import`. Flags override saved defaults.
+It validates the source, tenant and workspace roots, asks before contacting
+Mem0, then shows the resulting counts, warnings and choices. Confirming
+`--apply` uses that exact mapping. Saving a plan also requires confirmation.
+EOF or cancellation writes nothing. Resuming never reuses a previous `--apply`;
+pass it again to change a tenant. For noninteractive `import --resume`, repeat
+`--mem0-api-base` to authorize a provider read.
 
 ## Module layout
 
@@ -404,6 +560,12 @@ hermes_kawarimi/
 ├── model.py        # HermesAgentSnapshot IR + Mapped* row dataclasses
 ├── extract.py      # $HERMES_HOME -> snapshot (read-only)
 ├── memory_providers.py  # Mem0 / Enfold stores -> ProviderFact (read-only)
+├── mem0_api.py     # Mem0 platform / self-hosted API -> ProviderFact
+├── kanban.py       # <home>/kanban.db -> HermesKanbanTask IR (read-only)
+├── embeddings.py   # runtime chunker port + openai/ollama embedding calls
+├── provider_http.py # bounded JSON requests without redirects
+├── workspace_files.py  # <home>/workspace -> <base>/workspace (plain files)
+├── wizard.py       # guided flow + pre-write validation
 ├── skills_extract.py  # <home>/skills -> HermesSkill IR (read-only)
 ├── skills_mapper.py   # HermesSkill -> MappedSkill (flatten + translate)
 ├── skills_install.py  # MappedSkill -> <skills dir>/<name>/ + fidelity check
@@ -411,32 +573,27 @@ hermes_kawarimi/
 ├── tool_transcript.py  # source rows -> LunarWing tool_calls rows (WI#1263)
 ├── loader.py       # --apply: provision + populate live DB + secrets + skills
 ├── config.py       # ImportPlan (JSON save/resume)
-├── cli.py          # `inspect` + `import`
+├── cli.py          # `inspect` + `import` + `wizard`
 ├── model_tests.py / extract_tests.py / mapper_tests.py
 ├── tool_transcript_tests.py
 ├── skills_extract_tests.py / skills_mapper_tests.py / skills_install_tests.py
-├── memory_providers_tests.py
+├── memory_providers_tests.py / mem0_api_tests.py
+├── kanban_tests.py / embeddings_tests.py
+├── workspace_files_tests.py / wizard_tests.py
 ├── config_tests.py / loader_tests.py / loader_populate_tests.py
-├── cli_tests.py
+├── loader_skills_tests.py / cli_tests.py
 └── requirements.txt
 ```
 
 ## Testing
 
 ```bash
-# Unit tests (no root, no DB) — all twelve modules
-python3 -m unittest hermes_kawarimi.model_tests \
-  hermes_kawarimi.extract_tests hermes_kawarimi.mapper_tests \
-  hermes_kawarimi.tool_transcript_tests \
-  hermes_kawarimi.skills_extract_tests hermes_kawarimi.skills_mapper_tests \
-  hermes_kawarimi.skills_install_tests hermes_kawarimi.memory_providers_tests \
-  hermes_kawarimi.config_tests hermes_kawarimi.loader_tests \
-  hermes_kawarimi.loader_populate_tests hermes_kawarimi.loader_skills_tests \
-  hermes_kawarimi.cli_tests
+# Unit tests (no root, no DB)
+python3 -B -m unittest discover -s hermes_kawarimi -t . -p '*_tests.py'
 ```
 
-All twelve suites are registered in `.gitlab/scripts/python_tests.py`, so the CI
-`python-unit` job runs them — a suite missing from `ROOT_SUITES` runs nowhere
+All adapter suites are registered in `.gitlab/scripts/python_tests.py`, so the
+CI `python-unit` job runs them — a suite missing from `ROOT_SUITES` runs nowhere
 even when it passes locally.
 
 `loader_tests` / `loader_populate_tests` cover preflight, plan->argv wiring,
@@ -451,13 +608,23 @@ selection-fidelity comparison and the `prompt_content` / cost / budget ports;
 confinement, the Enfold column predicates and real pickle fixtures (including a
 differential check against `pickle.loads` across protocols 2–5, and single-
 `APPEND` round trips — one-element lists, single-tag points and a three-point
-collection that must keep every point). Only true live
-writes (real DB + mt-admin) are deferred to host rehearsal.
+collection that must keep every point); `kanban_tests` covers the board reader
+(the source file must be byte-identical after a read) and the status/event
+mapping; `embeddings_tests` checks the chunker against a transcription of the
+Rust loop across 13 word counts and exercises both provider response shapes
+against a real loopback server; `workspace_files_tests` covers the symlink, row-owned, credential
+and idempotency rules; `mem0_api_tests` proves the home can never choose the
+endpoint and the key never reaches a warning; `wizard_tests` covers every
+pre-write refusal and the non-TTY prompt fallback. The PostgreSQL integration
+suite `ic/tests/kawarimi_import_index_consistency_postgres.rs` runs the Python
+transaction and checks immediate search, unchanged re-import, rollback,
+isolation and boot repair of genuinely stale rows.
 
-The live `--apply` path is validated on a LunarWing host with root + container
-runtime (mirrors the KAWARIMI rehearsal): after import, rows exist under
-`LUNARWING_OWNER_ID` and a stored secret decrypts. Rollback:
-`sudo lunarwing-mt-admin.sh remove-tenant <tenant>`.
+For a live `--apply` rehearsal, use a disposable tenant on a LunarWing host
+with root and a container runtime. Verify that the imported rows belong to
+`LUNARWING_OWNER_ID` and that a stored secret decrypts. To remove the test
+tenant, run `sudo lunarwing-mt-admin.sh remove-tenant <tenant>`. When reusing
+an existing tenant with `--force`, take a backup first and restore it if needed.
 
 `--apply` needs `psycopg2` + `cryptography` importable by **root's** python.
 Keep them out of the system interpreter: create an isolated venv and invoke it
@@ -488,9 +655,9 @@ owner documents (`MEMORY.md`, `SOUL.md`, `USER.md`) whenever seeding finishes
 before the import, and any changed re-import over an indexed provider fact
 (`imported/hermes-memory/mem0/<point-id>` reuses its path).
 
-The UPDATE now clears `indexed_at` and deletes that document's chunks in the
-same transaction, so content and index state move together (and roll back
-together). Every imported document carries `metadata.kawarimi_index_version =
+The UPDATE clears `indexed_at`, deletes old chunks and rebuilds the searchable
+projection before commit. The importer stamps the new chunks current in the
+same transaction. Every imported document carries `metadata.kawarimi_index_version =
 1`. A completely identical, versioned, indexed re-import keeps its current
 chunks; an unversioned row invalidates once even when the body is identical,
 because it may be a stamped row left by the pre-fix importer. Rows already
@@ -498,9 +665,8 @@ marked stale are invalidated and have any old chunks retired too, whether or
 not their body matches. Thus the first fixed re-import also heals previously
 affected rows without unnecessarily invalidating known-current projections.
 
-The next tenant start drains the pending repair queue in bounded **100-row
-batches**, rather than relying on a single pass or enabling the tenant's
-heartbeat. Empty replacements are covered too: the sweep selects an empty
+Boot repair skips current imports. The next tenant start drains any genuinely
+stale projections in **100-row batches**. The sweep selects an empty
 document while it still owns chunks, so `replace_chunks` retires the old
 searchable text instead of leaving it behind. A row that fails to rebuild
 stays pending and is reported in the daemon log; startup follow-up does not
@@ -591,23 +757,38 @@ snapshot.
   for the `memory_documents` sentinel table after the first tenant boot
   (default 90s; raise it on slow hosts with cold first-boot migrations or
   container pulls).
+- The tenant's own embedding env decides whether vectors are written at import:
+  `EMBEDDING_ENABLED`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`,
+  `EMBEDDING_DIMENSION`, `EMBEDDING_BASE_URL`, `OLLAMA_BASE_URL`,
+  `OPENAI_API_KEY`. With none of them the chunks land unembedded and the
+  runtime can backfill them once embeddings are enabled.
+- `workspace_files.MAX_FILES` / `MAX_TOTAL_BYTES` / `MAX_FILE_BYTES` bound the
+  copy (200k files, 8 GiB, 256 MiB per file); `kanban.MAX_KANBAN_TASKS` /
+  `MAX_PER_TASK_ROWS` bound a board read.
 
 ## Scope
 
 **v1 (Phase 1):** memory markdown, conversations/messages, credentials, curated
 settings; PostgreSQL only (fails closed on libsql, matching Kawarimi).
 
-**Phase 2 (skills — DONE):** Hermes `skills/` → LunarWing `skills/<name>/`
+**Phase 2 (skill installation):** Hermes `skills/` → LunarWing `skills/<name>/`
 (flattened, frontmatter translated, sidecars carried, installed on `--apply`
 with a source-vs-installed selection check).
 
 **Phase 2 (memory providers — DONE):** Mem0 OSS (local Qdrant) and Enfold
 (`memory_store.db`) facts → one `memory_documents` row each.
 
-**Phase 2 (remaining):** `kanban.db` → `agent_jobs`; `memory_chunks` embeddings
-(regenerated in-runtime); libsql tenants; state-dir/workspace file copy; an
-interactive wizard; Mem0 platform / self-hosted API stores (no local copy to
-read). See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
+**Phase 2 (kanban — DONE):** `kanban.db` cards → `agent_jobs`
+(`source='hermes'`), child tables → `job_events`.
+
+**Phase 2 (#1318, partial):** PostgreSQL full-text chunks are ready on commit.
+Embedding generation depends on tenant configuration. Workspace copy and
+guided import support previews, and scoped Mem0 reads report incomplete
+results. Managed libSQL provisioning, replica support and supervised testing
+of skill execution on a tenant remain open.
+
+**Still out of scope:** Hermes executable skills → LunarWing wasm tools;
+secret decrypt-verify in the loader. See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
 
 ## Security model
 
@@ -622,22 +803,36 @@ Everything the importer reads from it is treated accordingly:
 | Skill destination tree | ancestor symlinks refused before `mkdir`, `skills_dir` itself refused when a symlink, sidecar paths resolved and rejected when they escape the skill directory |
 | Skill install | staged then published by atomic rename; a failure restores the previous install rather than leaving a half-written skill discovery would load |
 | File modes / ownership | `skills_dir` and the staged tree are `0755`/`0644` and chowned to the tenant account, so the daemon can read what root wrote |
+| Workspace files | skip links, special files, row-owned names and known credentials; refuse link traversal and conflicting destinations |
+| Mem0 API endpoint | operator-supplied only (`--mem0-api-base`); a host in the home is never dialled, plaintext HTTP is refused off loopback, and the key never reaches a warning, a log line or the report |
+| `kanban.db` | opened `mode=ro` through a percent-encoded URI; a card becomes an inert `source='hermes'` job, never a `direct` job the scheduler would try to run |
+| libSQL tenant | local and remote backends refused before population |
+| Embedding providers | the tenant's own provider settings; a failure degrades to NULL vectors for the runtime backfill, and the API key never appears in a warning |
 
 A refused path or an unreadable point is always a **warning in the report**, never
 a silent skip and never an executed payload.
 
 ## Known limits
 
-- **Mem0 API modes are not importable.** `platform` and self-hosted
-  (`MEM0_HOST`) keep facts behind an API. The import reports the gap rather
-  than silently carrying nothing; exporting those stores is separate work.
-- **Embeddings are regenerated, not carried.** Source vectors are incompatible
-  with LunarWing's embedding model, so imported facts are searchable only after
-  the runtime re-embeds them.
+- **Source vectors are dropped, not carried.** They come from a different
+  embedding model, so imported facts are re-embedded at import (or by the
+  runtime's backfill if no provider was reachable). A source vector is never
+  written into `memory_chunks`.
+- **A Mem0 API read needs an operator-named endpoint.** Without
+  `--mem0-api-base` a `platform` / self-hosted store is still reported as not
+  carried; the home's own `MEM0_HOST` is deliberately not used.
+- **Managed imports are PostgreSQL-only.** See [libSQL tenants](#libsql-tenants).
+- **Imported jobs are inert.** A card is history: cancelling or restarting it
+  through the job API will not find a scheduler runtime, because the work was
+  never LunarWing's.
 - **The selection check is a file comparison.** `skills_install.verify_selection`
   compares the original Hermes manifest with the installed one, and the
   budget check models discovery and the two selectors separately. Neither
   proves a live tenant selected a skill; that still needs a tenant rehearsal.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
-  linear in the collection (about 8s for 7,000 points on the reference host).
+  linear in the collection (about 8s for 7,000 points on the reference host),
+  and a Mem0 API read is linear in the store's page count.
+- **The workspace copy is not a full home copy.** Only `<home>/workspace` and
+  explicit `--copy-dir` roots are copied; anything else in the home (logs,
+  caches, plugins) is left behind by design.
 

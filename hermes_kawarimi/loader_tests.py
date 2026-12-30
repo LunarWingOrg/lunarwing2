@@ -300,5 +300,86 @@ class RunImportSequenceTest(unittest.TestCase):
         self.assertEqual(result.counts, {"memory_docs": 1, "secrets": 3})
 
 
+class BackendSelectionTest(unittest.TestCase):
+    """The env check decides which backend can be populated, and why not."""
+
+    def _env(self, **overrides: str) -> dict[str, str]:
+        env = {
+            "DATABASE_BACKEND": "postgres",
+            "DATABASE_URL": "postgres://example",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+        env.update(overrides)
+        return env
+
+    def test_postgres_is_accepted(self) -> None:
+        self.assertIsNone(loader._check_tenant_env(self._env()))
+
+    def test_postgres_without_url_is_refused(self) -> None:
+        env = self._env(DATABASE_URL="")
+        self.assertIn("DATABASE_URL", loader._check_tenant_env(env) or "")
+
+    def test_non_postgres_backends_are_refused_even_with_a_local_path(self) -> None:
+        for raw in ("libsql", "turso", "sqlite", "mysql"):
+            env = self._env(DATABASE_BACKEND=raw, LIBSQL_PATH="/srv/t/lunarwing.db")
+            self.assertIn("require DATABASE_BACKEND=postgres", loader._check_tenant_env(env) or "")
+
+    def test_remote_replica_is_refused_not_guessed(self) -> None:
+        env = self._env(
+            DATABASE_BACKEND="libsql",
+            LIBSQL_PATH="/srv/t/lunarwing.db",
+            LIBSQL_URL="libsql://example.turso.io",
+        )
+        self.assertIn("remote replicas", loader._check_tenant_env(env) or "")
+        env["DATABASE_BACKEND"] = "postgres"
+        self.assertIn("remote replicas", loader._check_tenant_env(env) or "")
+
+    def test_missing_owner_scope_is_refused(self) -> None:
+        env = self._env(LUNARWING_OWNER_ID="")
+        self.assertIn("LUNARWING_OWNER_ID", loader._check_tenant_env(env) or "")
+
+    def test_force_cannot_reprovision_a_libsql_tenant_as_postgres(self) -> None:
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(loader.secrets_ops, "ensure_dependencies", return_value=True),
+            mock.patch.object(loader.secrets_ops, "list_tenants", return_value=["kageho"]),
+            mock.patch.object(
+                loader.secrets_ops, "parse_tenant_env", return_value=self._env(DATABASE_BACKEND="libsql")
+            ),
+            self.assertRaisesRegex(loader.ImportError_, "DATABASE_BACKEND=postgres"),
+        ):
+            loader.preflight(ImportPlan(tenant="kageho", force=True, apply=True))
+
+    def test_unexpected_libsql_env_blocks_startup_and_population(self) -> None:
+        env = {
+            "DATABASE_BACKEND": "libsql",
+            "LIBSQL_PATH": "/srv/t/lunarwing.db",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+        verbs: list[str] = []
+
+        def fake_run_command(args, **_kw):  # noqa: ANN001, ANN202
+            verbs.append(args[1])
+            return PhaseResult(name=args[1], returncode=0)
+
+        with (
+            mock.patch("hermes_kawarimi.loader.ensure_mt_admin", return_value="mt"),
+            mock.patch(
+                "hermes_kawarimi.loader.run_command", side_effect=fake_run_command
+            ),
+            mock.patch.object(loader.secrets_ops, "parse_tenant_env", return_value=env),
+            mock.patch.object(loader, "_populate") as populate,
+        ):
+            result = loader.run_import(
+                ImportPlan(tenant="t1", apply=True), MappedAgent()
+            )
+        self.assertFalse(result.ok)
+        self.assertIn("DATABASE_BACKEND=postgres", result.error or "")
+        self.assertNotIn("start-tenant", verbs)
+        populate.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -780,9 +780,10 @@ process.exit(r.status ?? 1)
     assert.deepEqual(recorded.slice(0, prefix.length), prefix)
     assert.equal(recorded[prefix.length], bin, "the CLI path follows the pinned setpriv prefix")
     // WI#582: the 2.5.x creation-time environment flags must stay unused.
+    // WI#1312: the prompt is carried in the --prompt=<text> equals form so a
+    // dash-leading prompt word cannot be parsed as an option at 2.11.1.
     assert.deepEqual(recorded.slice(prefix.length + 1), [
-      "-p",
-      "hello world",
+      "--prompt=hello world",
       "--output-format",
       "stream-json",
     ])

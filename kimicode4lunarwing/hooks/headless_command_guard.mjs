@@ -4778,15 +4778,37 @@ function* substitutionBodies(text) {
   }
 }
 
-// `kimi --help` at the pinned CLI version (re-read at 2.9.0 for WI#1031: the
-// table is unchanged from 2.7.2, WI#845). A value-taking option consumes the
+// `kimi --help` at the pinned CLI version. A value-taking option consumes the
 // next word, so the subcommand is the first word that is neither an option nor
-// consumed by one. `-S`/`--session` takes an optional id; consuming it as a
-// value matches what the CLI does with a following word.
+// consumed by one. The table was unchanged from 2.7.2 (WI#845) through 2.9.0
+// (WI#1031); re-read at 2.11.1 for WI#1312, where two entries moved.
+//
+// WI#1312: `-p`/`--prompt` became an OPTIONAL-value option. At 2.9.0 it took a
+// required value, so `kimi -p --model X server` failed with "unknown command
+// 'X'"; at 2.11.1 the bare `-p` takes no value, the next word is parsed as an
+// option, and `server` is reached as the subcommand — a listener started from a
+// task. Verified against the real 2.11.1 binary: `-p --model X server`,
+// `--prompt --model X web`, `-p -- server` and `-p --yolo server` all report
+// "Kimi server ready", while `-p server` still consumes `server` as the prompt
+// and `-p -x` fails with "unknown option '-x'". An option that never takes a
+// separate value word is therefore the only shape that cannot hide one, so
+// `-p`/`--prompt` and `-S`/`--session` now carry their own both-ways reading
+// (KIMI_OPTIONAL_VALUE_OPTIONS) instead of the single value-consuming reading.
+//
+// `-S`/`--session` was already optional (`[id]`) and the old table consumed the
+// next word anyway, which reads `kimi -S --model X server` as `--model` being
+// the session id; at 2.11.1 that spelling also starts the server (2.9.0 did
+// too), so it moves to the same both-ways set.
 const KIMI_VALUE_OPTIONS = new Set([
-  "-S", "--session", "-m", "--model", "-p", "--prompt", "--output-format",
+  "-m", "--model", "--output-format",
   "--skills-dir", "--agent", "--agent-file", "--add-dir",
 ]);
+// The optional-value options: a following word is the value only when it does
+// not look like an option, so a dash-leading word is parsed as its own word.
+const KIMI_OPTIONAL_VALUE_OPTIONS = new Set(["-S", "--session", "-p", "--prompt"]);
+// `--stdin` and `--file` are new at 2.11.1 and are deliberately left out of
+// both tables: an option the table does not know is read both ways, which
+// denies a superset of what a known reading would, and the lane uses neither.
 const KIMI_FLAG_OPTIONS = new Set([
   "-V", "--version", "-c", "--continue", "-y", "--yolo", "--auto", "--plan", "-h", "--help",
 ]);
@@ -4821,6 +4843,11 @@ function kimiServiceSubcommands(words) {
       found[i] = found[i + 1];
     } else if (KIMI_VALUE_OPTIONS.has(word)) {
       found[i] = found[i + 2];
+    } else if (KIMI_OPTIONAL_VALUE_OPTIONS.has(word)) {
+      // WI#1312: an optional value is taken only when the next word is not an
+      // option, so a dash-leading next word is parsed as its own word and both
+      // readings are walked.
+      found[i] = (words[i + 1] ?? "").startsWith("-") ? (found[i + 1] ?? found[i + 2]) : found[i + 2];
     } else {
       found[i] = found[i + 1] ?? found[i + 2];
     }

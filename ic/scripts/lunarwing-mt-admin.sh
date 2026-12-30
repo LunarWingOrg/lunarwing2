@@ -793,7 +793,9 @@ Commands:
                                    tenant that passed readiness and degraded
                                    under smoke traffic is not reported as a
                                    clean pass. Read-only. Exit 0 healthy,
-                                   1 regression, 2 probe could not run
+                                   1 regression, 2 probe could not run or a
+                                   worker lane's selection could not be
+                                   confirmed (WI#1316)
   worker-egress <name>             WI#424 control 1: report the worker egress
                                    allowlist read host-side (network, container
                                    attachment, live nftables chain); exit 1

@@ -49,7 +49,7 @@ func TestLunardepthStructuralFailures(t *testing.T) {
 		{"post smoke copy", valid + "COPY --from=builder /opt /ignored\n", "final executable step"},
 		{"post smoke noop run", valid + "RUN set -eu; /bin/true\n", "final executable step"},
 		{"post smoke stage", valid + "FROM scratch AS unchecked\n", "must not add a stage"},
-		{"builder only smoke", strings.Replace(replaceLunardepthSmoke(t, valid, ""), "FROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS runtime", lunardepthSmoke+"\nFROM docker.io/library/node:22.23.4-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS runtime", 1), "final stage"},
+		{"builder only smoke", strings.Replace(replaceLunardepthSmoke(t, valid, ""), "FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime", lunardepthSmoke+"\nFROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime", 1), "final stage"},
 		{"shadowed source arg", strings.Replace(valid, "ARG LUNARDEPTH_REF\n", "ARG LUNARDEPTH_REF=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", 1), "stage ARG"},
 		{"deleted head provenance", strings.Replace(valid, "test \"$(git -C /src rev-parse HEAD)\" = \"$LUNARDEPTH_REF\"; \\\n", "", 1), "required input or assertion"},
 		{"ignored ownership assertion", strings.Replace(valid, "test -z \"$(find -L /app /opt/lunardepth /opt/lunardepth-templates \\( ! -uid 0 -o -perm /6222 \\) -print)\"", "test -z \"$(find -L /app /opt/lunardepth /opt/lunardepth-templates \\( ! -uid 0 -o -perm /6222 \\) -print)\" || true", 1), "forbidden value"},

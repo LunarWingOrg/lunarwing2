@@ -22,7 +22,7 @@ def valid_config():
         "ExposedPorts": {"8443/tcp": {}, "9090/tcp": {}},
         "Healthcheck": {"Test": MODULE.EXPECTED_HEALTHCHECK},
         "Env": [
-            "NODE_VERSION=22.23.4",
+            "NODE_VERSION=24.24.0",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LUNARDEPTH_IMAGE_REVISION=8f89753706848b079ed39820c8e6f49ec3fe456e",
             "LUNARDEPTH_IMAGE_VERSION=0.2.1-alpha.1",
