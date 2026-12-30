@@ -50,15 +50,17 @@ The sandbox sidecar is different: it *does* run `netbird up` inside its own
 container and carries `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` (or the older
 `SANDBOX_TUNNEL_NETBIRD_ROSENPASS`) for exactly that.
 
-What this path *does* report is evidence, not capability. At start it logs the
-locally configured mechanism (`rosenpass`, `mlkem`, `mlkem_strict`) and,
-separately, the verified per-peer negotiation result `peer_quantum`, read from
-`peers.details[].quantumResistance` in `netbird status --json`. The two are
-independent axes under the v0.85 status contract: a local opt-in never
-establishes that a peer negotiated it, so a local ML-KEM enable with an
-unnegotiated peer reports `not-established` rather than claiming protection.
-When no connected peer can be identified, or the status probe failed, it
-reports `unknown` rather than guessing.
+The gateway logs `peer_quantum="unknown"` for the exposure. `netbird expose`
+returns a public URL without identifying the peer that carries it. Even one
+connected host peer is insufficient to identify the exposure's peer.
+
+At startup LunarWing records the enrolled host's local `rosenpass`, `mlkem`,
+`mlkem_strict` and `wireguard_psk` settings, using `unknown` for unavailable
+observations. Only PSK presence is logged. When `netbird status --json`
+includes `peers.details`, a separate summary counts all connected host peers
+before exposure: `established`, `not_established` and `unknown`. A peer with
+`quantumResistance=false` may still be waiting for a key under strict mode.
+Missing or non-boolean results count as `unknown`.
 
 Set up Reverse Proxy, DNS, certificates and Peer Expose for a dedicated peer
 group using the upstream instructions for your deployed NetBird version:

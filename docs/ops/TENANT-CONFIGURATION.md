@@ -743,6 +743,13 @@ SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90  # 1-600 seconds
 # SANDBOX_TUNNEL_DNS stays unset; use NetBird nameserver groups instead.
 ```
 
+All four post-quantum settings default to `false`. Choose at most one
+mechanism. Enabling ML-KEM alone permits fallback; enabling Rosenpass alone
+requires Rosenpass peers. A custom image must report the requested ML-KEM
+mode in the sidecar's `netbird status --json`. The previous 0.82.0 pin
+requires an [explicit rollback decision](../guides/SANDBOX_TUNNEL_NETWORKING.md#post-quantum-key-exchange)
+for a tenant using ML-KEM.
+
 **Upgrade note for a NetBird tenant already on `SANDBOX_NETWORK=tunnel`.**
 Before 2.2.0.0, which moved NetBird sandboxes to NetBird's managed resolver,
 such a tenant's sandbox resolved public names through the runtime resolver its

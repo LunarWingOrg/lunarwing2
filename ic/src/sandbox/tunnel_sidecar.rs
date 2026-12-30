@@ -78,6 +78,9 @@ const LINK_LOCAL_V4: &str = "169.254.0.0/16";
 const LABEL_SALT_FILE: &str = "lunarwing-sandbox-tunnel.salt";
 const IDENTITY_SALT_FILE: &str = "sandbox-tunnel-identity.salt";
 const IDENTITY_SALT_BYTES: usize = 32;
+/// The previous multi-architecture index ignores both ML-KEM settings.
+const NETBIRD_0_82_0_DIGEST: &str =
+    "sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TunnelProvider {
@@ -98,14 +101,8 @@ impl TunnelProvider {
         match self {
             // NetBird 0.85.0, OCI multi-architecture index. Keep the version in
             // this comment and the digest in sync when upgrading the client.
-            //
-            // 0.85.0 is the first release whose `netbird up` carries
-            // `--enable-pq-mlkem` / `--pq-mlkem-strict`, so the ML-KEM env
-            // staging below is a no-op on any older pin (`SetFlagsFromEnvVars`
-            // only visits flags the command actually defines).
-            //
-            // Rollback: pin `SANDBOX_TUNNEL_IMAGE` to the previous 0.82.0 index
-            // `docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965`.
+            // 0.85.0 introduced the ML-KEM flags. A rollback to 0.82.0
+            // requires explicitly opting out of ML-KEM first.
             Self::Netbird => {
                 "docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d"
             }
@@ -142,10 +139,8 @@ pub struct TunnelSidecarConfig {
     pub image: Option<String>,
     pub netbird_management_url: Option<String>,
     pub netbird_setup_key: Option<SecretString>,
-    /// Opt-in post-quantum key exchange. NetBird deprecated Rosenpass in
-    /// v0.82.0; the switch is ours so the upstream replacement is a config
-    /// change rather than a rewrite. Passed as `NB_ENABLE_ROSENPASS`.
-    /// Superseded by [`Self::netbird_pq_mlkem`]; kept as an alias.
+    /// Select legacy Rosenpass (`NB_ENABLE_ROSENPASS`), deprecated in v0.82.0.
+    /// Mutually exclusive with [`Self::netbird_pq_mlkem`].
     pub netbird_rosenpass: bool,
     /// Keep negotiating PSKs where possible and fall back to plain WireGuard
     /// for peers without Rosenpass. Passed as `NB_ROSENPASS_PERMISSIVE`.
@@ -212,6 +207,9 @@ impl TunnelSidecarConfig {
         hash_field(&mut hasher, self.provider.as_str().as_bytes());
         if self.provider == TunnelProvider::Netbird {
             hash_field(&mut hasher, b"netbird-managed-resolver-v3");
+            // Recreate containers that omitted false flags even if the requested
+            // settings are unchanged. The separate identity hash stays stable.
+            hash_field(&mut hasher, b"netbird-explicit-pq-v1");
         }
         hash_field(&mut hasher, self.image().as_bytes());
         hash_field(&mut hasher, image_id.as_bytes());
@@ -369,7 +367,26 @@ impl TunnelSidecarConfig {
                     .into(),
             );
         }
+        if self.netbird_pq_mlkem && is_netbird_rollback_image(self.image()) {
+            return Err(
+                "SANDBOX_TUNNEL_IMAGE selects NetBird 0.82.0, which cannot honor \
+                 SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM; use a compatible image (0.85.0 or newer)"
+                    .into(),
+            );
+        }
         Ok(())
+    }
+}
+
+// Recognize the old index even through a registry mirror. For other images
+// the running client's status is authoritative, regardless of the tag.
+fn is_netbird_rollback_image(image: &str) -> bool {
+    match image.split_once('@') {
+        Some((_, digest)) => digest.eq_ignore_ascii_case(NETBIRD_0_82_0_DIGEST),
+        None => matches!(
+            image.rsplit('/').next(),
+            Some("netbird:0.82.0" | "netbird:v0.82.0")
+        ),
     }
 }
 
@@ -1592,20 +1609,9 @@ impl TunnelSidecar {
             // Say it once here, where the operator can still act on it.
             tracing::warn!(
                 permissive = self.cfg.netbird_rosenpass_permissive,
-                "Sandbox tunnel uses NetBird Rosenpass, which upstream deprecated in v0.82.0; \
+                "Sandbox tunnel requests NetBird Rosenpass, which upstream deprecated in v0.82.0; \
                  NetBird 0.85.0 shipped the experimental ML-KEM replacement, so migrate this \
                  tenant to SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM"
-            );
-        }
-        if self.cfg.provider == TunnelProvider::Netbird && self.cfg.netbird_pq_mlkem {
-            // Experimental upstream and permissive unless strict is also set, so
-            // a mixed-version peer still connects classically. The host-side
-            // tunnel reports the verified per-peer result separately.
-            tracing::warn!(
-                strict = self.cfg.netbird_pq_mlkem_strict,
-                "Sandbox tunnel uses NetBird's experimental ML-KEM key exchange; \
-                 permissive mode still falls back to classical WireGuard for peers without \
-                 ML-KEM, and strict mode refuses them"
             );
         }
         let state_volume = match self.cfg.provider {
@@ -1656,6 +1662,13 @@ impl TunnelSidecar {
         // firewall goes in so bootstrap DNS and endpoints can use the open uplink.
         if let Err(error) = self.wait_provider_ready(provider_timeout).await {
             return Err(self.abort_start(&mut cleanup, error).await);
+        }
+        if self.cfg.provider == TunnelProvider::Netbird && self.cfg.netbird_pq_mlkem {
+            tracing::warn!(
+                strict = self.cfg.netbird_pq_mlkem_strict,
+                "NetBird sidecar confirmed its local experimental ML-KEM settings; \
+                 peer negotiation is separate"
+            );
         }
         if let Err(error) = self.install_egress_firewall().await {
             return Err(self.abort_start(&mut cleanup, error).await);
@@ -1926,6 +1939,9 @@ impl TunnelSidecar {
                 .map_err(|reason| self.unavailable(&reason));
         }
         if self.status_probe(&refs).await.is_some_and(|s| s.success()) {
+            if self.cfg.provider == TunnelProvider::Netbird && self.cfg.netbird_pq_mlkem {
+                self.verify_netbird_mlkem().await?;
+            }
             return Ok(());
         }
         let reason = match self.cfg.provider {
@@ -1940,6 +1956,33 @@ impl TunnelSidecar {
             TunnelProvider::Wireguard => "WireGuard wg0 interface probe failed".to_string(),
         };
         Err(self.unavailable(&reason))
+    }
+
+    /// Startup alone succeeds on images that silently ignore the flags. Check
+    /// the sidecar's effective local settings on start, adoption and every join.
+    async fn verify_netbird_mlkem(&self) -> Result<()> {
+        let args = exec_args(&["netbird", "status", "--json"], &self.container_name);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let unavailable = || {
+            self.unavailable("could not confirm local ML-KEM settings via netbird status --json")
+        };
+        let output = self.output_probe(&refs).await.map_err(|_| unavailable())?;
+        if !output.status.success() {
+            return Err(unavailable());
+        }
+        // Never include status output or parser errors in diagnostics.
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+        let local = |key: &str| status.get(key).and_then(serde_json::Value::as_bool);
+        if local("mlkemEnabled") != Some(true)
+            || local("mlkemStrict") != Some(self.cfg.netbird_pq_mlkem_strict)
+        {
+            return Err(self.unavailable(
+                "NetBird did not report the requested local ML-KEM mode; check \
+                 SANDBOX_TUNNEL_IMAGE compatibility and client policy",
+            ));
+        }
+        Ok(())
     }
 
     async fn netbird_listener(&self) -> Result<IpAddr> {
@@ -2498,34 +2541,17 @@ impl TunnelSidecar {
         // NB_LOG_FILE=console: the image default also names a file under
         // /var/log, which the read-only rootfs cannot hold. NetBird's own
         // firewall would insert wt0 accepts into LunarWing's exact chains.
-        //
-        // Rosenpass is only sent when enabled: `netbird up` reads these back
-        // as its own flags through SetFlagsFromEnvVars, and only a *changed*
-        // flag reaches the login request. `NB_ROSENPASS_PERMISSIVE` on its own
-        // does nothing. The image entrypoint runs `netbird up` with no
-        // arguments, so this env file is the only insertion point.
-        //
-        // ML-KEM follows the same rule with NetBird 0.85.0's own names
-        // (`--enable-pq-mlkem` / `--pq-mlkem-strict` map to
-        // `NB_ENABLE_PQ_MLKEM` / `NB_PQ_MLKEM_STRICT`). Strict is only emitted
-        // alongside the enable, and validation refuses strict without enable.
-        // On an older pin `SetFlagsFromEnvVars` never visits these names, so a
-        // rollback image ignores them instead of failing.
-        let mut post_quantum = String::new();
-        if self.cfg.netbird_rosenpass {
-            post_quantum.push_str("NB_ENABLE_ROSENPASS=true\n");
-            if self.cfg.netbird_rosenpass_permissive {
-                post_quantum.push_str("NB_ROSENPASS_PERMISSIVE=true\n");
-            }
-        }
-        if self.cfg.netbird_pq_mlkem {
-            post_quantum.push_str("NB_ENABLE_PQ_MLKEM=true\n");
-            if self.cfg.netbird_pq_mlkem_strict {
-                post_quantum.push_str("NB_PQ_MLKEM_STRICT=true\n");
-            }
-        }
+        // `netbird up` retains omitted settings in /var/lib/netbird. Send all
+        // four booleans, including false, to clear the previous mode on the
+        // same enrolled profile when the operator switches mechanisms.
         let contents = SecretString::from(format!(
-            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n{post_quantum}"
+            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n\
+             NB_ENABLE_ROSENPASS={}\nNB_ROSENPASS_PERMISSIVE={}\n\
+             NB_ENABLE_PQ_MLKEM={}\nNB_PQ_MLKEM_STRICT={}\n",
+            self.cfg.netbird_rosenpass,
+            self.cfg.netbird_rosenpass_permissive,
+            self.cfg.netbird_pq_mlkem,
+            self.cfg.netbird_pq_mlkem_strict,
         ));
         let dir = self.runtime_dir()?;
         SecretEnvFile::write(&dir, &contents)
@@ -3787,6 +3813,9 @@ mod tests {
                                 true,
                             )
                         }
+                        Some("exec") if args.last().is_some_and(|arg| arg == "--json") => {
+                            (r#"{"mlkemEnabled":true,"mlkemStrict":false}"#.into(), true)
+                        }
                         Some("exec") => {
                             if args.iter().any(|arg| arg == "--ipv4") {
                                 listener_queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3826,6 +3855,31 @@ mod tests {
             hash,
             listener_queries,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn netbird_strict_mode_drift_blocks_start_adoption_and_join() {
+        let mut gate = resolver_gate_fixture("mlkem");
+        gate.sidecar.cfg.netbird_pq_mlkem = true;
+        gate.sidecar.cfg.netbird_pq_mlkem_strict = true;
+        let hash = gate.sidecar.current_hash(None, false).await.unwrap();
+        *gate.hash.lock().unwrap() = Some(hash);
+        let path = gate.sidecar.resolv_conf_path().unwrap().unwrap();
+        std::fs::write(&path, "nameserver 9.9.9.9\n").unwrap();
+
+        // The container matches the requested hash and passes startup, but
+        // the running client reports permissive mode.
+        let timeout = Duration::from_secs(3);
+        for error in [
+            gate.sidecar.wait_provider_ready(timeout).await.unwrap_err(),
+            gate.sidecar.ensure_healthy().await.unwrap_err(),
+            gate.sidecar.wait_healthy(timeout).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("ML-KEM"), "{error}");
+        }
+        assert_eq!(gate.removals.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(gate.base).unwrap();
     }
 
     #[cfg(unix)]
@@ -5011,99 +5065,148 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn netbird_env_file_carries_rosenpass_only_when_enabled() {
-        let dir = std::env::temp_dir().join(format!("lw-tunnel-rs-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let read = |cfg: TunnelSidecarConfig| {
-            let sidecar = TunnelSidecar::for_instance_with_runtime_dir(
-                ContainerRuntime::Podman,
-                cfg,
-                &dir,
-                &dir,
-            );
+    fn netbird_env_reconciles_both_mechanisms_on_one_enrolled_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sidecar = TunnelSidecar::for_instance_with_runtime_dir(
+            ContainerRuntime::Podman,
+            netbird_cfg(),
+            dir.path(),
+            dir.path(),
+        );
+        let identity = sidecar.netbird_state_volume().unwrap();
+        let keys = [
+            "NB_ENABLE_PQ_MLKEM",
+            "NB_PQ_MLKEM_STRICT",
+            "NB_ENABLE_ROSENPASS",
+            "NB_ROSENPASS_PERMISSIVE",
+        ];
+        let off = [false; 4];
+        let mlkem_strict = [true, true, false, false];
+        let mlkem_permissive = [true, false, false, false];
+        let rosenpass_strict = [false, false, true, false];
+        let rosenpass_permissive = [false, false, true, true];
+        let mut profile = off;
+        for requested in [
+            mlkem_strict,
+            mlkem_permissive,
+            off,
+            mlkem_strict,
+            rosenpass_permissive,
+            rosenpass_strict,
+            off,
+            rosenpass_permissive,
+            mlkem_permissive,
+        ] {
+            let [mlkem, strict, rosenpass, permissive] = requested;
+            sidecar.cfg.netbird_pq_mlkem = mlkem;
+            sidecar.cfg.netbird_pq_mlkem_strict = strict;
+            sidecar.cfg.netbird_rosenpass = rosenpass;
+            sidecar.cfg.netbird_rosenpass_permissive = permissive;
+            sidecar.cfg.validate().unwrap();
+            assert_eq!(sidecar.netbird_state_volume().unwrap(), identity);
+
+            // Like NetBird, apply only supplied values to the saved profile.
             let file = sidecar.write_secret_env_file().unwrap().unwrap();
-            std::fs::read_to_string(file.as_path()).unwrap()
-        };
-
-        let off = read(netbird_cfg());
-        assert!(!off.contains("NB_ENABLE_ROSENPASS"), "{off}");
-        assert!(!off.contains("NB_ROSENPASS_PERMISSIVE"), "{off}");
-
-        let strict = read(TunnelSidecarConfig {
-            netbird_rosenpass: true,
-            ..netbird_cfg()
-        });
-        assert!(strict.contains("NB_ENABLE_ROSENPASS=true\n"), "{strict}");
-        assert!(!strict.contains("NB_ROSENPASS_PERMISSIVE"), "{strict}");
-
-        let permissive = read(TunnelSidecarConfig {
-            netbird_rosenpass: true,
-            netbird_rosenpass_permissive: true,
-            ..netbird_cfg()
-        });
-        assert!(
-            permissive.contains("NB_ENABLE_ROSENPASS=true\n"),
-            "{permissive}"
-        );
-        assert!(
-            permissive.contains("NB_ROSENPASS_PERMISSIVE=true\n"),
-            "{permissive}"
-        );
-        // The credential lines stay intact and the key is never lost.
-        assert!(
-            permissive.contains("NB_SETUP_KEY=setup-key-1\n"),
-            "{permissive}"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
+            let contents = std::fs::read_to_string(file.as_path()).unwrap();
+            assert!(
+                contents
+                    .lines()
+                    .any(|line| line == "NB_SETUP_KEY=setup-key-1")
+            );
+            for (name, value) in contents.lines().filter_map(|line| line.split_once('=')) {
+                if let Some(index) = keys.iter().position(|&key| key == name) {
+                    profile[index] = value.parse().unwrap();
+                }
+            }
+            assert_eq!(profile, requested);
+        }
     }
 
-    /// ML-KEM is opt-in and never emitted by default; strict only rides along
-    /// with the enable (WI#1188).
-    #[cfg(unix)]
     #[test]
-    fn netbird_env_file_carries_mlkem_only_when_enabled() {
-        let dir = std::env::temp_dir().join(format!("lw-tunnel-pq-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let read = |cfg: TunnelSidecarConfig| {
+    fn netbird_rollback_pin_requires_mlkem_opt_out() {
+        for image in [
+            "docker.io/netbirdio/netbird@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965",
+            "mirror.example/netbird:cached@sha256:eca5b274c635bfbb04ec6724a0712d1146190dd450eea199eeb83916fdd94965",
+            "netbirdio/netbird:0.82.0",
+        ] {
+            let mut cfg = TunnelSidecarConfig {
+                image: Some(image.into()),
+                ..netbird_cfg()
+            };
+            cfg.validate().unwrap();
+            cfg.netbird_pq_mlkem = true;
+            for strict in [false, true] {
+                cfg.netbird_pq_mlkem_strict = strict;
+                let error = cfg.validate().unwrap_err();
+                assert!(error.contains("SANDBOX_TUNNEL_IMAGE"), "{error}");
+                assert!(error.contains("SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM"), "{error}");
+                assert!(!error.contains("setup-key-1"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn netbird_mlkem_custom_image_must_confirm_the_requested_local_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let strict = r#"{"mlkemEnabled":true,"mlkemStrict":true}"#;
+        let permissive = r#"{"mlkemEnabled":true,"mlkemStrict":false}"#;
+        let disabled = r#"{"mlkemEnabled":false,"mlkemStrict":true}"#;
+        let peer_only = r#"{"peers":{"details":[{"quantumResistance":true}]}}"#;
+        for (requested_strict, report, success, accepted) in [
+            (true, strict, true, true),
+            (false, permissive, true, true),
+            (true, permissive, true, false),
+            (false, strict, true, false),
+            (true, disabled, true, false),
+            (true, strict, false, false),
+            (true, peer_only, true, false),
+            (false, r#"{"mlkemEnabled":true}"#, true, false),
+            (
+                true,
+                r#"{"mlkemEnabled":true,"mlkemStrict":"true"}"#,
+                true,
+                false,
+            ),
+            (true, "invalid-status-marker", true, false),
+        ] {
+            let runtime = crate::sandbox::cli_runner::TestRuntime::new(move |args, _| async move {
+                assert_eq!(args[0], "exec");
+                match args[2..].join(" ").as_str() {
+                    "netbird status --check startup" => {
+                        Ok(health_runtime_output(String::new(), true))
+                    }
+                    "netbird status --json" => Ok(health_runtime_output(report.into(), success)),
+                    other => panic!("unexpected probe: {other}"),
+                }
+            });
+            let cfg = TunnelSidecarConfig {
+                image: Some("localhost/netbird:custom".into()),
+                netbird_pq_mlkem: true,
+                netbird_pq_mlkem_strict: requested_strict,
+                ..netbird_cfg()
+            };
+            cfg.validate().unwrap();
             let sidecar = TunnelSidecar::for_instance_with_runtime_dir(
                 ContainerRuntime::Podman,
                 cfg,
-                &dir,
-                &dir,
+                dir.path(),
+                dir.path(),
+            )
+            .with_test_runtime(runtime);
+            let result = sidecar.provider_health().await;
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "strict={requested_strict}, report={report}"
             );
-            let file = sidecar.write_secret_env_file().unwrap().unwrap();
-            std::fs::read_to_string(file.as_path()).unwrap()
-        };
-
-        let off = read(netbird_cfg());
-        assert!(!off.contains("NB_ENABLE_PQ_MLKEM"), "{off}");
-        assert!(!off.contains("NB_PQ_MLKEM_STRICT"), "{off}");
-
-        let permissive = read(TunnelSidecarConfig {
-            netbird_pq_mlkem: true,
-            ..netbird_cfg()
-        });
-        assert!(
-            permissive.contains("NB_ENABLE_PQ_MLKEM=true\n"),
-            "{permissive}"
-        );
-        assert!(!permissive.contains("NB_PQ_MLKEM_STRICT"), "{permissive}");
-        // ML-KEM displaces Rosenpass, so neither Rosenpass flag may ride along.
-        assert!(!permissive.contains("NB_ENABLE_ROSENPASS"), "{permissive}");
-        assert!(
-            !permissive.contains("NB_ROSENPASS_PERMISSIVE"),
-            "{permissive}"
-        );
-
-        let strict = read(TunnelSidecarConfig {
-            netbird_pq_mlkem: true,
-            netbird_pq_mlkem_strict: true,
-            ..netbird_cfg()
-        });
-        assert!(strict.contains("NB_ENABLE_PQ_MLKEM=true\n"), "{strict}");
-        assert!(strict.contains("NB_PQ_MLKEM_STRICT=true\n"), "{strict}");
-        assert!(strict.contains("NB_SETUP_KEY=setup-key-1\n"), "{strict}");
-        std::fs::remove_dir_all(dir).unwrap();
+            if let Err(error) = result {
+                let reason = error.to_string();
+                assert!(reason.contains("ML-KEM"), "{reason}");
+                assert!(!reason.contains(report));
+                assert!(!reason.contains("setup-key-1"));
+            }
+        }
     }
 
     #[test]

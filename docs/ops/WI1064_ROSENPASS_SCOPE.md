@@ -9,25 +9,24 @@ Recorded 2026-12-05 by SweetieBot.
 NetBird **deprecated Rosenpass in v0.82.0** (netbirdio/netbird#8372). The client
 flags `--enable-rosenpass` and `--rosenpass-permissive` are hidden from
 `netbird up --help`, print a deprecation warning, and the docs say new
-deployments "should not enable it". The rc notes say a replacement is in final
-testing. #1054 was written as if Rosenpass were a long-lived foundation, so the
+deployments "should not enable it". The release candidate notes described a
+replacement in final testing; it shipped in v0.85.0. #1054 was written as if
+Rosenpass were a long-lived foundation, so the
 enablement has to be shaped for a known migration.
 
-## Decisions
+## Original deployment decisions (v2.2.4.0)
 
 1. **Enable it anyway, permissive.** Rosenpass still buys real post-quantum
    protection (Classic McEliece + Kyber rotating WireGuard PSKs every two
-   minutes). The migration cost is bounded, so protection now wins. Permissive
-   is the default because **strict mode partitions the mesh** — a Rosenpass peer
+   minutes). Permissive was the deployment recommendation for mixed fleets
+   because **strict mode partitions the mesh** — a Rosenpass peer
    only talks to other Rosenpass peers — and the herd spans mixed NetBird
    versions. Permissive keeps PSK negotiation where the peer supports it and
    falls back to classical WireGuard for the rest.
 2. **Config-plumbed, never hard-wired.** `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` and
    `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE` (both default `false`) are
    carried into the sidecar credential env file as `NB_ENABLE_ROSENPASS` /
-   `NB_ROSENPASS_PERMISSIVE`. Nothing else in the sandbox path names Rosenpass
-   except one start-time warning and this record. The replacement lands as a
-   flag/env change plus plumbing, not a rewrite.
+   `NB_ROSENPASS_PERMISSIVE`. Enabling Rosenpass alone selects strict mode.
 3. **Per-device is the only path.** The NetBird dashboard has no account-wide
    Rosenpass switch, and the MDM policy keys (`rosenpassEnabled` /
    `rosenpassPermissive`) do not reach a container image that runs its own
@@ -84,22 +83,21 @@ WireGuard side already needs applies, but a version check is not required.
   experimental, whichever is first.
 - What to look for: ML-KEM leaving `[Experimental]`, an account-level default,
   or an MDM key replacing `mlkemEnabled`.
-- Still true: the old settings stay as aliases for one release, and nothing is
-  switched on implicitly — ML-KEM and its strict mode are both explicit opt-ins,
-  and validation refuses strict without enable as well as ML-KEM combined with
-  Rosenpass.
+- The legacy settings continue to select Rosenpass. ML-KEM and its strict mode
+  are separate opt-ins. Validation refuses strict without enable as well as
+  ML-KEM combined with Rosenpass.
 
 ### Migration checklist (applied in #1188)
 
-- Point the plumbing at the new flags — done (`NB_ENABLE_PQ_MLKEM` /
-  `NB_PQ_MLKEM_STRICT` in the credential env file, only when enabled).
-- Drop the "replacement is in testing" claim from the `TunnelSidecar::start_fresh`
-  warning — done; the Rosenpass branch now names the shipped replacement and the
-  ML-KEM branch states the permissive fallback and the strict refusal.
-- Keep the old settings as aliases for one release — done; the Rosenpass knobs
-  are unchanged and still work against the 0.85.0 pin.
-- Bump the sidecar pin — done, with the previous 0.82.0 digest recorded as the
-  rollback pin in `ic/src/sandbox/tunnel_sidecar.rs`.
+- Write all four booleans to the credential file, including explicit `false`
+  values to clear saved settings when switching modes on the same profile.
+- Keep the legacy Rosenpass controls independent and warn about deprecation.
+- Require the sidecar to confirm `mlkemEnabled` and `mlkemStrict` whenever
+  ML-KEM is requested, including on a custom image.
+- Move the pin to 0.85.0. The previous 0.82.0 digest cannot honor ML-KEM.
+  [Rollback](../guides/SANDBOX_TUNNEL_NETWORKING.md#post-quantum-key-exchange)
+  requires approval to change policy and an explicit opt-out of both ML-KEM
+  settings if the tenant had enabled it.
 - Preserve tenant intent on regeneration — done; `06-env-generation.sh` reads
   and re-emits both new booleans verbatim.
 
@@ -118,17 +116,17 @@ peer until the ML-KEM key is established, so it refuses mixed-version peers —
 never enable it fleet-wide. Enabling ML-KEM displaces Rosenpass, so the two
 cannot be combined and validation rejects the combination.
 
-The host-side gateway tunnel reports the two axes separately: the locally
-configured mechanism and the verified per-peer negotiation result. A local
-opt-in never establishes that a peer negotiated it, and an unidentifiable peer
-or a failed probe is reported as unknown rather than as classical.
+The gateway reports the enrolled host's local settings and counts connected
+peers by their reported state. The exposure's own peer remains unidentified,
+so `peer_quantum` is `unknown`.
 
-## Release-notes text for v2.2.4.0
+## Release-notes text for v2.2.7.0
 
 > **Rosenpass is upstream-deprecated; ML-KEM has shipped.** NetBird deprecated
 > Rosenpass in v0.82.0 and shipped the experimental hybrid ML-KEM replacement in
-> v0.85.0. The `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` opt-in still works and stays
-> permissive by default so mixed-version peers keep connecting. The new
-> `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` opt-in (with
-> `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT`, default off) uses the 0.85.0
-> mechanism; enable one mechanism at a time.
+> v0.85.0. All four controls default to `false`. Enabling
+> `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` alone is strict; enable
+> `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE` to allow fallback. Enabling
+> `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` alone allows fallback; set
+> `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT` to require ML-KEM. Choose at most
+> one mechanism.

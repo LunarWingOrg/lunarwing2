@@ -67,18 +67,13 @@ pub struct SandboxTunnelModeConfig {
     pub image: Option<String>,
     pub netbird_management_url: Option<String>,
     pub netbird_setup_key: Option<SecretString>,
-    /// `SANDBOX_TUNNEL_NETBIRD_ROSENPASS`: opt-in post-quantum key exchange.
-    ///
-    /// NetBird deprecated Rosenpass in v0.82.0 and hides the client flag, so
-    /// the switch is ours to keep until the upstream replacement lands. It is
-    /// plumbed through to `NB_ENABLE_ROSENPASS` / `NB_ROSENPASS_PERMISSIVE`
-    /// and never hard-wires the mechanism into the binary. Superseded by
-    /// [`Self::netbird_pq_mlkem`] from NetBird 0.85.0; kept as an alias.
+    /// `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` selects legacy Rosenpass, deprecated
+    /// in NetBird v0.82.0. It is mutually exclusive with [`Self::netbird_pq_mlkem`].
     pub netbird_rosenpass: bool,
     /// `SANDBOX_TUNNEL_NETBIRD_ROSENPASS_PERMISSIVE`: permissive Rosenpass.
     ///
-    /// Strict mode only talks to other Rosenpass peers, so permissive is the
-    /// default for a herd with mixed NetBird versions.
+    /// Defaults to false. Enable explicitly for mixed deployments that allow
+    /// fallback to peers without Rosenpass.
     pub netbird_rosenpass_permissive: bool,
     /// `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM`: opt in to the NetBird 0.85.0
     /// experimental hybrid X25519 + ML-KEM-1024 key exchange.
@@ -1247,6 +1242,23 @@ mod tests {
             "docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d"
         );
         assert!(tunnel.dns.is_empty());
+        assert!(!tunnel.netbird_pq_mlkem);
+        assert!(!tunnel.netbird_pq_mlkem_strict);
+
+        // SAFETY: Under ENV_MUTEX, no concurrent env access.
+        unsafe {
+            std::env::set_var("SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM", "true");
+            std::env::set_var("SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT", "true");
+        }
+        let tunnel = SandboxModeConfig::resolve(&crate::settings::Settings::default())
+            .unwrap()
+            .to_sandbox_config()
+            .tunnel
+            .unwrap();
+        assert!(tunnel.netbird_pq_mlkem);
+        assert!(tunnel.netbird_pq_mlkem_strict);
+        assert!(!tunnel.netbird_rosenpass);
+        assert!(!tunnel.netbird_rosenpass_permissive);
     }
 
     #[test]

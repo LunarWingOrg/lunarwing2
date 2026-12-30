@@ -34,55 +34,45 @@ pub struct NetBirdTunnel {
     url: SharedUrl,
 }
 
-/// Whether the post-quantum key exchange a peer actually negotiated is known.
-///
-/// NetBird 0.85 reports two independent axes: the locally configured mechanism
-/// (`mlkemEnabled` / `mlkemStrict` / `quantumResistance` for Rosenpass) and the
-/// per-peer result in `peers.details[].quantumResistance`. A local setting can
-/// never establish what a peer negotiated, so the two are kept apart and an
-/// unidentifiable or unprobed peer is reported as unknown rather than guessed.
+/// Snapshot of all connected peers on the enrolled host, before `expose`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PeerQuantumResult {
-    /// No connected peer could be identified, or the status probe failed.
-    #[default]
-    Unknown,
-    /// At least one connected peer reports an established post-quantum tunnel.
-    Established,
-    /// Every connected peer reports no post-quantum tunnel.
-    NotEstablished,
+struct HostPeerSummary {
+    established: usize,
+    /// Also covers strict peers still waiting for a key.
+    not_established: usize,
+    unknown: usize,
 }
 
-impl PeerQuantumResult {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::Established => "established",
-            Self::NotEstablished => "not-established",
-        }
-    }
-}
-
-/// Cryptography facts a tunnel needs before it can be described (WI#1051).
-///
-/// Algorithm and presence only: the PSK value itself never gets logged.
+/// Keep unavailable observations distinct from explicit false values. Only
+/// PSK presence is retained; neither key bytes nor peer identities are logged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct TunnelCrypto {
-    /// `rosenpassEnabled` from `netbird debug config`: the local Rosenpass setting.
-    rosenpass: bool,
-    /// `mlkemEnabled` from `netbird status --json`: the local ML-KEM setting.
-    mlkem: bool,
-    /// `mlkemStrict` from `netbird status --json`: refuse non-ML-KEM peers.
-    mlkem_strict: bool,
-    /// Whether `preSharedKey` from `netbird debug config` is non-empty.
-    wireguard_psk: bool,
-    /// The verified per-peer negotiation result, never inferred from local flags.
-    peer_quantum: PeerQuantumResult,
+    rosenpass: Option<bool>,
+    mlkem: Option<bool>,
+    mlkem_strict: Option<bool>,
+    wireguard_psk: Option<bool>,
+    host_peers: Option<HostPeerSummary>,
 }
 
 impl TunnelCrypto {
     /// WireGuard's own primitives; NetBird does not change either.
     const CURVE: &'static str = "curve25519";
     const CIPHER: &'static str = "chacha20-poly1305";
+
+    fn from_probes(status: Option<&serde_json::Value>, config: Option<&serde_json::Value>) -> Self {
+        let local = |key: &str| status?.get(key)?.as_bool();
+        Self {
+            // Top-level quantumResistance describes local Rosenpass in 0.85.
+            rosenpass: local("quantumResistance")
+                .or_else(|| config?.get("rosenpassEnabled")?.as_bool()),
+            mlkem: local("mlkemEnabled"),
+            mlkem_strict: local("mlkemStrict"),
+            wireguard_psk: config
+                .and_then(|c| c.get("preSharedKey")?.as_str())
+                .map(|key| !key.is_empty()),
+            host_peers: status.and_then(host_peer_summary),
+        }
+    }
 }
 
 impl NetBirdTunnel {
@@ -112,26 +102,11 @@ impl NetBirdTunnel {
         Ok(tunnel)
     }
 
-    /// Read the crypto description. Both probes are best-effort: an older NetBird
-    /// without one of the fields still logs an honest `unknown`/`absent` rather
-    /// than failing a tunnel that is otherwise healthy.
+    /// Best-effort host diagnostics. The exposure has no peer identifier.
     async fn probe_crypto(&self) -> TunnelCrypto {
-        let mut crypto = TunnelCrypto::default();
-
-        if let Some(status) = self.run_json(&["status", "--json"]).await {
-            crypto.mlkem = truthy(&status, "mlkemEnabled");
-            crypto.mlkem_strict = truthy(&status, "mlkemStrict");
-            crypto.peer_quantum = peer_quantum_result(&status);
-        }
-        if let Some(config) = self.run_json(&["debug", "config"]).await {
-            crypto.rosenpass = truthy(&config, "rosenpassEnabled");
-            crypto.wireguard_psk = config
-                .get("preSharedKey")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|key| !key.is_empty());
-        }
-
-        crypto
+        let status = self.run_json(&["status", "--json"]).await;
+        let config = self.run_json(&["debug", "config"]).await;
+        TunnelCrypto::from_probes(status.as_ref(), config.as_ref())
     }
 
     async fn run_json(&self, args: &[&str]) -> Option<serde_json::Value> {
@@ -263,7 +238,7 @@ impl Tunnel for NetBirdTunnel {
         if let Ok(mut url) = self.url.write() {
             *url = Some(public_url.clone());
         }
-        log_negotiated_crypto(&crypto);
+        log_exposure_crypto(&crypto);
         Ok(public_url)
     }
 
@@ -338,110 +313,61 @@ fn validate_local_host(host: &str) -> Result<()> {
     )
 }
 
-fn truthy(value: &serde_json::Value, key: &str) -> bool {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-}
-
-/// NetBird's `ConnStatus.String()` for a connected peer.
-const PEER_STATUS_CONNECTED: &str = "Connected";
-
-/// Read the verified per-peer negotiation result out of `netbird status --json`.
-///
-/// Only connected peers count: a peer that is not up has negotiated nothing.
-/// The per-peer `quantumResistance` field is NetBird's own
-/// `quantumResistantLocked` outcome, so it covers both Rosenpass and ML-KEM.
-/// `Unknown` covers every case where the result cannot be established — no
-/// connected peer, a missing field, or a probe that never ran.
-fn peer_quantum_result(status: &serde_json::Value) -> PeerQuantumResult {
-    let details = status
-        .get("peers")
-        .and_then(|peers| peers.get("details"))
-        .and_then(serde_json::Value::as_array);
-
-    let mut saw_connected = false;
-    for peer in details.into_iter().flatten() {
-        if peer.get("status").and_then(serde_json::Value::as_str) != Some(PEER_STATUS_CONNECTED) {
+fn host_peer_summary(status: &serde_json::Value) -> Option<HostPeerSummary> {
+    let details = status.get("peers")?.get("details")?.as_array()?;
+    let mut summary = HostPeerSummary::default();
+    for peer in details {
+        if peer.get("status").and_then(serde_json::Value::as_str) != Some("Connected") {
             continue;
         }
         match peer
             .get("quantumResistance")
             .and_then(serde_json::Value::as_bool)
         {
-            Some(true) => return PeerQuantumResult::Established,
-            Some(false) => saw_connected = true,
-            None => return PeerQuantumResult::Unknown,
+            Some(true) => summary.established += 1,
+            Some(false) => summary.not_established += 1,
+            None => summary.unknown += 1,
         }
     }
-
-    if saw_connected {
-        PeerQuantumResult::NotEstablished
-    } else {
-        PeerQuantumResult::Unknown
-    }
+    Some(summary)
 }
 
-/// Log the tunnel's negotiated algorithms once it is up (WI#1051).
-///
-/// WireGuard always uses the same pair, so the fields that actually vary are
-/// the PQ posture ones. The locally configured mechanism and the verified
-/// per-peer result are reported as separate fields and never folded together:
-/// a local opt-in does not establish that any peer negotiated it.
-/// Presence flags only; no key bytes.
-fn log_negotiated_crypto(crypto: &TunnelCrypto) {
-    let wireguard_psk = if crypto.wireguard_psk {
-        "present"
-    } else {
-        "absent"
+/// `netbird expose` gives us a URL without identifying its peer. Even a
+/// single connected host peer cannot be attributed to that URL (WI#1188).
+fn log_exposure_crypto(crypto: &TunnelCrypto) {
+    let enabled = |value| match value {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "unknown",
     };
-    let rosenpass = if crypto.rosenpass {
-        "enabled"
-    } else {
-        "disabled"
+    let wireguard_psk = match crypto.wireguard_psk {
+        Some(true) => "present",
+        Some(false) => "absent",
+        None => "unknown",
     };
-    let mlkem = if crypto.mlkem { "enabled" } else { "disabled" };
-    let mlkem_strict = if crypto.mlkem_strict {
-        "strict"
-    } else {
-        "permissive"
+    let mlkem_strict = match (crypto.mlkem, crypto.mlkem_strict) {
+        (Some(true), Some(true)) => "strict",
+        (Some(true), Some(false)) => "permissive",
+        (Some(false), Some(false)) => "disabled",
+        _ => "unknown",
     };
-    let peer_quantum = crypto.peer_quantum.as_str();
-
-    match crypto.peer_quantum {
-        PeerQuantumResult::Established => tracing::info!(
-            curve = TunnelCrypto::CURVE,
-            cipher = TunnelCrypto::CIPHER,
-            wireguard_psk,
-            rosenpass,
-            mlkem,
-            mlkem_strict,
-            peer_quantum,
-            "NetBird tunnel peers negotiated post-quantum key exchange"
-        ),
-        PeerQuantumResult::NotEstablished => tracing::info!(
-            curve = TunnelCrypto::CURVE,
-            cipher = TunnelCrypto::CIPHER,
-            wireguard_psk,
-            rosenpass,
-            mlkem,
-            mlkem_strict,
-            peer_quantum,
-            "NetBird tunnel peers did not negotiate post-quantum key exchange \
-             (classical WireGuard only)"
-        ),
-        PeerQuantumResult::Unknown => tracing::info!(
-            curve = TunnelCrypto::CURVE,
-            cipher = TunnelCrypto::CIPHER,
-            wireguard_psk,
-            rosenpass,
-            mlkem,
-            mlkem_strict,
-            peer_quantum,
-            "NetBird tunnel post-quantum negotiation result is unknown \
-             (no connected peer identified, or the status probe failed)"
-        ),
+    tracing::info!(
+        curve = TunnelCrypto::CURVE,
+        cipher = TunnelCrypto::CIPHER,
+        wireguard_psk,
+        rosenpass = enabled(crypto.rosenpass),
+        mlkem = enabled(crypto.mlkem),
+        mlkem_strict,
+        peer_quantum = "unknown",
+        "NetBird host settings; exposure peer unidentified"
+    );
+    if let Some(peers) = crypto.host_peers {
+        tracing::info!(
+            established = peers.established,
+            not_established = peers.not_established,
+            unknown = peers.unknown,
+            "NetBird post-quantum status of connected host peers before exposure"
+        );
     }
 }
 
@@ -581,113 +507,128 @@ mod tests {
         assert!(validate_local_host("::").is_err());
     }
 
+    fn crypto_log(crypto: &TunnelCrypto) -> String {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_exposure_crypto(crypto));
+        std::fs::read_to_string(log.path()).unwrap()
+    }
+
     #[test]
-    fn log_negotiated_crypto_reports_every_posture() {
-        for peer_quantum in [
-            PeerQuantumResult::Unknown,
-            PeerQuantumResult::Established,
-            PeerQuantumResult::NotEstablished,
+    fn mixed_host_peers_are_order_independent_and_never_identify_the_exposure() {
+        let established = serde_json::json!({"status": "Connected", "quantumResistance": true});
+        let idle = serde_json::json!({"status": "Idle", "quantumResistance": true});
+        for (other, not_established, unknown) in [
+            (
+                serde_json::json!({"status": "Connected", "quantumResistance": false}),
+                1,
+                0,
+            ),
+            (serde_json::json!({"status": "Connected"}), 0, 1),
+            (
+                serde_json::json!({"status": "Connected", "quantumResistance": "true"}),
+                0,
+                1,
+            ),
         ] {
-            for mlkem in [false, true] {
-                for rosenpass in [false, true] {
-                    log_negotiated_crypto(&TunnelCrypto {
-                        rosenpass,
-                        mlkem,
-                        mlkem_strict: mlkem,
-                        wireguard_psk: false,
-                        peer_quantum,
-                    });
-                }
+            for details in [[&established, &other, &idle], [&other, &established, &idle]] {
+                let status = serde_json::json!({"peers": {"details": details}});
+                let crypto = TunnelCrypto::from_probes(Some(&status), None);
+                assert_eq!(
+                    crypto.host_peers,
+                    Some(HostPeerSummary {
+                        established: 1,
+                        not_established,
+                        unknown
+                    })
+                );
+                let log = crypto_log(&crypto);
+                assert!(log.contains("peer_quantum=\"unknown\""), "{log}");
+                assert!(log.contains("connected host peers"), "{log}");
             }
         }
     }
 
-    /// A local ML-KEM opt-in must not be read as a negotiated peer result: the
-    /// two axes are independent under the v0.85 status contract (WI#1188).
     #[test]
-    fn local_mlkem_opt_in_does_not_imply_a_negotiated_peer_result() {
-        let local_on_peer_false = serde_json::json!({
-            "mlkemEnabled": true,
-            "mlkemStrict": false,
-            "peers": {"details": [
-                {"status": "Connected", "quantumResistance": false},
-                {"status": "Connected", "quantumResistance": false},
-            ]},
-        });
-        assert_eq!(
-            peer_quantum_result(&local_on_peer_false),
-            PeerQuantumResult::NotEstablished
-        );
-
-        let local_off_peer_true = serde_json::json!({
-            "mlkemEnabled": false,
+    fn a_single_established_peer_is_still_only_host_evidence() {
+        let status = serde_json::json!({
+            "mlkemEnabled": true, "mlkemStrict": false, "quantumResistance": false,
             "peers": {"details": [{"status": "Connected", "quantumResistance": true}]},
         });
-        assert_eq!(
-            peer_quantum_result(&local_off_peer_true),
-            PeerQuantumResult::Established
-        );
+        let crypto = TunnelCrypto::from_probes(Some(&status), None);
+        let log = crypto_log(&crypto);
+        assert!(log.contains("peer_quantum=\"unknown\""), "{log}");
+        assert!(log.contains("mlkem_strict=\"permissive\""), "{log}");
+        assert!(log.contains("rosenpass=\"disabled\""), "{log}");
+        assert_eq!(crypto.host_peers.unwrap().established, 1);
     }
 
-    /// Permissive Rosenpass locally with an unnegotiated peer is not protection.
     #[test]
-    fn permissive_rosenpass_with_unnegotiated_peer_is_not_protection() {
-        let status = serde_json::json!({
-            "quantumResistance": true,
-            "quantumResistancePermissive": true,
-            "peers": {"details": [{"status": "Connected", "quantumResistance": false}]},
-        });
-        let crypto = TunnelCrypto {
-            rosenpass: true,
-            mlkem: false,
-            mlkem_strict: false,
-            wireguard_psk: false,
-            peer_quantum: peer_quantum_result(&status),
-        };
-        assert_eq!(crypto.peer_quantum, PeerQuantumResult::NotEstablished);
-    }
-
-    /// Anything that cannot identify a negotiating peer is unknown, not false.
-    #[test]
-    fn unidentifiable_peer_is_unknown_rather_than_false() {
-        for status in [
-            serde_json::json!({}),
-            serde_json::json!({"peers": {"details": []}}),
-            serde_json::json!({"peers": {"details": [{"status": "Idle", "quantumResistance": true}]}}),
-            serde_json::json!({"peers": {"details": [{"status": "Connected"}]}}),
-            serde_json::json!({"peers": {"details": "not-an-array"}}),
+    fn unestablished_host_peer_can_be_pending_with_strict_mlkem() {
+        for (mlkem, strict, rosenpass) in [
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
         ] {
-            assert_eq!(peer_quantum_result(&status), PeerQuantumResult::Unknown);
+            let status = serde_json::json!({
+                "mlkemEnabled": mlkem, "mlkemStrict": strict,
+                "quantumResistance": rosenpass, "quantumResistancePermissive": rosenpass,
+                "peers": {"details": [{"status": "Connected", "quantumResistance": false}]},
+            });
+            let crypto = TunnelCrypto::from_probes(Some(&status), None);
+            assert_eq!(crypto.rosenpass, Some(rosenpass));
+            assert_eq!(crypto.host_peers.unwrap().not_established, 1);
+            let log = crypto_log(&crypto);
+            assert!(log.contains("peer_quantum=\"unknown\""), "{log}");
+            assert!(!log.contains("classical"), "{log}");
+            if strict {
+                assert!(log.contains("mlkem_strict=\"strict\""), "{log}");
+            }
         }
     }
 
     #[test]
-    fn truthy_reads_only_true_booleans() {
-        let value = serde_json::json!({"a": true, "b": false, "c": "true", "d": 1});
-        assert!(truthy(&value, "a"));
-        assert!(!truthy(&value, "b"));
-        assert!(!truthy(&value, "c"));
-        assert!(!truthy(&value, "d"));
-        assert!(!truthy(&value, "missing"));
+    fn unavailable_fields_are_unknown_and_missing_peer_lists_are_not_empty_lists() {
+        for status in [
+            serde_json::json!({}),
+            serde_json::json!({
+                "mlkemEnabled": "true", "mlkemStrict": 1, "quantumResistance": null,
+                "peers": {"details": "not-an-array"}
+            }),
+        ] {
+            let crypto = TunnelCrypto::from_probes(Some(&status), None);
+            assert_eq!(crypto, TunnelCrypto::default());
+            let log = crypto_log(&crypto);
+            for field in [
+                "mlkem",
+                "mlkem_strict",
+                "rosenpass",
+                "wireguard_psk",
+                "peer_quantum",
+            ] {
+                assert!(log.contains(&format!("{field}=\"unknown\"")), "{log}");
+            }
+            assert!(!log.contains("connected host peers"), "{log}");
+        }
+        let empty = serde_json::json!({"peers": {"details": []}});
+        assert_eq!(host_peer_summary(&empty), Some(HostPeerSummary::default()));
+        let partial = serde_json::json!({"mlkemEnabled": true});
+        let log = crypto_log(&TunnelCrypto::from_probes(Some(&partial), None));
+        assert!(log.contains("mlkem_strict=\"unknown\""), "{log}");
     }
 
-    /// PSK presence is decided by string emptiness, never by the key bytes.
     #[test]
     fn psk_presence_is_derived_without_logging_the_key() {
-        let present = serde_json::json!({"preSharedKey": "c2VjcmV0"});
+        let present = serde_json::json!({"preSharedKey": "synthetic-key-marker"});
         let absent = serde_json::json!({"preSharedKey": ""});
-        assert!(
-            present
-                .get("preSharedKey")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|key| !key.is_empty())
-        );
-        assert!(
-            absent
-                .get("preSharedKey")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|key| key.is_empty())
-        );
+        let log = crypto_log(&TunnelCrypto::from_probes(None, Some(&present)));
+        assert!(log.contains("wireguard_psk=\"present\""));
+        assert!(!log.contains("synthetic-key-marker"));
+        let log = crypto_log(&TunnelCrypto::from_probes(None, Some(&absent)));
+        assert!(log.contains("wireguard_psk=\"absent\""));
     }
 
     #[cfg(unix)]
@@ -716,11 +657,14 @@ mod tests {
         assert_eq!(
             crypto,
             TunnelCrypto {
-                rosenpass: true,
-                mlkem: true,
-                mlkem_strict: false,
-                wireguard_psk: true,
-                peer_quantum: PeerQuantumResult::Established,
+                rosenpass: Some(true),
+                mlkem: Some(true),
+                mlkem_strict: Some(false),
+                wireguard_psk: Some(true),
+                host_peers: Some(HostPeerSummary {
+                    established: 1,
+                    ..HostPeerSummary::default()
+                }),
             }
         );
     }

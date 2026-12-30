@@ -716,8 +716,11 @@ last value in each peer, and malformed values fail with a line number rather
 than degrading to a peerless probe. DNS/canary validation rejects loopback,
 link-local, broadcast, unspecified, and multicast addresses, and the canary is
 re-probed after the firewall is installed. NetBird's default image is the
-digest-pinned 0.85.0 OCI index (previous 0.82.0 digest recorded as the rollback
-pin); mutable references warn with auto-pull enabled.
+digest-pinned 0.85.0 OCI index; mutable references warn with auto-pull enabled.
+The 0.82.0 rollback pin requires ML-KEM off. When ML-KEM is requested, the
+sidecar must report matching `mlkemEnabled` and `mlkemStrict` booleans at
+startup, adoption and each join. Unknown or mismatched local policy fails
+closed. Peer negotiation is a separate observation.
 The NetBird sidecar adds only `NET_ADMIN`, `NET_RAW`, and `NET_BIND_SERVICE`,
 never `SYS_ADMIN`; joined commands receive none of them.
 `NB_DISABLE_FIREWALL=true` prevents NetBird's interface allower from inserting
@@ -740,8 +743,9 @@ wall-clock cap, so the default 90-second setting's cold-start worst case is the
 270 seconds documented in the sandbox tunnel guide. Per-run health verification
 has no aggregate ceiling beyond its individual probes and never pulls an image
 (WI#651): a missing image fails the check fast and the single-flight recovery
-pulls it under its per-run budget. WireGuard's seven 10-second probes can
-take 70 seconds and NetBird's six can take 60, regardless of auto-pull. Per-run
+pulls it under its per-run budget. Each probe has a 10-second deadline.
+NetBird has six probes (60 seconds), plus a seventh for ML-KEM confirmation
+when enabled (70 seconds total). WireGuard also has seven probes. Per-run
 recovery uses the same 6-second re-probe, allows a fresh provider at most 20
 seconds (or the
 lower configured timeout), and retains its own 60-second budget. During
@@ -750,8 +754,8 @@ window is removed and recreated even when it is healthy but only slow. A
 recovery pull is capped by the remaining recovery budget when that is smaller than the
 configured pull timeout, and its diagnostic names the pull. Final verification
 has the same probe bounds as initial verification and never pulls. The three
-stages therefore total at most 200 seconds for WireGuard or 180 for NetBird,
-image present or not,
+stages therefore total at most 200 seconds for WireGuard or NetBird with
+ML-KEM, or 180 seconds for NetBird without ML-KEM,
 plus the wait for the lifecycle lock. The lifecycle operation lock is
 acquired before the recovery budget starts and has no timeout of its own. Only
 the queued cleanup of a cut-off start can hold it ahead of a command, for up
