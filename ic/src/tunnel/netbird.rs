@@ -366,7 +366,10 @@ fn peer_quantum_result(status: &serde_json::Value) -> PeerQuantumResult {
         if peer.get("status").and_then(serde_json::Value::as_str) != Some(PEER_STATUS_CONNECTED) {
             continue;
         }
-        match peer.get("quantumResistance").and_then(serde_json::Value::as_bool) {
+        match peer
+            .get("quantumResistance")
+            .and_then(serde_json::Value::as_bool)
+        {
             Some(true) => return PeerQuantumResult::Established,
             Some(false) => saw_connected = true,
             None => return PeerQuantumResult::Unknown,
