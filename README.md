@@ -63,6 +63,8 @@ LunarWing is a self-hosted, privacy-focused AI agent runtime written in Rust. It
 
 ## What's new since v2.2.4.0
 
+Everything below landed in v2.2.5.0 through v2.2.6.1 and is present on the v2.2.7 development line. Inventory checked against revision `1747d267f`. Full detail, upgrade notes, and known limitations live in the [release notes](docs/releases/README.md): [v2.2.5.0](docs/releases/RELEASE-v2.2.5.0.md), [v2.2.5.1](docs/releases/RELEASE-v2.2.5.1.md), [v2.2.6.0](docs/releases/RELEASE-v2.2.6.0.md), [v2.2.6.1](RELEASE-v2.2.6.1.md).
+
 Everything below landed in v2.2.5.0 through v2.2.6.1 and is present on the v2.2.7 development line. Inventory checked against revision `1747d267f`. Full detail, upgrade notes, and known limitations live in the [release notes](docs/releases/README.md).
 
 **Chat keeps moving while a worker runs.** A routed `wait=true` job reserves space for its reply before dispatch and releases the chat turn, so you can keep chatting and switch threads; the result arrives once, as a live notice on the original thread. Jobs with an explicit write-back policy still wait inline. Chat history keeps the original turn and has no separate row for the live result, so clients should hold that response across view switches. See the [gateway chat API](docs/guides/GATEWAY_CHAT_API.md).
