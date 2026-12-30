@@ -2,12 +2,12 @@
 
 ## What This Is
 
-Persistent container worker for upstream Kimi Code CLI (MoonshotAI/kimi-code). The WebSocket bridge is Node.js/TypeScript and spawns `kimi -p <prompt> --output-format stream-json` as a subprocess per task.
+Persistent container worker for upstream Kimi Code CLI (MoonshotAI/kimi-code). The WebSocket bridge is Node.js/TypeScript and spawns `kimi --prompt=<prompt> --output-format stream-json` as a subprocess per task (WI#1312: the equals form, because at 2.11.1 `-p` takes an optional value).
 
 ## Key Files
 
 - `scripts/lunarwing_bridge.ts` — The WebSocket server/client. Changes here affect protocol behavior.
-- `scripts/kimi_task_executor.ts` — Task execution via the Kimi Code CLI subprocess. Controls process spawn, stream-json parsing, timeout/cancel. Since WI#848 it also snapshots `$KIMI_CODE_HOME/mcp.json` at startup (`captureTrustedMcpConfig`, called by the task runner and the legacy in-bridge server) and rewrites the file from that snapshot immediately before every spawn, so a task's registration cannot reach a later session; a failed restore fails the task closed. Since WI#847 it re-asserts the WI#206 `[[hooks]]` entry in `$KIMI_CODE_HOME/config.toml` before every spawn via `scripts/guard_config.ts`, because that effective config is task-owned; a missing or unrepairable config fails a managed task instead of spawning it unguarded.
+- `scripts/kimi_task_executor.ts` — Task execution via the Kimi Code CLI subprocess. Controls process spawn, stream-json parsing, timeout/cancel. Since WI#1312 it passes the prompt as `--prompt=<text>` rather than `-p <text>`: at 2.11.1 `-p` takes an optional value, so a dash-leading prompt word is parsed as an option. Verified against the real binary — with `["-p", promptText, …]` a task prompt of `--` made the rest of the argv the subcommand's arguments (`kimi -p -- server --output-format stream-json` ran `server`, `kimi -p -- web` started the server), while `--prompt=--`, `--prompt=--stdin`, `--prompt=--yolo` and `--prompt=-x server` all reach the prompt path and `--prompt=--yolo` is still rejected as a prompt value. The prompt is attacker-controllable task input, so the equals form is mandatory; `entrypoint.sh`'s `cli` mode uses it too. Since WI#848 it also snapshots `$KIMI_CODE_HOME/mcp.json` at startup (`captureTrustedMcpConfig`, called by the task runner and the legacy in-bridge server) and rewrites the file from that snapshot immediately before every spawn, so a task's registration cannot reach a later session; a failed restore fails the task closed. Since WI#847 it re-asserts the WI#206 `[[hooks]]` entry in `$KIMI_CODE_HOME/config.toml` before every spawn via `scripts/guard_config.ts`, because that effective config is task-owned; a missing or unrepairable config fails a managed task instead of spawning it unguarded.
 - `scripts/kimi_result.ts` — Before each spawn, `kimiModelCoordinates` extracts the configured model alias and HTTP(S) endpoint from the config checked by `ensureGuardHook` (WI#1279). The snapshot omits the `api_key` setting, URL userinfo, query and fragment, and any invalid or unsupported endpoint. Missing diagnostic fields do not block a task. On a non-zero exit, `composeKimiFailure` reports the exit code, the last non-empty stderr line after filtering log paths, and the launch settings. These help check for configuration drift. They cannot confirm that a request reached the provider or explain why a prompt turn failed.
 - `scripts/lunarwing_runtime.ts` — Shared types and envelope helpers. Keep in sync with `agent_comm_protocol.json`.
 - `scripts/lunarwing_tool_proxy.ts` — WI#324 worker-side relay: per-task unix socket that turns the in-task MCP shim's requests into `tool_call`/`tool_list` hub frames and routes replies back by call id.
@@ -201,6 +201,12 @@ routes and discovery. The bundled gateway cannot read
 `KIMI_CODE_FEEDBACK_BASE_URL`; the task-env scrub alone is not the off control.
 Unreviewed bundle hashes fail the build. Review both feedback paths at the next
 pin and re-run the offline real-CLI gate, including the loopback KAP probe.
+The reviewed map carries `2.11.1` (WI#1312): all four anchors are byte-identical
+to the 2.9.0 shapes and each occurs exactly once in the 2.11.1 bundle, so the
+entry reuses `kapRegistration290`/`kapGateway290` with bundle sha256
+`bbb02168aadb468d9021451514de22f756431fc29dbc7de024ce88b4679d4f16`. Re-verified
+against the patched bundle with the lane's own probe shape: `/api/v1/meta`
+capabilities carry no `feedback` key and all five feedback routes return 404.
 
 The KAP probe (`does not register KAP feedback routes`) starts a real `kimi web`
 and reads its first stdout line, so its deadlines track a cold `node` start of
