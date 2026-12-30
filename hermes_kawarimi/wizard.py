@@ -249,8 +249,9 @@ def run_wizard(
     _render_review(mapped, out)
 
     _ask_tenant(plan, out)
+    _ask_force(plan, out)
     _ask_workers(plan, out)
-    _ask_mem0(plan, out)
+    _ask_mem0(plan, out, mapped)
     _ask_copy_dirs(plan, out)
     _ask_start(plan, out)
 
@@ -295,10 +296,21 @@ def _ask_source(plan: ImportPlan, out) -> str:
 
 
 def _ask_tenant(plan: ImportPlan, out) -> None:
-    plan.tenant = _q_text(
-        "Target tenant name (also the owner scope)", default=plan.tenant
-    ).strip()
-    out(f"tenant: {plan.tenant}")
+    answer = _q_text("Target tenant name (also the owner scope)", default=plan.tenant)
+    plan.tenant = answer.strip()
+    out(f"tenant: {plan.tenant or '(none)'}")
+
+
+def _ask_force(plan: ImportPlan, out) -> None:
+    if not plan.tenant.strip():
+        return
+    known = _known_tenants()
+    if plan.tenant not in known:
+        return
+    plan.force = _q_confirm(
+        f"tenant '{plan.tenant}' already exists — reuse it?", default=False
+    )
+    out(f"reuse existing tenant: {plan.force}")
 
 
 def _ask_workers(plan: ImportPlan, out) -> None:
@@ -310,7 +322,10 @@ def _ask_workers(plan: ImportPlan, out) -> None:
     out(f"workers: {', '.join(sorted(picked)) or 'none'}")
 
 
-def _ask_mem0(plan: ImportPlan, out) -> None:
+def _ask_mem0(plan: ImportPlan, out, mapped: MappedAgent | None = None) -> None:
+    """Offer the API read only when the source actually has one behind an API."""
+    if mapped is not None and not _has_api_backed_mem0(mapped):
+        return
     if not _q_confirm(
         "Read an API-backed Mem0 store (platform / self-hosted)?", default=False
     ):
@@ -321,6 +336,11 @@ def _ask_mem0(plan: ImportPlan, out) -> None:
     ).strip()
     plan.mem0_api_base = base
     out(f"mem0 api base: {base or '(none)'}")
+
+
+def _has_api_backed_mem0(mapped: MappedAgent) -> bool:
+    """True when the source reported a Mem0 store that cannot be read on disk."""
+    return any("behind an API" in warning for warning in mapped.warnings)
 
 
 def _ask_copy_dirs(plan: ImportPlan, out) -> None:
