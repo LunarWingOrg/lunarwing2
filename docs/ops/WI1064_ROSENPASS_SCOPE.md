@@ -69,26 +69,66 @@ WireGuard side already needs applies, but a version check is not required.
 
 ## Replacement tracking
 
-- Status: **not shipped** as of NetBird v0.84.1 (2026-12-01) and the
-  v0.85.0-canary (2026-12-03). Both flags are still deprecated-only.
-- Re-check date: **2027-01-05**, and again before tagging 2.2.4.0 if that slips.
-- What to look for: a new `netbird up` flag or env, an account-level default, or
-  an MDM key replacing `rosenpassEnabled`.
-- When it lands: point the plumbing at it and drop the deprecation warning in
-  `TunnelSidecar::start_fresh`; leave the old settings as aliases for one
-  release.
+- Status: **shipped.** NetBird v0.85.0 (stable) added the experimental
+  post-quantum key exchange that replaces Rosenpass: `netbird up` now carries
+  `--enable-pq-mlkem` and `--pq-mlkem-strict` (env `NB_ENABLE_PQ_MLKEM` /
+  `NB_PQ_MLKEM_STRICT`). Peers that support it derive the WireGuard preshared
+  key from a hybrid X25519 + ML-KEM-1024 exchange; others connect classically
+  unless strict mode is on. Enabling it turns Rosenpass off.
+- Re-pointed in [#1188](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1188)
+  (2026-12-30): the sidecar default image moved to the 0.85.0 index and the
+  plumbing now carries `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` /
+  `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT` (both default `false`) as
+  `NB_ENABLE_PQ_MLKEM` / `NB_PQ_MLKEM_STRICT`.
+- Re-check date: **2027-03-01**, or when NetBird promotes ML-KEM out of
+  experimental, whichever is first.
+- What to look for: ML-KEM leaving `[Experimental]`, an account-level default,
+  or an MDM key replacing `mlkemEnabled`.
+- Still true: the old settings stay as aliases for one release, and nothing is
+  switched on implicitly — ML-KEM and its strict mode are both explicit opt-ins,
+  and validation refuses strict without enable as well as ML-KEM combined with
+  Rosenpass.
+
+### Migration checklist (applied in #1188)
+
+- Point the plumbing at the new flags — done (`NB_ENABLE_PQ_MLKEM` /
+  `NB_PQ_MLKEM_STRICT` in the credential env file, only when enabled).
+- Drop the "replacement is in testing" claim from the `TunnelSidecar::start_fresh`
+  warning — done; the Rosenpass branch now names the shipped replacement and the
+  ML-KEM branch states the permissive fallback and the strict refusal.
+- Keep the old settings as aliases for one release — done; the Rosenpass knobs
+  are unchanged and still work against the 0.85.0 pin.
+- Bump the sidecar pin — done, with the previous 0.82.0 digest recorded as the
+  rollback pin in `ic/src/sandbox/tunnel_sidecar.rs`.
+- Preserve tenant intent on regeneration — done; `06-env-generation.sh` reads
+  and re-emits both new booleans verbatim.
 
 ## Operational note
 
-Toggling either setting changes the config hash and recreates the sidecar. The
-peer-identity volume does not change, so no setup key is spent. Do not enable
-Rosenpass together with a manually supplied account PSK expectation: Rosenpass
-uses a supplied PSK as its rendezvous key, and permissive mode is a downgrade
-from PSK-alone only for peers that lack Rosenpass.
+Toggling any of the four settings changes the config hash and recreates the
+sidecar. The peer-identity volume does not change, so no setup key is spent. Do
+not enable Rosenpass together with a manually supplied account PSK expectation:
+Rosenpass uses a supplied PSK as its rendezvous key, and permissive mode is a
+downgrade from PSK-alone only for peers that lack Rosenpass.
+
+ML-KEM is a different mechanism with a different default: permissive ML-KEM
+falls back to classical WireGuard for peers that cannot run the exchange, which
+is not the same as enabling Rosenpass alone. Strict mode blocks traffic to a
+peer until the ML-KEM key is established, so it refuses mixed-version peers —
+never enable it fleet-wide. Enabling ML-KEM displaces Rosenpass, so the two
+cannot be combined and validation rejects the combination.
+
+The host-side gateway tunnel reports the two axes separately: the locally
+configured mechanism and the verified per-peer negotiation result. A local
+opt-in never establishes that a peer negotiated it, and an unidentifiable peer
+or a failed probe is reported as unknown rather than as classical.
 
 ## Release-notes text for v2.2.4.0
 
-> **Rosenpass is upstream-deprecated.** NetBird deprecated Rosenpass in v0.82.0
-> and a replacement is in testing. The new `SANDBOX_TUNNEL_NETBIRD_ROSENPASS`
-> opt-in works today and is permissive by default so mixed-version peers keep
-> connecting, but expect a migration.
+> **Rosenpass is upstream-deprecated; ML-KEM has shipped.** NetBird deprecated
+> Rosenpass in v0.82.0 and shipped the experimental hybrid ML-KEM replacement in
+> v0.85.0. The `SANDBOX_TUNNEL_NETBIRD_ROSENPASS` opt-in still works and stays
+> permissive by default so mixed-version peers keep connecting. The new
+> `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM` opt-in (with
+> `SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM_STRICT`, default off) uses the 0.85.0
+> mechanism; enable one mechanism at a time.
