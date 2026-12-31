@@ -804,10 +804,13 @@ Commands:
                                    INSIDE its container after the smokes, so a
                                    tenant that passed readiness and degraded
                                    under smoke traffic is not reported as a
-                                   clean pass. Read-only. Exit 0 healthy,
-                                   1 regression, 2 probe could not run or a
-                                   worker lane's selection could not be
-                                   confirmed (WI#1316)
+                                   clean pass. Tenant checks are read-only;
+                                   an explicit runtime choice can be saved.
+                                   Exit 0 healthy, 1 regression, 2 setup failure
+                                   or unconfirmed worker selection (WI#1316).
+                                   Missing or non-executable jq or container
+                                   runtime: exit 2 before probing (WI#1328).
+                                   Bad usage or preflight refusal: exit 1
   worker-egress <name>             WI#424 control 1: report the worker egress
                                    allowlist read host-side (network, container
                                    attachment, live nftables chain); exit 1
