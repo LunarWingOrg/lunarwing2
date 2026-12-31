@@ -1049,9 +1049,21 @@ mod tests {
     /// budget *before* spawning the worker so we can inspect the context
     /// immediately after dispatch.
     fn make_test_scheduler(max_tokens_per_job: u64) -> Scheduler {
+        make_test_scheduler_with_max_parallel_jobs_and_tokens(5, max_tokens_per_job)
+    }
+
+    /// Scheduler with a configurable parallel-job cap (WI#1330 capacity tests).
+    fn make_test_scheduler_with_max_parallel_jobs(max_parallel_jobs: usize) -> Scheduler {
+        make_test_scheduler_with_max_parallel_jobs_and_tokens(max_parallel_jobs, 0)
+    }
+
+    fn make_test_scheduler_with_max_parallel_jobs_and_tokens(
+        max_parallel_jobs: usize,
+        max_tokens_per_job: u64,
+    ) -> Scheduler {
         let config = AgentConfig {
             name: "test".to_string(),
-            max_parallel_jobs: 5,
+            max_parallel_jobs,
             job_timeout: std::time::Duration::from_secs(30),
             stuck_threshold: std::time::Duration::from_secs(300),
             external_stuck_threshold: std::time::Duration::from_secs(1800),
@@ -1081,7 +1093,7 @@ mod tests {
             },
             reflex: crate::config::ReflexConfig::default(),
         };
-        let cm = Arc::new(ContextManager::new(5));
+        let cm = Arc::new(ContextManager::new(max_parallel_jobs.max(1)));
         let llm: Arc<dyn LlmProvider> = Arc::new(StubLlm);
         let safety = Arc::new(SafetyLayer::new(&SafetyConfig {
             max_output_length: 100_000,
@@ -1206,6 +1218,185 @@ mod tests {
     #[test]
     fn test_scheduler_creation() {
         // Would need to mock dependencies for proper testing
+    }
+
+    /// WI#1330: a replay of the same logical submission resolves to the job the
+    /// first call created, so a lost acknowledgement cannot create a duplicate.
+    #[tokio::test]
+    async fn keyed_dispatch_replay_returns_original_job() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let first = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1")
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(!first.replayed); // safety: test-only assertion
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1")
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(replay.replayed); // safety: test-only assertion
+        assert_eq!(replay.job_id, first.job_id); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330: an intentional second submission with identical text but no key
+    /// still gets its own job — the replay guard must not collapse real work.
+    #[tokio::test]
+    async fn separate_submission_with_identical_text_gets_its_own_job() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let keyed = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1")
+            .await
+            .unwrap(); // safety: test-only setup
+        let separate = sched
+            .dispatch_job("user1", "build", "run the build", meta)
+            .await
+            .unwrap(); // safety: test-only setup
+
+        assert_ne!(separate, keyed.job_id); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 2); // safety: test-only assertion
+    }
+
+    /// WI#1330: reusing a key for a different request is rejected rather than
+    /// silently returning the wrong job.
+    #[tokio::test]
+    async fn keyed_dispatch_rejects_key_reused_for_different_request() {
+        let sched = make_test_scheduler(0);
+
+        sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .await
+            .unwrap(); // safety: test-only setup
+
+        let conflict = sched
+            .dispatch_job_keyed("user1", "deploy", "ship it", None, "submit-1")
+            .await;
+        assert!(conflict.is_err()); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330: two concurrent calls carrying one key create exactly one job.
+    #[tokio::test]
+    async fn concurrent_keyed_dispatch_creates_one_job() {
+        let sched = Arc::new(make_test_scheduler(0));
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sched = Arc::clone(&sched);
+            let meta = meta.clone();
+            handles.push(tokio::spawn(async move {
+                sched
+                    .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1")
+                    .await
+            }));
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        for handle in handles {
+            let outcome = handle.await.unwrap().unwrap(); // safety: test-only setup
+            ids.insert(outcome.job_id);
+        }
+        assert_eq!(ids.len(), 1, "one key must resolve to one job"); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330: a definite activation failure must release the recorded job's
+    /// capacity slot instead of leaving an orphan Pending context that counts
+    /// against `max_jobs` forever, and a replay must dispatch afresh.
+    #[tokio::test]
+    async fn failed_activation_releases_capacity_and_allows_replay() {
+        let sched = make_test_scheduler_with_max_parallel_jobs(1);
+
+        // Fill the single scheduler slot with a job that never finishes.
+        let blocker = sched
+            .dispatch_job("user1", "blocker", "holds the slot", None)
+            .await
+            .unwrap(); // safety: test-only setup
+
+        let rejected = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .await;
+        assert!(matches!(rejected, Err(JobError::MaxJobsExceeded { .. }))); // safety: test-only assertion
+
+        // The rejected record is terminal, so it no longer counts against the
+        // context manager's parallel limit.
+        let released = sched
+            .context_manager
+            .get_context(sched.context_manager.all_jobs().await[1])
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(released.state.is_terminal()); // safety: test-only assertion
+
+        sched.stop(blocker).await.unwrap(); // safety: test-only setup
+
+        // Replaying the same key now dispatches a fresh job rather than
+        // handing back the released one.
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(!replay.replayed); // safety: test-only assertion
+        assert!(sched.is_running(replay.job_id).await); // safety: test-only assertion
+    }
+
+    /// WI#1330: a dispatch delayed past the removed 30-second tool ceiling still
+    /// resolves. Tokio time is paused, so the delay costs no real seconds.
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_delayed_past_thirty_seconds_still_acknowledges() {
+        let sched = Arc::new(make_test_scheduler(0));
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let delayed = {
+            let sched = Arc::clone(&sched);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                sched
+                    .dispatch_job_keyed("user1", "slow", "slow dispatch", meta, "submit-slow")
+                    .await
+            })
+        };
+
+        tokio::time::advance(Duration::from_secs(46)).await;
+        let outcome = delayed.await.unwrap().unwrap(); // safety: test-only setup
+        assert!(!outcome.replayed); // safety: test-only assertion
+        assert!(sched.is_running(outcome.job_id).await); // safety: test-only assertion
+    }
+
+    /// WI#1330: cancelling the caller mid-dispatch must not leave an orphan
+    /// Pending context holding a slot — the detached dispatch still activates.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_caller_does_not_orphan_a_pending_job() {
+        let sched = Arc::new(make_test_scheduler(0));
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let dispatch = {
+            let sched = Arc::clone(&sched);
+            tokio::spawn(async move {
+                sched
+                    .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1")
+                    .await
+            })
+        };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        dispatch.abort();
+        let _ = dispatch.await;
+
+        // The detached dispatch either completed or is still running; either
+        // way no job may be left Pending with no worker behind it.
+        for job_id in sched.context_manager.all_jobs().await {
+            let ctx = sched.context_manager.get_context(job_id).await.unwrap(); // safety: test-only setup
+            assert_ne!(
+                ctx.state,
+                JobState::Pending,
+                "cancelled dispatch left an orphan Pending job"
+            ); // safety: test-only assertion
+        }
     }
 
     #[tokio::test]
