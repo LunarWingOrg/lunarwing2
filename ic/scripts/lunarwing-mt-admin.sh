@@ -795,7 +795,10 @@ Commands:
                                    clean pass. Read-only. Exit 0 healthy,
                                    1 regression, 2 probe could not run or a
                                    worker lane's selection could not be
-                                   confirmed (WI#1316)
+                                   confirmed (WI#1316). A missing jq or an
+                                   unavailable container runtime is exit 2
+                                   reported before any surface is probed
+                                   (WI#1328); bad usage still exits 1
   worker-egress <name>             WI#424 control 1: report the worker egress
                                    allowlist read host-side (network, container
                                    attachment, live nftables chain); exit 1
