@@ -477,6 +477,14 @@ pub struct ChannelSettings {
     #[serde(default)]
     pub wasm_channel_owner_actor_ids: std::collections::HashMap<String, String>,
 
+    /// Per-channel explicit delivery targets for owner-scoped autonomous push.
+    ///
+    /// Required for push on channels with no owner actor ID: no inbound message
+    /// can qualify as the owner there, so the learned routing target is never
+    /// stamped (WI#1333). Key: channel name, Value: channel-specific target.
+    #[serde(default)]
+    pub wasm_channel_owner_routing_targets: std::collections::HashMap<String, String>,
+
     /// Enabled WASM channels by name.
     /// Channels not in this list but present in the channels directory will still load.
     /// This is primarily used by the setup wizard to track which channels were configured.
@@ -527,6 +535,7 @@ impl Default for ChannelSettings {
             xmpp_max_messages_per_hour: None,
             wasm_channel_owner_ids: std::collections::HashMap::new(),
             wasm_channel_owner_actor_ids: std::collections::HashMap::new(),
+            wasm_channel_owner_routing_targets: std::collections::HashMap::new(),
             wasm_channels: Vec::new(),
             wasm_channels_enabled: true,
             wasm_channels_dir: None,
