@@ -2342,6 +2342,63 @@ mod tests {
         assert!(untouched.completed_at.is_none()); // safety: test-only assertion
     }
 
+    /// WI#1332: the recheck must not delay the slot or the replay key. The
+    /// expired job never starts, an explicit retry with the same key starts
+    /// exactly one replacement worker, and recovery still cancels the original
+    /// row once its insert becomes visible.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn expired_dispatch_rechecks_while_a_retry_reuses_slot_and_key() {
+        use crate::db::JobStore;
+
+        let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        store
+            .arm_late_insert(JobContext::with_user("alice", "slow", "build"))
+            .await;
+        store.delay_saves(Duration::from_secs(45));
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let refused = sched
+            .dispatch_job_keyed(
+                "alice",
+                "slow",
+                "build",
+                meta.clone(),
+                "key",
+                Some(deadline),
+            )
+            .await
+            .expect_err("expired dispatch");
+        assert!(refused.to_string().contains("deadline expired")); // safety: test-only assertion
+        let id = sched.context_manager.all_jobs().await[0];
+        let released = sched.context_manager.get_context(id).await.unwrap(); // safety: test-only setup
+        assert!(Scheduler::is_released_dispatch(&released)); // safety: test-only assertion
+        assert!(released.started_at.is_none()); // safety: test-only assertion
+
+        // The slot and the key are free immediately, while recovery is still
+        // rechecking the original ID.
+        store.delay_saves(Duration::ZERO);
+        let retry = sched
+            .dispatch_job_keyed("alice", "slow", "build", meta, "key", None)
+            .await
+            .expect("the released slot and key must be reusable");
+        assert!(!retry.replayed); // safety: test-only assertion
+        assert_ne!(retry.job_id, id); // safety: test-only assertion
+        assert_eq!(sched.running_count().await, 1, "exactly one worker"); // safety: test-only assertion
+        assert!(sched.is_running(retry.job_id).await); // safety: test-only assertion
+        assert!(!sched.is_running(id).await, "the expired job never starts"); // safety: test-only assertion
+
+        // Recovery stays on the original ID and cancels the late insert.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let saved = store.get_job(id).await.unwrap().unwrap(); // safety: test-only setup
+        assert_eq!(saved.state, JobState::Cancelled); // safety: test-only assertion
+        assert!(saved.started_at.is_none()); // safety: test-only assertion
+        assert_eq!(
+            store.get_agent_job_failure_reason(id).await.unwrap(),
+            released.transitions.last().and_then(|t| t.reason.clone())
+        ); // safety: test-only assertion
+    }
+
     /// WI#1330 BNT-3: admission past the deadline is refused, and the recorded
     /// job is released so it stops holding a slot. Paused Tokio time means the
     /// 45-second delay inside `save_job` costs no real seconds.
