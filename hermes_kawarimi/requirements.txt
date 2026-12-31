@@ -6,3 +6,5 @@ pyyaml
 # Secrets crypto + live tenant DB writes (reused from lunarwing_mt_onboard.secrets_ops)
 cryptography
 psycopg2-binary
+# libSQL tenant populate: the only writer that can maintain libsql_vector_idx()
+libsql==0.1.11
