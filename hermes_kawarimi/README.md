@@ -132,7 +132,7 @@ any previous separate result row untouched. After correcting the source, a
 subsequent import can associate the output and retire that separate row.
 
 When timestamps tie, Hermes orders messages by source id. PostgreSQL uses
-`write_order` (migration V29) and local libSQL uses `rowid`. Before writing
+`write_order` (migration V29) and libSQL uses `rowid`. Before writing
 tied calls or results, the loader records the existing order, including native
 messages. A repaired call stays with its exchange, even when a later native
 question has the same timestamp. If an earlier repair displaced the answer, re-import
@@ -267,8 +267,7 @@ documents. It commits the chunks and `indexed_at` together. Full-text search
 works immediately, even with NULL embeddings. An identical indexed re-import
 keeps the existing chunks. Internal engine runtime and mission paths are excluded.
 
-**Managed default:** mt-admin renders a PostgreSQL tenant without embedding
-settings. The importer reads only the provisioned tenant environment. It
+**Managed default:** mt-admin renders a tenant without embedding settings. The importer reads only the provisioned tenant environment. It
 enables embeddings for `true`, `1`, `yes` or `on`, ignoring case and surrounding
 whitespace. Otherwise it makes no embedding requests. Configure the
 tenant's embedding provider and model for runtime backfill, including when
@@ -286,46 +285,63 @@ produce warnings and leave NULL vectors for backfill.
 
 ## libSQL tenants
 
-**Still refused for managed imports, with the reason traced.** The managed
-`--apply` path requires PostgreSQL. The loader refuses `libsql`, `turso`,
-`sqlite`, any non-canonical `DATABASE_BACKEND` and remote replicas
-(`LIBSQL_URL`), even with `--force`. `hermes_kawarimi/libsql_path.py`
-classifies the tenant environment, lists missing prerequisites and reports
-differences in embedding settings. `libsql_path_tests.py` checks PostgreSQL
-acceptance and refusal of unsupported configurations.
+**Provisioned on request; everything else stays refused.** A managed
+`--apply` import populates PostgreSQL and a tenant that mt-admin provisioned
+with `--database-backend libsql-local`. It still refuses `libsql`, `turso`,
+`sqlite` and any other `DATABASE_BACKEND` on a tenant mt-admin did **not**
+provision that way, and it still refuses remote replicas (`LIBSQL_URL`), even
+with `--force`. `hermes_kawarimi/libsql_path.py` classifies the tenant
+environment, lists missing prerequisites and reports differences in embedding
+settings. `libsql_path_tests.py` checks PostgreSQL acceptance, acceptance of a
+provisioned local tenant and refusal of everything else.
 
-The **writer** prerequisite is closed: `hermes_kawarimi/libsql_store.py`
-populates a libSQL tenant through the `libsql` driver, which maintains the
-runtime's `libsql_vector_idx()` index. What remains open is **provisioning**
-(mt-admin cannot create a libSQL tenant) and **live verification** (no managed
-libSQL tenant, remote replica or rehearsal host exists to run acceptance 2
-against), so the managed refusal stays in place.
+The **provisioning** and **writer** prerequisites are closed: mt-admin creates
+a libSQL-local tenant on request, and `hermes_kawarimi/libsql_store.py`
+populates it through the `libsql` driver, which maintains the runtime's
+`libsql_vector_idx()` index. What remains open is **live verification** (no
+managed libSQL tenant, remote replica or rehearsal host exists to run
+acceptance 2 against) and the **remote replica** path.
 
-### 1. Provisioning — mt-admin cannot create a libSQL tenant
+### 1. Provisioning — `add-tenant --database-backend libsql-local`
 
-`ic/scripts/mt-admin-lib/06-env-generation.sh:1641` renders
-`DATABASE_BACKEND=postgres` and a PostgreSQL `DATABASE_URL` into every tenant
-env, unconditionally. There is no backend option on `add-tenant`
-(`ic/scripts/lunarwing-mt-admin.sh:330`) and no libSQL env render at all, so
-`LIBSQL_PATH` / `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` never reach a managed tenant.
-The only database lifecycle verbs are `start-pg` / `stop-pg`
-(`ic/scripts/lunarwing-mt-admin.sh:574`), so the populate window the loader needs
-(`stop-writers` → `stop-tenant` → `start-pg`) has no libSQL equivalent.
+`ic/scripts/lunarwing-mt-admin.sh` accepts `--database-backend
+{postgres,libsql-local}` on `add-tenant` and `add-tenants`, and refuses anything
+else before any tenant state exists. The choice is recorded in the port
+registry (`database_backend`), which is what every later read uses:
 
-To provision the intended backend, mt-admin would need:
-
-- a backend choice on `add-tenant` (or an explicit `LUNARWING_MT_DATABASE_BACKEND`)
-  that renders `DATABASE_BACKEND=libsql`, `LIBSQL_PATH=<state dir>/lunarwing.db`
+- `ic/scripts/mt-admin-lib/06-env-generation.sh` renders
+  `DATABASE_BACKEND=libsql`, `LIBSQL_PATH=<state dir>/lunarwing.db`
   (`ic/src/config/database.rs::default_libsql_path` uses
-  `LUNARWING_BASE_DIR/lunarwing.db`) and, for a replica, `LIBSQL_URL` plus a
-  `LIBSQL_AUTH_TOKEN` delivered through the existing secret-bearing env path —
-  never argv;
-- a libSQL quiesce verb, because the daemon owns the database file and a writer
-  must not race populate. `start-pg` / `stop-pg` are PostgreSQL-only today.
+  `LUNARWING_BASE_DIR/lunarwing.db`), no `DATABASE_URL`, no PostgreSQL password
+  and no `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN`;
+- the same file writes `LUNARWING_MT_DATABASE_BACKEND=libsql-local`. That marker
+  is the importer's only proof that the tenant was provisioned for libSQL: a
+  libSQL env without it is classified `unknown` and stays refused, so an
+  unexpected backend is never populated;
+- `ic/scripts/mt-admin-lib/11-postgres.sh` short-circuits every PostgreSQL
+  lifecycle verb for such a tenant (`start-pg`, `stop-pg`, reset, image status)
+  and refuses the ones that would otherwise report a result they cannot
+  produce (`rotate-pg-password`, `backup`, `restore`, `tenant psql`, image
+  refresh). `status` prints the backend and whether the database file exists;
+- `mt-admin database-backend <name>` prints the recorded choice.
+
+**No libSQL quiesce verb is needed.** The daemon owns the database file, so the
+populate window is `stop-writers` → `stop-tenant` and nothing else: with the
+tenant stopped nothing can write to the file, and there is no separate service
+to bring back up. `loader.py` therefore issues no `start-pg` for a libSQL tenant
+and never owns a database it would have to stop.
+
+A tenant's backend cannot be changed after allocation: re-running `add-tenant`
+with a different `--database-backend` is refused by the registry, because
+neither the PostgreSQL data volume nor the libSQL file would follow the switch.
+Remove the tenant and add it again instead. A tenant created before WI#1318 has
+no `database_backend` field and reads as PostgreSQL, so nothing existing
+changes behaviour.
 
 For `--force` reuse, `loader.preflight` checks the existing environment and
-refuses libSQL **before** provisioning. The loader also checks the rendered
-environment after provisioning, before starting the daemon.
+refuses an unprovisioned libSQL env **before** provisioning. The loader also
+checks the rendered environment after provisioning, before starting the daemon,
+and requires the `libsql` driver up front for a libSQL plan.
 
 ### 2. Writes — the vector-index-compatible writer (`libsql_store.py`)
 
@@ -454,27 +470,34 @@ verification step. The required sequence is:
    content, owner and agent scope. Run scoped full-text and vector queries
    on both, checking that other owners and agents cannot see the import.
 
-`libsql_store.compare_replica(primary, replica)` is a partial comparison of
-two quiescent **local files**. `report.matches` covers table counts, selected
-ownership and parent IDs, document text and index markers, chunk positions,
-text and embeddings, and vector index presence and recorded dimension.
-Differences identify tables and rows without printing memory text. Matching
-files cannot prove a primary commit, synchronization or working search.
+`libsql_store.compare_replica(primary, replica)` compares two quiescent
+**local files**. `report.matches` covers table counts, every column of
+`memory_documents`, `memory_chunks`, `conversations`,
+`conversation_messages`, `settings` and `job_events` (so a message-text-only
+change under an unchanged id is a difference), the selected `agent_jobs`
+columns, and vector index presence and recorded dimension. Differences
+identify tables and rows without printing memory text. Matching files still
+cannot prove a primary commit, synchronization or working search: those need
+independent scoped reads on the real primary and a fresh replica, after commit
+and after a restart.
 
-### What lands the support
+### What still lands the full support
 
-1. mt-admin backend option + libSQL env render + a libSQL quiesce verb, and a
-   `loader.py` branch that reaches `libsql_store` instead of refusing.
-2. `libsql-remote-replica` builds for the rehearsal host and delegated writes
+1. `libsql-remote-replica` builds for the rehearsal host and delegated writes
    through the primary, so a replica tenant stops being refused.
-3. Live acceptance 2 on a real managed tenant and replica: search, identical
+2. Live acceptance 2 on a real managed tenant and replica: search, identical
    re-import, rollback, tenant isolation, and a primary/replica comparison after
    commit and after restart.
+3. Acceptance 3: the separately authorized supervised skill rehearsal.
 
-The local writer tests cover indexed vector writes, full-text projection,
-re-import, owner conflicts, tied history repair, rollback, the wrong-dimension
-case and local snapshot differences. `loader_tests.py::BackendSelectionTest`
-checks that managed imports still require PostgreSQL.
+The writer tests cover indexed vector writes, full-text projection, re-import,
+owner conflicts, tied history repair, rollback, the wrong-dimension case and
+local snapshot differences. `loader_tests.py::BackendSelectionTest` checks that
+an unprovisioned libSQL env is still refused, and
+`loader_tests.py::LibSqlImportTest` that a provisioned one is populated with no
+PostgreSQL verb at all. `ic/scripts/tests/test-mt-admin-libsql-backend.sh`
+covers the mt-admin side: deliberate provisioning, the refusals, and the
+PostgreSQL verbs staying off a libSQL tenant.
 
 ## Workspace files
 
