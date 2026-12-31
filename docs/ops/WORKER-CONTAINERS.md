@@ -2450,6 +2450,28 @@ v2 config file is `config/opencode2.json` (`providers` map,
 (opencode 10001, kimi 10002) so both opencode lanes keep separate
 userns identities on one host.
 
+**Headless build (WI#1331).** The builder stage runs
+`bun run build -- --single --skip-web-ui`. At the v2.7.0 pin
+`packages/cli/script/build.ts` always calls `buildAppArchive()`, and
+`packages/cli/script/app-assets.ts` requires a built Rune Web bundle
+(`packages/desktop/target/web`, four assets: `index.html`, `boot.js`,
+`app.js`, `app_bg.wasm`) unless it is told to skip it — so the previous
+`--single`-only invocation aborted the first protected master build after
+!3617 (candidate 294582, builder step 18/19) with `Rune Web bundle not
+found at /build/opencode/packages/desktop/target/web`, before any binary,
+candidate digest or filesystem export existed. `--skip-web-ui` selects an
+empty app archive before that lookup; nothing builds or fetches the desktop
+artifact. The worker talks to the headless server through the SDK and never
+serves the browser interface, so the empty archive is the correct profile.
+`.gitlab/go/dockerfile-parse` pins the exact command (`guardedBuild`) and
+refuses any other `RUN` whose argument list starts `bun run build -- --`
+with a headless diagnostic; the client package's own `bun run build` has no
+`--` and stays allowed. Version injection, deterministic bundling
+(`prepare_reproducible_build.py`), the v1 lane's defaults and every worker
+isolation control are unchanged. The protected candidate, uncached-rebuild
+digest match, SSH probe, negative control, scan and independent verification
+still have to run on the corrected tree.
+
 OpenCode 2 **image builds require Podman >= 4.5.0** (the first release
 vendoring Buildah 1.30.0, which added inline `RUN --network`; Podman 4.4.4
 still vendors Buildah 1.29.0). This is independent of the >= 4.6 Quadlet

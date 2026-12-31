@@ -16,12 +16,21 @@ import (
 )
 
 const (
-	wrapperBinary   = "COPY --from=builder /out/bin/opencode /usr/local/lib/opencode2/opencode"
-	wrapperScan     = "RUN install -D -m 0755 /app/scripts/opencode-exposure-guard.sh /usr/local/bin/opencode && python3 /app/scripts/exposure_policy_assert.py --lane /app --profile opencode2 --binary /usr/local/lib/opencode2/opencode"
-	filesystem      = "RUN python3 /app/scripts/exposure_policy_assert.py --lane /app --profile opencode2 --image-filesystem"
-	compileCopy     = "COPY scripts/compile_out_remote_tunnel.py /build/compile_out_remote_tunnel.py"
-	compileRun      = "RUN python3 /build/compile_out_remote_tunnel.py /build/opencode"
-	guardedBuild    = "RUN OPENCODE_VERSION=\"${OPENCODE_VERSION#v}\" bun run build -- --single"
+	wrapperBinary = "COPY --from=builder /out/bin/opencode /usr/local/lib/opencode2/opencode"
+	wrapperScan   = "RUN install -D -m 0755 /app/scripts/opencode-exposure-guard.sh /usr/local/bin/opencode && python3 /app/scripts/exposure_policy_assert.py --lane /app --profile opencode2 --binary /usr/local/lib/opencode2/opencode"
+	filesystem    = "RUN python3 /app/scripts/exposure_policy_assert.py --lane /app --profile opencode2 --image-filesystem"
+	compileCopy   = "COPY scripts/compile_out_remote_tunnel.py /build/compile_out_remote_tunnel.py"
+	compileRun    = "RUN python3 /build/compile_out_remote_tunnel.py /build/opencode"
+	guardedBuild  = "RUN OPENCODE_VERSION=\"${OPENCODE_VERSION#v}\" bun run build -- --single --skip-web-ui"
+	// WI#1331: the pinned v2.7.0 CLI build resolves the Rune Web bundle
+	// (packages/desktop/target/web) unless upstream is told to skip it, so a
+	// --single-only invocation aborts before a binary exists. The prefix marks
+	// the CLI build's `--` argument list — `bun run build -- --single`,
+	// whatever order the flags come in — so anything carrying it that is not
+	// the reviewed headless command is refused with a precise diagnostic
+	// instead of falling through to the generic compile-out check. The client
+	// package's own `bun run build` has no `--` and stays allowed.
+	cliBuildPrefix  = "bun run build -- --"
 	dependencyModes = "RUN chmod -R a-s,a-w /app/node_modules"
 	runtimeSmoke    = "RUN --network=none bash /app/scripts/runtime_smoke_entrypoint.sh"
 	anchorArg       = "ARG LUNARWING_WRAPPER_SHA256="
@@ -260,9 +269,11 @@ func (s *policyState) process(line parsedLine, index int) error {
 		s.compileRan = true
 	case sameInstruction(line, guardedBuild):
 		if s.stageName != "builder" || !s.compileRan {
-			return fmt.Errorf("Dockerfile must run the OpenTunnel compile-out in AS builder before bun run build -- --single")
+			return fmt.Errorf("Dockerfile must run the OpenTunnel compile-out in AS builder before '%s'", guardedBuild)
 		}
 		s.guarded = true
+	case line.name == "RUN" && strings.Contains(canonicalInstruction(line.text), cliBuildPrefix):
+		return fmt.Errorf("Dockerfile must build the OpenCode CLI headless with exactly '%s' (WI#1331: a --single-only build needs the Rune Web bundle)", guardedBuild)
 	case sameInstruction(line, wrapperBinary):
 		s.binaryStage = s.stage
 	case sameInstruction(line, wrapperScan):

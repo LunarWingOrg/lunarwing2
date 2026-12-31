@@ -38,7 +38,10 @@ function sessionPermissions() {
 
 COMPILE_OUT_COPY = "COPY scripts/compile_out_remote_tunnel.py /build/compile_out_remote_tunnel.py\n"
 COMPILE_OUT_RUN = "RUN python3 /build/compile_out_remote_tunnel.py /build/opencode\n"
-BUILD_RUN = 'RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single\n'
+BUILD_RUN = 'RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single --skip-web-ui\n'
+# WI#1331: the --single-only command the protected candidate build died on
+# (app-assets.ts wants a Rune Web bundle). The parser must still refuse it.
+WEB_UI_BUILD_RUN = 'RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single\n'
 READONLY_RUN = "RUN chmod -R a-w /app/scripts /app/config /app/entrypoint.sh /app/entrypoint-split.sh /app/health_server.py /app/agent_comm_protocol.json\n"
 DEPENDENCY_MODES_RUN = "RUN chmod -R a-s,a-w /app/node_modules\n"
 RUNTIME_SMOKE_RUN = "RUN --network=none bash /app/scripts/runtime_smoke_entrypoint.sh\n"
@@ -621,6 +624,25 @@ class WorkerExposurePolicyGuardTests(unittest.TestCase):
                 dockerfile.write_text(mutated, encoding="utf-8")
                 result = self.run_guard(self.root)
                 self.assert_compile_out_failure(result)
+
+    def test_dockerfile_builder_build_must_be_headless(self):
+        # WI#1331: the pinned v2.7.0 CLI build needs a Rune Web bundle unless
+        # upstream is told to skip it, so the --single-only command has to fail
+        # the parser with the headless diagnostic rather than reach the
+        # protected candidate build. The reordered flags keep --single too.
+        dockerfile = self.root / "opencode2.4lunarwing" / "Dockerfile"
+        original = dockerfile.read_text()
+        self.assertIn(BUILD_RUN, original)
+        for name, build in {
+            "web-ui": WEB_UI_BUILD_RUN,
+            "reordered": BUILD_RUN.replace("--single --skip-web-ui", "--skip-web-ui --single"),
+            "extra-flag": BUILD_RUN.rstrip("\n") + " --baseline\n",
+        }.items():
+            with self.subTest(name=name):
+                dockerfile.write_text(original.replace(BUILD_RUN, build), encoding="utf-8")
+                result = self.run_parser(self.root)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("must build the OpenCode CLI headless", result.stderr)
 
     def test_dockerfile_compile_out_requires_exact_source_copy(self):
         dockerfile = self.root / "opencode2.4lunarwing" / "Dockerfile"
