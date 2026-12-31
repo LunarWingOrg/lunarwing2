@@ -98,15 +98,6 @@ enum DispatchAdmission {
     },
 }
 
-/// What a re-read of the original job ID says about an unacknowledged insert
-/// after a cancellation write matched no row (WI#1332).
-enum Recheck {
-    /// History needs no further writes: no row, or one the guard would refuse.
-    Settled,
-    /// An insert may still land, so the next attempt must try again.
-    Unsettled,
-}
-
 fn dispatch_expired(id: Uuid) -> JobError {
     JobError::Failed {
         id,
@@ -769,10 +760,11 @@ impl Scheduler {
     ///
     /// A guarded update that matches no row is not final on its own: the
     /// dispatch may have expired while `save_job` was still in flight, so the
-    /// insert can become visible after this update ran (WI#1332). Each such
-    /// result re-reads the original ID inside the same attempt, so the next
-    /// attempt cancels a row that landed late. Stopping stays bounded: a row
-    /// that never appears costs the whole budget and nothing more.
+    /// insert can become visible after this update ran (WI#1332). Every such
+    /// result therefore re-reads the original job ID inside the same attempt,
+    /// and the next attempt re-runs the guarded update. Stopping stays bounded:
+    /// a row that never appears costs the whole budget and nothing more, while
+    /// a row the guard would refuse settles immediately.
     async fn persist_dispatch_cancellation(
         store: Arc<dyn Database>,
         job_id: Uuid,
@@ -787,11 +779,8 @@ impl Scheduler {
             match tokio::time::timeout(Duration::from_secs(timeout), write).await {
                 Ok(Ok(true)) => return,
                 Ok(Ok(false)) => {
-                    // An absent or already transitioned row needs no further
-                    // writes; only a late insert does.
-                    match Self::recheck_cancelled_dispatch(&store, job_id, timeout).await {
-                        Recheck::Settled => return,
-                        Recheck::Unsettled => {}
+                    if Self::dispatch_cancellation_settled(&store, job_id, timeout).await {
+                        return;
                     }
                 }
                 Ok(Err(error)) => {
@@ -805,38 +794,42 @@ impl Scheduler {
         tracing::warn!(%job_id, "Dispatch cancellation retries exhausted; history may still show pending");
     }
 
-    /// Re-read the original job ID after a zero-row cancellation write.
+    /// Re-read the original job ID after a cancellation write matched no row.
     ///
-    /// `Settled` means history needs no further writes: the row is absent or no
-    /// longer the original `direct`, `pending`, never-started row. `Unsettled`
-    /// means an insert may still land, so the next attempt re-runs the guarded
-    /// update. The `timeout` bounds the read like the write it follows.
-    async fn recheck_cancelled_dispatch(
+    /// `true` means history needs no further writes: a row exists that the
+    /// guarded update would refuse anyway, because it already carries a newer
+    /// state or a start or completion timestamp. `false` means the outcome is
+    /// still open — no row yet, an unreadable store, or a read that timed out —
+    /// so the next attempt re-runs the guarded update. The `timeout` bounds the
+    /// read like the write it follows.
+    async fn dispatch_cancellation_settled(
         store: &Arc<dyn Database>,
         job_id: Uuid,
         timeout: u64,
-    ) -> Recheck {
+    ) -> bool {
         let read = store.get_job(job_id);
         let row = match tokio::time::timeout(Duration::from_secs(timeout), read).await {
             Ok(Ok(row)) => row,
             Ok(Err(error)) => {
                 tracing::warn!(%job_id, "Cannot recheck dispatch cancellation: {error}");
-                return Recheck::Unsettled;
+                return false;
             }
             Err(_) => {
                 tracing::warn!(%job_id, timeout, "Timed out rechecking dispatch cancellation");
-                return Recheck::Unsettled;
+                return false;
             }
         };
         match row {
-            Some(ctx) if Self::is_cancellable_dispatch_row(&ctx) => Recheck::Unsettled,
+            // Still the original never-started dispatch: the next attempt owns it.
+            Some(ctx) if Self::is_cancellable_dispatch_row(&ctx) => false,
             Some(_) => {
                 tracing::debug!(%job_id, "Dispatch cancellation recheck found a settled row");
-                Recheck::Settled
+                true
             }
+            // No row yet is exactly the late-insert window, so keep the budget.
             None => {
-                tracing::debug!(%job_id, "Dispatch cancellation recheck found no row");
-                Recheck::Settled
+                tracing::debug!(%job_id, "Dispatch cancellation recheck found no row yet");
+                false
             }
         }
     }
