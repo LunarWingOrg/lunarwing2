@@ -611,7 +611,10 @@ mod tests {
             wasm_channel_owner_ids: HashMap::new(),
             wasm_channel_owner_actor_ids: HashMap::new(),
             wasm_channel_owner_routing_targets: HashMap::from([
-                ("xmpp".to_string(), "  room@conference.example  ".to_string()),
+                (
+                    "xmpp".to_string(),
+                    "  room@conference.example  ".to_string(),
+                ),
                 ("weechat".to_string(), "   ".to_string()),
             ]),
             tool_activity: false,

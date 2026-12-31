@@ -1216,10 +1216,7 @@ enum OwnerPushBlocker {
 
 impl OwnerPushBlocker {
     /// Classify the channel's current owner-identification configuration.
-    fn classify(
-        owner_actor_id: Option<&str>,
-        owner_routing_target: Option<&str>,
-    ) -> Option<Self> {
+    fn classify(owner_actor_id: Option<&str>, owner_routing_target: Option<&str>) -> Option<Self> {
         if owner_routing_target.is_some() {
             // An explicit target makes owner identification irrelevant for push.
             return None;
@@ -1253,9 +1250,7 @@ fn warn_if_owner_push_unconfigured(
     owner_actor_id: Option<&str>,
     owner_routing_target: Option<&str>,
 ) {
-    if let Some(blocker) =
-        OwnerPushBlocker::classify(owner_actor_id, owner_routing_target)
-    {
+    if let Some(blocker) = OwnerPushBlocker::classify(owner_actor_id, owner_routing_target) {
         tracing::warn!(
             channel = %channel_name,
             blocker = ?blocker,
@@ -1283,7 +1278,7 @@ fn configured_owner_routing_target(
         return Ok(None);
     }
     validate_owner_routing_target(channel_name, target)
-        .map(Some)
+        .map(|()| Some(target.to_string()))
         .map_err(|reason| missing_routing_target_error(channel_name, reason))
 }
 
@@ -1756,10 +1751,9 @@ impl WasmChannel {
     /// exists, the error names the actual blocker instead of advising an action
     /// the code cannot recognize (WI#1333).
     async fn resolve_owner_push_target(&self) -> Result<String, ChannelError> {
-        if let Some(target) = configured_owner_routing_target(
-            &self.name,
-            self.owner_routing_target.as_deref(),
-        )? {
+        if let Some(target) =
+            configured_owner_routing_target(&self.name, self.owner_routing_target.as_deref())?
+        {
             return Ok(target);
         }
 
@@ -4687,6 +4681,7 @@ mod tests {
         WasmChannelHealthState, is_weechat_wait_endpoint, resolve_owner_broadcast_target,
         run_poll_tick, status_to_wit, uses_owner_broadcast_target,
     };
+    use crate::error::ChannelError;
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
     use crate::tools::wasm::{ResourceLimits, WorkspaceReader};
@@ -8183,10 +8178,8 @@ mod tests {
 
     #[tokio::test]
     async fn blank_owner_routing_target_is_ignored() {
-        let channel =
-            create_test_channel_with_owner_scope("owner-scope").with_owner_routing_target(Some(
-                "   ".to_string(),
-            ));
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_routing_target(Some("   ".to_string()));
         *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
 
         let target = channel
