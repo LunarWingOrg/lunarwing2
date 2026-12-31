@@ -149,16 +149,33 @@ so it survives any future loopback tightening.
 
 ```bash
 # after the browser smoke AND the external-worker smoke
-if ! sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
-  rc=$?
+if [[ -z "${tenant:-}" ]]; then
+  echo "post-smoke probe not run: no tenant name"   # dispatch would exit 1
   VERIFY_OK=false
-  if (( rc == 2 )); then
-    echo "post-smoke probe inconclusive — could not run, or a worker lane's selection could not be confirmed; not a clean pass"
-  else
-    echo "post-smoke regression: tenant degraded under smoke traffic"
-  fi
+elif sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
+  rc=0
+else
+  rc=$?          # capture BEFORE any negation — see the trap below
+fi
+
+if (( rc == 0 )); then
+  echo "post-smoke probe: healthy and fully covered"
+elif (( rc == 2 )); then
+  VERIFY_OK=false
+  echo "post-smoke probe inconclusive — could not run, or a worker lane's selection could not be confirmed; not a clean pass"
+else
+  VERIFY_OK=false
+  echo "post-smoke regression: tenant degraded under smoke traffic"
 fi
 ```
+
+**Capture the exit code on the positive branch.** `if ! cmd; then rc=$?; fi`
+records the status of the *negation*, which is always `0`, so every nonzero
+verdict collapsed into the `else` arm and an inconclusive run printed
+"regression" with `rc=0` — sending the operator after a degradation that was
+never measured. Testing the command un-negated and reading `$?` first in the
+`else` branch preserves all three outcomes. Both nonzero results still set
+`VERIFY_OK=false`, so an inconclusive run never reads as a clean pass.
 
 The MR body should then distinguish "passed readiness then degraded" from a
 clean pass, rather than reporting `agent liveness: ALIVE` from a pre-smoke
