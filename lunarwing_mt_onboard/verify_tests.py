@@ -43,6 +43,20 @@ Services (openrc):
   lunarwing-pg-gentoo-t: started
 """
 
+LIBSQL_STATUS = """\
+=== Tenant: libsql-t ===
+
+Ports:
+  gateway:          10000
+
+PostgreSQL: n/a (database_backend=libsql-local; /home/libsql-t/lunarwing/state/lunarwing.db present)
+Nanocode (retired): no container in active runtime store
+
+Services (systemd):
+  lunarwing-libsql-t.service: active
+  xmpp-bridge-libsql-t.service: active
+"""
+
 STOPPED_STATUS = """\
 === Tenant: lunarium ===
 
@@ -50,6 +64,26 @@ Services (systemd):
   lunarwing-lunarium.service: inactive
   xmpp-bridge-lunarium.service: inactive
 """
+
+
+class LibSqlTenantTests(unittest.TestCase):
+    """A libSQL tenant has no PostgreSQL container to require."""
+
+    def _run(self, status: str):
+        completed = SimpleNamespace(stdout=status, stderr="", returncode=0)
+        return check_tenant_status(
+            "libsql-t", runner=lambda _argv: completed
+        )
+
+    def test_a_libsql_tenant_is_not_asked_for_postgres(self) -> None:
+        results = self._run(LIBSQL_STATUS)
+        self.assertEqual([r.label for r in results], ["service lunarwing-libsql-t"])
+        self.assertTrue(all(r.ok for r in results), results)
+
+    def test_a_postgres_tenant_still_requires_the_container(self) -> None:
+        completed = SimpleNamespace(stdout=SYSTEMD_STATUS, stderr="", returncode=0)
+        results = check_tenant_status("lunarium", runner=lambda _argv: completed)
+        self.assertIn("PostgreSQL", [r.label for r in results])
 
 
 class ParseDaemonStateTests(unittest.TestCase):
