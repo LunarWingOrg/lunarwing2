@@ -48,6 +48,14 @@ DEFAULT_MODEL = "text-embedding-3-small"
 POSTGRES = "postgres"
 LIBSQL_LOCAL = "libsql-local"
 LIBSQL_REMOTE = "libsql-remote"
+UNKNOWN = "unknown"
+
+# ic/src/config/database.rs::DatabaseBackend::from_str. The importer accepts
+# only the canonical "postgres" spelling: widening it to the runtime's other
+# aliases would populate a tenant whose dialect handling has never been
+# exercised, so anything else stays refused.
+_RUNTIME_POSTGRES = ("postgres", "postgresql", "pg")
+_RUNTIME_LIBSQL = ("libsql", "turso", "sqlite")
 
 # Static, verified gaps. Each names the file that has to change.
 PROVISION_GAPS = (
@@ -103,20 +111,33 @@ class Assessment:
             parts.append("libSQL remote replicas are unsupported")
         elif self.backend == LIBSQL_LOCAL:
             parts.append("libSQL tenants are unsupported")
+        elif self.backend == UNKNOWN:
+            parts.append(
+                "DATABASE_BACKEND is not the canonical 'postgres' the importer "
+                "populates (the runtime also accepts postgresql/pg, libsql, turso "
+                "and sqlite)"
+            )
         parts.extend(self.parity_errors)
         parts.append(f"{len(self.gaps)} prerequisite(s) still open (see hermes_kawarimi/README.md)")
         return "; ".join(parts)
 
 
 def classify(env: dict[str, str]) -> str:
-    """Which backend the tenant env selects."""
-    backend = env.get("DATABASE_BACKEND", POSTGRES).strip().lower()
+    """Which backend the tenant env selects.
+
+    Deliberately stricter than the runtime's parser: only the canonical
+    ``postgres`` spelling is accepted, so an alias or an unparseable value is
+    reported as unsupported rather than silently populated.
+    """
     if env.get("LIBSQL_URL", "").strip():
         # A replica URL is refused even on a PostgreSQL env: it is never guessed.
         return LIBSQL_REMOTE
+    backend = env.get("DATABASE_BACKEND", POSTGRES).strip().lower()
     if backend == POSTGRES:
         return POSTGRES
-    return LIBSQL_LOCAL
+    if backend in _RUNTIME_LIBSQL:
+        return LIBSQL_LOCAL
+    return UNKNOWN
 
 
 def vector_index_dimension(env: dict[str, str]) -> int | None:
@@ -198,7 +219,8 @@ def assess(env: dict[str, str]) -> Assessment:
         # A PostgreSQL tenant is supported; dimension parity is not a gate
         # there, so it is not computed and cannot change acceptance.
         return Assessment(backend=POSTGRES)
-    gaps = [*PROVISION_GAPS, *WRITE_GAPS, *replica_gaps(env)]
+    gaps = [] if backend == UNKNOWN else [*PROVISION_GAPS, *WRITE_GAPS]
+    gaps.extend(replica_gaps(env))
     return Assessment(
         backend=backend,
         vector_dimension=vector_index_dimension(env),
