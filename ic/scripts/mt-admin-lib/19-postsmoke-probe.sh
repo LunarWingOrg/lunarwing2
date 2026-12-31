@@ -189,6 +189,69 @@ postsmoke_probe_workers() {  # <tenant>
   return "$((degraded > 0 ? 1 : 0))"
 }
 
+# Print the container runtime the probe would use, or nothing when the choice
+# cannot be resolved.
+#
+# WI#1328: `detect_container_runtime` `die`s when the host has neither binary,
+# and a `die` inside a command substitution only ends the substitution. The
+# assignment used to succeed with an empty value, so an `if ! ensure_...`
+# caller carried on through rootless setup and returned success with no runtime
+# at all — the probe then inspected containers and could still print HEALTHY.
+# An empty or failed result means "no runtime" here, never "carry on".
+postsmoke_resolve_runtime() {
+  local rt="$CONTAINER_RT"
+  if [[ -z "$rt" ]]; then
+    rt="$(detect_container_runtime)" || return 1
+  fi
+  [[ -n "$rt" ]] || return 1
+  printf '%s' "$rt"
+}
+
+# True when the resolved runtime has an executable on PATH.
+#
+# A saved or explicitly selected choice is a NAME, not a proof:
+# `detect_container_runtime` returns it without checking that the binary is
+# still installed, so a removed executable used to reach inspect/exec and turn
+# a setup failure into an inspect failure (exit 1) or a clean pass (exit 0).
+postsmoke_runtime_available() {  # <runtime>
+  [[ -n "${1:-}" ]] || return 1
+  command -v "$1" >/dev/null 2>&1
+}
+
+# Report the first missing prerequisite on stderr and return 2. No gateway and
+# no worker surface is touched, so a setup failure can never print a HEALTHY or
+# REGRESSED verdict that was never measured (WI#1328).
+#
+# The order is deliberate: `tenant_exists_in_registry` and `ports_get` both call
+# `require_cmd jq`, which `die`s — exit 1, the regression code — so jq is
+# checked before the registry is read at all. The runtime is checked before the
+# registry too, so an unusable runtime is reported as such instead of being
+# masked by whatever the registry lookup answers.
+postsmoke_setup_gate() {  # <tenant>
+  local name="$1" rt=""
+  if ! command -v jq >/dev/null 2>&1; then
+    say "post-smoke probe could not run: jq is unavailable" >&2
+    return 2
+  fi
+  if ! rt="$(postsmoke_resolve_runtime)"; then
+    say "post-smoke probe could not run: no container runtime available (docker/podman could not be resolved)" >&2
+    return 2
+  fi
+  if ! postsmoke_runtime_available "$rt"; then
+    say "post-smoke probe could not run: container runtime '$rt' has no executable on PATH" >&2
+    return 2
+  fi
+  if ! tenant_exists_in_registry "$name"; then
+    say "post-smoke probe could not run: tenant '$name' not found in registry" >&2
+    return 2
+  fi
+  if ! ensure_container_runtime; then
+    say "post-smoke probe could not run: no container runtime available" >&2
+    return 2
+  fi
+  return 0
+}
+
 # `postsmoke-probe <name>` — the harness-facing post-smoke gate.
 #
 # Setup failures (unknown tenant, no container runtime, no jq) return 2, the
@@ -203,19 +266,11 @@ postsmoke_probe_workers() {  # <tenant>
 # confirmed degradation (1) beats inconclusive coverage (2), which beats a
 # clean pass (0); the verdict line names both outcomes when they are mixed.
 postsmoke_probe() {  # <tenant>
-  local name="$1" gateway_port verdict line failures=0 unknown=0
+  local name="$1" gateway_port verdict line setup_rc=0 failures=0 unknown=0
   name="$(sanitize_name "$name")"
-  if ! tenant_exists_in_registry "$name"; then
-    say "post-smoke probe could not run: tenant '$name' not found in registry" >&2
-    return 2
-  fi
-  if ! ensure_container_runtime; then
-    say "post-smoke probe could not run: no container runtime available" >&2
-    return 2
-  fi
-  if ! command -v jq >/dev/null 2>&1; then
-    say "post-smoke probe could not run: jq is unavailable" >&2
-    return 2
+  postsmoke_setup_gate "$name" || setup_rc=$?
+  if ((setup_rc != 0)); then
+    return "$setup_rc"
   fi
 
   gateway_port="$(ports_get "$name" gateway 2>/dev/null || true)"
