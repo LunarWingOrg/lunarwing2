@@ -771,8 +771,8 @@ async fn async_main() -> anyhow::Result<()> {
         .then(|| std::sync::Arc::new(lunarwing::hooks::TaskDiagnostics::default()));
     // WI#1081 design 2: room presence is an advisory local snapshot. The
     // daemon's live coordination transport is the installable XMPP channel,
-    // which exposes no presence surface, so this starts empty and election
-    // falls back to the v1 hash ranking until an adapter feeds it.
+    // which exposes no presence surface, so this source never reports a room
+    // and election falls back to the v1 hash ranking until an adapter feeds it.
     let coordination_presence = coordination_config
         .is_actionable()
         .then(|| std::sync::Arc::new(lunarwing::hooks::CoordinationPresence::new()));
