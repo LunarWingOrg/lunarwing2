@@ -188,7 +188,12 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   `source='hermes'` (never `direct`/`sandbox`, so an imported card is inert
   history rather than work the scheduler would try to run), and every child
   table — comments, runs, events, attachments, notify subs, links — as
-  `job_events` rows, replaced wholesale on re-import.
+  `job_events` rows, replaced wholesale on re-import. An unknown or empty card
+  status imports as terminal `failed` history with a report warning instead of
+  falling back to active `pending`, the gateway treats every `source='hermes'`
+  row as read-only (no prompt/cancel/restart, whatever its state), and the
+  daemon's status parser quarantines unrecognised DB statuses as terminal
+  `failed` (WI#1326).
 - **Phase 2 — indexing:** PostgreSQL commits `memory_chunks` and `indexed_at`
   with the document, making full-text search available immediately. Managed
   tenants default to NULL vectors for runtime backfill once embeddings are

@@ -272,7 +272,13 @@ pub(crate) fn parse_job_state(s: &str) -> JobState {
         "failed" => JobState::Failed,
         "stuck" => JobState::Stuck,
         "cancelled" => JobState::Cancelled,
-        _ => JobState::Pending,
+        // Quarantine an unrecognised status as terminal instead of falling
+        // back to `Pending`: Pending is active, so a corrupt or rewritten row
+        // would surface as a live, promptable job (WI#1326).
+        unknown => {
+            tracing::warn!(status = %unknown, "unknown agent job status; quarantined as failed");
+            JobState::Failed
+        }
     }
 }
 
@@ -511,6 +517,34 @@ mod tests {
         assert_eq!(normalize_notify_user(Some("default".to_string())), None); // safety: test-only assertion
         let normalized = normalize_notify_user(Some("123456789".to_string()));
         assert_eq!(normalized, Some("123456789".to_string())); // safety: test-only assertion
+    }
+
+    /// WI#1326 negative control: an unrecognised persisted status (e.g. the
+    /// hand-planted "banana" row) must not read back as an active job.
+    #[test]
+    fn test_parse_job_state_unknown_status_is_terminal() {
+        use crate::context::JobState;
+        use crate::db::libsql::parse_job_state;
+
+        let known = [
+            ("pending", JobState::Pending),
+            ("in_progress", JobState::InProgress),
+            ("completed", JobState::Completed),
+            ("submitted", JobState::Submitted),
+            ("accepted", JobState::Accepted),
+            ("failed", JobState::Failed),
+            ("stuck", JobState::Stuck),
+            ("cancelled", JobState::Cancelled),
+        ];
+        for (raw, expected) in known {
+            assert_eq!(parse_job_state(raw), expected); // safety: test-only assertion
+        }
+        for raw in ["banana", "", "PENDING", "shipped"] {
+            let state = parse_job_state(raw);
+            assert_eq!(state, JobState::Failed); // safety: test-only assertion
+            assert!(state.is_terminal()); // safety: test-only assertion
+            assert!(!state.is_active()); // safety: test-only assertion
+        }
     }
 
     /// WI#331 / MR !1513 review CZ-3: without the `libsql-remote-replica`

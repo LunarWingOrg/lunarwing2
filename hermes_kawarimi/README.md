@@ -235,7 +235,10 @@ cancelling it fails with "no active scheduler runtime", restarting it tries to
 dispatch a worker for work that was never LunarWing's, and a `pending` or
 `in_progress` card would look schedulable forever. Imported cards are history —
 visible to `get_job` (the job detail view) and to job analytics, inert to the
-scheduler.
+scheduler. The gateway enforces that rule independently of the stored status:
+for a `source='hermes'` row the detail view offers no prompt or restart
+controls and prompt/cancel/restart are rejected with 409, even if the card was
+imported as `pending` or `in_progress` (WI#1326).
 
 **Statuses collapse onto LunarWing's state machine**, which has no
 triage/review/blocked: `triage`/`todo`/`scheduled`/`ready` → `pending`,

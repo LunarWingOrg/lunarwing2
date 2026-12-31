@@ -1378,6 +1378,63 @@ mod jobs_isolation {
         );
     }
 
+    /// WI#1326: an imported Hermes kanban card is read-only history even
+    /// when its persisted status is active (`pending`). The detail view stays
+    /// readable, but offers no prompt or restart controls, and prompt, cancel
+    /// and restart are rejected deterministically instead of reaching the
+    /// scheduler or returning a misleading runtime error.
+    #[tokio::test]
+    async fn imported_hermes_job_is_read_only_history() -> anyhow::Result<()> {
+        let db = crate::testing::FaultInjectingTestDb::new().await;
+        let id = Uuid::new_v4();
+        db.execute_batch(&format!(
+            "INSERT INTO agent_jobs \
+             (id, title, description, status, source, user_id, created_at) \
+             VALUES ('{id}', 'imported card', '', 'pending', 'hermes', 'alice', \
+             '2024-01-01T00:00:00.000Z')"
+        ))
+        .await;
+        let app = jobs_router(build_state(Some(db.database()), None), two_user_auth());
+
+        let detail = get_job_endpoint(app.clone(), &format!("/api/jobs/{id}")).await;
+        assert_eq!(detail["state"], "pending");
+        assert_eq!(detail["can_prompt"], false);
+        assert_eq!(detail["can_restart"], false);
+
+        for action in ["prompt", "cancel", "restart"] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/jobs/{id}/{action}"))
+                .header("Authorization", "Bearer tok-alice")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"content":"status?"}"#))?;
+            let resp = app.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "action: {action}");
+        }
+        Ok(())
+    }
+
+    /// WI#1326 negative control: an unrecognised persisted status in
+    /// `agent_jobs` must not read back as an active job.
+    #[tokio::test]
+    async fn bogus_persisted_status_is_quarantined_as_terminal() -> anyhow::Result<()> {
+        let db = crate::testing::FaultInjectingTestDb::new().await;
+        let id = Uuid::new_v4();
+        db.execute_batch(&format!(
+            "INSERT INTO agent_jobs \
+             (id, title, description, status, source, user_id, created_at) \
+             VALUES ('{id}', 'corrupt row', '', 'banana', 'direct', 'alice', \
+             '2024-01-01T00:00:00.000Z')"
+        ))
+        .await;
+        let app = jobs_router(build_state(Some(db.database()), None), two_user_auth());
+
+        let detail = get_job_endpoint(app, &format!("/api/jobs/{id}")).await;
+        assert_eq!(detail["state"], "failed");
+        assert_eq!(detail["can_prompt"], false);
+        Ok(())
+    }
+
     async fn get_job_endpoint(app: Router, uri: &str) -> serde_json::Value {
         let req = Request::builder()
             .uri(uri)
