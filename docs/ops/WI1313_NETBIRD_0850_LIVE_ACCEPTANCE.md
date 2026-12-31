@@ -4,8 +4,9 @@ Evidence record for [work item #1313](https://git.lunarwing.org/lunarwing/lunarw
 the live-acceptance follow-up to [#1188](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1188)
 and !3593 (merged as `d7ad6f0d5`).
 
-Recorded 2026-12-30 by SweetieBot. **All six acceptance cases remain open.**
-This item authorizes no production rollout or fleet-wide policy change.
+Recorded 2026-12-30 by SweetieBot; prerequisite check added 2026-12-31.
+**All six acceptance cases remain open.** This item authorizes no production
+rollout or fleet-wide policy change.
 
 ## Run identity
 
@@ -160,6 +161,38 @@ separately from the upstream base digest, including for any approved rollback.
 | Digest-pinned test image with `nft` | unavailable for this run |
 | Approval to exercise a rollback opt-out | not granted |
 
+## Prerequisite check — 2026-12-31
+
+Read-only check by SweetieBot at 2026-12-31T03:10Z, before the next live
+attempt. No tenant configuration, service, container or image was changed, and
+this check grants no test, rollback or rollout authorization.
+
+| Prerequisite | State at check | Evidence |
+|---|---|---|
+| Authorized disposable tenant opted into NetBird | missing | `/etc/lunarwing/ports.json` lists four tenants (`antelope`, `kawarimi-rehearsal`, `kawarimi-rehearsal2`, `scootaloo`). Their `SANDBOX_NETWORK` values are `proxy-enforced` (three) and `none` (one); none has any `SANDBOX_TUNNEL_*` setting. No tenant is authorized as a disposable NetBird test tenant. |
+| Isolated NetBird management service | missing | No `netbird-server` image, no management, signal or relay listener (nothing on 443, 33073, 33080 or 3478; the only 10000 listener belongs to a LunarWing process), and no management containers in the rootless test store or the root store. The host's one enrolled peer (client 0.83.1) uses the production management server and stays outside the test. |
+| Enrollment access (reusable setup key) | missing | No mode-0600 setup-key file (`~/.nbtest-setup-key` absent), no `LUNARWING_E2E_*` variable set, and no `SANDBOX_TUNNEL_NETBIRD_SETUP_KEY` in any tenant env. No admin token is available to mint one. |
+| Compatible 0.85.0 peer | missing | Only the local unenrolled 0.85.0 image exists. No enrolled compatible peer is available. The gated lane starts its own plain peer with the same image and setup key, so it shares this prerequisite. |
+| Mixed-version 0.82.0 peer | missing | The 0.82.0 upstream image exists locally, unenrolled. No enrolled 0.82.0 peer or `nft`-capable 0.82.0 derivative is available. |
+| Digest-pinned image with `nft` and provider tools | missing | Rechecked the local 0.85.0 index digest `sha256:a67bb1e4…` (image ID `960b9411…`) and the 0.82.0 index digest `sha256:eca5b274…` (image ID `2c52110e…`). Both remain Alpine 3.24 images without `nft`; they include `iptables`, `nc`, `wget`, `ping`, `nslookup` and `apk`. No derivative image exists in the rootless test store, the root store or any tenant store. |
+| Approval for the rollback opt-out | not granted | No tenant-owner approval is recorded for the case 6 rollback exercise. |
+
+### Per-case blocking prerequisite
+
+| Case | Status at check | Blocked by | Operator must provide |
+|---|---|---|---|
+| 1 | partial local evidence only | authorized disposable tenant, isolated management service, enrollment key, `nft`-capable 0.85.0 derivative | tenant name with authorization, isolated HTTPS management URL reachable from the test containers, reusable setup key file, and the digest-pinned derivative image |
+| 2 | not started | everything case 1 needs, plus a compatible 0.85.0 peer | a controlled 0.85.0 peer enrolled on the same isolated management service |
+| 3 | not started | everything case 1 needs, plus a mixed-version 0.82.0 peer | a controlled 0.82.0 peer, including an `nft`-capable 0.82.0 derivative, and approval to exercise strict mode |
+| 4 | partial local evidence only | authorized tenant, management service, enrollment key, and tenant regeneration approval | the case 1 prerequisites and approval for the strict → permissive → off regeneration sequence on the test tenant |
+| 5 | source comparison only | gated lane inputs: `nft`-capable 0.85.0 image, isolated management URL, reusable setup-key file | the case 1 prerequisites and any in-overlay nameserver group fixtures chosen for the DNS check; the lane starts its own second peer |
+| 6 | configuration refusal tested; live rollback blocked | explicit tenant-owner approval to opt out, authorized test tenant, `nft`-capable 0.82.0 rollback derivative | separate written tenant-owner opt-out approval, the rollback derivative digest, and a test tenant baseline to restore |
+
+Cases 1–5 and the live rollback portion of case 6 cannot proceed on this host
+until the operator supplies the prerequisites above. The case 6 configuration
+refusal and cases 1 and 4's unenrolled local observations remain the only
+evidence recorded so far.
+
 ## Rollout recommendation (separate from any deployment decision)
 
 **Do not roll out yet.** The unenrolled 0.85.0 client reported the requested
@@ -200,4 +233,5 @@ defects for each case:
 No setup keys, credentials, raw status dumps, peer FQDNs or overlay addresses
 appear in this record. No tenant configuration was changed, no service was
 restarted, and no production or fleet-wide policy was touched. All probe
-containers were removed; no sidecar or test container was left running.
+containers were removed; no sidecar or test container was left running. The
+2026-12-31 prerequisite check was read-only and started no containers.
