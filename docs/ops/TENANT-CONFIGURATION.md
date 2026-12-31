@@ -180,15 +180,33 @@ exactly once:
 | `GET /v1/models` | `http://tz:3000` | `GET /openai/v1/models` |
 | `GET /v1/models` | `http://tz:3000/openai/v1` | `GET /openai/v1/models` |
 | `GET /v1/models` | `https://gw.example.com/tz` | `GET /tz/openai/v1/models` |
+| `GET /v1/models` | `https://gw.example.com/tz/openai/openai/v1` | `GET /tz/openai/openai/v1/models` |
 | `GET /models` (legacy) | `http://tz:3000` | `GET /openai/v1/models` |
 | `GET /openai/v1/models` (legacy) | `http://tz:3000/openai/v1` | `GET /openai/v1/models` |
 
 An upstream that already ends in `/openai/v1` (or `/openai`) keeps its own
-surface instead of gaining a second one; a reverse-proxy mount prefix, query
-strings and trailing slashes are preserved. Only a whole `/v1` segment is
-dropped from a client path — `/v1beta/...` is forwarded unchanged under the
-surface. Isolated path coverage lives in
+surface instead of gaining a second one, and a mount prefix that already
+contains the surface keeps every segment. The surface is recognised on the
+upstream's **path only**: a query value that merely looks like a surface
+(`http://tz:3000/openai?next=/openai/v1`) is never treated as one. Only a
+whole `/v1` segment is dropped from a client path — `/v1beta/...` is forwarded
+unchanged under the surface. Isolated path coverage lives in
 `tensorzero-proxy-configurations/tests/test_proxy_request_paths.py`.
+
+Query strings are handled separately for the two sides, and a query in the
+configured `TENSORZERO_URL` is not the same thing as a query on an incoming
+request:
+
+| Where the query lives | Example | Upstream request |
+| --- | --- | --- |
+| Incoming request only (the supported case) | `TENSORZERO_URL=http://tz:3000`, client `GET /v1/models?limit=2` | `GET /openai/v1/models?limit=2` |
+| Configured upstream only | `TENSORZERO_URL=http://tz:3000?tenant=a`, client `GET /v1/models` | `GET /openai/v1/models?tenant=a` |
+| Both | `TENSORZERO_URL=http://tz:3000?tenant=a`, client `GET /v1/models?limit=2` | `GET /openai/v1/models?tenant=a&limit=2` |
+
+Configured pairs come first, then the incoming ones, joined with a single `?`.
+Keep per-tenant selectors out of `TENSORZERO_URL` if you can: mt-admin copies
+that URL verbatim into `env/proxy.env`, so a `?` in it has to survive an
+`EnvironmentFile=` line and the OpenRC `env-exec --env-file` boundary.
 
 ## LunarVision Configuration
 
