@@ -11,16 +11,20 @@ Three independent prerequisites gate a managed libSQL import:
    unconditionally, and the only database lifecycle verbs (``start-pg`` /
    ``stop-pg``) are PostgreSQL-only, so no managed tenant can be created with a
    libSQL backend.
-2. **Vector-index-compatible writes.** With embeddings enabled, the runtime sets up
-   ``idx_memory_chunks_embedding`` over ``libsql_vector_idx(embedding)`` with an
-   ``F32_BLOB(N)`` column during ``run_migrations()``. The index checks vector
-   dimensions on insert. A writer must bind exactly ``N * 4`` little-endian
-   f32 bytes through a libSQL engine; Python's standard ``sqlite3`` driver
-   cannot maintain that index.
+2. **Vector-index-compatible writes — closed.** With embeddings enabled, the
+   runtime sets up ``idx_memory_chunks_embedding`` over
+   ``libsql_vector_idx(embedding)`` with an ``F32_BLOB(N)`` column during
+   ``run_migrations()``, and the index checks vector dimensions on insert.
+   ``hermes_kawarimi.libsql_store`` now writes through the ``libsql`` driver
+   (declared and pinned for CI), which maintains that index, and binds exactly
+   ``N * 4`` little-endian f32 bytes; a vector of the wrong dimension is left
+   NULL for the runtime backfill instead of aborting the import.
 3. **Replica verification.** With the non-default ``libsql-remote-replica``
    feature (WI#331), the driver delegates writes to the primary. The database
    handle returned by ``LibSqlBackend::shared_db()`` can pull frames from it.
-   The importer still needs a remote writer and independent verification.
+   ``libsql_store.compare_replica`` compares selected fields in local files.
+   Delegated writes, independent synchronization and scoped search checks
+   after commit and restart remain open.
 
 Nothing here writes to a database. It classifies a tenant env and reports the
 blocking conditions, which keeps unsupported imports fail-closed.
@@ -68,24 +72,17 @@ PROVISION_GAPS = (
 )
 
 WRITE_GAPS = (
-    "loader._populate and loader._insert_secrets depend on psycopg2",
     (
-        "no libSQL driver is declared in hermes_kawarimi/requirements.txt, and "
-        "Python's standard sqlite3 cannot maintain libsql_vector_idx()"
+        "the managed --apply path uses loader._populate and loader._insert_secrets "
+        "through psycopg2; libsql_store is a separate local writer"
     ),
     (
-        "the writers use psycopg2 %s placeholders and PostgreSQL constructs: "
-        "::vector casts, NOW(), to_regclass, id::text, = ANY(%s::timestamptz[]) "
-        "and FOR UPDATE"
+        "managed imports must use libsql_store's rowid tie repair for libSQL "
+        "because it has no conversation_messages.write_order column"
     ),
     (
-        "libSQL has no conversation_messages.write_order column; "
-        "loader._write_messages must break timestamp ties using rowid"
-    ),
-    (
-        "for a NULL agent_id, libSQL enforces memory_documents uniqueness through "
-        "idx_memory_documents_unique_path(user_id, COALESCE(agent_id, ''), path), "
-        "which ON CONFLICT (user_id, agent_id, path) does not match"
+        "a remote replica must be written through its primary: the importer writes "
+        "the local file, and sync() on LibSqlBackend::shared_db() only pulls frames"
     ),
 )
 

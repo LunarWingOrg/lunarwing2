@@ -51,6 +51,7 @@ ROOT_SUITES = [
     "hermes_kawarimi.mem0_api_tests",
     "hermes_kawarimi.wizard_tests",
     "hermes_kawarimi.libsql_path_tests",
+    "hermes_kawarimi.libsql_store_tests",
     "hermes_kawarimi.cli_tests",
 ]
 
