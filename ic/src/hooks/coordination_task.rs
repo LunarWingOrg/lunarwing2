@@ -1,0 +1,1205 @@
+//! Task hand-off protocol for the coordination room (WI#1081, design 1).
+//!
+//! The room can already share findings (`KNOW:`) and elect who answers
+//! (`QUERY:`). This module adds durable delegation:
+//!
+//! ```text
+//! TASK: NEW    | <task-id> | @<owner>    | <goal-or-pointer>
+//! TASK: ACCEPT | <task-id> | @<accepter>
+//! TASK: DONE   | <task-id> | <completion-summary-or-#wi-ref>
+//! TASK: DROP   | <task-id> | <reason>
+//! ```
+//!
+//! Rollout contract (mixed-version fleets): recognition is inert and never
+//! strikes, emission is gated. `TASK` is always schema-valid on this build
+//! (see `CoordinationHookConfig::effective_allowed_tags`), but a line is only
+//! ledgered when `COORD_TASK_SHARE=true`, and the model is only taught the
+//! format when `COORD_TASK_PUBLISH=true`. A pre-`TASK` daemon strikes unknown
+//! tags, so enabling publish asserts the operator confirmed every daemon in
+//! the room accepts the tag.
+//!
+//! Trust boundary: room occupancy is not authentication. `TASK: NEW` is only
+//! ledgered from senders on `COORD_TASK_PUBLISHERS`; every other sender is a
+//! schema violation. Ledger state is local truth — each tenant indexes what it
+//! saw, and the room transcript stays the shared source of truth.
+//!
+//! The ledger is file-backed under `$LUNARWING_BASE_DIR` with atomic
+//! temp+rename persistence, the same store family as
+//! [`crate::gate::violation_store::ViolationStore`]. State transitions are
+//! idempotent by state, so a replay after claim-TTL expiry or a restart still
+//! yields one owner and one completion.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::bootstrap::lunarwing_base_dir;
+use crate::hooks::coordination::{
+    CoordinationState, DEFAULT_MAX_MESSAGE_LENGTH, valid_coordination_agent_id,
+};
+use crate::hooks::coordination_knowledge::{sender_on_allowlist, usable_sender};
+use crate::hooks::hook::{
+    Hook, HookContext, HookError, HookEvent, HookFailureMode, HookOutcome, HookPoint,
+};
+
+/// Coordination tag carrying a task hand-off operation.
+pub const TASK_TAG: &str = "TASK";
+
+/// Base32 suffix length in a minted task id (`<agentslug>-<6-char-base32>`).
+const TASK_ID_SUFFIX_LEN: usize = 6;
+/// Upper bound on a task id in bytes.
+pub const MAX_TASK_ID_BYTES: usize = 64;
+/// Defensive cap on stored free text (goal, summary, drop reason).
+const MAX_TASK_TEXT_BYTES: usize = 512;
+/// Defensive cap on a stored reference URL.
+const MAX_TASK_URL_BYTES: usize = 256;
+/// Maximum tasks retained in one tenant ledger. New offers are refused at the
+/// cap rather than evicting: terminal states are immutable and eviction would
+/// break replay idempotency.
+pub const MAX_LEDGER_TASKS: usize = 1_024;
+/// Maximum persisted ledger size accepted on load.
+const MAX_PERSISTED_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum configured publisher entries.
+const MAX_PUBLISHERS: usize = 256;
+
+/// Lifecycle state of a ledgered task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    /// Offered to an owner, not yet accepted.
+    Offered,
+    /// Accepted by the owner (or reassigned by an admin).
+    Accepted,
+    /// Terminal success.
+    Done,
+    /// Terminal abandonment.
+    Dropped,
+}
+
+impl TaskState {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Dropped)
+    }
+}
+
+/// One parsed `TASK:` operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskOp {
+    /// Offer a task to a specific agent.
+    New {
+        /// Sender-qualified task id.
+        task_id: String,
+        /// Agent the task is offered to.
+        owner: String,
+        /// Goal text or out-of-band pointer.
+        goal: String,
+    },
+    /// Owner accepts (or an admin reassigns).
+    Accept {
+        /// Task id being accepted.
+        task_id: String,
+        /// Agent claiming the task.
+        accepter: String,
+    },
+    /// Terminal success.
+    Done {
+        /// Task id being completed.
+        task_id: String,
+        /// Completion summary or work-item reference.
+        summary: String,
+    },
+    /// Terminal abandonment.
+    Drop {
+        /// Task id being abandoned.
+        task_id: String,
+        /// Bounded free-text reason.
+        reason: String,
+    },
+}
+
+/// Labels for the four applied-operation counters, in index order.
+const OP_LABELS: [&str; 4] = ["task_new", "task_accept", "task_done", "task_drop"];
+
+impl TaskOp {
+    fn index(&self) -> usize {
+        match self {
+            Self::New { .. } => 0,
+            Self::Accept { .. } => 1,
+            Self::Done { .. } => 2,
+            Self::Drop { .. } => 3,
+        }
+    }
+
+    /// Task id this operation addresses.
+    pub fn task_id(&self) -> &str {
+        match self {
+            Self::New { task_id, .. }
+            | Self::Accept { task_id, .. }
+            | Self::Done { task_id, .. }
+            | Self::Drop { task_id, .. } => task_id,
+        }
+    }
+
+    /// Whether this operation offers a new task (allowlist-gated).
+    pub fn is_new(&self) -> bool {
+        matches!(self, Self::New { .. })
+    }
+}
+
+/// Why a `TASK:` line did not become a ledger mutation. Bounded and body-free
+/// so counters never expose room content or sender credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum TaskDropReason {
+    /// `sender_id` was missing, overlong, or carried control bytes.
+    InvalidSender = 0,
+    /// Sender is not on `COORD_TASK_PUBLISHERS`.
+    NotAllowedPublisher = 1,
+    /// Operation is not one of NEW/ACCEPT/DONE/DROP.
+    UnknownOp = 2,
+    /// Field count or field shape violates the grammar.
+    MalformedFields = 3,
+    /// Line exceeds the coordination message cap.
+    TooLong = 4,
+    /// Exact replay of an already-applied transition.
+    Duplicate = 5,
+    /// Ledger is at capacity; the offer was refused.
+    LedgerFull = 6,
+    /// Transition is not legal from the current state.
+    StateConflict = 7,
+    /// Sender does not own the task for this transition.
+    NotOwner = 8,
+}
+
+/// Number of [`TaskDropReason`] variants.
+const REASON_COUNT: usize = 9;
+
+/// Every drop reason, in declaration order.
+const ALL_REASONS: [TaskDropReason; REASON_COUNT] = [
+    TaskDropReason::InvalidSender,
+    TaskDropReason::NotAllowedPublisher,
+    TaskDropReason::UnknownOp,
+    TaskDropReason::MalformedFields,
+    TaskDropReason::TooLong,
+    TaskDropReason::Duplicate,
+    TaskDropReason::LedgerFull,
+    TaskDropReason::StateConflict,
+    TaskDropReason::NotOwner,
+];
+
+impl TaskDropReason {
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Stable body-free label for counters and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InvalidSender => "invalid_sender",
+            Self::NotAllowedPublisher => "not_allowed_publisher",
+            Self::UnknownOp => "unknown_op",
+            Self::MalformedFields => "malformed_fields",
+            Self::TooLong => "too_long",
+            Self::Duplicate => "duplicate",
+            Self::LedgerFull => "ledger_full",
+            Self::StateConflict => "state_conflict",
+            Self::NotOwner => "not_owner",
+        }
+    }
+}
+
+/// Saturating applied/drop counters shared by the hook and the coordination
+/// admin surface. Diagnostics only; they never gate ledgering.
+#[derive(Debug, Default)]
+pub struct TaskDiagnostics {
+    applied: [AtomicU64; 4],
+    drops: [AtomicU64; REASON_COUNT],
+}
+
+impl TaskDiagnostics {
+    /// Record one applied operation.
+    pub fn record_applied(&self, op: &TaskOp) {
+        self.applied[op.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one non-mutating outcome.
+    pub fn record_drop(&self, reason: TaskDropReason) {
+        self.drops[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current `(label, count)` pairs: applied operations first, then drops.
+    pub fn counts(&self) -> Vec<(&'static str, u64)> {
+        let mut counts: Vec<(&'static str, u64)> = OP_LABELS
+            .iter()
+            .enumerate()
+            .map(|(index, label)| (*label, self.applied[index].load(Ordering::Relaxed)))
+            .collect();
+        counts.extend(
+            ALL_REASONS
+                .iter()
+                .map(|reason| (reason.label(), self.drops[reason.index()].load(Ordering::Relaxed))),
+        );
+        counts
+    }
+}
+
+/// Tunables for task ingestion, loaded from environment.
+#[derive(Debug, Clone, Default)]
+pub struct TaskShareLimits {
+    /// Sender IDs allowed to offer tasks (`COORD_TASK_PUBLISHERS`, default
+    /// empty = deny all). Entries match case-insensitively against the full
+    /// inbound sender ID or the room bare JID, exactly like the knowledge
+    /// publisher allowlist.
+    pub publishers: Vec<String>,
+}
+
+impl TaskShareLimits {
+    /// Load and validate the publisher allowlist from environment.
+    pub fn from_env() -> Self {
+        let mut limits = Self::default();
+        let Ok(raw) = std::env::var("COORD_TASK_PUBLISHERS") else {
+            return limits;
+        };
+        for entry in raw.split(',') {
+            if limits.publishers.len() >= MAX_PUBLISHERS {
+                tracing::warn!(
+                    max = MAX_PUBLISHERS,
+                    "COORD_TASK_PUBLISHERS is longer than the supported cap; extra entries ignored"
+                );
+                break;
+            }
+            let Some(validated) = usable_sender(entry) else {
+                tracing::warn!(
+                    entry,
+                    "COORD_TASK_PUBLISHERS entry is not a usable sender ID; skipping it"
+                );
+                continue;
+            };
+            if !limits
+                .publishers
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(validated))
+            {
+                limits.publishers.push(validated.to_string());
+            }
+        }
+        limits
+    }
+}
+
+/// Whether `content` is a `TASK:` line, regardless of grammar validity.
+pub fn is_task_record(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed
+        .get(..TASK_TAG.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TASK_TAG))
+        && trimmed.as_bytes().get(TASK_TAG.len()) == Some(&b':')
+}
+
+/// Whether an id is a well-formed `<agentslug>-<6-char-base32>` task id.
+pub fn valid_task_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_TASK_ID_BYTES {
+        return false;
+    }
+    let Some((slug, suffix)) = id.rsplit_once('-') else {
+        return false;
+    };
+    !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && suffix.len() == TASK_ID_SUFFIX_LEN
+        && suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
+}
+
+/// Truncate on a UTF-8 character boundary.
+fn bounded_text(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn required_task_id(field: &str) -> Result<String, TaskDropReason> {
+    valid_task_id(field)
+        .then(|| field.to_string())
+        .ok_or(TaskDropReason::MalformedFields)
+}
+
+fn required_agent(field: &str) -> Result<String, TaskDropReason> {
+    let candidate = field.strip_prefix('@').unwrap_or(field);
+    valid_coordination_agent_id(candidate)
+        .then(|| candidate.to_string())
+        .ok_or(TaskDropReason::MalformedFields)
+}
+
+fn required_text(field: &str) -> Result<String, TaskDropReason> {
+    let text = field.trim();
+    if text.is_empty() {
+        return Err(TaskDropReason::MalformedFields);
+    }
+    Ok(bounded_text(text, MAX_TASK_TEXT_BYTES).to_string())
+}
+
+/// Parse one `TASK:` line into an operation.
+///
+/// The grammar is closed: an unknown operation or a wrong field count is a
+/// schema violation, never a best-effort guess.
+pub fn parse_task_op(content: &str, max_chars: usize) -> Result<TaskOp, TaskDropReason> {
+    if content.chars().count() > max_chars {
+        return Err(TaskDropReason::TooLong);
+    }
+    if content.chars().any(char::is_control) {
+        return Err(TaskDropReason::MalformedFields);
+    }
+    let trimmed = content.trim_start();
+    let tag = trimmed
+        .get(..TASK_TAG.len())
+        .ok_or(TaskDropReason::MalformedFields)?;
+    if !tag.eq_ignore_ascii_case(TASK_TAG) || trimmed.as_bytes().get(TASK_TAG.len()) != Some(&b':')
+    {
+        return Err(TaskDropReason::MalformedFields);
+    }
+    let body = trimmed
+        .get(TASK_TAG.len() + 1..)
+        .ok_or(TaskDropReason::MalformedFields)?;
+    let fields: Vec<&str> = body.split('|').map(str::trim).collect();
+    let op = fields.first().copied().unwrap_or_default().to_ascii_uppercase();
+    match (op.as_str(), fields.len()) {
+        ("NEW", 4) => Ok(TaskOp::New {
+            task_id: required_task_id(fields[1])?,
+            owner: required_agent(fields[2])?,
+            goal: required_text(fields[3])?,
+        }),
+        ("ACCEPT", 3) => Ok(TaskOp::Accept {
+            task_id: required_task_id(fields[1])?,
+            accepter: required_agent(fields[2])?,
+        }),
+        ("DONE", 3) => Ok(TaskOp::Done {
+            task_id: required_task_id(fields[1])?,
+            summary: required_text(fields[2])?,
+        }),
+        ("DROP", 3) => Ok(TaskOp::Drop {
+            task_id: required_task_id(fields[1])?,
+            reason: required_text(fields[2])?,
+        }),
+        ("NEW" | "ACCEPT" | "DONE" | "DROP", _) => Err(TaskDropReason::MalformedFields),
+        _ => Err(TaskDropReason::UnknownOp),
+    }
+}
+
+/// First absolute HTTP(S) URL in `text`, bounded for storage.
+fn reference_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .filter(|token| token.starts_with("http://") || token.starts_with("https://"))
+        .find_map(|token| {
+            url::Url::parse(token)
+                .ok()
+                .map(|_| bounded_text(token, MAX_TASK_URL_BYTES).to_string())
+        })
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// One ledgered task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    /// Sender-qualified task id (primary key).
+    pub task_id: String,
+    /// Agent the task was offered to.
+    pub owner: String,
+    /// Agent that accepted the task, when accepted.
+    pub accepter: Option<String>,
+    /// Goal text or out-of-band pointer.
+    pub goal: String,
+    /// Sender that offered the task.
+    pub created_by: String,
+    /// Coordination channel the offer arrived on.
+    pub channel: String,
+    /// Current lifecycle state.
+    pub state: TaskState,
+    /// Unix timestamp (seconds) of the offer.
+    pub created_at_secs: u64,
+    /// Unix timestamp (seconds) of the last transition.
+    pub updated_at_secs: u64,
+    /// Work-item or document URL cited by the goal or completion summary.
+    pub reference_url: Option<String>,
+    /// Completion summary or drop reason, once terminal.
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LedgerFile {
+    #[serde(default)]
+    tasks: BTreeMap<String, TaskRecord>,
+}
+
+#[derive(Debug, Default)]
+struct LedgerState {
+    tasks: BTreeMap<String, TaskRecord>,
+    dirty: bool,
+}
+
+/// Outcome of applying one operation to the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskApply {
+    /// The ledger mutated.
+    Applied,
+    /// Exact replay of an already-applied transition; no mutation.
+    Duplicate,
+    /// The operation was not legal; no mutation.
+    Ignored(TaskDropReason),
+}
+
+/// Context for one ledger application.
+struct ApplyContext<'a> {
+    channel: &'a str,
+    sender: &'a str,
+    is_admin: bool,
+    now: u64,
+}
+
+/// File-backed per-tenant task ledger.
+#[derive(Debug)]
+pub struct CoordTaskLedger {
+    path: PathBuf,
+    inner: Mutex<LedgerState>,
+}
+
+impl CoordTaskLedger {
+    /// Default on-disk location: `$LUNARWING_BASE_DIR/coordination-tasks.json`.
+    pub fn default_path() -> PathBuf {
+        lunarwing_base_dir().join("coordination-tasks.json")
+    }
+
+    /// Open (or create) the ledger at the default path.
+    pub fn with_default_path() -> Self {
+        Self::new(Self::default_path())
+    }
+
+    /// Open (or create) the ledger at an explicit path, loading existing state.
+    pub fn new(path: PathBuf) -> Self {
+        let mut tasks = load_from_disk(&path);
+        while tasks.len() > MAX_LEDGER_TASKS {
+            tasks.pop_first();
+        }
+        Self {
+            path,
+            inner: Mutex::new(LedgerState { tasks, dirty: false }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        // Poisoning means another thread panicked mid-update; the in-memory map
+        // is still the best available state, so recover it rather than crash.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Apply one operation. Mutations are marked dirty; call [`Self::flush`]
+    /// to persist them.
+    pub fn apply(&self, channel: &str, sender: &str, op: &TaskOp, is_admin: bool) -> TaskApply {
+        let mut guard = self.lock();
+        let context = ApplyContext {
+            channel,
+            sender,
+            is_admin,
+            now: now_secs(),
+        };
+        let outcome = match op {
+            TaskOp::New {
+                task_id,
+                owner,
+                goal,
+            } => Self::apply_new(&mut guard, &context, task_id, owner, goal),
+            TaskOp::Accept { task_id, accepter } => {
+                Self::apply_accept(&mut guard, &context, task_id, accepter)
+            }
+            TaskOp::Done { task_id, summary } => {
+                Self::apply_done(&mut guard, &context, task_id, summary)
+            }
+            TaskOp::Drop { task_id, reason } => {
+                Self::apply_drop(&mut guard, &context, task_id, reason)
+            }
+        };
+        if matches!(outcome, TaskApply::Applied) {
+            guard.dirty = true;
+        }
+        outcome
+    }
+
+    fn apply_new(
+        state: &mut LedgerState,
+        context: &ApplyContext<'_>,
+        task_id: &str,
+        owner: &str,
+        goal: &str,
+    ) -> TaskApply {
+        if state.tasks.contains_key(task_id) {
+            return TaskApply::Duplicate;
+        }
+        if state.tasks.len() >= MAX_LEDGER_TASKS {
+            return TaskApply::Ignored(TaskDropReason::LedgerFull);
+        }
+        state.tasks.insert(
+            task_id.to_string(),
+            TaskRecord {
+                task_id: task_id.to_string(),
+                owner: owner.to_string(),
+                accepter: None,
+                goal: goal.to_string(),
+                created_by: context.sender.to_string(),
+                channel: context.channel.to_string(),
+                state: TaskState::Offered,
+                created_at_secs: context.now,
+                updated_at_secs: context.now,
+                reference_url: reference_url(goal),
+                outcome: None,
+            },
+        );
+        TaskApply::Applied
+    }
+
+    fn apply_accept(
+        state: &mut LedgerState,
+        context: &ApplyContext<'_>,
+        task_id: &str,
+        accepter: &str,
+    ) -> TaskApply {
+        let Some(record) = state.tasks.get_mut(task_id) else {
+            return TaskApply::Ignored(TaskDropReason::StateConflict);
+        };
+        if record.state == TaskState::Accepted {
+            return if record
+                .accepter
+                .as_deref()
+                .is_some_and(|held| held.eq_ignore_ascii_case(accepter))
+            {
+                TaskApply::Duplicate
+            } else {
+                TaskApply::Ignored(TaskDropReason::StateConflict)
+            };
+        }
+        if record.state != TaskState::Offered {
+            return TaskApply::Ignored(TaskDropReason::StateConflict);
+        }
+        // Only the offered owner may claim the task; an admin may reassign.
+        let claimed_by_owner = context.sender.eq_ignore_ascii_case(accepter)
+            && accepter.eq_ignore_ascii_case(&record.owner);
+        if !context.is_admin && !claimed_by_owner {
+            return TaskApply::Ignored(TaskDropReason::NotOwner);
+        }
+        record.state = TaskState::Accepted;
+        record.accepter = Some(accepter.to_string());
+        record.updated_at_secs = context.now;
+        TaskApply::Applied
+    }
+
+    fn apply_done(
+        state: &mut LedgerState,
+        context: &ApplyContext<'_>,
+        task_id: &str,
+        summary: &str,
+    ) -> TaskApply {
+        let Some(record) = state.tasks.get_mut(task_id) else {
+            return TaskApply::Ignored(TaskDropReason::StateConflict);
+        };
+        if record.state == TaskState::Done {
+            return TaskApply::Duplicate;
+        }
+        if record.state != TaskState::Accepted {
+            return TaskApply::Ignored(TaskDropReason::StateConflict);
+        }
+        if !Self::may_act(record, context) {
+            return TaskApply::Ignored(TaskDropReason::NotOwner);
+        }
+        record.state = TaskState::Done;
+        record.outcome = Some(summary.to_string());
+        record.reference_url = reference_url(summary).or_else(|| record.reference_url.clone());
+        record.updated_at_secs = context.now;
+        TaskApply::Applied
+    }
+
+    fn apply_drop(
+        state: &mut LedgerState,
+        context: &ApplyContext<'_>,
+        task_id: &str,
+        reason: &str,
+    ) -> TaskApply {
+        let Some(record) = state.tasks.get_mut(task_id) else {
+            return TaskApply::Ignored(TaskDropReason::StateConflict);
+        };
+        if record.state == TaskState::Dropped {
+            return TaskApply::Duplicate;
+        }
+        if record.state.is_terminal() {
+            return TaskApply::Ignored(TaskDropReason::StateConflict);
+        }
+        if !Self::may_act(record, context) {
+            return TaskApply::Ignored(TaskDropReason::NotOwner);
+        }
+        record.state = TaskState::Dropped;
+        record.outcome = Some(reason.to_string());
+        record.updated_at_secs = context.now;
+        TaskApply::Applied
+    }
+
+    /// Terminal transitions are restricted to the accepting agent, the offered
+    /// owner, the offering sender, or an admin.
+    fn may_act(record: &TaskRecord, context: &ApplyContext<'_>) -> bool {
+        context.is_admin
+            || record
+                .accepter
+                .as_deref()
+                .is_some_and(|held| held.eq_ignore_ascii_case(context.sender))
+            || record.owner.eq_ignore_ascii_case(context.sender)
+            || record.created_by.eq_ignore_ascii_case(context.sender)
+    }
+
+    /// One task by id.
+    pub fn get(&self, task_id: &str) -> Option<TaskRecord> {
+        self.lock().tasks.get(task_id).cloned()
+    }
+
+    /// Every ledgered task, ordered by task id.
+    pub fn list(&self) -> Vec<TaskRecord> {
+        self.lock().tasks.values().cloned().collect()
+    }
+
+    /// Persist pending mutations. Blocking; call from a blocking context.
+    pub fn flush(&self) -> bool {
+        let snapshot = {
+            let mut guard = self.lock();
+            if !guard.dirty {
+                return true;
+            }
+            guard.dirty = false;
+            LedgerFile {
+                tasks: guard.tasks.clone(),
+            }
+        };
+        if persist(&self.path, &snapshot) {
+            return true;
+        }
+        self.lock().dirty = true;
+        false
+    }
+}
+
+fn load_from_disk(path: &Path) -> BTreeMap<String, TaskRecord> {
+    let content = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_PERSISTED_BYTES => {
+            tracing::warn!(
+                path = %path.display(),
+                max = MAX_PERSISTED_BYTES,
+                "Coordination task ledger exceeds size limit, starting empty"
+            );
+            return BTreeMap::new();
+        }
+        Ok(_) => std::fs::read_to_string(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(err) => Err(err),
+    };
+    match content {
+        Ok(content) => match serde_json::from_str::<LedgerFile>(&content) {
+            Ok(file) => file.tasks,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Coordination task ledger is invalid JSON, starting empty"
+                );
+                BTreeMap::new()
+            }
+        },
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed to read coordination task ledger, starting empty"
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Atomic write: serialize to a temp file in the same directory, then rename.
+fn persist(path: &Path, file: &LedgerFile) -> bool {
+    let json = match serde_json::to_vec_pretty(file) {
+        Ok(json) => json,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to serialize coordination task ledger");
+            return false;
+        }
+    };
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(error = %err, "Failed to create coordination task ledger directory");
+        return false;
+    }
+    let temp = path.with_extension("json.tmp");
+    if let Err(err) = std::fs::write(&temp, &json) {
+        tracing::warn!(error = %err, "Failed to write coordination task ledger temp file");
+        return false;
+    }
+    if let Err(err) = std::fs::rename(&temp, path) {
+        tracing::warn!(error = %err, "Failed to rename coordination task ledger into place");
+        return false;
+    }
+    true
+}
+
+/// Priority 13 — ingest `TASK:` hand-off operations into the daemon-local
+/// ledger. Unlike knowledge ingestion this hook is striking: the grammar is
+/// closed, so an unknown operation, malformed fields, or a non-allowlisted
+/// offerer is a schema violation.
+pub struct CoordTaskHook {
+    state: CoordinationState,
+    ledger: Arc<CoordTaskLedger>,
+    limits: TaskShareLimits,
+    max_message_chars: usize,
+    /// Bounded, body-free counters surfaced by the coordination admin status
+    /// endpoint.
+    pub diagnostics: Arc<TaskDiagnostics>,
+}
+
+impl CoordTaskHook {
+    /// Create a hook with the default coordination message length cap.
+    pub fn new(
+        state: CoordinationState,
+        ledger: Arc<CoordTaskLedger>,
+        limits: TaskShareLimits,
+    ) -> Self {
+        Self {
+            state,
+            ledger,
+            limits,
+            max_message_chars: DEFAULT_MAX_MESSAGE_LENGTH,
+            diagnostics: Arc::new(TaskDiagnostics::default()),
+        }
+    }
+
+    /// Apply the room's configured single-message character cap.
+    pub fn with_max_message_chars(mut self, max_message_chars: usize) -> Self {
+        self.max_message_chars = max_message_chars.max(1);
+        self
+    }
+
+    /// Replace the internal diagnostics with an externally owned handle so the
+    /// hook and an operator surface observe the same counters.
+    pub fn with_shared_diagnostics(mut self, shared: Arc<TaskDiagnostics>) -> Self {
+        self.diagnostics = shared;
+        self
+    }
+
+    async fn strike(
+        &self,
+        sender: &str,
+        reason: TaskDropReason,
+        channel: &str,
+    ) -> Result<HookOutcome, HookError> {
+        self.diagnostics.record_drop(reason);
+        self.state
+            .record_violation(sender, reason.label(), self.name(), channel)
+            .await;
+        Ok(HookOutcome::reject(format!(
+            "coord: task line rejected ({})",
+            reason.label()
+        )))
+    }
+
+    fn ledger_outcome(&self, op: &TaskOp, applied: TaskApply) {
+        match applied {
+            TaskApply::Applied => self.diagnostics.record_applied(op),
+            TaskApply::Duplicate => self.diagnostics.record_drop(TaskDropReason::Duplicate),
+            TaskApply::Ignored(reason) => self.diagnostics.record_drop(reason),
+        }
+    }
+
+    fn schedule_flush(&self) {
+        let ledger = Arc::clone(&self.ledger);
+        tokio::task::spawn_blocking(move || {
+            if !ledger.flush() {
+                tracing::warn!("coordination task ledger flush failed; will retry on next write");
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl Hook for CoordTaskHook {
+    fn name(&self) -> &str {
+        "coordination.task_handoff"
+    }
+
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::BeforeInbound]
+    }
+
+    fn failure_mode(&self) -> HookFailureMode {
+        HookFailureMode::FailOpen
+    }
+
+    async fn execute(
+        &self,
+        event: &HookEvent,
+        _ctx: &HookContext,
+    ) -> Result<HookOutcome, HookError> {
+        let HookEvent::Inbound {
+            user_id,
+            sender_id,
+            content,
+            ..
+        } = event
+        else {
+            return Ok(HookOutcome::ok());
+        };
+        let Some(scope) = event.policy_scope() else {
+            return Ok(HookOutcome::ok());
+        };
+        if !self.state.is_coordination_channel(scope).await {
+            return Ok(HookOutcome::ok());
+        }
+        if !is_task_record(content) {
+            return Ok(HookOutcome::ok());
+        }
+        // An unusable actor cannot be attributed or allowlisted, so the line is
+        // dropped without a strike rather than blamed on an unknown sender.
+        let Some(sender) = usable_sender(sender_id.as_deref().unwrap_or(user_id)) else {
+            self.diagnostics.record_drop(TaskDropReason::InvalidSender);
+            tracing::warn!("coordination task line ignored: invalid or missing sender_id");
+            return Ok(HookOutcome::ok());
+        };
+        let op = match parse_task_op(content, self.max_message_chars) {
+            Ok(op) => op,
+            Err(reason) => return self.strike(sender, reason, scope).await,
+        };
+        // Room occupancy is not authentication: only operator-listed senders
+        // may put work on the board.
+        if op.is_new() && !sender_on_allowlist(&self.limits.publishers, sender) {
+            return self
+                .strike(sender, TaskDropReason::NotAllowedPublisher, scope)
+                .await;
+        }
+        let applied = self
+            .ledger
+            .apply(scope, sender, &op, self.state.is_admin(sender));
+        self.ledger_outcome(&op, applied);
+        if matches!(applied, TaskApply::Applied) {
+            self.schedule_flush();
+        }
+        Ok(HookOutcome::ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHANNEL: &str = "coord@conference.example";
+
+    fn temp_ledger(tag: &str) -> (CoordTaskLedger, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "coord-task-ledger-{tag}-{}-{nanos}.json",
+            std::process::id()
+        ));
+        (CoordTaskLedger::new(path.clone()), path)
+    }
+
+    fn state() -> CoordinationState {
+        CoordinationState::new(vec![CHANNEL.to_string()], vec!["sun".to_string()], None)
+    }
+
+    fn inbound(sender: &str, content: &str) -> HookEvent {
+        HookEvent::Inbound {
+            user_id: sender.to_string(),
+            sender_id: Some(sender.to_string()),
+            channel: "xmpp".to_string(),
+            content: content.to_string(),
+            thread_id: None,
+            policy_scope: Some(CHANNEL.to_string()),
+        }
+    }
+
+    fn hook(ledger: Arc<CoordTaskLedger>, publishers: &[&str]) -> CoordTaskHook {
+        CoordTaskHook::new(
+            state(),
+            ledger,
+            TaskShareLimits {
+                publishers: publishers.iter().map(|p| p.to_string()).collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn parses_all_four_operations() {
+        assert_eq!(
+            parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack | ship WI#1081", 420),
+            Ok(TaskOp::New {
+                task_id: "rarity-a2c3d4".to_string(),
+                owner: "applejack".to_string(),
+                goal: "ship WI#1081".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_task_op("task: accept | rarity-a2c3d4 | @Applejack", 420),
+            Ok(TaskOp::Accept {
+                task_id: "rarity-a2c3d4".to_string(),
+                accepter: "Applejack".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_task_op("TASK: DONE | rarity-a2c3d4 | merged !1234", 420),
+            Ok(TaskOp::Done {
+                task_id: "rarity-a2c3d4".to_string(),
+                summary: "merged !1234".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_task_op("TASK: DROP | rarity-a2c3d4 | owner offline", 420),
+            Ok(TaskOp::Drop {
+                task_id: "rarity-a2c3d4".to_string(),
+                reason: "owner offline".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn closed_grammar_rejects_unknown_ops_and_bad_fields() {
+        assert_eq!(
+            parse_task_op("TASK: VERIFY | rarity-a2c3d4 | x", 420),
+            Err(TaskDropReason::UnknownOp)
+        );
+        assert_eq!(
+            parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack", 420),
+            Err(TaskDropReason::MalformedFields)
+        );
+        assert_eq!(
+            parse_task_op("TASK: NEW | bad id | @applejack | goal", 420),
+            Err(TaskDropReason::MalformedFields)
+        );
+        assert_eq!(
+            parse_task_op("TASK: NEW | rarity-a2c3d4 | bad owner | goal", 420),
+            Err(TaskDropReason::MalformedFields)
+        );
+        assert_eq!(
+            parse_task_op("TASK: DONE | rarity-a2c3d4 |", 420),
+            Err(TaskDropReason::MalformedFields)
+        );
+        let long = format!("TASK: DONE | rarity-a2c3d4 | {}", "x".repeat(500));
+        assert_eq!(parse_task_op(&long, 420), Err(TaskDropReason::TooLong));
+    }
+
+    #[test]
+    fn task_ids_are_sender_qualified_base32() {
+        assert!(valid_task_id("rarity-a2c3d4"));
+        assert!(valid_task_id("agent-1-aaaaaa"));
+        assert!(!valid_task_id("rarity-a2c3d"));
+        assert!(!valid_task_id("rarity-a2c3d44"));
+        assert!(!valid_task_id("rarity-a2c3d0"));
+        assert!(!valid_task_id("Rarity-a2c3d4"));
+        assert!(!valid_task_id("-a2c3d4"));
+        assert!(!valid_task_id("a2c3d4"));
+    }
+
+    #[test]
+    fn ledger_replay_yields_one_owner_and_one_completion() {
+        let (ledger, _path) = temp_ledger("replay");
+        let new = parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack | goal", 420)
+            .expect("test fixture parses");
+        let accept = parse_task_op("TASK: ACCEPT | rarity-a2c3d4 | @applejack", 420)
+            .expect("test fixture parses");
+        let done =
+            parse_task_op("TASK: DONE | rarity-a2c3d4 | done", 420).expect("test fixture parses");
+
+        assert_eq!(ledger.apply(CHANNEL, "rarity", &new, false), TaskApply::Applied);
+        // Exact replays never mutate twice.
+        assert_eq!(ledger.apply(CHANNEL, "rarity", &new, false), TaskApply::Duplicate);
+        assert_eq!(
+            ledger.apply(CHANNEL, "applejack", &accept, false),
+            TaskApply::Applied
+        );
+        assert_eq!(
+            ledger.apply(CHANNEL, "applejack", &accept, false),
+            TaskApply::Duplicate
+        );
+        assert_eq!(
+            ledger.apply(CHANNEL, "applejack", &done, false),
+            TaskApply::Applied
+        );
+        assert_eq!(
+            ledger.apply(CHANNEL, "applejack", &done, false),
+            TaskApply::Duplicate
+        );
+
+        let record = ledger.get("rarity-a2c3d4").expect("task is ledgered");
+        assert_eq!(record.state, TaskState::Done);
+        assert_eq!(record.accepter.as_deref(), Some("applejack"));
+        assert_eq!(record.outcome.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn ledger_survives_restart_with_one_owner() {
+        let (ledger, path) = temp_ledger("restart");
+        let new = parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack | goal", 420)
+            .expect("test fixture parses");
+        let accept = parse_task_op("TASK: ACCEPT | rarity-a2c3d4 | @applejack", 420)
+            .expect("test fixture parses");
+        assert_eq!(ledger.apply(CHANNEL, "rarity", &new, false), TaskApply::Applied);
+        assert_eq!(
+            ledger.apply(CHANNEL, "applejack", &accept, false),
+            TaskApply::Applied
+        );
+        assert!(ledger.flush());
+
+        let reopened = CoordTaskLedger::new(path);
+        assert_eq!(
+            reopened.apply(CHANNEL, "applejack", &accept, false),
+            TaskApply::Duplicate
+        );
+        assert_eq!(reopened.list().len(), 1);
+    }
+
+    #[test]
+    fn terminal_transitions_reject_foreign_senders() {
+        let (ledger, _path) = temp_ledger("owners");
+        let new = parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack | goal", 420)
+            .expect("test fixture parses");
+        let accept = parse_task_op("TASK: ACCEPT | rarity-a2c3d4 | @applejack", 420)
+            .expect("test fixture parses");
+        let done =
+            parse_task_op("TASK: DONE | rarity-a2c3d4 | done", 420).expect("test fixture parses");
+
+        ledger.apply(CHANNEL, "rarity", &new, false);
+        // A stranger cannot claim a task offered to someone else.
+        assert_eq!(
+            ledger.apply(CHANNEL, "fluttershy", &accept, false),
+            TaskApply::Ignored(TaskDropReason::NotOwner)
+        );
+        ledger.apply(CHANNEL, "applejack", &accept, false);
+        assert_eq!(
+            ledger.apply(CHANNEL, "fluttershy", &done, false),
+            TaskApply::Ignored(TaskDropReason::NotOwner)
+        );
+        // DONE on a non-existent task never mutates.
+        assert_eq!(
+            ledger.apply(CHANNEL, "applejack", &done, false),
+            TaskApply::Ignored(TaskDropReason::NotOwner)
+        );
+        let record = ledger.get("rarity-a2c3d4").expect("task is ledgered");
+        assert_eq!(record.state, TaskState::Accepted);
+    }
+
+    #[test]
+    fn done_on_unknown_task_is_a_no_op() {
+        let (ledger, _path) = temp_ledger("unknown");
+        let done =
+            parse_task_op("TASK: DONE | rarity-a2c3d4 | done", 420).expect("test fixture parses");
+        assert_eq!(
+            ledger.apply(CHANNEL, "applejack", &done, false),
+            TaskApply::Ignored(TaskDropReason::StateConflict)
+        );
+        assert!(ledger.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_allowlisted_offerer_is_struck_without_a_ledger_row() {
+        let (ledger, _path) = temp_ledger("allowlist");
+        let hook = hook(Arc::new(ledger), &["rarity"]);
+        let outcome = hook
+            .execute(
+                &inbound("fluttershy", "TASK: NEW | rarity-a2c3d4 | @applejack | goal"),
+                &HookContext::default(),
+            )
+            .await;
+        assert!(matches!(outcome, Ok(HookOutcome::Reject { .. })));
+        assert!(hook.ledger.list().is_empty());
+        assert!(
+            hook.diagnostics
+                .counts()
+                .iter()
+                .any(|(label, count)| *label == "not_allowed_publisher" && *count == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_line_is_struck_and_allowlisted_new_is_ledgered() {
+        let (ledger, _path) = temp_ledger("ingest");
+        let hook = hook(Arc::new(ledger), &["rarity"]);
+        let malformed = hook
+            .execute(
+                &inbound("rarity", "TASK: VERIFY | rarity-a2c3d4 | x"),
+                &HookContext::default(),
+            )
+            .await;
+        assert!(matches!(malformed, Ok(HookOutcome::Reject { .. })));
+
+        let accepted = hook
+            .execute(
+                &inbound("rarity", "TASK: NEW | rarity-a2c3d4 | @applejack | goal"),
+                &HookContext::default(),
+            )
+            .await;
+        assert!(matches!(accepted, Ok(HookOutcome::Continue { .. })));
+        assert_eq!(hook.ledger.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_coordination_channels_and_other_tags_are_inert() {
+        let (ledger, _path) = temp_ledger("inert");
+        let hook = hook(Arc::new(ledger), &["rarity"]);
+        let mut event = inbound("rarity", "TASK: NEW | rarity-a2c3d4 | @applejack | goal");
+        if let HookEvent::Inbound { policy_scope, .. } = &mut event {
+            *policy_scope = Some("casual@conference.example".to_string());
+        }
+        assert!(matches!(
+            hook.execute(&event, &HookContext::default()).await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+        assert!(hook.ledger.list().is_empty());
+        assert!(matches!(
+            hook.execute(
+                &inbound("rarity", "STATUS: all good"),
+                &HookContext::default()
+            )
+            .await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+    }
+
+    #[test]
+    fn diagnostics_labels_are_stable_and_body_free() {
+        let diagnostics = TaskDiagnostics::default();
+        diagnostics.record_drop(TaskDropReason::UnknownOp);
+        diagnostics.record_drop(TaskDropReason::UnknownOp);
+        let counts = diagnostics.counts();
+        assert_eq!(counts.len(), OP_LABELS.len() + REASON_COUNT);
+        assert_eq!(
+            counts
+                .iter()
+                .find(|(label, _)| *label == "unknown_op")
+                .map(|(_, count)| *count),
+            Some(2)
+        );
+    }
+}

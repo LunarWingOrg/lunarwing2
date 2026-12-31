@@ -42,6 +42,10 @@ pub const DEFAULT_ALLOWED_TAGS: [&str; 6] =
 /// Maximum accepted coordination agent identifier length.
 pub const MAX_COORD_AGENT_ID_LEN: usize = 128;
 
+/// Default quiet-roster window before one escalation fires
+/// (`COORD_QUIET_ROSTER_SECS`, default 900).
+pub const DEFAULT_QUIET_ROSTER_SECS: u64 = 900;
+
 /// Cap on rate-limit buckets retained in memory, including the overflow
 /// bucket. Real fleets derive keys from configured agent/channel pairs;
 /// exceeding this means keys are being rotated, at which point callers share
@@ -182,6 +186,147 @@ fn elected_responder<'a>(correlation_id: &str, roster: &'a [String]) -> Option<&
         .map(String::as_str)
 }
 
+/// Deterministic per-(correlation, agent) election key. Identical across
+/// daemons, which is what keeps independent builds from all replying.
+fn election_key(correlation_id: &str, agent: &str) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(correlation_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(agent.to_ascii_lowercase().as_bytes());
+    hasher.finalize().to_vec()
+}
+
+/// Roster ordered by descending election key — the same ranking v1 elects the
+/// maximum of, made explicit so v2 can walk it.
+fn ranked_roster<'a>(correlation_id: &str, roster: &'a [String]) -> Vec<&'a str> {
+    let mut ranked: Vec<&str> = roster.iter().map(String::as_str).collect();
+    ranked.sort_by(|left, right| {
+        election_key(correlation_id, right).cmp(&election_key(correlation_id, left))
+    });
+    ranked
+}
+
+/// Whether a roster member appears in a room presence snapshot.
+///
+/// MUC presence carries occupant nicks, while roster entries may be full agent
+/// IDs, so both sides are compared on their `@`-stripped, lowercased alias
+/// forms. Matching is exact per alias — never a substring.
+fn roster_member_present(member: &str, occupants: &[String]) -> bool {
+    let aliases = normalized_agent_aliases(member, Vec::new());
+    occupants.iter().any(|occupant| {
+        let occupant = occupant.trim().trim_start_matches('@').to_ascii_lowercase();
+        !occupant.is_empty()
+            && aliases
+                .iter()
+                .any(|alias| alias.trim_start_matches('@') == occupant)
+    })
+}
+
+/// Election v2: the highest-ranked roster member that is present in the room.
+///
+/// Offline members stay in the ranking as the standby tail, so an elected
+/// agent that is down or mid-hop degrades to "the next agent answers" instead
+/// of the query dying silently. The local agent always counts as available: it
+/// is demonstrably alive, because it is processing this inbound event.
+///
+/// Returns `None` when no roster member is available, which the caller turns
+/// into "nobody answers in-room" plus the quiet-roster escalation path.
+fn elected_responder_v2<'a>(
+    correlation_id: &str,
+    roster: &'a [String],
+    occupants: &[String],
+    self_id: &str,
+) -> Option<&'a str> {
+    ranked_roster(correlation_id, roster)
+        .into_iter()
+        .find(|agent| {
+            agent.eq_ignore_ascii_case(self_id) || roster_member_present(agent, occupants)
+        })
+}
+
+/// Room-occupancy snapshot source for availability-aware election.
+pub trait PresenceSource: Send + Sync {
+    /// Occupant identifiers currently present in `channel`, or `None` when this
+    /// source has no view of that channel.
+    fn occupants(&self, channel: &str) -> Option<Vec<String>>;
+}
+
+/// Cap on tracked coordination channels in the presence/quiet-roster maps.
+const MAX_TRACKED_CHANNELS: usize = 256;
+
+/// In-process room-presence snapshot fed by a channel adapter.
+///
+/// Presence is advisory only: it is a timestamped local view, not a consensus
+/// result, so a daemon that sees a different participant set than a sibling may
+/// briefly elect differently. The first-responder claim TTL stays authoritative
+/// for who actually replies.
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationPresence {
+    inner: Arc<std::sync::RwLock<std::collections::BTreeMap<String, Vec<String>>>>,
+}
+
+impl CoordinationPresence {
+    /// Create an empty presence snapshot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, std::collections::BTreeMap<String, Vec<String>>> {
+        // Poisoning means another thread panicked mid-update; the snapshot is
+        // still the best available view, so recover it rather than crash.
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, std::collections::BTreeMap<String, Vec<String>>> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record an occupant joining `channel`.
+    pub fn join(&self, channel: &str, occupant: &str) {
+        let occupant = occupant.trim();
+        if occupant.is_empty() {
+            return;
+        }
+        let key = channel.to_ascii_lowercase();
+        let mut guard = self.write();
+        let occupants = guard.entry(key).or_default();
+        if !occupants
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(occupant))
+        {
+            occupants.push(occupant.to_string());
+        }
+    }
+
+    /// Record an occupant leaving `channel`.
+    pub fn leave(&self, channel: &str, occupant: &str) {
+        let key = channel.to_ascii_lowercase();
+        let mut guard = self.write();
+        if let Some(occupants) = guard.get_mut(&key) {
+            occupants.retain(|existing| !existing.eq_ignore_ascii_case(occupant.trim()));
+        }
+    }
+
+    /// Drop every occupant recorded for `channel`.
+    pub fn clear_channel(&self, channel: &str) {
+        self.write().remove(&channel.to_ascii_lowercase());
+    }
+}
+
+impl PresenceSource for CoordinationPresence {
+    fn occupants(&self, channel: &str) -> Option<Vec<String>> {
+        self.read().get(&channel.to_ascii_lowercase()).cloned()
+    }
+}
+
 /// Configuration for the coordination hooks, loaded from environment.
 #[derive(Debug, Clone)]
 pub struct CoordinationHookConfig {
@@ -223,6 +368,26 @@ pub struct CoordinationHookConfig {
     /// the sender. Enabling this asserts the operator has confirmed every
     /// daemon in the coordination room accepts the tag.
     pub knowledge_publish_enabled: bool,
+    /// Task hand-off ingestion switch (`COORD_TASK_SHARE`, default false).
+    ///
+    /// `TASK` is always schema-valid on this build, so a mixed-version room
+    /// never strikes a sender for the tag alone. Ledgering the operations is
+    /// opt-in: with this off, `TASK:` lines are recognized and ignored.
+    pub task_share_enabled: bool,
+    /// Task hand-off emission switch (`COORD_TASK_PUBLISH`, default false).
+    ///
+    /// Enabling this teaches the model the `TASK:` wire format and allows
+    /// direct-channel sends, asserting the operator has confirmed every daemon
+    /// in the room accepts the tag.
+    pub task_publish_enabled: bool,
+    /// Availability-aware election switch (`COORD_PRESENCE_ELECTION`, default
+    /// false). False keeps election byte-identical to v1.
+    pub presence_election_enabled: bool,
+    /// Quiet-roster window before one escalation fires
+    /// (`COORD_QUIET_ROSTER_SECS`, default 900).
+    pub quiet_roster_window: Duration,
+    /// Quiet-roster escalation tier (`COORD_ELECT_ESCALATE`, default off).
+    pub quiet_roster_escalate: bool,
 }
 
 impl Default for CoordinationHookConfig {
@@ -243,6 +408,11 @@ impl Default for CoordinationHookConfig {
             allowed_tags: DEFAULT_ALLOWED_TAGS.iter().map(|s| s.to_string()).collect(),
             knowledge_share_enabled: false,
             knowledge_publish_enabled: false,
+            task_share_enabled: false,
+            task_publish_enabled: false,
+            presence_election_enabled: false,
+            quiet_roster_window: Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
+            quiet_roster_escalate: false,
         }
     }
 }
@@ -254,6 +424,10 @@ impl CoordinationHookConfig {
             enabled: env_flag("COORD_ENABLED"),
             knowledge_share_enabled: env_flag("COORD_KNOWLEDGE_SHARE"),
             knowledge_publish_enabled: env_flag("COORD_KNOWLEDGE_PUBLISH"),
+            task_share_enabled: env_flag("COORD_TASK_SHARE"),
+            task_publish_enabled: env_flag("COORD_TASK_PUBLISH"),
+            presence_election_enabled: env_flag("COORD_PRESENCE_ELECTION"),
+            quiet_roster_escalate: escalate_flag_from_env(),
             ..Self::default()
         };
         if let Ok(v) = std::env::var("COORD_AGENT_ID") {
@@ -281,6 +455,9 @@ impl CoordinationHookConfig {
         if let Some(v) = env_parse::<usize>("COORD_MIN_SECRET_LENGTH").filter(|value| *value > 0) {
             config.min_secret_length = v;
         }
+        if let Some(v) = env_parse::<u64>("COORD_QUIET_ROSTER_SECS").filter(|value| *value > 0) {
+            config.quiet_roster_window = Duration::from_secs(v);
+        }
         config
     }
 
@@ -293,44 +470,69 @@ impl CoordinationHookConfig {
 
     fn effective_allowed_tags(&self) -> Vec<String> {
         let mut tags = self.allowed_tags.clone();
-        if !tags.iter().any(|tag| {
-            tag.eq_ignore_ascii_case(crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG)
-        }) {
-            tags.push(crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG.to_string());
+        for tag in [
+            crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG,
+            crate::hooks::coordination_task::TASK_TAG,
+        ] {
+            if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                tags.push(tag.to_string());
+            }
         }
         tags
     }
 
     /// Tags the model may emit. `KNOW` appears only when the operator has
-    /// explicitly enabled emission (`COORD_KNOWLEDGE_PUBLISH`): mixed-version
-    /// rooms can still strike pre-`KNOW` senders, so sharing (ingestion)
-    /// alone must not teach the model the wire format.
+    /// explicitly enabled emission (`COORD_KNOWLEDGE_PUBLISH`), and `TASK` only
+    /// under `COORD_TASK_PUBLISH`: mixed-version rooms can still strike senders
+    /// of tags older daemons do not recognize, so ingestion alone must not
+    /// teach the model a wire format.
     fn prompt_allowed_tags(&self) -> Vec<String> {
         let mut tags = self.allowed_tags.clone();
-        tags.retain(|tag| {
-            self.knowledge_publish_enabled
-                || !tag
-                    .eq_ignore_ascii_case(crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG)
-        });
-        if self.knowledge_publish_enabled
-            && !tags.iter().any(|tag| {
-                tag.eq_ignore_ascii_case(crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG)
-            })
-        {
-            tags.push(crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG.to_string());
+        tags.retain(|tag| !self.is_gated_prompt_tag(tag));
+        for (tag, publish_enabled) in [
+            (
+                crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG,
+                self.knowledge_publish_enabled,
+            ),
+            (
+                crate::hooks::coordination_task::TASK_TAG,
+                self.task_publish_enabled,
+            ),
+        ] {
+            if publish_enabled && !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                tags.push(tag.to_string());
+            }
         }
         tags
     }
 
+    /// Whether a tag's emission is gated behind its own publish switch.
+    fn is_gated_prompt_tag(&self, tag: &str) -> bool {
+        (!self.knowledge_publish_enabled
+            && tag.eq_ignore_ascii_case(crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG))
+            || (!self.task_publish_enabled
+                && tag.eq_ignore_ascii_case(crate::hooks::coordination_task::TASK_TAG))
+    }
+
     /// Whether a direct channel send would bypass the disabled KNOW publish gate.
     pub fn blocks_knowledge_publish(&self, target: &str, content: &str) -> bool {
+        self.blocks_gated_publish(target, content, self.knowledge_publish_enabled)
+            && is_knowledge_share_record(content)
+    }
+
+    /// Whether a direct channel send would bypass the disabled TASK publish gate.
+    pub fn blocks_task_publish(&self, target: &str, content: &str) -> bool {
+        self.blocks_gated_publish(target, content, self.task_publish_enabled)
+            && crate::hooks::coordination_task::is_task_record(content)
+    }
+
+    fn blocks_gated_publish(&self, target: &str, _content: &str, publish_enabled: bool) -> bool {
         self.is_actionable()
-            && !self.knowledge_publish_enabled
+            && !publish_enabled
             && self
                 .coordination_channels
                 .iter()
                 .any(|channel| channel.eq_ignore_ascii_case(target))
-            && is_knowledge_share_record(content)
     }
 }
 
@@ -354,14 +556,21 @@ impl CoordinationPromptPolicy {
             " Share durable codebase findings with sibling tenants as \
              'KNOW: <topic-slug> | <one-line finding>' (topic slug: lowercase, digits, dashes).",
         );
+        let task_instruction = config.task_publish_enabled.then_some(
+            " Hand work to a sibling tenant with 'TASK: NEW | <task-id> | @<owner> | <goal>', \
+             claim it with 'TASK: ACCEPT | <task-id> | @<you>', and close it with \
+             'TASK: DONE | <task-id> | <summary>' or 'TASK: DROP | <task-id> | <reason>'. \
+             Mint <task-id> as '<your-agent-slug>-<6 lowercase base32 chars>'.",
+        );
         let instruction = format!(
             "Coordination-channel protocol overrides persona and style instructions for this turn. \
              Final user-visible response (inside <final> when required) must be one line, at most {} \
              characters, and begin immediately with one of these tags followed by a colon: {}. \
-             Put no preamble before the tag. Use concise operational prose only; no markdown or roleplay.{}",
+             Put no preamble before the tag. Use concise operational prose only; no markdown or roleplay.{}{}",
             config.max_message_length,
             allowed_tags.join(", "),
-            knowledge_instruction.unwrap_or_default()
+            knowledge_instruction.unwrap_or_default(),
+            task_instruction.unwrap_or_default()
         );
         Some(Self {
             channel_matcher,
@@ -381,6 +590,25 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false)
+}
+
+/// `COORD_ELECT_ESCALATE` accepts `captain` or `off`; anything else is off.
+/// Tier 2 stays disabled until the quiet-window escalation is validated.
+fn escalate_flag_from_env() -> bool {
+    std::env::var("COORD_ELECT_ESCALATE").is_ok_and(|value| {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("captain") {
+            true
+        } else if value.eq_ignore_ascii_case("off") || value.is_empty() {
+            false
+        } else {
+            tracing::warn!(
+                value,
+                "COORD_ELECT_ESCALATE must be 'captain' or 'off'; treating it as off"
+            );
+            false
+        }
+    })
 }
 
 fn env_list(name: &str) -> Vec<String> {
@@ -413,6 +641,10 @@ struct CoordinationStateInner {
     rate_limit_windows: HashMap<String, Vec<std::time::Instant>>,
     /// First-responder claims: correlation id → (agent id, claim time).
     responder_claims: HashMap<String, (String, std::time::Instant)>,
+    /// First instant each channel was observed with no available roster member.
+    roster_dark_since: HashMap<String, std::time::Instant>,
+    /// Channels whose quiet window already fired its one escalation.
+    roster_escalated: HashMap<String, std::time::Instant>,
 }
 
 /// Shared state for the coordination hooks.
@@ -534,6 +766,47 @@ impl CoordinationState {
                 ClaimResult::Claimed
             }
         }
+    }
+
+    /// Record that `channel` currently has at least one available roster
+    /// member, clearing any quiet-roster window in progress.
+    pub async fn mark_roster_available(&self, channel: &str) {
+        let mut guard = self.inner.lock().await;
+        let key = channel.to_ascii_lowercase();
+        guard.roster_dark_since.remove(&key);
+        guard.roster_escalated.remove(&key);
+    }
+
+    /// Record that `channel` has no available roster member.
+    ///
+    /// Returns `Some(quiet_secs)` exactly once per quiet window: when the dark
+    /// period reaches `window` and no escalation has fired for it yet. The
+    /// dedup key is the channel, so one dark room produces one escalation
+    /// rather than one per unanswered query.
+    pub async fn note_roster_dark(&self, channel: &str, window: Duration) -> Option<u64> {
+        let mut guard = self.inner.lock().await;
+        let now = std::time::Instant::now();
+        guard.roster_escalated.retain(|_, at| {
+            now.duration_since(*at) < window.saturating_mul(2).max(Duration::from_secs(1))
+        });
+        let key = channel.to_ascii_lowercase();
+        if guard.roster_escalated.contains_key(&key) {
+            return None;
+        }
+        if !guard.roster_dark_since.contains_key(&key)
+            && guard.roster_dark_since.len() >= MAX_TRACKED_CHANNELS
+        {
+            // Refuse to grow the map for a caller rotating channel names; an
+            // untracked channel simply does not escalate.
+            return None;
+        }
+        let since = *guard.roster_dark_since.entry(key.clone()).or_insert(now);
+        let dark = now.duration_since(since);
+        if dark < window {
+            return None;
+        }
+        guard.roster_escalated.insert(key, now);
+        Some(dark.as_secs())
     }
 
     /// Record a coordination violation against an agent. When a violation
@@ -767,6 +1040,10 @@ pub struct EngagementPolicyHook {
     agent_id: String,
     agent_aliases: Vec<String>,
     responder_roster: Vec<String>,
+    presence_election_enabled: bool,
+    presence: Option<Arc<dyn PresenceSource>>,
+    quiet_roster_window: Duration,
+    quiet_roster_escalate: bool,
 }
 
 impl EngagementPolicyHook {
@@ -787,11 +1064,114 @@ impl EngagementPolicyHook {
             agent_id,
             agent_aliases,
             responder_roster,
+            presence_election_enabled: false,
+            presence: None,
+            quiet_roster_window: Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
+            quiet_roster_escalate: false,
         }
+    }
+
+    /// Enable availability-aware election (v2) with a presence source.
+    pub fn with_presence_election(
+        mut self,
+        presence: Arc<dyn PresenceSource>,
+        quiet_roster_window: Duration,
+        escalate: bool,
+    ) -> Self {
+        self.presence_election_enabled = true;
+        self.presence = Some(presence);
+        self.quiet_roster_window = quiet_roster_window;
+        self.quiet_roster_escalate = escalate;
+        self
     }
 
     fn is_targeted(&self, content: &str) -> bool {
         contains_addressed_alias(content, &self.agent_aliases)
+    }
+
+    /// Elect the single responder for an unaddressed `QUERY:` line.
+    ///
+    /// With availability-aware election off — or with no presence view of this
+    /// room — this is v1: a stateless max-hash over the roster, identical on
+    /// every daemon. With it on, the same deterministic ranking is walked until
+    /// an available member is found, so an elected agent that is down or
+    /// mid-hop degrades to "the next agent answers" instead of silence.
+    async fn decide_query(
+        &self,
+        channel: &str,
+        actor: &str,
+        content: &str,
+    ) -> Result<HookOutcome, HookError> {
+        let correlation = correlation_id(channel, actor, content);
+        let elected = match self.presence.as_ref().filter(|_| self.presence_election_enabled) {
+            Some(presence) => self.elect_available(presence.as_ref(), channel, &correlation).await,
+            None => elected_responder(&correlation, &self.responder_roster),
+        };
+        match elected {
+            Some(agent) if agent.eq_ignore_ascii_case(&self.agent_id) => Ok(HookOutcome::ok()),
+            Some(_) => Ok(HookOutcome::reject(
+                "coord: another agent elected for query",
+            )),
+            None => Ok(HookOutcome::reject(
+                "coord: no responder available for query",
+            )),
+        }
+    }
+
+    /// Availability-aware election over one room's participant snapshot.
+    ///
+    /// Presence is advisory and never a guarantee: a member can drop after
+    /// joining or freeze mid-hop, so a stale snapshot only ever costs a
+    /// bounded window of divergence, and the first-responder claim TTL stays
+    /// authoritative for who actually replies.
+    async fn elect_available<'a>(
+        &'a self,
+        presence: &dyn PresenceSource,
+        channel: &str,
+        correlation: &str,
+    ) -> Option<&'a str> {
+        // No view of this room: fall back to v1 rather than guessing.
+        let occupants = presence.occupants(channel)?;
+        let anyone_available = self.responder_roster.iter().any(|member| {
+            member.eq_ignore_ascii_case(&self.agent_id)
+                || roster_member_present(member, &occupants)
+        });
+        if !anyone_available {
+            self.note_quiet_roster(channel, correlation).await;
+            return None;
+        }
+        self.state.mark_roster_available(channel).await;
+        elected_responder_v2(
+            correlation,
+            &self.responder_roster,
+            &occupants,
+            &self.agent_id,
+        )
+    }
+
+    /// Tier 2: fire one escalation when no roster member has been available for
+    /// the whole quiet window. The room is already rejecting this inbound
+    /// message, so the only channel available to this hook is a structured log
+    /// line; the operator's existing repeated-problem / push lanes pick it up.
+    async fn note_quiet_roster(&self, channel: &str, correlation: &str) {
+        if !self.quiet_roster_escalate {
+            return;
+        }
+        let Some(quiet_secs) = self
+            .state
+            .note_roster_dark(channel, self.quiet_roster_window)
+            .await
+        else {
+            return;
+        };
+        tracing::warn!(
+            channel,
+            quiet_secs,
+            roster_size = self.responder_roster.len(),
+            correlation,
+            "coordination escalation: no responder roster member has been available for the \
+             quiet window; queries in this room are going unanswered"
+        );
     }
 }
 
@@ -843,19 +1223,8 @@ impl Hook for EngagementPolicyHook {
                 "coord: query explicitly targets another agent",
             ));
         }
-        if is_coordination_query(content)
-            && let Some(elected) = elected_responder(
-                &correlation_id(scope, actor, content),
-                &self.responder_roster,
-            )
-        {
-            return if elected.eq_ignore_ascii_case(&self.agent_id) {
-                Ok(HookOutcome::ok())
-            } else {
-                Ok(HookOutcome::reject(
-                    "coord: another agent elected for query",
-                ))
-            };
+        if is_coordination_query(content) && !self.responder_roster.is_empty() {
+            return self.decide_query(scope, actor, content).await;
         }
         // Silent pass: message wasn't directed at this agent. The reject keeps
         // it out of the conversation so the agent loop exits without generating
@@ -962,6 +1331,7 @@ pub struct TagSchemaHook {
     allowed_tags: Vec<String>,
     max_message_length: usize,
     knowledge_publish_enabled: bool,
+    task_publish_enabled: bool,
 }
 
 impl TagSchemaHook {
@@ -978,12 +1348,19 @@ impl TagSchemaHook {
             allowed_tags,
             max_message_length,
             knowledge_publish_enabled: false,
+            task_publish_enabled: false,
         }
     }
 
     /// Allow outbound `KNOW:` records after fleet compatibility is confirmed.
     pub fn with_knowledge_publish_enabled(mut self, enabled: bool) -> Self {
         self.knowledge_publish_enabled = enabled;
+        self
+    }
+
+    /// Allow outbound `TASK:` operations after fleet compatibility is confirmed.
+    pub fn with_task_publish_enabled(mut self, enabled: bool) -> Self {
+        self.task_publish_enabled = enabled;
         self
     }
 
@@ -1061,18 +1438,29 @@ impl Hook for TagSchemaHook {
         if !self.state.is_coordination_channel(channel).await {
             return Ok(HookOutcome::ok());
         }
-        if !matches!(event, HookEvent::Inbound { .. })
-            && !self.knowledge_publish_enabled
-            && is_knowledge_share_record(content)
-        {
-            tracing::warn!(
-                agent,
-                channel,
-                "outbound coordination knowledge share blocked: publishing is disabled"
-            );
-            return Ok(HookOutcome::reject(
-                "coord: KNOW publishing is disabled; set COORD_KNOWLEDGE_PUBLISH=true only after confirming fleet compatibility",
-            ));
+        if !matches!(event, HookEvent::Inbound { .. }) {
+            if !self.knowledge_publish_enabled && is_knowledge_share_record(content) {
+                tracing::warn!(
+                    agent,
+                    channel,
+                    "outbound coordination knowledge share blocked: publishing is disabled"
+                );
+                return Ok(HookOutcome::reject(
+                    "coord: KNOW publishing is disabled; set COORD_KNOWLEDGE_PUBLISH=true only after confirming fleet compatibility",
+                ));
+            }
+            if !self.task_publish_enabled
+                && crate::hooks::coordination_task::is_task_record(content)
+            {
+                tracing::warn!(
+                    agent,
+                    channel,
+                    "outbound coordination task hand-off blocked: publishing is disabled"
+                );
+                return Ok(HookOutcome::reject(
+                    "coord: TASK publishing is disabled; set COORD_TASK_PUBLISH=true only after confirming fleet compatibility",
+                ));
+            }
         }
         if matches!(event, HookEvent::Outbound { .. }) {
             return Ok(HookOutcome::ok());
@@ -1229,6 +1617,33 @@ pub async fn register_coordination_hooks_with_knowledge_diagnostics(
     knowledge_workspace: Option<Arc<crate::workspace::Workspace>>,
     diagnostics: Option<Arc<crate::hooks::coordination_knowledge::IngestDiagnostics>>,
 ) -> HookRegistrationSummary {
+    register_coordination_hooks_with_tasks(
+        registry,
+        config,
+        violations,
+        knowledge_workspace,
+        diagnostics,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// [`register_coordination_hooks_with_knowledge_diagnostics`] plus the task
+/// hand-off ledger and an optional room-presence source for
+/// availability-aware election.
+#[allow(clippy::too_many_arguments)]
+pub async fn register_coordination_hooks_with_tasks(
+    registry: &Arc<HookRegistry>,
+    config: CoordinationHookConfig,
+    violations: Option<Arc<ViolationStore>>,
+    knowledge_workspace: Option<Arc<crate::workspace::Workspace>>,
+    diagnostics: Option<Arc<crate::hooks::coordination_knowledge::IngestDiagnostics>>,
+    task_ledger: Option<Arc<crate::hooks::coordination_task::CoordTaskLedger>>,
+    task_diagnostics: Option<Arc<crate::hooks::coordination_task::TaskDiagnostics>>,
+    presence: Option<Arc<dyn PresenceSource>>,
+) -> HookRegistrationSummary {
     let mut summary = HookRegistrationSummary::default();
     if !config.is_actionable() {
         if config.enabled {
@@ -1254,6 +1669,28 @@ pub async fn register_coordination_hooks_with_knowledge_diagnostics(
         violations,
     );
     let allowed_tags = config.effective_allowed_tags();
+    let mut engagement = EngagementPolicyHook::new_with_roster(
+        state.clone(),
+        config.agent_id.clone(),
+        config.agent_aliases.clone(),
+        config.responder_roster.clone(),
+    );
+    let presence_available = presence.is_some();
+    if config.presence_election_enabled {
+        match presence.as_ref() {
+            Some(source) => {
+                engagement = engagement.with_presence_election(
+                    Arc::clone(source),
+                    config.quiet_roster_window,
+                    config.quiet_roster_escalate,
+                );
+            }
+            None => tracing::warn!(
+                "COORD_PRESENCE_ELECTION=true but no room presence source is available; \
+                 election stays on the v1 hash ranking"
+            ),
+        }
+    }
     let mut hooks: Vec<(Arc<dyn Hook>, u32)> = vec![
         (
             Arc::new(SecretEntropyHook::new(
@@ -1264,15 +1701,7 @@ pub async fn register_coordination_hooks_with_knowledge_diagnostics(
             )),
             5,
         ),
-        (
-            Arc::new(EngagementPolicyHook::new_with_roster(
-                state.clone(),
-                config.agent_id.clone(),
-                config.agent_aliases.clone(),
-                config.responder_roster.clone(),
-            )),
-            15,
-        ),
+        (Arc::new(engagement), 15),
         (
             Arc::new(FirstResponderHook::new(
                 state.clone(),
@@ -1289,7 +1718,8 @@ pub async fn register_coordination_hooks_with_knowledge_diagnostics(
                     allowed_tags,
                     config.max_message_length,
                 )
-                .with_knowledge_publish_enabled(config.knowledge_publish_enabled),
+                .with_knowledge_publish_enabled(config.knowledge_publish_enabled)
+                .with_task_publish_enabled(config.task_publish_enabled),
             ),
             14,
         ),
@@ -1318,7 +1748,9 @@ pub async fn register_coordination_hooks_with_knowledge_diagnostics(
                     );
                 }
                 let mut hook = crate::hooks::coordination_knowledge::KnowledgeShareHook::new(
-                    state, workspace, limits,
+                    state.clone(),
+                    workspace,
+                    limits,
                 )
                 .with_max_message_chars(config.max_message_length);
                 if let Some(shared) = diagnostics {
@@ -1336,6 +1768,40 @@ pub async fn register_coordination_hooks_with_knowledge_diagnostics(
         }
     }
 
+    if config.task_share_enabled {
+        match task_ledger {
+            Some(ledger) => {
+                let limits = crate::hooks::coordination_task::TaskShareLimits::from_env();
+                // Empty must keep denying all offerers; this only makes the
+                // silent deny-all combination visible to the operator.
+                if limits.publishers.is_empty() {
+                    tracing::warn!(
+                        "COORD_TASK_SHARE=true but COORD_TASK_PUBLISHERS is empty; \
+                         every TASK: NEW offer will be struck. List full occupant JIDs \
+                         (room@server/nick) or a room bare JID (room@server)"
+                    );
+                }
+                let mut hook = crate::hooks::coordination_task::CoordTaskHook::new(
+                    state.clone(),
+                    ledger,
+                    limits,
+                )
+                .with_max_message_chars(config.max_message_length);
+                if let Some(shared) = task_diagnostics {
+                    hook = hook.with_shared_diagnostics(shared);
+                }
+                hooks.push((Arc::new(hook), 13))
+            }
+            None => {
+                tracing::warn!(
+                    "COORD_TASK_SHARE=true but no task ledger is available; \
+                     coordination task ingestion disabled"
+                );
+                summary.errors += 1;
+            }
+        }
+    }
+
     for (hook, priority) in hooks {
         registry.register_with_priority(hook, priority).await;
         summary.hooks += 1;
@@ -1344,6 +1810,8 @@ pub async fn register_coordination_hooks_with_knowledge_diagnostics(
         agent_id = %config.agent_id,
         channels = ?config.coordination_channels,
         knowledge_share = config.knowledge_share_enabled && summary.errors == 0,
+        task_share = config.task_share_enabled && summary.errors == 0,
+        presence_election = config.presence_election_enabled && presence_available,
         "Coordination hooks registered"
     );
     summary
@@ -1457,6 +1925,11 @@ mod tests {
             allowed_tags: DEFAULT_ALLOWED_TAGS.iter().map(|s| s.to_string()).collect(),
             knowledge_share_enabled: false,
             knowledge_publish_enabled: false,
+            task_share_enabled: false,
+            task_publish_enabled: false,
+            presence_election_enabled: false,
+            quiet_roster_window: Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
+            quiet_roster_escalate: false,
         }
     }
 
@@ -2330,6 +2803,254 @@ mod tests {
                 "coordination.rate_limit",
             ]
         );
+    }
+
+    #[test]
+    fn presence_election_off_is_byte_identical_to_v1() {
+        let roster = normalized_responder_roster(vec!["Rarity".into(), "Applejack".into()]);
+        let id = correlation_id("coord@conference.example", "sun", "QUERY: status");
+        let ranked = ranked_roster(&id, &roster);
+        // v2 with an empty participant set (nobody but self unavailable) must
+        // still walk the same ranking v1 elects the maximum of.
+        assert_eq!(ranked.first().copied(), elected_responder(&id, &roster));
+        let via_v2 = elected_responder_v2(&id, &roster, &[], "nobody");
+        assert_eq!(via_v2, ranked.first().copied());
+    }
+
+    #[test]
+    fn standby_tail_answers_when_the_elected_agent_is_absent() {
+        let roster = normalized_responder_roster(vec![
+            "Rarity".into(),
+            "Applejack".into(),
+            "Fluttershy".into(),
+        ]);
+        let id = correlation_id("coord@conference.example", "sun", "QUERY: status");
+        let ranked = ranked_roster(&id, &roster);
+        let first = ranked[0];
+        let second = ranked[1];
+        // Only the second-ranked agent is in the room: the standby tail answers.
+        let elected = elected_responder_v2(&id, &roster, &[second.to_string()], "nobody");
+        assert_eq!(elected, Some(second));
+        assert_ne!(elected, Some(first));
+        // Both present: the hash ranking still decides.
+        let both = elected_responder_v2(
+            &id,
+            &roster,
+            &[first.to_string(), second.to_string()],
+            "nobody",
+        );
+        assert_eq!(both, Some(first));
+    }
+
+    #[test]
+    fn presence_matches_roster_members_on_nicks_and_full_ids() {
+        assert!(roster_member_present("Applejack", &["applejack".into()]));
+        assert!(roster_member_present("Applejack", &["@Applejack".into()]));
+        assert!(roster_member_present(
+            "applejack@example.test/resource",
+            &["applejack".into()]
+        ));
+        // Never a substring match.
+        assert!(!roster_member_present("Applejack", &["applejack2".into()]));
+        assert!(!roster_member_present("Applejack", &["apple".into()]));
+        assert!(!roster_member_present("Applejack", &[]));
+    }
+
+    #[test]
+    fn local_agent_is_always_available_to_itself() {
+        let roster = normalized_responder_roster(vec!["Rarity".into(), "Applejack".into()]);
+        let id = correlation_id("coord@conference.example", "sun", "QUERY: status");
+        let ranked = ranked_roster(&id, &roster);
+        let last = ranked[ranked.len() - 1];
+        // The lowest-ranked member still answers when it is the local agent and
+        // nobody else is in the room.
+        assert_eq!(
+            elected_responder_v2(&id, &roster, &[], last),
+            Some(last)
+        );
+    }
+
+    #[tokio::test]
+    async fn quiet_roster_fires_exactly_one_escalation_per_window() {
+        let state = test_state();
+        let window = Duration::from_millis(50);
+        // Nothing dark yet: no escalation.
+        assert!(state.note_roster_dark("coord@conference.example", window).await.is_none());
+        tokio::time::sleep(window * 2).await;
+        assert_eq!(
+            state
+                .note_roster_dark("coord@conference.example", window)
+                .await
+                .is_some(),
+            true
+        );
+        // A second unanswered query inside the dedup window must not escalate.
+        assert!(
+            state
+                .note_roster_dark("coord@conference.example", window)
+                .await
+                .is_none()
+        );
+        // Recovery clears the window so a later outage can escalate again.
+        state.mark_roster_available("coord@conference.example").await;
+        assert!(
+            state
+                .note_roster_dark("coord@conference.example", window)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_election_standby_tail_answers_and_others_reject() {
+        let roster = vec!["Rarity".to_string(), "Applejack".to_string()];
+        let state = test_state();
+        let id = correlation_id("coord@conference.example", "sun", "QUERY: status");
+        let ranked = ranked_roster(&id, &roster);
+        let (first, second) = (ranked[0].to_string(), ranked[1].to_string());
+        let presence = CoordinationPresence::new();
+        presence.join("coord@conference.example", &second);
+
+        let hook_for = |agent: &str| {
+            EngagementPolicyHook::new_with_roster(
+                state.clone(),
+                agent.to_string(),
+                vec![agent.to_ascii_lowercase()],
+                roster.clone(),
+            )
+            .with_presence_election(
+                Arc::new(presence.clone()),
+                Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
+                false,
+            )
+        };
+        let event = inbound("sun", "coord@conference.example", "QUERY: status");
+        // The elected agent is absent: only the standby-tail member accepts.
+        assert!(matches!(
+            hook_for(&first).execute(&event, &ctx()).await,
+            Ok(HookOutcome::Reject { .. })
+        ));
+        assert!(matches!(
+            hook_for(&second).execute(&event, &ctx()).await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn all_roster_absent_means_nobody_answers() {
+        let roster = vec!["Rarity".to_string(), "Applejack".to_string()];
+        let presence = CoordinationPresence::new();
+        presence.join("coord@conference.example", "someone-else");
+        let hook = EngagementPolicyHook::new_with_roster(
+            test_state(),
+            "Rarity".to_string(),
+            vec!["rarity".to_string()],
+            roster,
+        )
+        .with_presence_election(
+            Arc::new(presence),
+            Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
+            false,
+        );
+        let event = inbound("sun", "coord@conference.example", "QUERY: status");
+        assert!(matches!(
+            hook.execute(&event, &ctx()).await,
+            Ok(HookOutcome::Reject { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn task_tag_is_schema_valid_but_inert_without_publish() {
+        let hook = TagSchemaHook::new(
+            test_state(),
+            "agent-1".to_string(),
+            vec![
+                "STATUS".to_string(),
+                crate::hooks::coordination_task::TASK_TAG.to_string(),
+            ],
+            DEFAULT_MAX_MESSAGE_LENGTH,
+        );
+        let event = inbound(
+            "rarity",
+            "coord@conference.example",
+            "TASK: NEW | rarity-a2c3d4 | @applejack | ship WI#1081",
+        );
+        // Recognition only: zero strikes, no rejection.
+        assert!(matches!(
+            hook.execute(&event, &ctx()).await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn task_publish_gate_blocks_outbound_and_transform() {
+        let hook = TagSchemaHook::new(
+            test_state(),
+            "agent-1".to_string(),
+            vec![crate::hooks::coordination_task::TASK_TAG.to_string()],
+            DEFAULT_MAX_MESSAGE_LENGTH,
+        );
+        let content = "TASK: ACCEPT | rarity-a2c3d4 | @agent-1";
+        assert!(matches!(
+            hook.execute(
+                &transformed("coord@conference.example", content),
+                &ctx()
+            )
+            .await,
+            Ok(HookOutcome::Reject { .. })
+        ));
+        assert!(matches!(
+            hook.execute(&outbound("peer", "coord@conference.example", content), &ctx())
+                .await,
+            Ok(HookOutcome::Reject { .. })
+        ));
+        let enabled = TagSchemaHook::new(
+            test_state(),
+            "agent-1".to_string(),
+            vec![crate::hooks::coordination_task::TASK_TAG.to_string()],
+            DEFAULT_MAX_MESSAGE_LENGTH,
+        )
+        .with_task_publish_enabled(true);
+        assert!(matches!(
+            enabled
+                .execute(
+                    &transformed("coord@conference.example", content),
+                    &ctx()
+                )
+                .await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+    }
+
+    #[test]
+    fn prompt_only_teaches_task_when_publish_is_enabled() {
+        let mut config = test_config();
+        assert!(!config.prompt_allowed_tags().iter().any(|tag| tag == "TASK"));
+        let policy = CoordinationPromptPolicy::from_config(&config).expect("actionable config");
+        assert!(
+            !policy
+                .instruction_for_scope("coord@conference.example")
+                .is_some_and(|instruction| instruction.contains("TASK: NEW"))
+        );
+        config.task_publish_enabled = true;
+        assert!(config.prompt_allowed_tags().iter().any(|tag| tag == "TASK"));
+        let policy = CoordinationPromptPolicy::from_config(&config).expect("actionable config");
+        assert!(
+            policy
+                .instruction_for_scope("coord@conference.example")
+                .is_some_and(|instruction| instruction.contains("TASK: NEW"))
+        );
+    }
+
+    #[test]
+    fn direct_channel_send_gate_blocks_task_until_publish() {
+        let mut config = test_config();
+        let content = "TASK: NEW | rarity-a2c3d4 | @applejack | goal";
+        assert!(config.blocks_task_publish("coord@conference.example", content));
+        assert!(!config.blocks_task_publish("casual@conference.example", content));
+        assert!(!config.blocks_task_publish("coord@conference.example", "STATUS: ok"));
+        config.task_publish_enabled = true;
+        assert!(!config.blocks_task_publish("coord@conference.example", content));
     }
 
     #[tokio::test]
