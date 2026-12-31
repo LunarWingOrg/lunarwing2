@@ -263,7 +263,7 @@ impl Scheduler {
         approval_context: Option<ApprovalContext>,
     ) -> Result<Uuid, JobError> {
         let admitted = self
-            .record_dispatch(user_id, title, description, metadata, None)
+            .record_dispatch(user_id, title, description, metadata, None, None)
             .await?;
         self.activate_dispatch(admitted.job_id, approval_context)
             .await?;
@@ -294,7 +294,17 @@ impl Scheduler {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<DispatchOutcome, JobError> {
         let fingerprint = dispatch_fingerprint(title, description, metadata.as_ref());
-        let _guard = self.keyed_dispatch.lock().await;
+        // Waiting for the replay lock is part of admission: a request whose
+        // caller already gave up must not start work once the lock frees.
+        let _guard = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, self.keyed_dispatch.lock())
+                .await
+                .map_err(|_| JobError::Failed {
+                    id: Uuid::nil(),
+                    reason: "dispatch deadline expired while queued for admission".to_string(),
+                })?,
+            None => self.keyed_dispatch.lock().await,
+        };
 
         if let Some(existing) = self.find_dispatch_by_key(user_id, dispatch_key).await? {
             if let Some(record) = self
@@ -335,7 +345,14 @@ impl Scheduler {
 
         let approval_context = self.autonomous_approval_context(user_id).await;
         let admitted = self
-            .record_dispatch(user_id, title, description, Some(metadata), deadline)
+            .record_dispatch(
+                user_id,
+                title,
+                description,
+                Some(metadata),
+                deadline,
+                Some(dispatch_key),
+            )
             .await?;
         if let Some(expired) = self.refuse_expired_dispatch(admitted).await {
             return Err(expired);
@@ -371,8 +388,9 @@ impl Scheduler {
         }
         if existing.released {
             self.release_dispatch_record(existing.job_id).await;
+            return Ok(None);
         }
-        Ok(existing)
+        Ok(Some(existing))
     }
 
     /// The job's state as the caller should see it in an acknowledgement.
@@ -436,11 +454,24 @@ impl Scheduler {
         description: &str,
         metadata: Option<serde_json::Value>,
         deadline: Option<tokio::time::Instant>,
+        dispatch_key: Option<&str>,
     ) -> Result<AdmittedDispatch, JobError> {
-        let job_id = self
-            .context_manager
-            .create_job_for_user(user_id, title, description)
-            .await?;
+        // A keyed dispatch reserves the key in the same locked step that
+        // creates the job, so the record can never be visible without the key
+        // (WI#1330 BNT-4). The replay lock already serializes keyed callers, so
+        // this never rejects a key that was just cleared for a fresh attempt.
+        let job_id = match (dispatch_key, metadata.as_ref()) {
+            (Some(key), Some(meta)) => self
+                .context_manager
+                .create_job_for_user_keyed(user_id, title, description, meta.clone(), key)
+                .await?
+                .0,
+            _ => {
+                self.context_manager
+                    .create_job_for_user(user_id, title, description)
+                    .await?
+            }
+        };
 
         // Apply metadata and token budget in a single atomic update.
         // This prevents concurrent workers from observing partial state.
@@ -561,6 +592,9 @@ impl Scheduler {
                     format!("{DISPATCH_EXPIRED_REASON_PREFIX} save_job never landed"),
                 )
                 .await;
+                // Nothing was persisted, so the record is an in-memory
+                // artifact only; clearing it frees the key for a fresh attempt.
+                self.release_dispatch_record(job_id).await;
             }
             Err(error) => tracing::warn!(
                 job_id = %job_id,
