@@ -8149,51 +8149,87 @@ checks above, verify that these pins moved back together:
   Restore the matching `validate_config.py`, LunarDepth source policy and
   Python and Go test fixtures.
 
-### OpenCode v2 blocked at v2.7.0
+### OpenCode v2 shipped at v2.7.0 (WI#1312, 2026-12-31)
 
 `v2.7.0` at `0bca64a044e2313bc4120aabb9b7eef995dcee1c` is window-eligible
-(published 2026-12-29T08:51:22Z, checked 2026-12-30 18:30 UTC) and was analysed
-against the pinned `v2.5.1` source. Upstream removed the `env_secrets`
-experiment. Three other features remain but lost the switches the worker
-used to disable them: MCP skills, configured identities and LiteLLM sign-in.
+(published 2026-12-29T08:51:22Z, checked 2026-12-30 18:30 UTC and again
+2026-12-31 03:20 UTC; still the newest stable v2 tag). It replaces `v2.5.1` at
+`d98c6c183` in the Dockerfile, in `.gitlab/scripts/build-worker-image.sh` and in
+the reviewed registry, source digests and watch counts. This supersedes the
+earlier "blocked" assessment of 2026-12-30, which is kept below as history.
 
-| Registry key | v2.5.1 | v2.7.0 | Wrapper pinned it off | Replacement off-switch |
+Upstream removed the `env_secrets` experiment. Three other features remain but
+lost the switches the worker used to disable them: MCP skills, configured
+identities and LiteLLM sign-in. A wrapper negative for a flag that no longer
+exists is a silent no-op, so each control was moved to a build-time compile-out
+at its own decision point, restoring v2.5.1's flag-off behaviour.
+
+| Registry key | v2.5.1 | v2.7.0 | Wrapper pinned it off | Control now |
 |---|---|---|---|---|
-| `mcp_skills` | flag | **removed** | yes | **none** — `packages/core/src/mcp/index.ts` passes `skills: true` unconditionally (v2.5.1 read `Flag.enabled("mcp_skills")`) |
-| `identities` | flag | **removed** | yes | **none** — `config/plugin/identity.ts` lost its `flags.current().identities.enabled` gate |
-| `litellm` | flag | **removed** | yes | **none** — `plugin/provider/litellm.ts` lost its `Flag.enabled("litellm")` early return, so LiteLLM sign-in is always offered |
+| `mcp_skills` | flag | **removed** | yes | compiled out — both `skills: true` connection sites in `packages/core/src/mcp/index.ts` become `skills: false`, a saved listing restores no skills, and no `skills: true` may remain in the scanned tree |
+| `identities` | flag | **removed** | yes | compiled out — `Identity.configured` resolves nothing, `Identity.referenced` finds no placeholder, the folded provider config and the remote-MCP `identityOf` carry no identity, the provider plugin records none, and `config/plugin/identity.ts` is replaced by a no-op plugin |
+| `litellm` | flag | **removed** | yes | compiled out — `plugin/provider/litellm.ts` is replaced by a no-op plugin, so LiteLLM is not offered in /connect, no proxy sign-in is registered and no model list is loaded |
 | `env_secrets` | flag | **removed** | yes | n/a — the experiment was removed upstream; `env-secret/sql.ts` is `@deprecated` and nothing reads it |
-| `opencode_api` | flag | **removed** | no (not a wrapper negative) | now a permission action (`packages/tui/src/util/permission.ts:131`), not a flag |
-| `compaction_jobs` | flag | **removed** | no | none |
-| `bifrost`, `portkey`, `session_asset`, `side_threads`, `sidebar_multi_select`, `tool_updates` | — | **added** | n/a | new registry keys needing a disposition each |
+| `opencode_api` | flag | **removed** | no (not a wrapper negative) | v2.5.1 kept it a local-only flag, so a release build never reached the server's own API from a Code Mode script. It is a permission action now: denied for every task session and in `config/opencode2.json`, which also withholds the skill section that documents `opencode://` fetch |
+| `compaction_jobs` | flag | **removed** | no | none — the checkpoint now always lists subagents and background jobs; no new channel, and the worker's subagent action stays denied |
+| `portkey`, `bifrost` | — | **added** | **yes** (WI#1312) | pinned off: both offer a new provider sign-in and load the models a key allows, the same class as the LiteLLM sign-in the lane already refused |
+| `session_asset`, `tool_updates`, `side_threads`, `sidebar_multi_select` | — | **added** | no | release-channel default — a read-only session asset index, in-place tool updates on supporting models, and two client-side surfaces; none opens a new outbound channel or a remote instruction source |
 
-Three checks in `opencode2.4lunarwing/scripts/compile_out_remote_tunnel.py`
-also block the v2.7.0 image build:
+The wrapper's pin is now eleven negatives:
+`OPENCODE_FLAGS=-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl`.
+`exposure_policy_assert.py` and `compile_out_remote_tunnel.py` share the reviewed
+v2.7.0 registry (22 keys), and both reject a negative that is absent from it.
 
-- `FLAG_FILE_DIGESTS`: `packages/core/src/flag/resolve.ts` is
-  `9c960d9930e663721c10044a2c5836df8e874ca41ed0dfa3fae7eefeca63bd46`
-  (reviewed `f1ac353f…`) and `packages/schema/src/config/flag.ts` is
-  `721936173eac153e8fd1dc70db474700bc80890fc1d7f3ced62f790432654f0d`
-  (reviewed `452b4276…`). `packages/core/src/flag.ts` is unchanged.
-- `REVIEWED_FLAGS` is the complete v2.5.1 key set; six keys are gone and six are
-  new.
-- `WATCH_FILE_COUNTS`: `OpencodeWatches` appears in **5** scanned files
-  (reviewed 3) and `Flag.Overrides` in **36** (reviewed 1). The
-  `console_watches` gate text in `plugin/provider/opencode.ts` is itself
-  unchanged.
+**Per-key inheritance (checked on the candidate source, 2026-12-31).** In
+v2.5.1 the resolver used one document's whole `experimental` block. In v2.7.0
+`packages/core/src/flag/resolve.ts:45–49` looks up each key in the
+highest-priority document that sets **that key**, so an unrelated project flag
+no longer suppresses an inherited global one. Resolved against the real v2.7.0
+resolver with the wrapper's pin applied, no pinned-off flag is enabled in any of
+these shapes: pin only; a global document enabling `console_watches` while the
+project sets only an unrelated key; a global document enabling `portkey` while
+the project sets only an unrelated key; a project `all_flags: true`; a project
+document enabling every pinned-off flag; a project `all_flags: true` plus every
+pinned-off flag; and a project document enabling the four new keys. The
+wrapper replaces the inherited value, so an operator's own positive entry cannot
+survive it either.
 
-In v2.5.1 the resolver used one document's whole `experimental` block. In
-v2.7.0 `packages/core/src/flag/resolve.ts:45–49` looks up each key in the
-highest-priority document that sets **that key**. For example, if the project
-sets only `experimental.A`, a global `experimental.B` still applies unless
-`OPENCODE_FLAGS` overrides it.
+**Checked against the candidate.** The v2.7.0 flag registry and the three
+flag-file digests match the reviewed anchors. The compile-out runs against the
+real checkout and the patched `packages/core` typechecks clean
+(`tsc -b tsconfig.json`, `noUnusedLocals` on). With the controls compiled out,
+`Identity.configured` returns no identity, `Identity.referenced` finds no
+placeholder, the folded provider config carries no identity, both plugin stubs
+complete without touching their context, and no `skills: true` remains. The
+`exposure_policy_assert.py`, `compile_out_remote_tunnel_test.py` (42 tests, 12 of
+them new drift cases for these controls), `console_policy_eval_test.py`,
+`config_integrity_test.py`, `entrypoint_config_test.py`, `runtime_smoke_test.py`
+and the lane's TypeScript suites pass, and the WI#369 `tsc --noEmit` gate and
+`sdk_surface_assert.ts` pass against the pinned v2.7.0 client. The Console policy
+paths were re-read at v2.7.0 (`config.ts:271–285,373–441`, `integration.ts:72–84`,
+`opencode.ts:284–290,380`, `discovery.ts:40,107`) and the citations in the lane
+checkers moved with the pin.
 
-**What is needed to unblock.** Implement equivalent worker restrictions for
-`mcp_skills`, `identities` and `litellm`. Test them and the inheritance case
-above with the candidate binary, and verify that `env_secrets` is gone. Review
-the six new flags, `opencode_api` as a permission action, the removal of
-`compaction_jobs` and all three build-time checks before updating the pin.
-Until then `v2.5.1` at `d98c6c183` stays.
+**Other v2.7.0 surfaces reviewed.** `opencode.session.create` and
+`opencode.session.prompt` (new cross-session tools) and
+`opencode.session.interrupt` (new permission action) are denied for every task
+session. The direct `webfetch` tool is gone; HTTP fetch now lives inside Code
+Mode's `fetch` and is still gated by the `webfetch` action the lane allows. Kong
+and the generic gateway-discovery plugin are new provider paths without a flag;
+they need a provider entry in config and egress to a host the tenant allowlist
+must name, exactly like the unflagged gateway providers the lane already accepted
+at v2.5.1, so they carry no compile-out. The `opencode api` CLI command is
+unchanged and reaches only a server the wrapper already restricts to loopback.
+The well-known remote-config path (`wellknown.ts:182`) is unchanged: it needs an
+origin registered in worker state with a saved credential and egress, so its
+boundary stays the tenant egress allowlist.
+
+**Not yet done.** Protected CI on the integrated commit (candidate build, scan,
+SSH probes, negative controls, exposure verification, and the new v2 image
+digest) and the daemon-dispatch and SDK runtime checks against the built image
+are separate records; no image is promoted and no tenant is changed by this
+branch. Rebuild and digest-based rollback instructions for the v2 image go to
+WI#1307 with the verified digests.
 
 OpenCode v1 was re-checked: `v1.19.6` at `f4e363c82` is still the newest stable
 v1 tag, so that pin is retained unchanged.
