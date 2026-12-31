@@ -51,6 +51,17 @@ visible retry events. `PEBBLE_API_TIMEOUT_SECS=600` is the native per-attempt
 API deadline; see `docs/ops/WORKER-CONTAINERS.md` → "LLM request latency,
 heartbeats and timeouts".
 
+`patches/wi1327-merge-tool-results.patch` (WI#1327, applied after the WI#477
+patch and also hashed into CI worker inputs) fixes the nano-gpt `/v1/messages`
+round trip for parallel tool calls. Upstream stores each tool result as its own
+`ConversationMessage`, which converts into several consecutive `user` messages;
+the provider's validator requires the `tool_result` blocks for an assistant
+turn's `tool_use` blocks in the single following user message and rejects the
+split form with `400 ... missing tool_result blocks for tool_use ids`. The
+patch merges adjacent tool-result-only user messages in `convert_messages`, so
+a multi-tool turn completes instead of exiting 1. A deployed worker image from
+before this patch must be rebuilt to pick it up.
+
 Fast regression checks (no image build):
 
 ```bash
