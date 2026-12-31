@@ -4682,10 +4682,10 @@ mod tests {
     };
     use crate::channels::wasm::schema::ChannelCapabilitiesFile;
     use crate::channels::wasm::wrapper::{
-        ChannelStoreData, EmitDispatchContext, HttpResponse, POLL_FAILURE_HEALTH_THRESHOLD,
-        PollExecution, PollingContext, WasmChannel, WasmChannelHealthState,
-        is_weechat_wait_endpoint, resolve_owner_broadcast_target, run_poll_tick, status_to_wit,
-        uses_owner_broadcast_target,
+        ChannelStoreData, EmitDispatchContext, HttpResponse, OwnerPushBlocker,
+        POLL_FAILURE_HEALTH_THRESHOLD, PollExecution, PollingContext, WasmChannel,
+        WasmChannelHealthState, is_weechat_wait_endpoint, resolve_owner_broadcast_target,
+        run_poll_tick, status_to_wit, uses_owner_broadcast_target,
     };
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
@@ -8115,6 +8115,117 @@ mod tests {
         assert_eq!(msg.sender_id, "id:someone!user@host"); // safety: test-only assertion
         // Broadcast metadata should NOT be updated (is_owner_sender = false)
         assert!(last_broadcast_metadata.read().await.is_none()); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn unconfigured_owner_push_reports_identification_not_learn_by_contact() {
+        let channel = create_test_channel_with_owner_scope("owner-scope");
+
+        let error = channel
+            .resolve_owner_push_target()
+            .await
+            .expect_err("unconfigured owner push must not resolve"); // safety: test-only assertion
+
+        let ChannelError::MissingRoutingTarget { name, reason } = error else {
+            panic!("expected MissingRoutingTarget"); // safety: test-only assertion
+        };
+        assert_eq!(name, "test"); // safety: test-only assertion
+        // The advice must name the unreachable-action blocker, not "DM first".
+        assert!(reason.contains("Owner identification is unconfigured")); // safety: test-only assertion
+        assert!(reason.contains("channels.wasm_channel_owner_actor_ids.test")); // safety: test-only assertion
+        assert!(reason.contains("channels.wasm_channel_owner_routing_targets.test")); // safety: test-only assertion
+        assert!(!reason.contains("Send a message from the configured owner")); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn configured_owner_actor_without_contact_keeps_learn_by_contact_advice() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_actor_id(Some("xmpp-owner".to_string()));
+
+        let error = channel
+            .resolve_owner_push_target()
+            .await
+            .expect_err("no owner contact seen yet"); // safety: test-only assertion
+
+        let ChannelError::MissingRoutingTarget { reason, .. } = error else {
+            panic!("expected MissingRoutingTarget"); // safety: test-only assertion
+        };
+        assert!(reason.contains("Send a message from the configured owner")); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn explicit_owner_routing_target_enables_push_without_owner_contact() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_routing_target(Some("  room@conference.example  ".to_string()));
+
+        let target = channel
+            .resolve_owner_push_target()
+            .await
+            .expect("explicit target resolves"); // safety: test-only assertion
+
+        assert_eq!(target, "room@conference.example"); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn explicit_owner_routing_target_wins_over_learned_metadata() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_actor_id(Some("xmpp-owner".to_string()))
+            .with_owner_routing_target(Some("configured-target".to_string()));
+        *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
+
+        let target = channel
+            .resolve_owner_push_target()
+            .await
+            .expect("configured target resolves"); // safety: test-only assertion
+
+        assert_eq!(target, "configured-target"); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn blank_owner_routing_target_is_ignored() {
+        let channel =
+            create_test_channel_with_owner_scope("owner-scope").with_owner_routing_target(Some(
+                "   ".to_string(),
+            ));
+        *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
+
+        let target = channel
+            .resolve_owner_push_target()
+            .await
+            .expect("falls back to learned metadata"); // safety: test-only assertion
+
+        assert_eq!(target, "12345"); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn invalid_explicit_owner_routing_target_is_rejected_not_silently_replaced() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_routing_target(Some("irc.libera.#chan".to_string()));
+        *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
+
+        let error = channel
+            .resolve_owner_push_target()
+            .await
+            .expect_err("ambiguous darkirc target must be rejected"); // safety: test-only assertion
+
+        assert!(matches!(error, ChannelError::MissingRoutingTarget { .. })); // safety: test-only assertion
+    }
+
+    #[test]
+    fn owner_push_blocker_classification_matches_configuration_state() {
+        assert_eq!(
+            OwnerPushBlocker::classify(None, None),
+            Some(OwnerPushBlocker::OwnerIdentificationUnconfigured)
+        ); // safety: test-only assertion
+        assert_eq!(
+            OwnerPushBlocker::classify(Some("xmpp-owner"), None),
+            Some(OwnerPushBlocker::OwnerNotYetIdentified)
+        ); // safety: test-only assertion
+        assert_eq!(OwnerPushBlocker::classify(None, Some("target")), None); // safety: test-only assertion
+        assert_eq!(
+            OwnerPushBlocker::classify(Some("xmpp-owner"), Some("target")),
+            None
+        ); // safety: test-only assertion
     }
 
     #[tokio::test]
