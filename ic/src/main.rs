@@ -1056,6 +1056,7 @@ async fn async_main() -> anyhow::Result<()> {
                 router,
                 config.channels.wasm_channel_owner_ids.clone(),
                 config.channels.wasm_channel_owner_actor_ids.clone(),
+                config.channels.wasm_channel_owner_routing_targets.clone(),
             )
             .await;
         ext_mgr
