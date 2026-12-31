@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -485,6 +485,8 @@ pub struct FaultingJobStoreDb {
     gate: Arc<tokio::sync::Notify>,
     /// Open the gate for good.
     gate_open: AtomicBool,
+    /// Milliseconds to spend inside every `save_job` before it writes.
+    save_delay_ms: AtomicU64,
 }
 
 impl FaultingJobStoreDb {
@@ -497,6 +499,7 @@ impl FaultingJobStoreDb {
             lose_next_save_ack: AtomicBool::new(false),
             gate: Arc::new(tokio::sync::Notify::new()),
             gate_open: AtomicBool::new(false),
+            save_delay_ms: AtomicU64::new(0),
         }
     }
 
@@ -508,6 +511,15 @@ impl FaultingJobStoreDb {
     /// Let the next `save_job` commit, but report it as failed.
     pub fn lose_next_save_ack(&self) {
         self.lose_next_save_ack.store(true, Ordering::Relaxed);
+    }
+
+    /// Spend `delay` inside every later `save_job`, before it touches the store.
+    ///
+    /// The delay is a timer, so a test with paused Tokio time advances it
+    /// without spending real seconds.
+    pub fn delay_saves(&self, delay: std::time::Duration) {
+        self.save_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Hold every later `save_job` until [`Self::open_gate`] is called.
@@ -551,6 +563,10 @@ impl JobStore for FaultingJobStoreDb {
                 break;
             }
             notified.await;
+        }
+        let delay_ms = self.save_delay_ms.load(Ordering::Relaxed);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         if self.fail_next_save.swap(false, Ordering::Relaxed) {
             return Err(DatabaseError::Query("injected save_job failure".to_string()));

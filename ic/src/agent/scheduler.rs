@@ -558,7 +558,6 @@ impl Scheduler {
                         ),
                     )
                     .await;
-                    self.release_dispatch_record(job_id).await;
                     return Err(JobError::Failed {
                         id: job_id,
                         reason: "dispatch deadline expired while persisting the job".to_string(),
@@ -1431,13 +1430,13 @@ mod tests {
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
 
         let first = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
             .await
             .unwrap(); // safety: test-only setup
         assert!(!first.replayed); // safety: test-only assertion
 
         let replay = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
             .await
             .unwrap(); // safety: test-only setup
         assert!(replay.replayed); // safety: test-only assertion
@@ -1453,7 +1452,7 @@ mod tests {
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
 
         let keyed = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
             .await
             .unwrap(); // safety: test-only setup
         let separate = sched
@@ -1472,12 +1471,12 @@ mod tests {
         let sched = make_test_scheduler(0);
 
         sched
-            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
             .await
             .unwrap(); // safety: test-only setup
 
         let conflict = sched
-            .dispatch_job_keyed("user1", "deploy", "ship it", None, "submit-1")
+            .dispatch_job_keyed("user1", "deploy", "ship it", None, "submit-1", None)
             .await;
         assert!(conflict.is_err()); // safety: test-only assertion
         assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
@@ -1495,7 +1494,7 @@ mod tests {
             let meta = meta.clone();
             handles.push(tokio::spawn(async move {
                 sched
-                    .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1")
+                    .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
                     .await
             }));
         }
@@ -1521,7 +1520,7 @@ mod tests {
             .unwrap(); // safety: test-only setup
 
         let rejected = sched
-            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
             .await;
         assert!(matches!(rejected, Err(JobError::MaxJobsExceeded { .. }))); // safety: test-only assertion
         assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
@@ -1529,7 +1528,7 @@ mod tests {
         sched.stop(blocker).await.unwrap(); // safety: test-only setup
 
         let replay = sched
-            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
             .await
             .unwrap(); // safety: test-only setup
         assert!(!replay.replayed); // safety: test-only assertion
@@ -1550,7 +1549,7 @@ mod tests {
             .unwrap(); // safety: test-only setup
 
         let rejected = sched
-            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
             .await;
         assert!(matches!(rejected, Err(JobError::MaxJobsExceeded { .. }))); // safety: test-only assertion
 
@@ -1567,7 +1566,7 @@ mod tests {
         sched.stop(blocker).await.unwrap(); // safety: test-only setup
 
         let replay = sched
-            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
             .await
             .unwrap(); // safety: test-only setup
         assert!(!replay.replayed, "a released record must re-dispatch"); // safety: test-only assertion
@@ -1587,7 +1586,7 @@ mod tests {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(45)).await;
                 sched
-                    .dispatch_job_keyed("user1", "slow", "slow dispatch", meta, "submit-slow")
+                    .dispatch_job_keyed("user1", "slow", "slow dispatch", meta, "submit-slow", None)
                     .await
             })
         };
@@ -1621,7 +1620,7 @@ mod tests {
             let sched = Arc::clone(&sched);
             tokio::spawn(async move {
                 sched
-                    .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1")
+                    .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
                     .await
             })
         };
