@@ -16,6 +16,10 @@
 //! - `POST /coord/clear/{agent}`   — reset violations
 //! - `POST /coord/disable/{agent}` — manual disable
 //! - `POST /coord/enable/{agent}`  — manual enable
+//! - `GET  /coord/knowledge`       — knowledge-share ingest drop counters
+//! - `GET  /coord/tasks`           — every ledgered coordination task
+//! - `GET  /coord/tasks/{id}`      — a single ledgered task
+//! - `GET  /coord/tasks/diagnostics` — task applied/drop counters
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -46,6 +50,8 @@ struct CoordAdminState {
     store: Arc<ViolationStore>,
     token: SecretString,
     knowledge: Option<Arc<crate::hooks::coordination_knowledge::IngestDiagnostics>>,
+    tasks: Option<Arc<crate::hooks::coordination_task::CoordTaskLedger>>,
+    task_diagnostics: Option<Arc<crate::hooks::coordination_task::TaskDiagnostics>>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +83,37 @@ struct KnowledgeDiagnosticsView {
     dropped: Vec<KnowledgeDropView>,
 }
 
+#[derive(Serialize)]
+struct TaskRecordView {
+    task_id: String,
+    owner: String,
+    accepter: Option<String>,
+    goal: String,
+    created_by: String,
+    channel: String,
+    state: &'static str,
+    created_at_secs: u64,
+    updated_at_secs: u64,
+    reference_url: Option<String>,
+    outcome: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TaskListView {
+    tasks: Vec<TaskRecordView>,
+}
+
+#[derive(Serialize)]
+struct TaskCountView {
+    label: &'static str,
+    count: u64,
+}
+
+#[derive(Serialize)]
+struct TaskDiagnosticsView {
+    counts: Vec<TaskCountView>,
+}
+
 async fn get_knowledge_diagnostics(
     State(state): State<CoordAdminState>,
 ) -> Json<KnowledgeDiagnosticsView> {
@@ -89,6 +126,76 @@ async fn get_knowledge_diagnostics(
         .map(|(reason, count)| KnowledgeDropView { reason, count })
         .collect();
     Json(KnowledgeDiagnosticsView { dropped })
+}
+
+fn task_state_label(state: crate::hooks::coordination_task::TaskState) -> &'static str {
+    use crate::hooks::coordination_task::TaskState;
+    match state {
+        TaskState::Offered => "offered",
+        TaskState::Accepted => "accepted",
+        TaskState::Done => "done",
+        TaskState::Dropped => "dropped",
+    }
+}
+
+fn task_view(record: crate::hooks::coordination_task::TaskRecord) -> TaskRecordView {
+    TaskRecordView {
+        task_id: record.task_id,
+        owner: record.owner,
+        accepter: record.accepter,
+        goal: record.goal,
+        created_by: record.created_by,
+        channel: record.channel,
+        state: task_state_label(record.state),
+        created_at_secs: record.created_at_secs,
+        updated_at_secs: record.updated_at_secs,
+        reference_url: record.reference_url,
+        outcome: record.outcome,
+    }
+}
+
+/// `GET /coord/tasks` — every ledgered task, ordered by task id.
+async fn get_all_tasks(State(state): State<CoordAdminState>) -> Json<TaskListView> {
+    let tasks = state
+        .tasks
+        .as_ref()
+        .map(|ledger| ledger.list())
+        .unwrap_or_default()
+        .into_iter()
+        .map(task_view)
+        .collect();
+    Json(TaskListView { tasks })
+}
+
+/// `GET /coord/tasks/{id}` — a single ledgered task.
+async fn get_task(
+    State(state): State<CoordAdminState>,
+    Path(task_id): Path<String>,
+) -> Result<Json<TaskRecordView>, StatusCode> {
+    if !crate::hooks::coordination_task::valid_task_id(&task_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .tasks
+        .as_ref()
+        .and_then(|ledger| ledger.get(&task_id))
+        .map(|record| Json(task_view(record)))
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// `GET /coord/tasks/diagnostics` — bounded, body-free applied/drop counters.
+async fn get_task_diagnostics(
+    State(state): State<CoordAdminState>,
+) -> Json<TaskDiagnosticsView> {
+    let counts = state
+        .task_diagnostics
+        .as_ref()
+        .map(|diagnostics| diagnostics.counts())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(label, count)| TaskCountView { label, count })
+        .collect();
+    Json(TaskDiagnosticsView { counts })
 }
 
 fn status_label(status: &ViolationStatus) -> String {
@@ -211,19 +318,7 @@ async fn enable_agent(
 
 /// Router for the coordination admin API (also used by tests).
 pub fn coord_admin_router(store: Arc<ViolationStore>, token: SecretString) -> Router {
-    let state = CoordAdminState {
-        store,
-        token,
-        knowledge: None,
-    };
-    Router::new()
-        .route("/coord/status", get(get_all_statuses))
-        .route("/coord/status/{agent}", get(get_agent_status))
-        .route("/coord/clear/{agent}", post(clear_agent))
-        .route("/coord/disable/{agent}", post(disable_agent))
-        .route("/coord/enable/{agent}", post(enable_agent))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
-        .with_state(state)
+    coord_admin_router_with_surfaces(store, token, None, None, None)
 }
 
 /// Router variant that also serves the knowledge-share ingest diagnostics
@@ -234,20 +329,49 @@ pub fn coord_admin_router_with_knowledge(
     token: SecretString,
     knowledge: Arc<crate::hooks::coordination_knowledge::IngestDiagnostics>,
 ) -> Router {
+    coord_admin_router_with_surfaces(store, token, Some(knowledge), None, None)
+}
+
+/// [`coord_admin_router_with_knowledge`] plus the task hand-off ledger
+/// (`GET /coord/tasks`, `GET /coord/tasks/{id}`) and its counters
+/// (`GET /coord/tasks/diagnostics`). Same loopback-only, bearer-token
+/// contract as every other coordination admin route.
+pub fn coord_admin_router_with_tasks(
+    store: Arc<ViolationStore>,
+    token: SecretString,
+    knowledge: Option<Arc<crate::hooks::coordination_knowledge::IngestDiagnostics>>,
+    tasks: Option<Arc<crate::hooks::coordination_task::CoordTaskLedger>>,
+    task_diagnostics: Option<Arc<crate::hooks::coordination_task::TaskDiagnostics>>,
+) -> Router {
+    coord_admin_router_with_surfaces(store, token, knowledge, tasks, task_diagnostics)
+}
+
+fn coord_admin_router_with_surfaces(
+    store: Arc<ViolationStore>,
+    token: SecretString,
+    knowledge: Option<Arc<crate::hooks::coordination_knowledge::IngestDiagnostics>>,
+    tasks: Option<Arc<crate::hooks::coordination_task::CoordTaskLedger>>,
+    task_diagnostics: Option<Arc<crate::hooks::coordination_task::TaskDiagnostics>>,
+) -> Router {
     let state = CoordAdminState {
         store,
         token,
-        knowledge: Some(knowledge),
+        knowledge,
+        tasks,
+        task_diagnostics,
     };
-    Router::new()
+    let mut router = Router::new()
         .route("/coord/status", get(get_all_statuses))
         .route("/coord/status/{agent}", get(get_agent_status))
         .route("/coord/clear/{agent}", post(clear_agent))
         .route("/coord/disable/{agent}", post(disable_agent))
         .route("/coord/enable/{agent}", post(enable_agent))
         .route("/coord/knowledge", get(get_knowledge_diagnostics))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
-        .with_state(state)
+        .route("/coord/tasks", get(get_all_tasks))
+        .route("/coord/tasks/diagnostics", get(get_task_diagnostics))
+        .route("/coord/tasks/{task_id}", get(get_task));
+    router = router.route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    router.with_state(state)
 }
 
 /// Start the localhost-only coordination admin server.
@@ -261,6 +385,29 @@ pub async fn start_coord_admin_server(
     port: u16,
 ) -> Result<SocketAddr, std::io::Error> {
     start_coord_admin_server_with_knowledge(store, token, port, None).await
+}
+
+/// [`start_coord_admin_server_with_knowledge`] plus the task hand-off ledger
+/// and its counters.
+pub async fn start_coord_admin_server_with_tasks(
+    store: Arc<ViolationStore>,
+    token: SecretString,
+    port: u16,
+    knowledge: Option<Arc<crate::hooks::coordination_knowledge::IngestDiagnostics>>,
+    tasks: Option<Arc<crate::hooks::coordination_task::CoordTaskLedger>>,
+    task_diagnostics: Option<Arc<crate::hooks::coordination_task::TaskDiagnostics>>,
+) -> Result<SocketAddr, std::io::Error> {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr().unwrap_or(addr);
+    let app = coord_admin_router_with_surfaces(store, token, knowledge, tasks, task_diagnostics);
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            tracing::error!(error = %err, "Coordination admin server stopped unexpectedly");
+        }
+    });
+    tracing::info!(addr = %bound, "Coordination admin server listening (localhost only)");
+    Ok(bound)
 }
 
 /// [`start_coord_admin_server`] with optional knowledge-share ingest
@@ -576,6 +723,106 @@ mod tests {
                 ("global_rate_limited".to_string(), 1),
             ]
         );
+    }
+
+    fn test_task_ledger(tag: &str) -> Arc<crate::hooks::coordination_task::CoordTaskLedger> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "coord-admin-tasks-{tag}-{}-{nanos}.json",
+            std::process::id()
+        ));
+        Arc::new(crate::hooks::coordination_task::CoordTaskLedger::new(path))
+    }
+
+    #[tokio::test]
+    async fn task_routes_require_auth_and_report_ledgered_tasks() {
+        use crate::hooks::coordination_task::{TaskApply, parse_task_op};
+
+        let store = test_store();
+        let ledger = test_task_ledger("routes");
+        let diagnostics = Arc::new(crate::hooks::coordination_task::TaskDiagnostics::default());
+        let op = parse_task_op(
+            "TASK: NEW | rarity-a2c3d4 | @applejack | ship WI#1081",
+            crate::hooks::coordination::DEFAULT_MAX_MESSAGE_LENGTH,
+        )
+        .expect("test fixture parses");
+        assert_eq!(
+            ledger.apply("coord@conference.example", "rarity", &op, false),
+            TaskApply::Applied
+        );
+
+        let addr = match start_coord_admin_server_with_tasks(
+            Arc::clone(&store),
+            SecretString::from(TEST_TOKEN.to_string()),
+            0,
+            None,
+            Some(Arc::clone(&ledger)),
+            Some(Arc::clone(&diagnostics)),
+        )
+        .await
+        {
+            Ok(addr) => addr,
+            Err(err) => panic!("failed to start admin server: {err}"),
+        };
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Unauthenticated reads must reject.
+        for path in ["/coord/tasks", "/coord/tasks/rarity-a2c3d4", "/coord/tasks/diagnostics"] {
+            let resp = match client.get(format!("{base}{path}")).send().await {
+                Ok(resp) => resp,
+                Err(err) => panic!("unauthenticated GET {path} failed: {err}"),
+            };
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path {path}");
+        }
+
+        let resp = match authed(&client, client.get(format!("{base}/coord/tasks")))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!("authorized GET /coord/tasks failed: {err}"),
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = match resp.json().await {
+            Ok(value) => value,
+            Err(err) => panic!("invalid JSON from /coord/tasks: {err}"),
+        };
+        let tasks = body["tasks"].as_array().cloned().unwrap_or_default();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["task_id"].as_str(), Some("rarity-a2c3d4"));
+        assert_eq!(tasks[0]["state"].as_str(), Some("offered"));
+        assert_eq!(tasks[0]["owner"].as_str(), Some("applejack"));
+
+        let resp = match authed(&client, client.get(format!("{base}/coord/tasks/rarity-a2c3d4")))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!("authorized GET /coord/tasks/{{id}} failed: {err}"),
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Unknown id is a 404; a malformed id never reaches the ledger.
+        let resp = match authed(&client, client.get(format!("{base}/coord/tasks/rarity-a2c3d4x")))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!("authorized GET malformed task id failed: {err}"),
+        };
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = match authed(&client, client.get(format!("{base}/coord/tasks/other-a2c3d4")))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!("authorized GET unknown task id failed: {err}"),
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

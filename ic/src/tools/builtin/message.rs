@@ -336,6 +336,16 @@ impl Tool for MessageTool {
                     .to_string(),
             ));
         }
+        if self
+            .coordination_config
+            .as_ref()
+            .is_some_and(|config| config.blocks_task_publish(&target, content))
+        {
+            return Err(ToolError::NotAuthorized(
+                "TASK publishing is disabled; set COORD_TASK_PUBLISH=true only after confirming fleet compatibility"
+                    .to_string(),
+            ));
+        }
 
         let attachments: Vec<String> = match params.get("attachments") {
             Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
@@ -497,6 +507,7 @@ mod tests {
             agent_id: "agent-1".to_string(),
             coordination_channels: vec!["coord@conference.example".to_string()],
             knowledge_publish_enabled: publish,
+            task_publish_enabled: publish,
             ..crate::hooks::CoordinationHookConfig::default()
         }
     }
@@ -562,6 +573,32 @@ mod tests {
             .execute(params, &ctx)
             .await
             .expect("enabled KNOW publish reaches the channel");
+        assert_eq!(xmpp.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_task_send_requires_publish_opt_in() {
+        let (disabled, _gateway, xmpp) = message_tool_with_recording_channels().await;
+        let disabled = disabled.with_coordination_config(coordination_config(false));
+        let params = serde_json::json!({
+            "content": "TASK: NEW | rarity-a2c3d4 | @applejack | ship WI#1081",
+            "channel": "xmpp",
+            "target": "COORD@conference.example"
+        });
+        let ctx = crate::context::JobContext::new("test", "coordination send");
+        let error = disabled
+            .execute(params.clone(), &ctx)
+            .await
+            .expect_err("disabled TASK publish must fail closed");
+        assert!(matches!(error, ToolError::NotAuthorized(_)));
+        assert!(xmpp.lock().await.is_empty());
+
+        let (enabled, _gateway, xmpp) = message_tool_with_recording_channels().await;
+        let enabled = enabled.with_coordination_config(coordination_config(true));
+        enabled
+            .execute(params, &ctx)
+            .await
+            .expect("enabled TASK publish reaches the channel");
         assert_eq!(xmpp.lock().await.len(), 1);
     }
 
