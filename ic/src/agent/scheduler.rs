@@ -553,11 +553,24 @@ impl Scheduler {
         // (WI#1330 BNT-4). The replay lock already serializes keyed callers, so
         // this never rejects a key that was just cleared for a fresh attempt.
         let job_id = match (dispatch_key, metadata.as_ref()) {
-            (Some(key), Some(meta)) => self
-                .context_manager
-                .create_job_for_user_keyed(user_id, title, description, meta.clone(), key)
-                .await?
-                .0,
+            (Some(key), Some(meta)) => {
+                let (job_id, replayed) = self
+                    .context_manager
+                    .create_job_for_user_keyed(user_id, title, description, meta.clone(), key)
+                    .await?;
+                if replayed {
+                    // `dispatch_job_keyed` answers a replay before it gets here,
+                    // so a record appearing now is a lost race. Activating it
+                    // would start a second worker for one submission.
+                    return Err(JobError::Failed {
+                        id: job_id,
+                        reason: format!(
+                            "dispatch_key '{key}' already has a record; refusing to dispatch twice"
+                        ),
+                    });
+                }
+                job_id
+            }
             _ => {
                 self.context_manager
                     .create_job_for_user(user_id, title, description)
@@ -1767,7 +1780,14 @@ mod tests {
         store.fail_next_save();
 
         let rejected = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
             .await;
         assert!(rejected.is_err(), "a rejected save must not acknowledge"); // safety: test-only assertion
         assert_eq!(store.save_attempts(), 1); // safety: test-only assertion
@@ -1804,7 +1824,14 @@ mod tests {
         store.lose_next_save_ack();
 
         let first = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
             .await
             .expect("a row that landed is a recorded job"); // safety: test-only setup
         assert!(!first.replayed); // safety: test-only assertion
@@ -1827,42 +1854,69 @@ mod tests {
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
 
         let first = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
             .await
             .expect("first dispatch"); // safety: test-only setup
-        for state in [JobState::Completed, JobState::Failed, JobState::Cancelled] {
-            sched
-                .context_manager
-                .update_context(first.job_id, |ctx| {
-                    let from = ctx.state;
-                    // Drive through the legal path so the state machine is respected.
-                    if from == JobState::Pending {
-                        let _ = ctx.transition_to(JobState::InProgress, None);
-                    }
-                    let _ = ctx.transition_to(state, Some("test".to_string()));
-                })
-                .await
-                .expect("update"); // safety: test-only setup
 
-            let replay = sched
-                .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
-                .await
-                .expect("replay"); // safety: test-only setup
-            assert!(replay.replayed); // safety: test-only assertion
-            assert_eq!(replay.job_id, first.job_id); // safety: test-only assertion
-            assert_eq!(replay.state, state, "replay must report the observed state"); // safety: test-only assertion
-        }
+        // The stub LLM fails instantly, so the worker may already have driven
+        // the job out of `InProgress`; drive it to a known state first.
+        sched
+            .context_manager
+            .update_context(first.job_id, |ctx| {
+                if ctx.state == JobState::Pending {
+                    let _ = ctx.transition_to(JobState::InProgress, None);
+                }
+                let _ = ctx.transition_to(JobState::Stuck, Some("pinned".to_string()));
+            })
+            .await
+            .expect("update"); // safety: test-only setup
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+            .await
+            .expect("replay"); // safety: test-only setup
+        assert!(replay.replayed); // safety: test-only assertion
+        assert_eq!(replay.job_id, first.job_id); // safety: test-only assertion
+        assert_eq!(replay.state, JobState::Stuck); // safety: test-only assertion
+
+        // And a job cancelled by its owner is reported as cancelled, not as
+        // a dispatch that is still running.
+        sched
+            .context_manager
+            .update_context(first.job_id, |ctx| {
+                let _ = ctx.transition_to(JobState::Cancelled, Some("owner".to_string()));
+            })
+            .await
+            .expect("update"); // safety: test-only setup
+        let replay = sched
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                Some(serde_json::json!({ "max_iterations": 200 })),
+                "submit-1",
+                None,
+            )
+            .await
+            .expect("replay"); // safety: test-only setup
+        assert_eq!(replay.state, JobState::Cancelled); // safety: test-only assertion
     }
 
-    /// WI#1330 BNT-3: a request that is still queued when its caller stops
-    /// waiting must never start later, and must not strand a slot.
+    /// WI#1330 BNT-3: a request that is still queued for admission when its
+    /// caller stops waiting must never start later, and must leave no job.
     #[tokio::test(start_paused = true)]
     async fn queued_request_that_expired_never_launches() {
         let sched = Arc::new(make_test_scheduler_with_capacity(5, 5));
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
 
-        // A holds the replay lock inside its own save for longer than B's
-        // deadline allows.
+        // A takes the replay lock first and is held inside its own save.
         let holder = {
             let sched = Arc::clone(&sched);
             let meta = meta.clone();
@@ -1873,16 +1927,28 @@ mod tests {
             })
         };
         tokio::task::yield_now().await;
+        while sched.context_manager.all_jobs().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let queued = {
             let sched = Arc::clone(&sched);
             let meta = meta.clone();
             tokio::spawn(async move {
                 sched
-                    .dispatch_job_keyed("user2", "queued", "queued dispatch", meta, "key-b", Some(deadline))
+                    .dispatch_job_keyed(
+                        "user2",
+                        "queued",
+                        "queued dispatch",
+                        meta,
+                        "key-b",
+                        Some(deadline),
+                    )
                     .await
             })
         };
+        tokio::task::yield_now().await;
 
         // B's deadline passes while A still holds the lock.
         tokio::time::advance(Duration::from_secs(11)).await;
@@ -1903,29 +1969,52 @@ mod tests {
         let _ = holder.await;
     }
 
-    /// WI#1330 BNT-5: a dispatch that spends 45 seconds inside `save_job`
-    /// still resolves, and the record must not strand a slot if the caller
-    /// gives up first.
+    /// WI#1330 BNT-3: admission past the deadline is refused, and the recorded
+    /// job is released so it stops holding a slot. Paused Tokio time means the
+    /// 45-second delay inside `save_job` costs no real seconds.
     #[cfg(feature = "libsql")]
     #[tokio::test(start_paused = true)]
-    async fn dispatch_delayed_inside_save_job_past_thirty_seconds() {
-        let (sched, store, _dir) = make_faulting_scheduler(5, 5).await;
+    async fn expired_dispatch_releases_the_record_and_never_launches() {
+        let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
         store.delay_saves(Duration::from_secs(45));
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+        let sched = Arc::new(sched);
 
-        let call = tokio::spawn({
-            let sched = Arc::new(sched);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let call = {
+            let sched = Arc::clone(&sched);
             let meta = meta.clone();
-            async move {
+            tokio::spawn(async move {
                 sched
-                    .dispatch_job_keyed("user1", "slow", "slow dispatch", meta, "key-slow", None)
+                    .dispatch_job_keyed(
+                        "user1",
+                        "slow",
+                        "slow dispatch",
+                        meta,
+                        "key-slow",
+                        Some(deadline),
+                    )
                     .await
-            }
-        });
+            })
+        };
         tokio::time::advance(Duration::from_secs(46)).await;
-        let outcome = call.await.expect("join").expect("delayed dispatch must resolve"); // safety: test-only setup
-        assert!(!outcome.replayed); // safety: test-only assertion
-        assert_eq!(store.save_attempts(), 1); // safety: test-only assertion
+
+        let refused = call.await.expect("join").expect_err("expired dispatch"); // safety: test-only setup
+        assert!(matches!(refused, JobError::Failed { .. })); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 1, "the save was started, then abandoned"); // safety: test-only assertion
+
+        // The record is terminal, so it no longer holds the only slot, and no
+        // worker was ever started for it.
+        for job_id in sched.context_manager.all_jobs().await {
+            let ctx = sched.context_manager.get_context(job_id).await.expect("ctx"); // safety: test-only setup
+            assert!(!ctx.state.is_parallel_blocking(), "slot must be released"); // safety: test-only assertion
+            assert_ne!(ctx.state, JobState::InProgress, "no worker may have run"); // safety: test-only assertion
+        }
+        let other = sched
+            .dispatch_job("user1", "other", "different work", None)
+            .await
+            .expect("the released slot must be usable"); // safety: test-only setup
+        sched.stop(other).await.expect("stop"); // safety: test-only setup
     }
 
     #[tokio::test]

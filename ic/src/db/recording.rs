@@ -483,7 +483,7 @@ pub struct FaultingJobStoreDb {
     lose_next_save_ack: AtomicBool,
     /// Hold every `save_job` until the gate is opened.
     gate: Arc<tokio::sync::Notify>,
-    /// Open the gate for good.
+    /// Whether saves may proceed. Open by default; `close_gate` holds them.
     gate_open: AtomicBool,
     /// Milliseconds to spend inside every `save_job` before it writes.
     save_delay_ms: AtomicU64,
@@ -498,7 +498,7 @@ impl FaultingJobStoreDb {
             fail_next_save: AtomicBool::new(false),
             lose_next_save_ack: AtomicBool::new(false),
             gate: Arc::new(tokio::sync::Notify::new()),
-            gate_open: AtomicBool::new(false),
+            gate_open: AtomicBool::new(true),
             save_delay_ms: AtomicU64::new(0),
         }
     }
