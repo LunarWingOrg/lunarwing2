@@ -174,6 +174,19 @@ pub struct StaleBuildReport {
     pub scan_failures: usize,
 }
 
+/// Owner identification for a WASM channel being activated.
+///
+/// Groups the three owner settings so activation stays within the argument
+/// budget and the binding is passed as one value (WI#1333).
+struct ChannelOwnerBinding {
+    /// External actor that maps to the instance owner on this channel.
+    actor_id: Option<String>,
+    /// Legacy numeric owner ID injected into the guest runtime config.
+    numeric_id: Option<i64>,
+    /// Explicit delivery target for owner-scoped autonomous push.
+    routing_target: Option<String>,
+}
+
 /// Runtime infrastructure needed for hot-activating WASM channels.
 ///
 /// Set after construction via [`ExtensionManager::set_channel_runtime`] once the
@@ -799,18 +812,17 @@ impl ExtensionManager {
         wasm_channel_runtime: Arc<WasmChannelRuntime>,
         pairing_store: Arc<PairingStore>,
         wasm_channel_router: Arc<WasmChannelRouter>,
-        wasm_channel_owner_ids: std::collections::HashMap<String, i64>,
-        wasm_channel_owner_actor_ids: std::collections::HashMap<String, String>,
-        wasm_channel_owner_routing_targets: std::collections::HashMap<String, String>,
+        owner_ids: std::collections::HashMap<String, i64>,
+        owner_actor_ids: std::collections::HashMap<String, String>,
     ) {
         *self.channel_runtime.write().await = Some(ChannelRuntimeState {
             channel_manager,
             wasm_channel_runtime,
             pairing_store,
             wasm_channel_router,
-            wasm_channel_owner_ids,
-            wasm_channel_owner_actor_ids,
-            wasm_channel_owner_routing_targets,
+            wasm_channel_owner_ids: owner_ids,
+            wasm_channel_owner_actor_ids: owner_actor_ids,
+            wasm_channel_owner_routing_targets: std::collections::HashMap::new(),
             tool_activity: false,
         });
     }
@@ -5561,12 +5573,14 @@ impl ExtensionManager {
             loaded,
             &channel_manager,
             &wasm_channel_router,
-            wasm_channel_owner_actor_ids
-                .get(name)
-                .cloned()
-                .or_else(|| wasm_channel_owner_ids.get(name).map(ToString::to_string)),
-            wasm_channel_owner_ids.get(name).copied(),
-            self.current_channel_owner_routing_target(name).await,
+            ChannelOwnerBinding {
+                actor_id: wasm_channel_owner_actor_ids
+                    .get(name)
+                    .cloned()
+                    .or_else(|| wasm_channel_owner_ids.get(name).map(ToString::to_string)),
+                numeric_id: wasm_channel_owner_ids.get(name).copied(),
+                routing_target: self.current_channel_owner_routing_target(name).await,
+            },
         )
         .await
     }
@@ -5577,10 +5591,13 @@ impl ExtensionManager {
         loaded: LoadedChannel,
         channel_manager: &Arc<ChannelManager>,
         wasm_channel_router: &Arc<WasmChannelRouter>,
-        owner_actor_id: Option<String>,
-        owner_id: Option<i64>,
-        owner_routing_target: Option<String>,
+        owner_binding: ChannelOwnerBinding,
     ) -> Result<ActivateResult, ExtensionError> {
+        let ChannelOwnerBinding {
+            actor_id: owner_actor_id,
+            numeric_id: owner_id,
+            routing_target: owner_routing_target,
+        } = owner_binding;
         let channel_name = loaded.name().to_string();
         let webhook_secret_name = loaded.webhook_secret_name();
         let secret_header = loaded.webhook_secret_header().map(|s| s.to_string());
@@ -11085,7 +11102,6 @@ done
                 Arc::new(crate::channels::wasm::WasmChannelRouter::new()),
                 HashMap::new(),
                 HashMap::new(),
-                HashMap::new(),
             )
             .await;
         Ok((manager, channels, dir))
@@ -11207,7 +11223,6 @@ done
                 router,
                 owner_ids,
                 HashMap::new(),
-                HashMap::new(),
             )
             .await;
 
@@ -11256,7 +11271,6 @@ done
                 router,
                 numeric_ids,
                 actor_ids,
-                HashMap::new(),
             )
             .await;
 
@@ -11371,7 +11385,6 @@ done
                 pairing_store,
                 router,
                 owner_ids,
-                HashMap::new(),
                 HashMap::new(),
             )
             .await;
