@@ -1,4 +1,4 @@
-# LunarWing patch: negotiated-TLS-KEX telemetry on reqwest's `TlsInfo`
+# LunarWing patch: negotiated-TLS-KEX telemetry on reqwest's `TlsInfo` and proxy matcher cleanup
 
 Base: crates.io `reqwest` 0.13.5, copied without other source changes
 (`ic/vendor/reqwest` at the same version is the pristine re-apply base; its
@@ -37,12 +37,18 @@ the smallest place to add two getters.
     their `Debug` names.
   - Every rustls `TlsInfoFactory` impl delegates to it. The six native-tls
     impls keep their behaviour and take the two new fields from `Default`.
+- `src/proxy.rs`
+  - WI#1325: the four `matcher::Matcher::builder()...build()` calls (lines
+    385, 396, 407 and 791 in the unpatched tree) become `build_lossy()`.
+    `MatcherBuilder::build()` is deprecated in hyper-util 0.1.23 and its
+    implementation is exactly `self.build_lossy()`, so behaviour and error
+    handling are unchanged.
 
 No public reqwest item is removed or renamed; the change is additive.
 
 ## Refreshing
 
-Upstream bumps lose this patch. Re-apply the two edits onto the new sources,
+Upstream bumps lose this patch. Re-apply the edits onto the new sources,
 keep this file, and commit both together with the lockfile change. The
 pristine vendor copy (`ic/vendor/reqwest`) is deliberately kept by the
 `refresh-vendor.sh` set check as the re-apply base; that script warns when its
