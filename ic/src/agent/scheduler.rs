@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -140,6 +140,9 @@ pub struct Scheduler {
     jobs: Arc<RwLock<HashMap<Uuid, ScheduledJob>>>,
     /// Running sub-tasks (tool executions, background tasks).
     subtasks: Arc<RwLock<HashMap<Uuid, ScheduledSubtask>>>,
+    /// Serializes keyed dispatch lookup-and-record so two concurrent calls with
+    /// the same `dispatch_key` cannot both miss the replay check (WI#1330).
+    keyed_dispatch: Mutex<()>,
 }
 
 impl Scheduler {
@@ -164,6 +167,7 @@ impl Scheduler {
             http_interceptor: None,
             jobs: Arc::new(RwLock::new(HashMap::new())),
             subtasks: Arc::new(RwLock::new(HashMap::new())),
+            keyed_dispatch: Mutex::new(()),
         }
     }
 
@@ -255,6 +259,9 @@ impl Scheduler {
     /// that was already used for a different request is rejected rather than
     /// silently reusing the wrong job. Callers that cannot supply a key get the
     /// plain `dispatch_job` behaviour.
+    ///
+    /// The lookup and the record are serialized so two concurrent calls with
+    /// one key cannot both create a job.
     pub async fn dispatch_job_keyed(
         &self,
         user_id: &str,
@@ -264,6 +271,8 @@ impl Scheduler {
         dispatch_key: &str,
     ) -> Result<DispatchOutcome, JobError> {
         let fingerprint = dispatch_fingerprint(title, description, metadata.as_ref());
+        let _guard = self.keyed_dispatch.lock().await;
+
         if let Some(existing) = self.find_dispatch_by_key(user_id, dispatch_key).await? {
             if existing.fingerprint != fingerprint {
                 return Err(JobError::Failed {
