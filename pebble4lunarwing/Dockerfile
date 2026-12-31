@@ -45,6 +45,14 @@ RUN printf '%s' "${PEBBLE_REF}" | grep -Eq '^[0-9a-f]{40}$' && \
 COPY pebble4lunarwing/patches/wi477-request-events.patch /tmp/wi477-request-events.patch
 RUN git -C /build/pebble apply --check /tmp/wi477-request-events.patch && \
     git -C /build/pebble apply /tmp/wi477-request-events.patch
+# WI#1327: parallel tool calls in one assistant turn store one tool_result
+# ConversationMessage each; upstream converts them into consecutive user
+# messages, which the nano-gpt /v1/messages validator rejects with
+# "missing tool_result blocks for tool_use ids". Merge adjacent tool-result
+# messages in the conversion so the turn round-trips intact.
+COPY pebble4lunarwing/patches/wi1327-merge-tool-results.patch /tmp/wi1327-merge-tool-results.patch
+RUN git -C /build/pebble apply --check /tmp/wi1327-merge-tool-results.patch && \
+    git -C /build/pebble apply /tmp/wi1327-merge-tool-results.patch
 # The pinned upstream checkout ships rustls 0.23.41, which is affected by
 # RUSTSEC-2026-0285 (fixed >= 0.23.45). WI#409 raises the override to 0.23.46
 # for RUSTSEC-2026-0346/0347/0348/0349. Upstream also pins chacha20 0.10.1,

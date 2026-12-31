@@ -292,6 +292,29 @@ key; re-run `configure-pebble` (or allow the host yourself with
 `configure-worker-egress <name> --allow nano-gpt.com:443`) before the next
 pebble start.
 
+#### Parallel tool calls and the nano-gpt validator (WI#1327)
+
+The nano-gpt `/v1/messages` endpoint validates tool-use pairing strictly. An
+assistant reply that makes **parallel** tool calls (for example the `bash` tool
+twice in one turn) produces one `tool_result` block per call; the provider
+requires all of them in the single user message that follows the assistant
+turn. Upstream Pebble stores every tool result as its own message, so before
+WI#1327 the conversion emitted several consecutive user messages and the
+provider answered `400 Bad Request (invalid_request_error): missing
+tool_result blocks for tool_use ids`, which the worker surfaced as
+`pebble exited with code 1` within seconds. Single-tool turns were unaffected,
+so the lane could look healthy on trivial one-command probes while failing on
+any turn that issued two tools at once.
+
+The worker image applies `pebble4lunarwing/patches/wi1327-merge-tool-results.patch`
+(after the WI#477 patch) to merge adjacent tool-result-only user messages in
+`convert_messages`, and carries a unit test for the parallel case. The fix is
+built into `lunarwing-worker-pebble:latest`; a tenant running an older image
+keeps hitting the 400 until the image is rebuilt and the worker recreated. This
+is separate from the worker egress allowlist: the kernel layer admits
+`nano-gpt.com:443` (WI#506) and the provider is reachable from the task
+container, as `worker-egress <tenant>` and a direct in-container request show.
+
 ### Split bridge/task containers (WI#454)
 
 On a systemd user manager with rootless podman, mt-admin renders **two**
