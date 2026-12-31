@@ -4678,8 +4678,8 @@ mod tests {
     use crate::channels::wasm::wrapper::{
         ChannelStoreData, EmitDispatchContext, HttpResponse, OwnerPushBlocker,
         POLL_FAILURE_HEALTH_THRESHOLD, PollExecution, PollingContext, WasmChannel,
-        WasmChannelHealthState, is_weechat_wait_endpoint, resolve_owner_broadcast_target,
-        run_poll_tick, status_to_wit, uses_owner_broadcast_target,
+        WasmChannelHealthState, configured_owner_routing_target, is_weechat_wait_endpoint,
+        resolve_owner_broadcast_target, run_poll_tick, status_to_wit, uses_owner_broadcast_target,
     };
     use crate::error::ChannelError;
     use crate::pairing::PairingStore;
@@ -8190,18 +8190,26 @@ mod tests {
         assert_eq!(target, "12345"); // safety: test-only assertion
     }
 
-    #[tokio::test]
-    async fn invalid_explicit_owner_routing_target_is_rejected_not_silently_replaced() {
-        let channel = create_test_channel_with_owner_scope("owner-scope")
-            .with_owner_routing_target(Some("weechat.irc.libera.#chan".to_string()));
-        *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
-
-        let error = channel
-            .resolve_owner_push_target()
-            .await
-            .expect_err("a channel-named target must not pass weechat validation"); // safety: test-only assertion
-
+    #[test]
+    fn invalid_explicit_owner_routing_target_is_rejected_not_silently_replaced() {
+        // An unusable configured target must error rather than silently fall
+        // back to learned metadata, which could push to the wrong place.
+        let error = configured_owner_routing_target("darkirc", Some("#chan"))
+            .expect_err("a channel target must not pass darkirc DM validation"); // safety: test-only assertion
         assert!(matches!(error, ChannelError::MissingRoutingTarget { .. })); // safety: test-only assertion
+
+        assert_eq!(
+            configured_owner_routing_target("darkirc", Some("  alice  "))
+                .expect("a DM nick is a valid darkirc target") // safety: test-only assertion
+                .as_deref(),
+            Some("alice")
+        ); // safety: test-only assertion
+        assert_eq!(
+            configured_owner_routing_target("darkirc", Some("   "))
+                .expect("blank is unset, not an error") // safety: test-only assertion
+                .as_deref(),
+            None
+        ); // safety: test-only assertion
     }
 
     #[test]
