@@ -1273,11 +1273,20 @@ impl CreateJobTool {
                     .create_job_for_user_keyed(&ctx.user_id, title, description, metadata, key)
                     .await
             }
-            None => self
+            // An unkeyed job still records its iteration budget, exactly as the
+            // keyed path does, so the context matches the acknowledgement.
+            None => match self
                 .context_manager
                 .create_job_for_user(&ctx.user_id, title, description)
                 .await
-                .map(|job_id| (job_id, false)),
+            {
+                Ok(job_id) => self
+                    .context_manager
+                    .update_context(job_id, |job| job.metadata = metadata.clone())
+                    .await
+                    .map(|()| (job_id, false)),
+                Err(error) => Err(error),
+            },
         };
 
         match created {
@@ -1296,9 +1305,9 @@ impl CreateJobTool {
                 self.replayed_local_output(job_id, title, max_iterations, &fingerprint, start)
                     .await
             }
-            Err(e) => {
+            Err(error) => {
                 let result = serde_json::json!({
-                    "error": e.to_string()
+                    "error": error.to_string()
                 });
                 Ok(ToolOutput::success(result, start.elapsed()))
             }

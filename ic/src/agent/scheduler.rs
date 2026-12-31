@@ -1867,7 +1867,9 @@ mod tests {
             replay.job_id, released,
             "a released record must not be reported as the job"
         ); // safety: test-only assertion
-        assert_eq!(store.save_attempts(), 2, "the fresh attempt persists again"); // safety: test-only assertion
+        // One save per admitted attempt: the rejected one, the intervening
+        // unkeyed job, and the fresh keyed one.
+        assert_eq!(store.save_attempts(), 3); // safety: test-only assertion
     }
 
     /// WI#1330 BNT-1: a `save_job` that committed but lost its acknowledgement
