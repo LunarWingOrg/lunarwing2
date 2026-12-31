@@ -68,8 +68,9 @@ pub(crate) const UNSCHEDULED_DISPATCH: &str = "dispatch_unscheduled";
 /// Prefix of the cancellation reason written when activation definitely failed,
 /// so a replay can tell a released dispatch from an accepted one.
 const DISPATCH_RELEASED_REASON_PREFIX: &str = "job dispatch failed:";
-/// Best-effort audit writes run after the in-memory slot has been released.
-const DISPATCH_CANCELLATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// (Backoff, write timeout) in seconds. Bound recovery to three attempts
+/// while giving a consistently slow store longer than the initial five seconds.
+const DISPATCH_CANCELLATION_ATTEMPTS: [(u64, u64); 3] = [(0, 5), (1, 10), (2, 20)];
 
 /// Result of a keyed dispatch: the job it created, or the one an earlier call
 /// with the same key already created.
@@ -722,34 +723,58 @@ impl Scheduler {
             .context_manager
             .update_context(job_id, |ctx| {
                 // An owner cancellation must retain its own reason and key.
-                ctx.state == JobState::Pending
-                    && ctx
-                        .transition_to(JobState::Cancelled, Some(reason.clone()))
-                        .is_ok()
+                if ctx.state != JobState::Pending {
+                    return None;
+                }
+                ctx.transition_to(JobState::Cancelled, Some(reason.clone()))
+                    .ok()?;
+                ctx.completed_at
             })
             .await;
-        match released {
-            Ok(true) => {}
-            Ok(false) => return,
+        let completed_at = match released {
+            Ok(Some(at)) => at,
+            Ok(None) => return,
             Err(error) => {
                 tracing::warn!(%job_id, "Failed to release undispatched job: {error}");
                 return;
             }
-        }
+        };
 
-        // A slow audit write must not extend admission or hold a replay lock.
+        // Recovery owns only the original ID and its terminal details. The
+        // caller may immediately reuse the slot and key for a different ID.
         if let Some(store) = self.store.clone() {
-            tokio::spawn(async move {
-                let write = store.update_job_status(job_id, JobState::Cancelled, Some(&reason));
-                match tokio::time::timeout(DISPATCH_CANCELLATION_TIMEOUT, write).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(%job_id, "Failed to persist dispatch cancellation: {error}")
-                    }
-                    Err(_) => tracing::warn!(%job_id, "Timed out persisting dispatch cancellation"),
-                }
-            });
+            tokio::spawn(Self::persist_dispatch_cancellation(
+                store,
+                job_id,
+                reason,
+                completed_at,
+            ));
         }
+    }
+
+    async fn persist_dispatch_cancellation(
+        store: Arc<dyn Database>,
+        job_id: Uuid,
+        reason: String,
+        completed_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        for (backoff, timeout) in DISPATCH_CANCELLATION_ATTEMPTS {
+            if backoff > 0 {
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
+            }
+            let write = store.cancel_pending_dispatch(job_id, &reason, completed_at);
+            match tokio::time::timeout(Duration::from_secs(timeout), write).await {
+                // A missing or already transitioned row needs no further writes.
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(%job_id, "Failed to persist dispatch cancellation: {error}");
+                }
+                Err(_) => {
+                    tracing::warn!(%job_id, timeout, "Timed out persisting dispatch cancellation")
+                }
+            }
+        }
+        tracing::warn!(%job_id, "Dispatch cancellation retries exhausted; history may still show pending");
     }
 
     async fn autonomous_approval_context(&self, user_id: &str) -> ApprovalContext {
@@ -2012,7 +2037,12 @@ mod tests {
         use crate::tools::builtin::CreateJobTool;
         use crate::tools::execute::execute_timed_tool;
 
-        for key in [None, Some("submit")] {
+        for (key, delay, attempts) in [
+            (None, 0, 1),
+            (Some("submit"), 4, 1),
+            (Some("submit"), 6, 2),
+            (None, 1400, 2),
+        ] {
             let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
             let slot = Arc::new(RwLock::new(Some(sched.clone())));
             let tool = CreateJobTool::new(sched.context_manager.clone()).with_scheduler_slot(slot);
@@ -2021,6 +2051,7 @@ mod tests {
                 "title": "work", "description": "build", "dispatch_key": key
             });
             store.delay_saves(Duration::from_secs(658));
+            store.delay_next_cancellation(Duration::from_secs(delay));
             let lock = sched.jobs.write().await;
             let (result, elapsed) = execute_timed_tool(
                 sched.tools(),
@@ -2043,17 +2074,83 @@ mod tests {
             assert_eq!(ctx.state, JobState::Cancelled);
             assert!(ctx.started_at.is_none());
             drop(lock);
-            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
             assert_eq!(sched.running_count().await, 0);
-            assert_eq!(
-                store.get_job(id).await.unwrap().unwrap().state,
-                JobState::Cancelled
-            );
+            if delay > 0 {
+                assert_eq!(
+                    store.get_job(id).await.unwrap().unwrap().state,
+                    JobState::Pending
+                );
+            }
+
+            // BOC-1: reuse the only slot and the same key while the old
+            // cancellation is outstanding. Recovery must target the old ID.
             store.delay_saves(Duration::ZERO);
-            let retry = tool.execute(params, &owner).await.unwrap();
+            let retry = tokio::time::timeout(Duration::from_secs(1), tool.execute(params, &owner))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(retry.result["replayed"], false);
             assert_ne!(retry.result["job_id"], id.to_string());
             assert_eq!(store.save_attempts(), 2);
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            assert_eq!(store.cancellation_attempts(), attempts);
+            let saved = store.get_job(id).await.unwrap().unwrap();
+            assert_eq!(saved.state, JobState::Cancelled);
+            assert!(saved.started_at.is_none());
+            assert_eq!(
+                saved.completed_at.unwrap().timestamp_millis(),
+                ctx.completed_at.unwrap().timestamp_millis()
+            );
+            assert_eq!(
+                store.get_agent_job_failure_reason(id).await.unwrap(),
+                ctx.transitions.last().unwrap().reason
+            );
+        }
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn delayed_dispatch_cancellation_preserves_a_newer_status_and_reason() {
+        use crate::db::JobStore;
+
+        let (_sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        for (state, delay, attempts) in [
+            (JobState::InProgress, 4, 1),
+            (JobState::Completed, 6, 2),
+            (JobState::Cancelled, 1400, 2),
+        ] {
+            let job = JobContext::with_user("alice", "work", "build");
+            store.save_job(&job).await.unwrap();
+            let before = store.cancellation_attempts();
+            store.delay_next_cancellation(Duration::from_secs(delay));
+            let cancel = Scheduler::persist_dispatch_cancellation(
+                store.clone(),
+                job.job_id,
+                "expired".into(),
+                chrono::Utc::now(),
+            );
+            let newer = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                store
+                    .update_job_status(job.job_id, state, Some("newer"))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(cancel, newer);
+            assert_eq!(store.cancellation_attempts() - before, attempts);
+            assert_eq!(
+                store.get_job(job.job_id).await.unwrap().unwrap().state,
+                state
+            );
+            assert_eq!(
+                store
+                    .get_agent_job_failure_reason(job.job_id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("newer")
+            );
         }
     }
 

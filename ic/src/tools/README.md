@@ -60,6 +60,11 @@ a keyed submission, retry with the same key when the scheduler is available
 to start that ID using its existing slot. Concurrent retries start at most
 one worker.
 
+If dispatch fails after saving a job, the scheduler releases its slot before
+updating history. It makes up to three background attempts to cancel the
+original pending row. A newer status is preserved. If storage stays unavailable
+through all attempts, history can still show `pending` for a job that never ran.
+
 ### Sandbox cancellation and deferred results (WI#1262, WI#1268)
 
 `cancel_job`, `/cancel`, and the web cancel route share `JobCanceller` for

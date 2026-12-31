@@ -426,12 +426,13 @@ delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb, Fault
 }
 
 // JobStore is delegated for every decorator except FaultingJobStoreDb, whose
-// hand-written impl above injects the save_job faults.
+// hand-written impl below injects save and recovery faults.
 delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
     JobStore {
         save_job(&self, ctx: &JobContext) -> Result<(), DatabaseError>;
         get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError>;
         update_job_status( &self, id: Uuid, status: JobState, failure_reason: Option<&str>, ) -> Result<(), DatabaseError>;
+        cancel_pending_dispatch(&self, id: Uuid, reason: &str, completed_at: DateTime<Utc>) -> Result<bool, DatabaseError>;
         mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError>;
         get_stuck_jobs(&self) -> Result<Vec<Uuid>, DatabaseError>;
         list_agent_jobs(&self) -> Result<Vec<AgentJobRecord>, DatabaseError>;
@@ -624,15 +625,24 @@ impl JobStore for FaultingJobStoreDb {
         status: JobState,
         failure_reason: Option<&str>,
     ) -> Result<(), DatabaseError> {
-        if status == JobState::Cancelled {
-            self.cancellation_attempts.fetch_add(1, Ordering::Relaxed);
-            let delay = self.cancellation_delay_ms.swap(0, Ordering::Relaxed);
-            if delay != 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-            }
-        }
         self.inner
             .update_job_status(id, status, failure_reason)
+            .await
+    }
+
+    async fn cancel_pending_dispatch(
+        &self,
+        id: Uuid,
+        reason: &str,
+        completed_at: DateTime<Utc>,
+    ) -> Result<bool, DatabaseError> {
+        self.cancellation_attempts.fetch_add(1, Ordering::Relaxed);
+        let delay = self.cancellation_delay_ms.swap(0, Ordering::Relaxed);
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        self.inner
+            .cancel_pending_dispatch(id, reason, completed_at)
             .await
     }
 

@@ -527,6 +527,16 @@ pub trait JobStore: Send + Sync {
         status: JobState,
         failure_reason: Option<&str>,
     ) -> Result<(), DatabaseError>;
+    /// Cancel a never-started local dispatch only while its row is pending.
+    /// The check and write must be atomic: an earlier attempt may have landed
+    /// even when the scheduler timed out waiting for its acknowledgement.
+    /// Returns false if the row is absent or no longer eligible.
+    async fn cancel_pending_dispatch(
+        &self,
+        id: Uuid,
+        reason: &str,
+        completed_at: DateTime<Utc>,
+    ) -> Result<bool, DatabaseError>;
     async fn mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError>;
     async fn get_stuck_jobs(&self) -> Result<Vec<Uuid>, DatabaseError>;
     async fn list_agent_jobs(&self) -> Result<Vec<AgentJobRecord>, DatabaseError>;

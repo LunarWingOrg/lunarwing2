@@ -295,6 +295,17 @@ impl JobStore for PgBackend {
             .await
     }
 
+    async fn cancel_pending_dispatch(
+        &self,
+        id: Uuid,
+        reason: &str,
+        completed_at: DateTime<Utc>,
+    ) -> Result<bool, DatabaseError> {
+        self.store
+            .cancel_pending_dispatch(id, reason, completed_at)
+            .await
+    }
+
     async fn mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError> {
         self.store.mark_job_stuck(id).await
     }

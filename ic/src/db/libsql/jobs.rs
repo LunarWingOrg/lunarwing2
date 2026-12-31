@@ -14,7 +14,7 @@ use crate::db::JobStore;
 use crate::error::DatabaseError;
 use crate::history::{AgentJobRecord, AgentJobSummary, LlmCallRecord};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 #[async_trait]
 impl JobStore for LibSqlBackend {
@@ -163,6 +163,26 @@ impl JobStore for LibSqlBackend {
         .await
         .map_err(|e| DatabaseError::Query(e.to_string()))?;
         Ok(())
+    }
+
+    async fn cancel_pending_dispatch(
+        &self,
+        id: Uuid,
+        reason: &str,
+        completed_at: DateTime<Utc>,
+    ) -> Result<bool, DatabaseError> {
+        let conn = self.connect().await?;
+        let updated = conn
+            .execute(
+                "UPDATE agent_jobs SET status = 'cancelled', success = 0,
+                    failure_reason = ?2, completed_at = ?3
+                 WHERE id = ?1 AND source = 'direct' AND status = 'pending'
+                   AND started_at IS NULL AND completed_at IS NULL",
+                params![id.to_string(), reason, fmt_ts(&completed_at)],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        Ok(updated > 0)
     }
 
     async fn mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError> {
