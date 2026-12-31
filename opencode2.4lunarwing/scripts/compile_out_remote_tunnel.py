@@ -620,11 +620,12 @@ def compile_out_unflagged_controls(root: pathlib.Path, sources: dict[pathlib.Pat
                 "is unverified for this source; re-read it and update this anchor in the same "
                 "commit (WI#1312)"
             )
-        if exported_names(patched[path]) != set(exports):
+        actual = exported_names(patched[path])
+        if actual != set(exports):
             raise fail(
-                f"{path} no longer exports exactly {sorted(exports)} — the whole-file compile-out "
-                "would drop an export other modules import; re-read it and update this anchor "
-                "in the same commit (WI#1312)"
+                f"{path} no longer exports exactly {sorted(exports)} (found {sorted(actual)}) — "
+                "the whole-file compile-out would drop an export other modules import; re-read "
+                "it and update this anchor in the same commit (WI#1312)"
             )
         patched[path] = stub
 

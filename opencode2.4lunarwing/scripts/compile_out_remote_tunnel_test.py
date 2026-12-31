@@ -323,6 +323,197 @@ MCP_CLIENT_SOURCE = '''\
 '''
 
 
+# The WI#1312 control surface: exact v2.7.0 text at every decision point the
+# compile-out rewrites, plus the two plugin files it replaces whole.
+MCP_INDEX = "packages/core/src/mcp/index.ts"
+IDENTITY = "packages/core/src/identity.ts"
+IDENTITY_PLUGIN = "packages/core/src/config/plugin/identity.ts"
+CONFIG_PROVIDER_PLUGIN = "packages/core/src/config/plugin/provider.ts"
+FOLD_PROVIDER = "packages/core/src/plugin/provider/configured.ts"
+LITELLM_PLUGIN = "packages/core/src/plugin/provider/litellm.ts"
+
+MCP_INDEX_SOURCE = '''\
+      const readSaved = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        for (const key of yield* savedKeys(entry)) {
+          const saved = Option.getOrUndefined(McpResilience.decodeSaved(yield* kv.get(key)))
+          if (!saved) continue
+          // Saved skills are checked with the SDK's skill schema, so the SDK loads only when there are some to use.
+          if (saved.skills.length === 0) return { tools: saved.tools, instructions: saved.instructions, skills: [] }
+          const { McpClient } = yield* Effect.promise(() => import("./client.js"))
+          return { tools: saved.tools, instructions: saved.instructions, skills: McpClient.decodeSkills(saved.skills) }
+        }
+        return undefined
+      })
+      // The identity a server signs in with: the one it names.
+      const identityOf = (config: Mcp.ServerConfig | undefined) =>
+        config?.type === "remote" && config.identity ? config.identity : undefined
+      const entry: ServerEntry = {
+        connection: Result.isFailure(target)
+          ? McpConnection.invalid(base.events, target.failure)
+          : connection({
+                name,
+                target: target.success,
+                directory: location.directory,
+                clientInfo: options?.clientInfo,
+                skills: true,
+                apps,
+              }),
+      }
+      const attach = Effect.fnUntraced(function* (name: ServerName, transport: Transport) {
+        const result = yield* McpClient.connect({
+          server: name,
+          target: { type: "attached", transport },
+          directory: location.directory,
+          elicitation,
+          clientInfo: options?.clientInfo,
+          skills: true,
+        }).pipe(
+          Effect.tap((connection) => Effect.sync(() => connection.onClose(() => {})))
+        )
+        return result
+      })
+'''
+
+IDENTITY_SOURCE = '''\
+export * as Identity from "./identity.js"
+
+import type { Entry } from "@opencode/schema/config"
+import { ConfigIdentity } from "@opencode/schema/config/identity"
+
+const PLACEHOLDER = /\\{identity:([^}]+)\\}/g
+
+/** Identities from every config document, a later document replacing an earlier one's identity of the same ID. */
+export const configured = (entries: readonly Entry[]): Record<string, ConfigIdentity.Info> =>
+  Object.assign({}, ...entries.flatMap((entry) => (entry.type === "document" ? [entry.info.identities ?? {}] : [])))
+
+/** The identities header values reference as `{identity:<id>}`. */
+export const referenced = (headers: Readonly<Record<string, string>> | undefined) =>
+  new Set(Object.values(headers ?? {}).flatMap((value) => Array.from(value.matchAll(PLACEHOLDER), (m) => m[1])))
+'''
+
+IDENTITY_PLUGIN_SOURCE = '''\
+export * as ConfigIdentityPlugin from "./identity.js"
+
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+import { FetchHttpClient } from "effect/http"
+import { Config } from "../../config.js"
+import { Identity } from "../../identity.js"
+import { Integration } from "../../integration.js"
+import { ConfigEntryObserver } from "./entry-observer.js"
+
+export const Plugin = define({
+  id: "opencode.config.identity",
+  effect: Effect.fn(function* (ctx) {
+    const config = yield* Config.Service
+    const integrations = yield* Integration.Service
+    const fetch = yield* FetchHttpClient.Fetch
+    const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, integrations.reload())
+    yield* integrations.transform((editor) => {
+      const identities = Identity.configured(loaded.entries)
+      for (const [providerID, provider] of Identity.providers(loaded.entries)) {
+        const identity = identities[provider.identity]
+        if (!identity) continue
+        const integrationID = Integration.ID.make(providerID)
+        editor.identity(integrationID)
+        if (identity.type !== "oidc") continue
+        editor.update(integrationID, (integration) => {
+          if (provider.name) integration.name = provider.name
+        })
+        editor.method.update(
+          Identity.signIn({
+            integrationID,
+            id: provider.identity,
+            identity,
+            fetch,
+            required: true,
+          }),
+          { first: true },
+        )
+      }
+    })
+  }),
+})
+'''
+
+CONFIG_PROVIDER_PLUGIN_SOURCE = '''\
+export * as ConfigProviderPlugin from "./provider.js"
+
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+
+export const Plugin = define({
+  id: "opencode.config.provider",
+  effect: Effect.fn(function* (ctx) {
+    yield* ctx.integration.transform((integrations) => {
+      for (const [id, provider] of configuredProviders(loaded.entries)) {
+        const integrationID = id
+        if (provider.identity && !integrations.get(integrationID)) continue
+        if (!integrations.get(integrationID)) {
+          integrations.method.update({
+            integrationID,
+            method: { type: "key", label: "Manually enter API Key" },
+          })
+        }
+      }
+    })
+    yield* ctx.provider.transform((providers) => {
+      for (const [id, item] of configuredProviders(loaded.entries)) {
+        const providerID = id
+        const named = item.identity
+        if (named)
+          providers.update(providerID, (provider) => {
+            provider.experimental = { ...provider.experimental, identity: named }
+          })
+      }
+    })
+  }),
+})
+'''
+
+FOLD_PROVIDER_SOURCE = '''\
+export function foldProvider(entries: readonly Entry[], id: string) {
+  const items = entries
+    .filter((entry): entry is Document => entry.type === "document")
+    .flatMap((entry) => (entry.info.providers?.[id] ? [entry.info.providers[id]] : []))
+  return {
+    env: items.flatMap((item) => item.env ?? []),
+    canonical: items.findLast((item) => item.canonical !== undefined)?.canonical,
+    identity: items.findLast((item) => item.identity)?.identity,
+    package: items.findLast((item) => item.package !== undefined)?.package,
+  }
+}
+'''
+
+LITELLM_PLUGIN_SOURCE = '''\
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+import { Config } from "../../config.js"
+
+export const LiteLLMPlugin = define({
+  id: "opencode.provider.litellm",
+  effect: Effect.fn(function* (ctx) {
+    const config = yield* Effect.serviceOption(Config.Service)
+    const contract = yield* fetch(`${root}/.well-known/litellm-cli-auth`)
+    yield* ctx.integration.transform((editor) => editor)
+  }),
+})
+'''
+
+
+def write_control_files(root: pathlib.Path) -> None:
+    for relative, source in (
+        (MCP_INDEX, MCP_INDEX_SOURCE),
+        (IDENTITY, IDENTITY_SOURCE),
+        (IDENTITY_PLUGIN, IDENTITY_PLUGIN_SOURCE),
+        (CONFIG_PROVIDER_PLUGIN, CONFIG_PROVIDER_PLUGIN_SOURCE),
+        (FOLD_PROVIDER, FOLD_PROVIDER_SOURCE),
+        (LITELLM_PLUGIN, LITELLM_PLUGIN_SOURCE),
+    ):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(source, encoding="utf-8")
+
+
 def write_flag_files(root: pathlib.Path) -> None:
     for relative, source in (
         (FLAG_REGISTRY, REGISTRY_SOURCE),
@@ -735,6 +926,155 @@ class FlagPinAnchorTests(unittest.TestCase):
         self.assertIn("differs from the reviewed v2.7.0 text", result.stderr)
         self.assertIn("may predate the flag", result.stderr)
         self.assertNotIn("always on", result.stderr)
+
+
+class UnflaggedControlTests(unittest.TestCase):
+    """WI#1312: v2.7.0 removed the mcp_skills, identities and litellm flags, so
+    the wrapper's negatives became silent no-ops. Every decision point is
+    compiled out, and every drift in its reviewed text fails closed."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name) / "opencode"
+        self.root.mkdir()
+        write_tree(self.root, with_tunnel=True)
+        write_flag_files(self.root)
+        write_control_files(self.root)
+
+    def read(self, relative: str) -> str:
+        return (self.root / relative).read_text(encoding="utf-8")
+
+    def assert_fails(self, *fragments: str) -> None:
+        result = run_guard(self.root)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for fragment in fragments:
+            self.assertIn(fragment, result.stderr)
+        # The controls run before the tunnel is stubbed, so a failed build
+        # never leaves a half-prepared tree behind.
+        self.assertNotIn(STUB_MARK, (self.root / MODULE).read_text(encoding="utf-8"))
+
+    def rebuild(self) -> None:
+        """A fresh reviewed tree, so each drift case starts from the pin."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name) / "opencode"
+        self.root.mkdir()
+        write_tree(self.root, with_tunnel=True)
+        write_flag_files(self.root)
+        write_control_files(self.root)
+
+    def test_controls_are_compiled_out(self) -> None:
+        result = run_guard(self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("compiled out the unflagged v2.7.0 MCP skills", result.stdout)
+
+        mcp = self.read(MCP_INDEX)
+        self.assertNotIn("skills: true", mcp)
+        self.assertEqual(mcp.count("skills: false,"), 2)
+        self.assertIn("const identityOf = (_config: Mcp.ServerConfig | undefined) => undefined", mcp)
+        self.assertIn("return { tools: saved.tools, instructions: saved.instructions, skills: [] }", mcp)
+        self.assertNotIn("McpClient.decodeSkills(saved.skills)", mcp)
+
+        identity = self.read(IDENTITY)
+        self.assertIn("export const configured = (_entries: readonly Entry[])", identity)
+        self.assertIn("export const referenced = (_headers: Readonly<Record<string, string>> | undefined)", identity)
+        self.assertNotIn("entry.info.identities", identity)
+
+        provider = self.read(CONFIG_PROVIDER_PLUGIN)
+        self.assertIn("if (false && provider.identity && !integrations.get(integrationID)) continue", provider)
+        self.assertIn("const named = false ? item.identity : undefined", provider)
+        self.assertIn("identity: undefined as string | undefined,", self.read(FOLD_PROVIDER))
+
+        for relative, plugin_id in ((IDENTITY_PLUGIN, "opencode.config.identity"),
+                                     (LITELLM_PLUGIN, "opencode.provider.litellm")):
+            stub = self.read(relative)
+            self.assertIn(f'id: "{plugin_id}"', stub)
+            self.assertIn("effect: Effect.fn(function* (_ctx) {})", stub)
+            self.assertNotIn("editor.identity(", stub)
+        self.assertNotIn("/.well-known/litellm-cli-auth", self.read(LITELLM_PLUGIN))
+        self.assertIn(STUB_MARK, self.read(MODULE))
+
+    def test_pin_without_the_control_surface_passes(self) -> None:
+        for relative in (MCP_INDEX, IDENTITY, IDENTITY_PLUGIN, CONFIG_PROVIDER_PLUGIN,
+                         FOLD_PROVIDER, LITELLM_PLUGIN):
+            (self.root / relative).unlink()
+        result = run_guard(self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no unflagged v2.7.0 control surface", result.stdout)
+
+    def test_moved_control_file_fails_closed(self) -> None:
+        for relative in (MCP_INDEX, IDENTITY, IDENTITY_PLUGIN, CONFIG_PROVIDER_PLUGIN,
+                         FOLD_PROVIDER, LITELLM_PLUGIN):
+            with self.subTest(relative=relative):
+                self.rebuild()
+                (self.root / relative).unlink()
+                self.assert_fails("is gone", relative)
+
+    def test_reshaped_decision_point_fails_closed(self) -> None:
+        for relative, old, new in (
+            (MCP_INDEX,
+             "                clientInfo: options?.clientInfo,\n                skills: true,\n",
+             "                clientInfo: options?.clientInfo,\n                skills: spec.skills,\n"),
+            (MCP_INDEX,
+             "          clientInfo: options?.clientInfo,\n          skills: true,\n",
+             "          clientInfo: options?.clientInfo,\n          skills: input.skills,\n"),
+            (MCP_INDEX, "        config?.type === \"remote\" && config.identity ? config.identity : undefined\n",
+             "        config?.identity\n"),
+            (IDENTITY, "  Object.assign({}, ...entries.flatMap((entry) => (entry.type === \"document\" ? [entry.info.identities ?? {}] : [])))\n",
+             "  Object.assign({}, ...entries.map((entry) => entry.info.identities ?? {}))\n"),
+            (IDENTITY, "  new Set(Object.values(headers ?? {}).flatMap((value) => Array.from(value.matchAll(PLACEHOLDER), (m) => m[1])))\n",
+             "  new Set(Object.keys(headers ?? {}))\n"),
+            (CONFIG_PROVIDER_PLUGIN, "        if (provider.identity && !integrations.get(integrationID)) continue\n",
+             "        if (provider.identity) continue\n"),
+            (CONFIG_PROVIDER_PLUGIN, "        const named = item.identity\n",
+             "        const named = item.identity ?? undefined\n"),
+            (FOLD_PROVIDER, "    identity: items.findLast((item) => item.identity)?.identity,\n",
+             "    identity: items.at(-1)?.identity,\n"),
+        ):
+            with self.subTest(relative=relative, old=old[:40]):
+                self.rebuild()
+                path = self.root / relative
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1, old)
+                path.write_text(text.replace(old, new), encoding="utf-8")
+                self.assert_fails("no longer holds the sole reviewed v2.7.0 text")
+
+    def test_second_site_for_a_control_fails_closed(self) -> None:
+        # A second site upstream adds later must fail the build, not ship open.
+        for relative, marker in (
+            ("packages/core/src/mcp/second.ts", "const spec = { skills: true, }\n"),
+            ("packages/core/src/config/plugin/second-identity.ts", "editor.identity(integrationID)\n"),
+            ("packages/core/src/plugin/provider/second-litellm.ts",
+             "const url = `${root}/.well-known/litellm-cli-auth`\n"),
+        ):
+            with self.subTest(marker=marker):
+                self.rebuild()
+                other = self.root / relative
+                other.parent.mkdir(parents=True, exist_ok=True)
+                other.write_text(marker, encoding="utf-8")
+                self.assert_fails("the WI#1312 compile-out left", relative)
+
+    def test_reshaped_plugin_head_fails_closed(self) -> None:
+        for relative, old, new in (
+            (IDENTITY_PLUGIN, 'import { ConfigEntryObserver } from "./entry-observer.js"\n', ""),
+            (LITELLM_PLUGIN, "    const config = yield* Effect.serviceOption(Config.Service)\n", ""),
+        ):
+            with self.subTest(relative=relative):
+                self.rebuild()
+                path = self.root / relative
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1, old)
+                path.write_text(text.replace(old, new), encoding="utf-8")
+                self.assert_fails("no longer holds the sole reviewed v2.7.0 head text", relative)
+
+    def test_extra_plugin_export_fails_closed(self) -> None:
+        # A whole-file stub must never drop an export other modules import.
+        self.rebuild()
+        (self.root / LITELLM_PLUGIN).write_text(
+            self.read(LITELLM_PLUGIN) + "export const LiteLLMContract = 1\n", encoding="utf-8"
+        )
+        self.assert_fails("no longer exports exactly", "LiteLLMContract")
 
 
 def load_python_module(name: str, path: pathlib.Path):
