@@ -62,6 +62,9 @@ pub struct SchedulerDeps {
 pub const DISPATCH_KEY_METADATA: &str = "dispatch_key";
 /// Job metadata key holding the request fingerprint a replay must match.
 pub const DISPATCH_FINGERPRINT_METADATA: &str = "dispatch_fingerprint";
+/// Prefix of the cancellation reason written when activation definitely failed,
+/// so a replay can tell a released dispatch from an accepted one.
+const DISPATCH_RELEASED_REASON_PREFIX: &str = "job dispatch failed:";
 
 /// Result of a keyed dispatch: the job it created, or the one an earlier call
 /// with the same key already created.
@@ -77,6 +80,8 @@ pub struct DispatchOutcome {
 struct DispatchRecord {
     job_id: Uuid,
     fingerprint: String,
+    /// Recorded but never activated, so a replay must dispatch afresh.
+    released: bool,
 }
 
 /// Fingerprint one dispatch request so a replay can be told apart from a new
@@ -259,24 +264,25 @@ impl Scheduler {
         dispatch_key: &str,
     ) -> Result<DispatchOutcome, JobError> {
         let fingerprint = dispatch_fingerprint(title, description, metadata.as_ref());
-        if let Some(existing) = self
-            .find_dispatch_by_key(user_id, dispatch_key)
-            .await?
-            .map(|job| (job.job_id, job.fingerprint))
-        {
-            let (job_id, stored) = existing;
-            if stored != fingerprint {
+        if let Some(existing) = self.find_dispatch_by_key(user_id, dispatch_key).await? {
+            if existing.fingerprint != fingerprint {
                 return Err(JobError::Failed {
-                    id: job_id,
+                    id: existing.job_id,
                     reason: format!(
                         "dispatch_key '{dispatch_key}' was already used for a different job request"
                     ),
                 });
             }
-            return Ok(DispatchOutcome {
-                job_id,
-                replayed: true,
-            });
+            if !existing.released {
+                return Ok(DispatchOutcome {
+                    job_id: existing.job_id,
+                    replayed: true,
+                });
+            }
+            // The recorded job was released before it ever ran, so the caller
+            // never received an acknowledgement for it. Drop the dead record
+            // and dispatch again rather than replaying a job that will not run.
+            self.release_dispatch_record(existing.job_id).await;
         }
 
         let metadata = metadata.map(|mut meta| {
@@ -328,7 +334,21 @@ impl Scheduler {
         Ok(Some(DispatchRecord {
             job_id,
             fingerprint,
+            released: Self::is_released_dispatch(&ctx),
         }))
+    }
+
+    /// Forget a released dispatch so its key can be reused for a fresh attempt.
+    ///
+    /// The context is terminal and was never dispatched, so removing it only
+    /// clears the replay record; the persisted row stays as the audit trail.
+    async fn release_dispatch_record(&self, job_id: Uuid) {
+        if let Err(error) = self.context_manager.remove_job(job_id).await {
+            tracing::warn!(
+                job_id = %job_id,
+                "Failed to clear released dispatch record: {error}"
+            );
+        }
     }
 
     /// Create the job context, apply metadata and budget, and persist the row.
@@ -451,6 +471,22 @@ impl Scheduler {
         }
         tracing::warn!(job_id = %job_id, "Job dispatch failed: {error}");
         Err(error)
+    }
+
+    /// True when a keyed dispatch recorded this job but never activated it
+    /// (`activate_dispatch` released it), so a replay must create a new job
+    /// rather than hand back one that will never run.
+    fn is_released_dispatch(ctx: &JobContext) -> bool {
+        ctx.metadata
+            .get(DISPATCH_KEY_METADATA)
+            .is_some_and(|key| !key.is_null())
+            && ctx.state.is_terminal()
+            && ctx.transitions.last().is_some_and(|transition| {
+                transition
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with(DISPATCH_RELEASED_REASON_PREFIX))
+            })
     }
 
     async fn autonomous_approval_context(&self, user_id: &str) -> ApprovalContext {
