@@ -294,23 +294,33 @@ impl Scheduler {
             self.release_dispatch_record(existing.job_id).await;
         }
 
-        let metadata = metadata.map(|mut meta| {
-            if let Some(object) = meta.as_object_mut() {
-                object.insert(
-                    DISPATCH_KEY_METADATA.to_string(),
-                    serde_json::json!(dispatch_key),
-                );
-                object.insert(
-                    DISPATCH_FINGERPRINT_METADATA.to_string(),
-                    serde_json::json!(fingerprint),
-                );
+        // The replay key must land in the recorded metadata, so a keyed dispatch
+        // always carries a metadata object. A non-object value cannot hold it,
+        // and silently dropping the key would disable replay protection.
+        let mut metadata = match metadata {
+            Some(value) if value.is_object() => value,
+            Some(_) => {
+                return Err(JobError::Failed {
+                    id: Uuid::nil(),
+                    reason: "a keyed dispatch requires object metadata".to_string(),
+                });
             }
-            meta
-        });
+            None => serde_json::json!({}),
+        };
+        if let Some(object) = metadata.as_object_mut() {
+            object.insert(
+                DISPATCH_KEY_METADATA.to_string(),
+                serde_json::json!(dispatch_key),
+            );
+            object.insert(
+                DISPATCH_FINGERPRINT_METADATA.to_string(),
+                serde_json::json!(fingerprint),
+            );
+        }
 
         let approval_context = self.autonomous_approval_context(user_id).await;
         let job_id = self
-            .record_dispatch(user_id, title, description, metadata)
+            .record_dispatch(user_id, title, description, Some(metadata))
             .await?;
         self.activate_dispatch(job_id, Some(approval_context))
             .await?;
@@ -1049,15 +1059,20 @@ mod tests {
     /// budget *before* spawning the worker so we can inspect the context
     /// immediately after dispatch.
     fn make_test_scheduler(max_tokens_per_job: u64) -> Scheduler {
-        make_test_scheduler_with_max_parallel_jobs_and_tokens(5, max_tokens_per_job)
+        make_test_scheduler_with_limits(5, 5, max_tokens_per_job)
     }
 
-    /// Scheduler with a configurable parallel-job cap (WI#1330 capacity tests).
-    fn make_test_scheduler_with_max_parallel_jobs(max_parallel_jobs: usize) -> Scheduler {
-        make_test_scheduler_with_max_parallel_jobs_and_tokens(max_parallel_jobs, 0)
+    /// Scheduler with independent context-manager and scheduler capacity caps
+    /// (WI#1330 capacity tests).
+    fn make_test_scheduler_with_capacity(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+    ) -> Scheduler {
+        make_test_scheduler_with_limits(context_max_jobs, max_parallel_jobs, 0)
     }
 
-    fn make_test_scheduler_with_max_parallel_jobs_and_tokens(
+    fn make_test_scheduler_with_limits(
+        context_max_jobs: usize,
         max_parallel_jobs: usize,
         max_tokens_per_job: u64,
     ) -> Scheduler {
@@ -1093,7 +1108,7 @@ mod tests {
             },
             reflex: crate::config::ReflexConfig::default(),
         };
-        let cm = Arc::new(ContextManager::new(max_parallel_jobs.max(1)));
+        let cm = Arc::new(ContextManager::new(context_max_jobs.max(1)));
         let llm: Arc<dyn LlmProvider> = Arc::new(StubLlm);
         let safety = Arc::new(SafetyLayer::new(&SafetyConfig {
             max_output_length: 100_000,
@@ -1306,14 +1321,41 @@ mod tests {
         assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
     }
 
-    /// WI#1330: a definite activation failure must release the recorded job's
-    /// capacity slot instead of leaving an orphan Pending context that counts
-    /// against `max_jobs` forever, and a replay must dispatch afresh.
+    /// WI#1330: when the context manager refuses a record, nothing is created,
+    /// so the key stays free for a later attempt.
     #[tokio::test]
-    async fn failed_activation_releases_capacity_and_allows_replay() {
-        let sched = make_test_scheduler_with_max_parallel_jobs(1);
+    async fn rejected_record_leaves_no_job_and_keeps_the_key_free() {
+        let sched = make_test_scheduler_with_capacity(1, 1);
 
-        // Fill the single scheduler slot with a job that never finishes.
+        let blocker = sched
+            .dispatch_job("user1", "blocker", "holds the slot", None)
+            .await
+            .unwrap(); // safety: test-only setup
+
+        let rejected = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .await;
+        assert!(matches!(rejected, Err(JobError::MaxJobsExceeded { .. }))); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+
+        sched.stop(blocker).await.unwrap(); // safety: test-only setup
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(!replay.replayed); // safety: test-only assertion
+    }
+
+    /// WI#1330: an activation failure that happens after the job is recorded
+    /// (scheduler capacity, not context capacity) must drive the record to a
+    /// terminal state so it stops consuming a `max_jobs` slot, and a replay must
+    /// dispatch afresh instead of returning the dead job.
+    #[tokio::test]
+    async fn activation_failure_after_record_releases_the_slot_and_replays_fresh() {
+        // The context manager allows 5 jobs; the scheduler allows only 1.
+        let sched = make_test_scheduler_with_capacity(5, 1);
+
         let blocker = sched
             .dispatch_job("user1", "blocker", "holds the slot", None)
             .await
@@ -1324,29 +1366,29 @@ mod tests {
             .await;
         assert!(matches!(rejected, Err(JobError::MaxJobsExceeded { .. }))); // safety: test-only assertion
 
-        // The rejected record is terminal, so it no longer counts against the
-        // context manager's parallel limit.
-        let released = sched
+        let recorded = sched
             .context_manager
-            .get_context(sched.context_manager.all_jobs().await[1])
+            .find_job_by_metadata("user1", DISPATCH_KEY_METADATA, "submit-1")
             .await
-            .unwrap(); // safety: test-only setup
+            .expect("rejected dispatch must leave a record"); // safety: test-only setup
+        let released = sched.context_manager.get_context(recorded).await.unwrap(); // safety: test-only setup
         assert!(released.state.is_terminal()); // safety: test-only assertion
+        assert!(!released.state.is_parallel_blocking()); // safety: test-only assertion
+        assert!(Scheduler::is_released_dispatch(&released)); // safety: test-only assertion
 
         sched.stop(blocker).await.unwrap(); // safety: test-only setup
 
-        // Replaying the same key now dispatches a fresh job rather than
-        // handing back the released one.
         let replay = sched
             .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1")
             .await
             .unwrap(); // safety: test-only setup
-        assert!(!replay.replayed); // safety: test-only assertion
-        assert!(sched.is_running(replay.job_id).await); // safety: test-only assertion
+        assert!(!replay.replayed, "a released record must re-dispatch"); // safety: test-only assertion
+        assert_ne!(replay.job_id, recorded); // safety: test-only assertion
     }
 
     /// WI#1330: a dispatch delayed past the removed 30-second tool ceiling still
-    /// resolves. Tokio time is paused, so the delay costs no real seconds.
+    /// resolves with a job ID and an observable status. Tokio time is paused, so
+    /// the delay costs no real seconds.
     #[tokio::test(start_paused = true)]
     async fn dispatch_delayed_past_thirty_seconds_still_acknowledges() {
         let sched = Arc::new(make_test_scheduler(0));
@@ -1363,9 +1405,21 @@ mod tests {
         };
 
         tokio::time::advance(Duration::from_secs(46)).await;
+        // A dispatch that outlives the old 30-second mark still returns an
+        // acknowledgement instead of being cut off.
         let outcome = delayed.await.unwrap().unwrap(); // safety: test-only setup
         assert!(!outcome.replayed); // safety: test-only assertion
-        assert!(sched.is_running(outcome.job_id).await); // safety: test-only assertion
+
+        let ctx = sched
+            .context_manager
+            .get_context(outcome.job_id)
+            .await
+            .unwrap(); // safety: test-only setup
+        // The job left Pending, so activation ran; it was not released by a
+        // failed activation. The stub LLM fails instantly, so the worker may
+        // already have driven the job terminal by now.
+        assert_ne!(ctx.state, JobState::Pending, "activation must have run"); // safety: test-only assertion
+        assert!(!Scheduler::is_released_dispatch(&ctx)); // safety: test-only assertion
     }
 
     /// WI#1330: cancelling the caller mid-dispatch must not leave an orphan
