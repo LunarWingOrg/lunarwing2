@@ -382,7 +382,7 @@ impl Proxy {
                     matcher::Matcher::builder()
                         .all(String::from(url))
                         .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
+                        .build_lossy(),
                 )
             }
             Intercept::Http(url) => {
@@ -393,7 +393,7 @@ impl Proxy {
                     matcher::Matcher::builder()
                         .http(String::from(url))
                         .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
+                        .build_lossy(),
                 )
             }
             Intercept::Https(url) => {
@@ -404,7 +404,7 @@ impl Proxy {
                     matcher::Matcher::builder()
                         .https(String::from(url))
                         .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
+                        .build_lossy(),
                 )
             }
             Intercept::Custom(mut custom) => {
@@ -788,7 +788,7 @@ impl Custom {
             .and_then(|target| {
                 let m = matcher::Matcher::builder()
                     .all(String::from(target))
-                    .build();
+                    .build_lossy();
 
                 m.intercept(uri)
             })
