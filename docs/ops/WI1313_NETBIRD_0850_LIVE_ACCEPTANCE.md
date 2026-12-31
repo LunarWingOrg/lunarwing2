@@ -103,6 +103,17 @@ same image and key (`ic/tests/podman_sandbox_tunnel_integration.rs`,
 lines 2483–2497 and 2541–2544). Case 3 still needs a separate mixed-version
 pair. No setup key was available, so the lane did not run.
 
+**A closed gate is counted as a pass, so `ok` is not evidence.**
+`tunnel_sidecar_netbird_live` returns at line 2489 — before any setup — when
+the lane gates are closed, and the test harness records that as `ok`. In
+[job 294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
+(pipeline 10917, `d2c630de1`) the whole `podman_sandbox_tunnel_integration`
+suite printed `tunnel_sidecar_netbird_live ... ok` and `14 passed; 0 failed;
+0 ignored` in 0.01 seconds, with no `LUNARWING_E2E_*` variable set in the job.
+That run exercised no sidecar, resolver or uplink. Case 5 stays open until an
+authorized run records the actual resolver, public-lookup and uplink DNS
+results.
+
 **Source comparison:** the first three rows compare `netbirdio/netbird`
 at `v0.85.0` with the locally held `v0.82.0` tree.
 
@@ -132,8 +143,11 @@ rejects the known 0.82.0 pin before startup (`tunnel_sidecar.rs:370–376`).
 [CI job 292146](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/292146)
 at `cf879f440` passed `netbird_rollback_pin_requires_mlkem_opt_out` for that
 check. A separate test, `netbird_mlkem_custom_image_must_confirm_the_requested_local_mode`,
-passed with a simulated runtime. The 0.82.0 client observation provides no
-evidence of a live LunarWing refusal.
+passed with a simulated runtime. Both passed again in
+[jobs 294882](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294882)
+and [294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
+(pipeline 10917, `d2c630de1`), the libsql and lib test jobs. The 0.82.0 client
+observation provides no evidence of a live LunarWing refusal.
 
 **Blocked:** no test tenant had authorization to opt out. No rollback,
 connectivity check or restoration was performed.
