@@ -52,6 +52,84 @@ impl ContextManager {
         Ok(job_id)
     }
 
+    /// Create a job whose metadata already carries the WI#1330 replay key,
+    /// reserving the key and the job in one locked step.
+    ///
+    /// A caller replays a lost acknowledgement by submitting the same
+    /// `dispatch_key` again. Reserving the key inside the same write lock that
+    /// inserts the context means two concurrent calls with one key cannot both
+    /// miss the replay lookup and each create a job: the second call observes
+    /// the first call's record and gets `replayed: true` with the original ID.
+    ///
+    /// `metadata` is applied to the context as supplied; the caller owns
+    /// inserting the key and fingerprint.
+    pub async fn create_job_for_user_keyed(
+        &self,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: serde_json::Value,
+        dispatch_key: &str,
+    ) -> Result<(Uuid, bool), JobError> {
+        let mut contexts = self.contexts.write().await;
+
+        if let Some(existing) = Self::find_by_metadata(
+            &contexts,
+            user_id,
+            crate::agent::DISPATCH_KEY_METADATA,
+            dispatch_key,
+        ) {
+            return Ok((existing, true));
+        }
+
+        let mut context = JobContext::with_user(user_id, title, description);
+        context.metadata = metadata;
+        let job_id = context.job_id;
+        Self::admit(&mut contexts, context, self.max_jobs)?;
+
+        drop(contexts);
+        self.memories
+            .write()
+            .await
+            .insert(job_id, Memory::new(job_id));
+        Ok((job_id, false))
+    }
+
+    /// Insert a context if a parallel slot is free.
+    ///
+    /// Callers must hold the `contexts` write lock: the slot check and the
+    /// insert have to be one step or two concurrent creates both pass.
+    fn admit(
+        contexts: &mut HashMap<Uuid, JobContext>,
+        context: JobContext,
+        max_jobs: usize,
+    ) -> Result<(), JobError> {
+        let parallel_count = contexts
+            .values()
+            .filter(|c| c.state.is_parallel_blocking())
+            .count();
+        if parallel_count >= max_jobs {
+            return Err(JobError::MaxJobsExceeded { max: max_jobs });
+        }
+        contexts.insert(context.job_id, context);
+        Ok(())
+    }
+
+    /// Oldest context of `user_id` whose metadata holds `value` under `key`.
+    fn find_by_metadata(
+        contexts: &HashMap<Uuid, JobContext>,
+        user_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Option<Uuid> {
+        contexts
+            .values()
+            .filter(|ctx| ctx.user_id == user_id)
+            .filter(|ctx| ctx.metadata.get(key).and_then(serde_json::Value::as_str) == Some(value))
+            .min_by_key(|ctx| ctx.created_at)
+            .map(|ctx| ctx.job_id)
+    }
+
     /// Register a sandbox job with a pre-determined ID.
     ///
     /// Unlike `create_job_for_user` (which generates its own UUID), this method
@@ -81,17 +159,8 @@ impl ContextManager {
     /// races where two concurrent calls both pass the parallel_count check.
     async fn insert_context(&self, context: JobContext) -> Result<(), JobError> {
         let mut contexts = self.contexts.write().await;
-        let parallel_count = contexts
-            .values()
-            .filter(|c| c.state.is_parallel_blocking())
-            .count();
-
-        if parallel_count >= self.max_jobs {
-            return Err(JobError::MaxJobsExceeded { max: self.max_jobs });
-        }
-
         let job_id = context.job_id;
-        contexts.insert(job_id, context);
+        Self::admit(&mut contexts, context, self.max_jobs)?;
         drop(contexts);
 
         self.memories
@@ -220,12 +289,14 @@ impl ContextManager {
         value: &str,
     ) -> Option<Uuid> {
         let contexts = self.contexts.read().await;
-        contexts
-            .values()
-            .filter(|ctx| ctx.user_id == user_id)
-            .filter(|ctx| ctx.metadata.get(key).and_then(serde_json::Value::as_str) == Some(value))
-            .min_by_key(|ctx| ctx.created_at)
-            .map(|ctx| ctx.job_id)
+        Self::find_by_metadata(&contexts, user_id, key, value)
+    }
+
+    /// The replay key recorded on a context, if any.
+    pub fn dispatch_key_of(ctx: &JobContext) -> Option<&str> {
+        ctx.metadata
+            .get(crate::agent::DISPATCH_KEY_METADATA)
+            .and_then(serde_json::Value::as_str)
     }
 
     /// Get count of active jobs.
