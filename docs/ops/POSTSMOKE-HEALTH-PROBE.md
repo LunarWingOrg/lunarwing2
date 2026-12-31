@@ -29,7 +29,26 @@ Run it **after** both smokes. Gate the run's status on its exit code.
 |------|---------|----------------|
 | `0`  | every probed surface healthy **and every worker lane's selection was confirmed** | report a clean pass |
 | `1`  | at least one surface degraded/unreachable | **fail the run**: "passed readiness then degraded" |
-| `2`  | the probe could not run (bad usage, unknown tenant, no container runtime, no `jq`) **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+| `2`  | a **valid invocation** could not be measured: unknown tenant, no container runtime, no `jq`, **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+
+### Dispatch exception: bad usage exits `1`, not `2` (WI#1323)
+
+The table's `2` covers everything that happens **inside** `postsmoke_probe`
+(`ic/scripts/mt-admin-lib/19-postsmoke-probe.sh`). A *missing or empty* tenant
+argument never reaches it: the composition root's `postsmoke-probe` arm
+(`ic/scripts/lunarwing-mt-admin.sh`) checks `[[ -n "${1:-}" ]]` and calls `die`,
+and `die` (`mt-admin-lib/00-common.sh`) always exits `1`. So:
+
+```
+$ sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe
+error: usage: postsmoke-probe <name>      # exit 1
+```
+
+`1` from a **usage error** therefore means "you invoked the command wrong",
+not "the tenant degraded" — no surface was probed at all. Guard the argument
+before calling (the wiring below does), and never read that `1` as a measured
+regression. Changing `die` would alter every mt-admin command's exit code, so
+the distinction is documented rather than fixed.
 
 **Precedence when both apply:** a measured regression wins. A run with a
 degraded surface *and* an unconfirmable lane exits `1`, and the verdict line
@@ -130,16 +149,42 @@ so it survives any future loopback tightening.
 
 ```bash
 # after the browser smoke AND the external-worker smoke
-if ! sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
-  rc=$?
+if [[ -z "${tenant:-}" ]]; then
+  echo "post-smoke probe not run: no tenant name"   # dispatch would exit 1
   VERIFY_OK=false
-  if (( rc == 2 )); then
-    echo "post-smoke probe inconclusive — could not run, or a worker lane's selection could not be confirmed; not a clean pass"
-  else
-    echo "post-smoke regression: tenant degraded under smoke traffic"
-  fi
+  exit 1
+fi
+
+if sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
+  rc=0
+else
+  rc=$?          # capture BEFORE any negation — see the trap below
+fi
+
+if (( rc == 0 )); then
+  echo "post-smoke probe: healthy and fully covered"
+elif (( rc == 2 )); then
+  VERIFY_OK=false
+  echo "post-smoke probe inconclusive — could not run, or a worker lane's selection could not be confirmed; not a clean pass"
+else
+  VERIFY_OK=false
+  echo "post-smoke regression: tenant degraded under smoke traffic"
 fi
 ```
+
+**Guard the tenant name first.** An empty argument makes the composition root
+`die` with exit `1` before any surface is probed (see the dispatch exception
+above), and a bare `1` would otherwise land in the regression arm and claim a
+degradation nobody measured. Exiting before the probe keeps "we did not run"
+separate from "we measured a regression".
+
+**Capture the exit code on the positive branch.** `if ! cmd; then rc=$?; fi`
+records the status of the *negation*, which is always `0`, so every nonzero
+verdict collapsed into the `else` arm and an inconclusive run printed
+"regression" with `rc=0` — sending the operator after a degradation that was
+never measured. Testing the command un-negated and reading `$?` first in the
+`else` branch preserves all three outcomes. Both nonzero results still set
+`VERIFY_OK=false`, so an inconclusive run never reads as a clean pass.
 
 The MR body should then distinguish "passed readiness then degraded" from a
 clean pass, rather than reporting `agent liveness: ALIVE` from a pre-smoke
