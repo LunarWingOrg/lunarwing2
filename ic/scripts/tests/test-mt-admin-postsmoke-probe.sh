@@ -534,5 +534,211 @@ else
   fail "real gate: a degraded lane plus an unconfirmed lane exits 1 (rc=$GATE_RC, out: $out)"
 fi
 
+# ── 13. WI#1328: a missing prerequisite is exit 2 BEFORE any surface is probed.
+#
+#        Rows 1-12 drive the probe through stubs for `tenant_exists_in_registry`,
+#        `ensure_container_runtime` and `require_cmd`. Those stubs are exactly
+#        what hid the bug: the shipped `tenant_exists_in_registry` calls
+#        `require_cmd jq`, whose `die` exits 1 (the REGRESSION code) before the
+#        probe reports anything, and the shipped runtime detection `die`s inside
+#        a command substitution, which only ends the substitution — so
+#        `ensure_container_runtime` returned success with an EMPTY runtime and
+#        the probe went on to inspect and print a verdict.
+#
+#        These rows run the shipped command (`main postsmoke-probe acorn`) with
+#        the REAL setup helpers and nothing stubbed: the registry, the
+#        saved-runtime file, health.env, the init marker and the OpenRC init.d
+#        directory are all fixture paths, and the command PATH holds only the
+#        tools the row needs. The container runtime and curl are recorders, so a
+#        row can assert that NOTHING was probed.
+#
+#        Each row asserts the command's own exit status, the prerequisite line,
+#        zero gateway calls, zero container calls and no verdict line.
+
+# Tools the shipped code paths need; a row's PATH is this directory plus its own
+# bin/, so "jq missing" really means jq is not reachable.
+TOOLS_DIR="$fixture/tools"
+mkdir -p "$TOOLS_DIR"
+for _tool in awk cat chmod dirname find head mkdir mktemp mv nproc readlink rm sed stat tr wc; do
+  [[ -x "/usr/bin/$_tool" ]] || { printf 'FAIL: /usr/bin/%s not found\n' "$_tool" >&2; exit 1; }
+  ln -sf "/usr/bin/$_tool" "$TOOLS_DIR/$_tool"
+done
+[[ -x /usr/bin/bash ]] || { printf 'FAIL: /usr/bin/bash not found\n' >&2; exit 1; }
+
+# The child: source the shipped root, apply the fixture paths the modules
+# hardcode at source time, and dispatch. No helper is stubbed.
+cat > "$fixture/real-gate.sh" <<'CHILD'
+#!/usr/bin/env bash
+# shellcheck source=/dev/null
+source "$MT_ADMIN"
+PORTS_REGISTRY="$REAL_PORTS_REGISTRY"
+RUNTIME_STATE_FILE="$REAL_RUNTIME_STATE"
+HEALTH_ENV_FILE="$REAL_HEALTH_ENV"
+# The OpenRC proxy unit contract is a host-level write guard whose source-tree
+# check wants root ownership no fixture can provide. Clearing the refusal keeps
+# the dispatch preflight itself real (its unit scan still runs, over a fixture
+# init.d that holds no proxy units).
+MT_ADMIN_OPENRC_CONTRACT_REFUSAL=""
+main postsmoke-probe "$@"
+CHILD
+chmod +x "$fixture/real-gate.sh"
+
+# <case> <jq: yes|no> <docker: yes|no> <podman: yes|no> <saved: name or ->
+#          <override: name or -> <selected worker: yes|no> [init: systemd|openrc]
+# Runs `main postsmoke-probe acorn` against the real helpers and sets REAL_RC,
+# REAL_OUT, GATEWAY_CALLS, CONTAINER_CALLS.
+run_real_setup() {
+  local row_case="$1" want_jq="$2" want_docker="$3" want_podman="$4"
+  local saved="$5" override="$6" selected="$7" init="${8:-systemd}"
+  local root="$fixture/real/$row_case" bin registry rt
+  bin="$root/bin"
+  registry="$root/ports.json"
+  rm -rf "$root"
+  mkdir -p "$bin" "$root/init" "$root/state"
+  : > "$root/gateway.log"
+  : > "$root/container.log"
+  # Only the row's own init marker exists, so the dispatch really takes that
+  # init's preflight path.
+  : > "$root/init/$init-marker"
+
+  if [[ "$want_jq" == yes ]]; then ln -s /usr/bin/jq "$bin/jq"; fi
+  # A present runtime is a recorder that answers a running container: reaching it
+  # at all means a surface was probed, which a setup failure must never do.
+  for rt in docker podman; do
+    case "$rt" in
+      docker) [[ "$want_docker" == yes ]] || continue ;;
+      podman) [[ "$want_podman" == yes ]] || continue ;;
+    esac
+    { printf '#!/bin/sh\nprintf "%s %%s\\n" "$*" >> "%s"\n' "$rt" "$root/container.log"
+      printf 'case "$*" in *inspect*) printf "true\\n" ;; esac\nexit 0\n'
+    } > "$bin/$rt"
+    chmod +x "$bin/$rt"
+  done
+  # Gateway recorder answering healthy, so a probe that leaks through would
+  # print HEALTHY rather than failing by accident.
+  { printf '#!/bin/sh\nprintf "curl %%s\\n" "$*" >> "%s"\n' "$root/gateway.log"
+    # `printf %s\n` with no argument prints the format literally; the %s is the
+    # shim's own argument and \n is the separator before the -w status code.
+    printf 'printf "%%s\\n200\\n" %s\n' "'{\"status\":\"healthy\"}'"
+  } > "$bin/curl"
+  chmod +x "$bin/curl"
+
+  if [[ "$selected" == yes ]]; then
+    printf '%s\n' '{"tenants":{"acorn":{"ports":{"gateway":20000},"workers":{"kimi":true}}}}' > "$registry"
+  else
+    printf '%s\n' '{"tenants":{"acorn":{"ports":{"gateway":20000},"workers":{"kimi":false}}}}' > "$registry"
+  fi
+  if [[ "$saved" != "-" ]]; then printf '%s\n' "$saved" > "$root/state/container-runtime"; fi
+
+  local -a env_args=(
+    "PATH=$bin:$TOOLS_DIR"
+    "LUNARWING_MT_BUILD_JOBS=1"
+    "REAL_PORTS_REGISTRY=$registry"
+    "REAL_RUNTIME_STATE=$root/state/container-runtime"
+    "REAL_HEALTH_ENV=$root/health.env"
+    "LUNARWING_MT_SYSTEMD_MARKER=$root/init/systemd-marker"
+    "LUNARWING_MT_OPENRC_MARKER=$root/init/openrc-marker"
+    "LUNARWING_MT_OPENRC_INITD_DIR=$root/init"
+    "LUNARWING_MT_ROOTLESS=false"
+    "MT_ADMIN=$MT_ADMIN"
+  )
+  if [[ "$override" != "-" ]]; then env_args+=("LUNARWING_CONTAINER_RUNTIME=$override"); fi
+
+  REAL_RC=0
+  REAL_OUT="$(env -i "${env_args[@]}" /usr/bin/bash "$fixture/real-gate.sh" acorn 2>&1)" || REAL_RC=$?
+  GATEWAY_CALLS="$(wc -l < "$root/gateway.log" | tr -d '[:space:]')"
+  CONTAINER_CALLS="$(wc -l < "$root/container.log" | tr -d '[:space:]')"
+}
+
+# A setup failure must name the missing prerequisite, exit 2 and probe nothing.
+assert_setup_failure() {  # <label> <expected stderr substring> <row>
+  local label="$1" needle="$2" row="$3"
+  if ((REAL_RC == 2)) \
+      && [[ "$REAL_OUT" == *"$needle"* ]] \
+      && [[ "$REAL_OUT" != *"post-smoke verdict"* ]] \
+      && [[ "$REAL_OUT" != *"HEALTHY:"* ]] \
+      && [[ "$REAL_OUT" != *"UNHEALTHY:"* ]] \
+      && ((GATEWAY_CALLS == 0)) && ((CONTAINER_CALLS == 0)); then
+    pass "$label ($row)"
+  else
+    fail "$label ($row; rc=$REAL_RC, gateway=$GATEWAY_CALLS, container=$CONTAINER_CALLS, out: $REAL_OUT)"
+  fi
+}
+
+# 13a. jq missing: the registry reader's require_cmd used to die with 1, which
+#      reads as a post-smoke regression.
+for init in systemd openrc; do
+  for selected in no yes; do
+    run_real_setup "jq-missing-$init-$selected" no no no - - "$selected" "$init"
+    assert_setup_failure "missing jq is exit 2 before any probe" \
+      "post-smoke probe could not run: jq is unavailable" "$init, worker selected: $selected"
+  done
+done
+
+# 13b. Neither runtime present and nothing saved: detection fails inside the
+#      command substitution, and the gate used to carry on with an empty
+#      runtime — HEALTHY with no worker selected, REGRESSED with one.
+for init in systemd openrc; do
+  for selected in no yes; do
+    run_real_setup "no-runtime-$init-$selected" yes no no - - "$selected" "$init"
+    assert_setup_failure "no container runtime is exit 2 before any probe" \
+      "no container runtime available" "$init, worker selected: $selected"
+  done
+done
+
+# 13c. A saved or explicitly selected runtime whose executable is gone: the name
+#      used to be trusted, so the probe inspected and returned 0 or 1. The
+#      override rows seed the saved file with the same name so the choice needs
+#      no persistence write outside the fixture.
+for init in systemd openrc; do
+  for selected in no yes; do
+    run_real_setup "saved-missing-$init-$selected" yes no no docker - "$selected" "$init"
+    assert_setup_failure "a saved runtime with no executable is exit 2 before any probe" \
+      "container runtime 'docker' has no executable on PATH" "saved docker, $init, worker selected: $selected"
+    run_real_setup "override-missing-$init-$selected" yes no no docker docker "$selected" "$init"
+    assert_setup_failure "an explicitly selected runtime with no executable is exit 2 before any probe" \
+      "container runtime 'docker' has no executable on PATH" "LUNARWING_CONTAINER_RUNTIME=docker, $init, worker selected: $selected"
+  done
+done
+
+# 13d. Controls: detection is untouched. A present podman with no docker still
+#      auto-resolves, and a saved choice whose executable exists still probes the
+#      selected lane, so the verdict is unchanged by this item.
+run_real_setup "podman-present" yes no yes - - no systemd
+if ((REAL_RC == 0)) && ((GATEWAY_CALLS == 1)) && ((CONTAINER_CALLS == 0)) \
+    && [[ "$REAL_OUT" == *"post-smoke verdict: HEALTHY"* ]]; then
+  pass "auto-detection still resolves a present podman and probes the gateway only"
+else
+  fail "auto-detection still resolves a present podman and probes the gateway only (rc=$REAL_RC, gateway=$GATEWAY_CALLS, container=$CONTAINER_CALLS, out: $REAL_OUT)"
+fi
+
+run_real_setup "saved-present" yes yes no docker - yes systemd
+if ((REAL_RC == 0)) && ((GATEWAY_CALLS == 1)) && ((CONTAINER_CALLS == 2)) \
+    && [[ "$REAL_OUT" == *"HEALTHY:lunarwing-kimi-acorn"* ]] \
+    && [[ "$REAL_OUT" == *"post-smoke verdict: HEALTHY"* ]]; then
+  pass "a saved runtime whose executable exists still probes the selected lane"
+else
+  fail "a saved runtime whose executable exists still probes the selected lane (rc=$REAL_RC, gateway=$GATEWAY_CALLS, container=$CONTAINER_CALLS, out: $REAL_OUT)"
+fi
+
+# 13e. The dispatch boundary is untouched: bad usage still exits 1, never 2.
+run_real_setup "bad-usage" yes no yes - - no systemd
+REAL_RC=0
+REAL_OUT="$(env -i "PATH=$fixture/real/bad-usage/bin:$TOOLS_DIR" \
+  "LUNARWING_MT_BUILD_JOBS=1" \
+  "REAL_PORTS_REGISTRY=$fixture/real/bad-usage/ports.json" \
+  "REAL_RUNTIME_STATE=$fixture/real/bad-usage/state/container-runtime" \
+  "REAL_HEALTH_ENV=$fixture/real/bad-usage/health.env" \
+  "LUNARWING_MT_SYSTEMD_MARKER=$fixture/real/bad-usage/init/systemd-marker" \
+  "LUNARWING_MT_OPENRC_MARKER=$fixture/real/bad-usage/init/openrc-marker" \
+  "LUNARWING_MT_OPENRC_INITD_DIR=$fixture/real/bad-usage/init" \
+  "LUNARWING_MT_ROOTLESS=false" "MT_ADMIN=$MT_ADMIN" \
+  /usr/bin/bash "$fixture/real-gate.sh" 2>&1)" || REAL_RC=$?
+if ((REAL_RC == 1)) && [[ "$REAL_OUT" == *"usage: postsmoke-probe <name>"* ]]; then
+  pass "bad usage still exits 1 at dispatch, never 2"
+else
+  fail "bad usage still exits 1 at dispatch, never 2 (rc=$REAL_RC, out: $REAL_OUT)"
+fi
+
 (( failures == 0 )) || exit 1
 printf 'ALL TESTS PASSED\n'
