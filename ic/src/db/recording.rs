@@ -494,8 +494,8 @@ pub struct FaultingJobStoreDb {
     read_delay_ms: AtomicU64,
     cancellation_delay_ms: AtomicU64,
     cancellation_attempts: AtomicU32,
-    /// Row the next `cancel_pending_dispatch` reports as inserted by the first
-    /// guarded update, standing in for an insert that commits late (WI#1332).
+    /// Row template the recheck after the next zero-row cancellation publishes,
+    /// standing in for an insert that commits late (WI#1332).
     late_insert: Mutex<Option<JobContext>>,
     /// `get_job` calls that reached this decorator.
     read_attempts: AtomicU32,
@@ -592,15 +592,17 @@ impl FaultingJobStoreDb {
         self.fail_next_read.store(true, Ordering::Relaxed);
     }
 
-    /// Let the next `cancel_pending_dispatch` match no row, and insert `ctx`
-    /// once the recheck that follows asks for it (WI#1332).
+    /// Let the next `cancel_pending_dispatch` match no row, and insert a row
+    /// built from `template` once the recheck that follows asks for it
+    /// (WI#1332).
     ///
     /// This models the timing the fix exists for: a dispatch expires while
     /// `save_job` is still in flight, the guarded update runs before the insert
-    /// commits, and the row becomes visible between the two. `ctx` must be the
-    /// original never-started `direct` `pending` row for the cancelled ID.
-    pub async fn arm_late_insert(&self, ctx: JobContext) {
-        *self.late_insert.lock().await = Some(ctx);
+    /// commits, and the row becomes visible between the two. The row takes the
+    /// ID being cancelled, so `template` only has to describe the original
+    /// never-started `direct` `pending` job.
+    pub async fn arm_late_insert(&self, template: JobContext) {
+        *self.late_insert.lock().await = Some(template);
     }
 }
 
@@ -655,8 +657,6 @@ impl JobStore for FaultingJobStoreDb {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         // The late insert commits between the guarded update and its recheck.
-        // Only the armed ID publishes it, so a recheck for any other job reads
-        // the store as usual.
         let armed = self.late_insert.lock().await.take();
         if let Some(ctx) = armed.filter(|ctx| ctx.job_id == id) {
             self.inner.save_job(&ctx).await?;
@@ -688,9 +688,12 @@ impl JobStore for FaultingJobStoreDb {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         // An armed late insert means the guarded update runs before the insert
-        // commits, so it matches no row; the recheck then publishes the row.
-        let armed = self.late_insert.lock().await;
-        if armed.as_ref().is_some_and(|ctx| ctx.job_id == id) {
+        // commits, so it matches no row. Stamp the cancelled ID onto the
+        // template and hold it for the recheck that follows.
+        let mut armed = self.late_insert.lock().await;
+        if let Some(mut ctx) = armed.take() {
+            ctx.job_id = id;
+            *armed = Some(ctx);
             return Ok(false);
         }
         drop(armed);
