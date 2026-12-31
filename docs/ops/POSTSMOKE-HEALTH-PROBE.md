@@ -152,7 +152,10 @@ so it survives any future loopback tightening.
 if [[ -z "${tenant:-}" ]]; then
   echo "post-smoke probe not run: no tenant name"   # dispatch would exit 1
   VERIFY_OK=false
-elif sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
+  exit 1
+fi
+
+if sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
   rc=0
 else
   rc=$?          # capture BEFORE any negation — see the trap below
@@ -168,6 +171,12 @@ else
   echo "post-smoke regression: tenant degraded under smoke traffic"
 fi
 ```
+
+**Guard the tenant name first.** An empty argument makes the composition root
+`die` with exit `1` before any surface is probed (see the dispatch exception
+above), and a bare `1` would otherwise land in the regression arm and claim a
+degradation nobody measured. Exiting before the probe keeps "we did not run"
+separate from "we measured a regression".
 
 **Capture the exit code on the positive branch.** `if ! cmd; then rc=$?; fi`
 records the status of the *negation*, which is always `0`, so every nonzero
