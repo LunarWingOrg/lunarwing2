@@ -1,11 +1,11 @@
-# v2.5.1 resolves to this reviewed commit. Both must move together.
+# v2.7.0 resolves to this reviewed commit. Both must move together.
 # OpenCode 2 is beta in practice (upstream's own migration doc: "server and
 # plugin APIs may continue to change"). This lane is deliberately SEPARATE
 # from the proven v1 worker (opencode4lunarwing, pinned v1.19.6) so tenants
 # opt into v2 explicitly — see docs/plans/history/OPENCODE2_EXTERNAL_WORKER_PLAN.md.
 # Re-bump only after re-verifying the bridge against the v2 server API.
-ARG OPENCODE_VERSION=v2.5.1
-ARG OPENCODE_REF=d98c6c183c72d0f9aa66108721b2a27c04936df2
+ARG OPENCODE_VERSION=v2.7.0
+ARG OPENCODE_REF=0bca64a044e2313bc4120aabb9b7eef995dcee1c
 ARG DEBIAN_SNAPSHOT=20261230T083227Z
 ARG SOURCE_REVISION=unknown
 
@@ -87,9 +87,11 @@ RUN python3 /build/prepare_reproducible_build.py script/build.ts
 # moves/renames the module or extends its
 # export surface the build fails instead of silently shipping the tunnel.
 # The same script also trips the WI#947 flag and MCP-event anchors: it compares
-# the parsed v2.5.1 registry and three flag-file digests, requires the removed
+# the parsed v2.7.0 registry and three flag-file digests, requires the removed
 # aliases to stay absent and the two-statement Console watch gate to survive,
-# and rewrites the sole event-enabled MCP connection to events=false. Any drift
+# rewrites the sole event-enabled MCP connection to events=false, and compiles
+# out the three surfaces v2.7.0 unflagged (MCP skills, configured identities,
+# LiteLLM sign-in — WI#1312). Any drift
 # fails before the tunnel stub is written (checklist item 7 has the re-read).
 RUN python3 /build/compile_out_remote_tunnel.py /build/opencode
 # Build only the native platform target (mirrors the v1 worker's --single
@@ -360,7 +362,7 @@ RUN set -eu; \
 
 # WI#665: managed Console-policy. opencode loads /etc/opencode as MANAGED
 # settings, above every project, global and explicit config document
-# (packages/core/src/config/discovery.ts at the v2.5.1 pin), and
+# (packages/core/src/config/discovery.ts at the v2.7.0 pin), and
 # splits a managed document's `policies` off to load first so they keep final
 # authority (packages/core/src/config.ts:347-360). The `integration.use` deny
 # therefore holds when the real binary is started without the wrapper, from a

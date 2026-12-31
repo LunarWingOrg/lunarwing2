@@ -16,8 +16,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 from typing import Iterable, Sequence
+from urllib.parse import urlencode
 
 import runtime_smoke as smoke
+import session_asset_smoke
 
 
 class FixtureTransport(smoke.Transport):
@@ -755,6 +757,64 @@ class CliWiringTests(unittest.TestCase):
             self.assertEqual(len(payload["results"]), 6)
 
 
+class SessionAssetSmokeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.config = Path(temporary.name) / "opencode.json"
+        self.seen = []
+        self.asset_response = (503, {"service": "session_asset"})
+
+    def request(self, method: str, path: str) -> tuple[int, object]:
+        if (method, path) == ("POST", "/api/location/reload"):
+            return 204, None
+        self.assertEqual(method, "GET")
+        query = urlencode({"location[directory]": str(self.config.parent)})
+        if path == f"/api/config?{query}":
+            document = json.loads(self.config.read_text())
+            return 200, [{"type": "document", "path": str(self.config), "info": document}]
+        self.assertEqual(path, "/api/experimental/session/ses_candidate/asset")
+        self.seen.append(json.loads(self.config.read_text()))
+        return self.asset_response
+
+    def test_each_base_setting_is_exercised_separately(self) -> None:
+        with mock.patch.object(session_asset_smoke, "request", self.request):
+            session_asset_smoke.check_session_assets(self.config.parent)
+        self.assertEqual(
+            self.seen,
+            [{"experimental": {"session_asset": True}}, {"experimental": {"all_flags": True}}],
+        )
+        self.assertFalse(self.config.exists())
+
+    def test_reload_waits_for_server_startup(self) -> None:
+        responses = [(503, {"code": "service_starting"}), (204, None)]
+        with (
+            mock.patch.object(session_asset_smoke, "request", side_effect=responses) as request,
+            mock.patch.object(session_asset_smoke.time, "sleep"),
+        ):
+            session_asset_smoke.reload_config()
+        self.assertEqual(request.call_count, 2)
+
+    def test_default_off_without_the_base_document_is_not_evidence(self) -> None:
+        with mock.patch.object(session_asset_smoke, "request", side_effect=[(204, None), (200, [])]):
+            with self.assertRaisesRegex(RuntimeError, "did not load"):
+                session_asset_smoke.check_session_assets(self.config.parent)
+        self.assertFalse(self.config.exists())
+
+    def test_only_the_asset_refusal_passes(self) -> None:
+        for response in (
+            (200, []), (404, {}), (503, {"code": "service_starting"}), (503, {"service": "location"}),
+        ):
+            with (
+                self.subTest(response=response),
+                mock.patch.object(session_asset_smoke, "request", self.request),
+            ):
+                self.asset_response = response
+                with self.assertRaisesRegex(RuntimeError, "session_asset refusal"):
+                    session_asset_smoke.check_session_assets(self.config.parent)
+                self.assertFalse(self.config.exists())
+
+
 # The image copies only scripts/ into /app; the Dockerfile and .gitlab/ stay
 # in the checkout. These wiring checks read them, so they run only there.
 _LANE = Path(__file__).resolve().parents[1]
@@ -832,6 +892,10 @@ class CandidateBuildWiringTests(unittest.TestCase):
         self.assertIn("SMOKE_UID=\"${SMOKE_UID:-10003}\"", runner)
         self.assertIn('as_runtime_user /app/entrypoint.sh --mode websocket', runner)
         self.assertIn('as_runtime_user python3 /app/scripts/runtime_smoke.py', runner)
+        self.assertIn(
+            'as_runtime_user python3 /app/scripts/session_asset_smoke.py "$XDG_CONFIG_HOME/opencode"',
+            runner,
+        )
         self.assertIn('as_runtime_user id -u', runner)
         # PB-3: the old `su ... - 10003` fallback could never work (`su` takes a
         # user name, not a uid), so a missing setpriv must fail loudly instead.
@@ -859,6 +923,7 @@ class CandidateBuildWiringTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         manifest = (repo / ".gitlab/scripts/build-worker-image.sh").read_text()
         self.assertIn("opencode2.4lunarwing/scripts/runtime_smoke_entrypoint.sh", manifest)
+        self.assertIn("opencode2.4lunarwing/scripts/session_asset_smoke.py", manifest)
 
 
 if __name__ == "__main__":

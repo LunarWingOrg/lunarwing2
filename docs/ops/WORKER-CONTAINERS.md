@@ -40,9 +40,9 @@ At the OpenCode v1.18.25 / v2.1.2 pins, Bun 1.4.4 rejected the upstream
 photon-node patch's hunk-10 context whitespace, and each builder ran
 `python3 /build/fix_photon_patch_context.py /build/opencode` immediately after
 checkout and before `bun install --frozen-lockfile`, backporting upstream
-`61845b0`'s three-space repair. **That repair has been retired since the
-v1.19.5 / v2.2.5 pins (WI#531) and hold at the current v1.19.6 / v2.5.1 pins
-(WI#775; WI#947; WI#984; WI#1031; WI#1159; WI#1231):**
+`61845b0`'s three-space repair. **The builders retired that workaround at
+v1.19.5 / v2.2.5 (WI#531). It remains retired at v1.19.6 / v2.7.0
+(WI#775; WI#947; WI#984; WI#1031; WI#1159; WI#1231; WI#1312):**
 both trees carry the repair in content (a
 content-equivalent backport — neither tag contains the commit itself, so do
 not test it with `merge-base --is-ancestor`), so the fixer's exact-match
@@ -1236,8 +1236,8 @@ plus `opencode service set remote true` and `opencode pair` surfaces. !1490
 completed analysis and approval to cross that boundary at v2.0.32**, through
 the existing compile-out, wrapper, config and image assertions. See the
 v2.0.32 bump entry below for the source review and verification status; the
-lane has since advanced to **v2.5.1** (2026-12-14, WI#1159) with the exposure
-controls re-reviewed against the exact tag — see the v2.5.1 bump entry.
+lane now pins **v2.7.0** (2026-12-31, WI#1312). See the v2.7.0 entry for
+the updated exposure controls and outstanding image verification.
 
 **Gate record for !1490 (run-79 EI-2):** the in-image layers below (ruleset,
 wrapper, config pins, compile-out) are **naive-use guards, not a boundary**
@@ -1312,14 +1312,12 @@ Enforced controls (opencode2 lane unless noted):
    `/usr/local/bin/opencode` (real binary at `/usr/local/lib/opencode2/opencode`),
    scanning **every argv token**: `service`/`pair` subcommands, the
    `--service` flag, and every `--hostname` occurrence (loopback only).
-   Since WI#984 it starts the real binary with
-   `OPENCODE_FLAGS=-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents`,
-   replacing whatever the caller's environment holds. These eight negatives keep
-   the Console watches/artifacts and the MCP-skill, machine, home-memory and
-   project-overlay paths off above every config document, including a
-   workspace's `experimental.all_flags`, and pin off the v2.4.3 browser-stream
-   relay and Code Mode agent fan-out. The assert rejects a negative absent
-   from the reviewed registry. At v2.4.3 `mcp_events` no longer exists: the
+   At v2.7.0 the wrapper replaces the caller's `OPENCODE_FLAGS` with the
+   twelve negatives listed in the WI#1312 entry. They override individual
+   flags and `experimental.all_flags` in the server base and workspace
+   configurations. The assert rejects a negative absent from the reviewed
+   registry. The build compiles out MCP skills, configured identities and
+   LiteLLM sign-in after upstream removed their flags. For MCP events the
    compile-out rewrites the sole event-enabled MCP connection to `events: false`
    and anchors the client's declaration, handlers and stream gate. `automations`
    is a plain config key at this pin; managed `/etc/opencode/opencode.json`
@@ -1667,18 +1665,17 @@ Enforced controls (opencode2 lane unless noted):
    walk is a forward-only table and 16 KB of `kimi -x` stays inside the 2 s
    deadline (WI#824). Runtime-computed command words are outside this text
    check; the container and tenant egress allowlist remain the boundary.
-   **Feature flags and MCP events (WI#947; WI#984; WI#1159):** the wrapper's
-   thirteen negatives are only as good as the pinned source. An unknown
-   `OPENCODE_FLAGS`
-   entry is ignored without a word, and upstream ships a feature by deleting
+   **Feature flags and MCP events (WI#947; WI#984; WI#1159; WI#1312):** the
+   wrapper pins twelve flags off at v2.7.0. Upstream silently ignores an
+   unknown `OPENCODE_FLAGS` entry and can ship a feature by deleting
    its flag. `exposure_policy_assert.py` therefore rejects a negative absent
    from its reviewed registry. The builder independently parses the real
    registry and requires exact equality with `REVIEWED_FLAGS` (22 keys at
-   v2.5.1), verifies whole-file digests of
+   v2.7.0), verifies whole-file digests of
    `packages/schema/src/config/flag.ts`, `packages/core/src/flag.ts` and
    `packages/core/src/flag/resolve.ts`, refuses the removed `aliases` export
    and resolver fallback, and requires the two-statement Console watch gate.
-   At v2.5.1 `OpencodeWatches` occurs in three scanned source files and the
+   At v2.7.0 `OpencodeWatches` occurs in three scanned source files and the
    literal `Flag.Overrides` in one (the server machine handler reads the
    ambient override reference; it does not provide one). Any change fails the
    build.
@@ -1721,8 +1718,8 @@ Enforced controls (opencode2 lane unless noted):
    Record the version and the binary path in the bump entry.
 8. **Compile the tunnel out.** `scripts/compile_out_remote_tunnel.py` runs
    in the builder stage: the historical v2.0.24 path verifies there is no
-   tunnel surface; at the current v2.5.1 pin it replaces `remote-tunnel.ts`
-   with a fail-closed stub (re-verified against the real v2.5.1 tree:
+   tunnel surface; at the current v2.7.0 pin it replaces `remote-tunnel.ts`
+   with a fail-closed stub (re-verified against the real v2.7.0 tree:
    importers still use exactly
    `run`/`ensure`/`hostname`). Drift detection scans
    `packages/{cli,server,schema,core}/src` (`*.ts` and `*.tsx`), matches
@@ -2444,8 +2441,8 @@ stack settles. Do not configure both lanes on the same
 tenant during the transition (agent routing confusion — plan §5).
 
 **Dockerfile:** `opencode2.4lunarwing/Dockerfile` — pinned to
-**v2.5.1** at reviewed full commit
-`d98c6c183c72d0f9aa66108721b2a27c04936df2` (WI#1159 moved v2.4.4→v2.5.1; WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
+**v2.7.0** at reviewed full commit
+`0bca64a044e2313bc4120aabb9b7eef995dcee1c` (WI#1312 moved v2.5.1→v2.7.0; WI#1159 moved v2.4.4→v2.5.1; WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
 first crossed at v2.0.32/`843a6c514e606b436a7fe713422ace0a93ad3d61`); the v2 bridge uses
 `@opencode/client` (promise API) instead of `@opencode-ai/sdk`, and the
 v2 config file is `config/opencode2.json` (`providers` map,
@@ -3940,7 +3937,7 @@ live-model daemon-dispatched job was performed.
 
 ### OpenCode Console Library (WI#665)
 
-The lane's pin is v2.5.1 (`d98c6c183c72d0f9aa66108721b2a27c04936df2`). When
+The lane now pins v2.7.0 (`0bca64a044e2313bc4120aabb9b7eef995dcee1c`). When
 **both** a Console credential and egress to `opencode.ai` are available, the
 upstream `opencode` integration brings six things into a session: hosted
 Console instructions and skills, and the four allow-listed keys of the
@@ -3956,12 +3953,10 @@ The Library has a **seventh** item, the artifact publisher
 instruction lists are only fetched when `/api/v2/config` carries the
 `x-opencode-instructions-skills` header (`listsHeader`), and the publisher
 needs the `x-opencode-artifacts` header as well as the `artifacts` flag. At
-v2.5.1 the wrapper pins `console_watches` and `artifacts` off alongside the
-eleven other registry surfaces (the four from v2.4.2, `browser_stream_tunnel`
-and `codemode_agents`, plus the five WI#1159 additions `env_secrets`,
-`identities`, `litellm`, `mcp_apps` and `codemode_repl`). MCP events are instead disabled in the compiled
-source, because their flag was removed. None of those is a Library control:
-the managed policy remains the control for all seven.
+v2.7.0 the wrapper pins `console_watches` and `artifacts` off alongside ten
+other flags. See the WI#1312 entry for the full list and the replacements
+for flags removed since v2.5.1. The build disables MCP events in the compiled
+source. The managed policy remains the Library control for all seven items.
 
 **What was read at which pin.** This section was written at the v2.2.6 pin
 (`dc2ffcf8bf26f9e669b6aa22b95f50e12be15e06`), before the lane moved. The
@@ -8149,51 +8144,118 @@ checks above, verify that these pins moved back together:
   Restore the matching `validate_config.py`, LunarDepth source policy and
   Python and Go test fixtures.
 
-### OpenCode v2 blocked at v2.7.0
+### OpenCode v2 shipped at v2.7.0 (WI#1312, 2026-12-31)
 
 `v2.7.0` at `0bca64a044e2313bc4120aabb9b7eef995dcee1c` is window-eligible
-(published 2026-12-29T08:51:22Z, checked 2026-12-30 18:30 UTC) and was analysed
-against the pinned `v2.5.1` source. Upstream removed the `env_secrets`
-experiment. Three other features remain but lost the switches the worker
-used to disable them: MCP skills, configured identities and LiteLLM sign-in.
+(published 2026-12-29T08:51:22Z, checked 2026-12-30 18:30 UTC and again
+2026-12-31 03:20 UTC; still the newest stable v2 tag). It replaces `v2.5.1` at
+`d98c6c183` in the Dockerfile, in `.gitlab/scripts/build-worker-image.sh` and in
+the reviewed registry, source digests and watch counts. This supersedes the
+[2026-12-30 assessment that blocked the bump](https://git.lunarwing.org/lunarwing/lunarwing2/-/blob/490677abd35fd2688bc048fd44c21f2c8a8885b0/docs/ops/WORKER-CONTAINERS.md#L8152-8199).
 
-| Registry key | v2.5.1 | v2.7.0 | Wrapper pinned it off | Replacement off-switch |
+Upstream removed the `env_secrets` experiment. Three other features remain but
+lost the switches the worker used to disable them: MCP skills, configured
+identities and LiteLLM sign-in. A wrapper negative for a flag that no longer
+exists is a silent no-op, so each control was moved to a build-time compile-out
+at its own decision point, restoring v2.5.1's flag-off behaviour.
+
+| Registry key | v2.5.1 | v2.7.0 | Wrapper pinned it off | Control now |
 |---|---|---|---|---|
-| `mcp_skills` | flag | **removed** | yes | **none** — `packages/core/src/mcp/index.ts` passes `skills: true` unconditionally (v2.5.1 read `Flag.enabled("mcp_skills")`) |
-| `identities` | flag | **removed** | yes | **none** — `config/plugin/identity.ts` lost its `flags.current().identities.enabled` gate |
-| `litellm` | flag | **removed** | yes | **none** — `plugin/provider/litellm.ts` lost its `Flag.enabled("litellm")` early return, so LiteLLM sign-in is always offered |
+| `mcp_skills` | flag | **removed** | yes | compiled out — both `skills: true` connection sites in `packages/core/src/mcp/index.ts` become `skills: false`, a saved listing restores no skills, and no `skills: true` may remain in the scanned tree |
+| `identities` | flag | **removed** | yes | compiled out — `Identity.configured` resolves nothing, `Identity.referenced` finds no placeholder, the folded provider config and the remote-MCP `identityOf` carry no identity, the provider plugin records none, and `config/plugin/identity.ts` is replaced by a no-op plugin |
+| `litellm` | flag | **removed** | yes | compiled out — `plugin/provider/litellm.ts` is replaced by a no-op plugin, so LiteLLM is not offered in /connect, no proxy sign-in is registered and no model list is loaded |
 | `env_secrets` | flag | **removed** | yes | n/a — the experiment was removed upstream; `env-secret/sql.ts` is `@deprecated` and nothing reads it |
-| `opencode_api` | flag | **removed** | no (not a wrapper negative) | now a permission action (`packages/tui/src/util/permission.ts:131`), not a flag |
-| `compaction_jobs` | flag | **removed** | no | none |
-| `bifrost`, `portkey`, `session_asset`, `side_threads`, `sidebar_multi_select`, `tool_updates` | — | **added** | n/a | new registry keys needing a disposition each |
+| `opencode_api` | flag | **removed** | no (not a wrapper negative) | v2.5.1 kept it a local-only flag, so a release build never reached the server's own API from a Code Mode script. It is a permission action now: denied for every task session and in `config/opencode2.json`, which also withholds the skill section that documents `opencode://` fetch |
+| `compaction_jobs` | flag | **removed** | no | none — the checkpoint now always lists subagents and background jobs; no new channel, and the worker's subagent action stays denied |
+| `portkey`, `bifrost` | — | **added** | **yes** (WI#1312) | pinned off: both offer a new provider sign-in and load the models a key allows, the same class as the LiteLLM sign-in the lane already refused |
+| `session_asset` | — | **added** | **yes** (WI#1312) | pinned off: listing a session's assets starts following that session and syncing its index to SQLite |
+| `tool_updates`, `side_threads`, `sidebar_multi_select` | — | **added** | no | release-channel default — in-place tool updates on supporting models, `/btw` threads and sidebar selection |
 
-Three checks in `opencode2.4lunarwing/scripts/compile_out_remote_tunnel.py`
-also block the v2.7.0 image build:
+The wrapper pins twelve flags off:
+`OPENCODE_FLAGS=-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl,-session_asset`.
+`exposure_policy_assert.py` rejects negatives absent from the reviewed
+v2.7.0 registry (22 keys). `compile_out_remote_tunnel.py` verifies the registry
+against upstream. The parity test compares both copies.
 
-- `FLAG_FILE_DIGESTS`: `packages/core/src/flag/resolve.ts` is
-  `9c960d9930e663721c10044a2c5836df8e874ca41ed0dfa3fae7eefeca63bd46`
-  (reviewed `f1ac353f…`) and `packages/schema/src/config/flag.ts` is
-  `721936173eac153e8fd1dc70db474700bc80890fc1d7f3ced62f790432654f0d`
-  (reviewed `452b4276…`). `packages/core/src/flag.ts` is unchanged.
-- `REVIEWED_FLAGS` is the complete v2.5.1 key set; six keys are gone and six are
-  new.
-- `WATCH_FILE_COUNTS`: `OpencodeWatches` appears in **5** scanned files
-  (reviewed 3) and `Flag.Overrides` in **36** (reviewed 1). The
-  `console_watches` gate text in `plugin/provider/opencode.ts` is itself
-  unchanged.
+**Session asset storage.** The handler reads the server's base configuration
+(`packages/server/src/handlers/session.ts:61–65,624–632`). Normal bridge
+dispatch does not list assets. When enabled, a listing starts a subscription
+for that session and the indexer can insert, update and delete SQLite rows
+(`packages/core/src/session/asset.ts:215–248,266–268,574–595`).
+During the isolated candidate build, `scripts/session_asset_smoke.py` sets
+`experimental.session_asset: true` and `experimental.all_flags: true` separately
+in the disposable global `opencode.json`. For each case it reloads the server,
+verifies the document at the base location via `/api/config`, then requires
+`GET /api/experimental/session/:sessionID/asset` to return HTTP 503 with
+`service: "session_asset"` before session lookup. A generic startup 503
+cannot satisfy the asset check. Live tenant smoke checks leave the global
+configuration alone.
 
-In v2.5.1 the resolver used one document's whole `experimental` block. In
-v2.7.0 `packages/core/src/flag/resolve.ts:45–49` looks up each key in the
-highest-priority document that sets **that key**. For example, if the project
-sets only `experimental.A`, a global `experimental.B` still applies unless
-`OPENCODE_FLAGS` overrides it.
+The local entrypoint smoke passed both cases with the upstream v2.7.0
+release binary in a private network namespace. With the earlier wrapper,
+both requests reached session lookup and returned 404 for the synthetic ID.
+The protected build must repeat the check with the patched worker binary.
 
-**What is needed to unblock.** Implement equivalent worker restrictions for
-`mcp_skills`, `identities` and `litellm`. Test them and the inheritance case
-above with the candidate binary, and verify that `env_secrets` is gone. Review
-the six new flags, `opencode_api` as a permission action, the removal of
-`compaction_jobs` and all three build-time checks before updating the pin.
-Until then `v2.5.1` at `d98c6c183` stays.
+**Per-key inheritance (checked on the candidate source, 2026-12-31).** In
+v2.5.1 the resolver used one document's whole `experimental` block. In v2.7.0
+`packages/core/src/flag/resolve.ts:45–49` looks up each key in the
+highest-priority document that sets **that key**, so an unrelated project flag
+no longer suppresses an inherited global one. The v2.7.0 resolver kept each
+of the twelve pinned flags off in all 81 combinations of the individual key
+and `all_flags` (absent, true or false in each of two documents). Adding
+`-session_asset` left the other 21 registry keys unchanged in all 972 cases.
+The wrapper replaces the inherited value, so an operator's own positive entry
+cannot survive it either.
+
+**Checked against the candidate.** The v2.7.0 flag registry and the three
+flag-file digests match the reviewed anchors. The compile-out runs against the
+real checkout and the patched `packages/core` typechecks clean
+(`tsc -b tsconfig.json`, `noUnusedLocals` on). With the controls compiled out,
+`Identity.configured` returns no identity, `Identity.referenced` finds no
+placeholder, the folded provider config carries no identity, both plugin stubs
+complete without touching their context, and no `skills: true` remains. The
+`exposure_policy_assert.py`, `compile_out_remote_tunnel_test.py` (42 tests,
+including seven new methods with parameterized cases), `console_policy_eval_test.py`,
+`config_integrity_test.py`, `entrypoint_config_test.py`, `runtime_smoke_test.py`
+and the lane's TypeScript suites pass, and the WI#369 `tsc --noEmit` gate and
+`sdk_surface_assert.ts` pass against the pinned v2.7.0 client. The Console policy
+paths were re-read at v2.7.0 (`config.ts:271–285,373–441`, `integration.ts:72–84`,
+`opencode.ts:284–290,380`, `discovery.ts:40,107`) and the citations in the lane
+checkers moved with the pin.
+
+**Other v2.7.0 surfaces reviewed.** `opencode.session.create` and
+`opencode.session.prompt` (new cross-session tools) and
+`opencode.session.interrupt` (new permission action) are denied for every task
+session. The direct `webfetch` tool is gone; HTTP fetch now lives inside Code
+Mode's `fetch` and is still gated by the `webfetch` action the lane allows. Kong
+and the generic gateway-discovery plugin are new provider paths without a flag;
+they need a provider entry in config and egress to a host the tenant allowlist
+must name, exactly like the unflagged gateway providers the lane already accepted
+at v2.5.1, so they carry no compile-out. The `opencode api` CLI command is
+unchanged and reaches only a server the wrapper already restricts to loopback.
+The well-known remote-config path (`wellknown.ts:182`) is unchanged: it needs an
+origin registered in worker state with a saved credential and egress, so its
+boundary stays the tenant egress allowlist.
+
+**Not yet done.** Protected CI on the integrated commit (candidate build, scan,
+SSH probes, negative controls, exposure verification, and the new v2 image
+digest) and the daemon-dispatch and SDK runtime checks against the built image
+are separate records; no image is promoted and no tenant is changed by this
+branch. Rebuild and digest-based rollback instructions for the v2 image go to
+WI#1307 with the verified digests.
+
+**Local candidate-binary attempt (2026-12-31, not a substitute for the above).**
+A local build of the patched v2.7.0 tree was started to exercise the candidate
+binary end to end and did not finish: this host has bun 1.4.2 while upstream
+requires `bun@^1.4.4`, and after installing bun 1.4.4 the build's own
+`bun add` step hit the host's `/tmp` disk quota. The behaviour checks above were
+therefore run against the real v2.7.0 modules and the pinned generated client
+instead: the patched `packages/core` typechecks, the compiled-out helpers return
+no identity, no placeholder and no folded identity, both plugin stubs complete
+without touching their context, no `skills: true` remains, and the lane's
+TypeScript suites, the WI#369 `tsc --noEmit` gate and `sdk_surface_assert.ts`
+pass against that client. The image build itself must still be exercised by the
+protected pipeline.
 
 OpenCode v1 was re-checked: `v1.19.6` at `f4e363c82` is still the newest stable
 v1 tag, so that pin is retained unchanged.

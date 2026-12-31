@@ -6,7 +6,7 @@ tunnel (historical v2.0.24), carrying it (v2.1.2 shape), and drifted (module mov
 or a new RemoteTunnel export in use). The guard must pass the first, stub
 the second, and fail closed on every drift shape.
 
-The second half covers the v2.5.1 flag and MCP-event controls (WI#947/WI#984): the
+The second half covers the v2.7.0 flag and MCP-event controls (WI#947/WI#984): the
 reviewed registry, resolver, Console plugin and MCP connection pass, the MCP
 connection leaves with events=false, and every drift in those anchors fails
 before the tunnel is stubbed. The registry is checked by parsed key set and
@@ -77,7 +77,7 @@ CONSOLE_PLUGIN = "packages/core/src/plugin/provider/opencode.ts"
 MCP_CONNECTION = "packages/core/src/mcp/connection.ts"
 MCP_CLIENT = "packages/core/src/mcp/client.ts"
 
-# Exact v2.5.1 flag sources: the production anchor digests these bytes.
+# Exact v2.7.0 flag sources: the production anchor digests these bytes.
 REGISTRY_SOURCE = '''\
 export * as ConfigFlag from "./flag.js"
 
@@ -91,6 +91,8 @@ export const wildcard = "all"
 export const registry = {
   todo: "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
   media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",
+  session_asset:
+    "List the images, videos, audio and documents a session shows at GET /api/experimental/session/:sessionID/asset, from a server-side index that session.asset.* events keep current.",
   artifacts: "Enable experimental artifacts backed by pluggable providers.",
   console_watches:
     "Watch Slack threads, GitHub pull requests, issues, commits and Actions runs, and the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.",
@@ -98,6 +100,8 @@ export const registry = {
     "Send a model's promotion from models.dev with it (free, or a share off its price until a day), for the model picker to show what's on offer.",
   model_speeds:
     "Offer a model's faster and slower service tiers (fast, flex…) as speeds of that model: one entry in the model picker with a speed selector, instead of a separate entry per tier such as gpt-5.5-fast.",
+  tool_updates:
+    "Send mid-conversation tool additions, removals and replacements in place on models that support them, keeping the prompt cache intact.",
   full_codemode: "Enable the full Code Mode work in progress.",
   codemode_repl:
     "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode.",
@@ -108,36 +112,32 @@ export const registry = {
     "Give sessions a shared global memory/, docs/ and scripts/ workspace the agent can use freely, tidied by a daily maintenance session that reads recent conversations across projects.",
   project_overlay:
     "Load a personal config dir for each project from ~/.config/opencode/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own.",
-  opencode_api:
-    'Let Code Mode scripts call the OpenCode HTTP API with fetch("opencode:///api/..."), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.',
-  mcp_skills:
-    "Load skills from MCP servers that offer them (the io.modelcontextprotocol/skills extension), named <server>:<skill>.",
-  compaction_jobs:
-    "List a session's subagents, with their session IDs, and its running background jobs in its compaction checkpoints, so the agent can still continue or account for them after compacting.",
   sqlite_fts:
     "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
-  litellm:
-    "Offer LiteLLM in /connect, by signing in through the proxy or with a key, and load the models it allows with their limits, tool and image support.",
+  portkey:
+    "Offer Portkey in /connect and load the models a Portkey API key can use from its Model Catalog, with limits, capabilities and prices from models.dev.",
+  bifrost:
+    "Offer Bifrost in /connect and load the models a Bifrost virtual key can use from the gateway, with its limits and prices and capabilities from models.dev.",
   browser_stream_tunnel:
     "Stream remote desktop browser TCP traffic over one prewarmed, ticket-authenticated binary WebSocket per live browser attachment instead of per-chunk RPC.",
-  identities:
-    "Let providers and remote MCP servers name an identity from `identities`, a company sign-in (OpenID Connect) or a token command, and send its token as a bearer token.",
   rich_media:
     "In the TUI, show videos inline, in a fullscreen viewer and in picture-in-picture, and attach videos to prompts.",
   mcp_apps:
     "Show MCP Apps (the io.modelcontextprotocol/ui extension) in the desktop app: the interactive view an MCP server attaches to a tool draws in a sandboxed frame under the call, and can call that server's tools with the session's permissions. Tools the server shows only to its app are hidden from the model.",
-  env_secrets:
-    "Store write-only environment secrets, inject them into shell commands and scrub them from tool output. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=env_secrets or experimental.env_secrets: true.",
+  sidebar_multi_select:
+    "In the desktop and web app sidebar, select several sessions or tabs with shift-click and cmd/ctrl-click and act on them together: archive, delete, pin, mute, mark read, regenerate titles and close tabs.",
+  side_threads:
+    "Turn /btw into side threads: each question forks the session's current context into a thread you can follow up in, that can read, search and browse, blocks edit tools (shell follows the session's rules), can hand work to the main session, and stays listed under its session.",
 } as const satisfies Record<string, string>
 export type Key = keyof typeof registry
 
 /** Flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI. */
-export const ui: readonly Key[] = ["full_codemode", "mcp_apps", "env_secrets"]
+export const ui: readonly Key[] = ["full_codemode", "mcp_apps", "sidebar_multi_select", "side_threads"]
 
-export const optInOnly: ReadonlySet<Key> = new Set(["todo", "env_secrets", "model_speeds"])
+export const optInOnly: ReadonlySet<Key> = new Set(["todo", "model_speeds"])
 
 /** Flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say. */
-export const localOnly: ReadonlySet<Key> = new Set(["opencode_api"])
+export const localOnly: ReadonlySet<Key> = new Set()
 '''
 
 FLAG_FACADE_SOURCE = '''\
@@ -256,9 +256,9 @@ const onByDefault = (channel: string) => channel === "local" || channel === "dev
 
 /**
  * Resolves every flag: `OPENCODE_FLAGS` (`key` or `-key`, then `all`), then `experimental.<key>` from the highest-priority
- * document that sets `experimental` (the same document every other `experimental` setting reads), then `all_flags: true`
- * from the highest-priority document that sets `all_flags`, so a global switch survives a project's own `experimental`
- * block, then on for local and dev builds. `all_flags: false` falls through rather than turning flags off.
+ * document that sets that key, then `all_flags: true` from the highest-priority document that sets `all_flags`, so global
+ * settings survive a project's own `experimental` block, then on for local and dev builds. `all_flags: false` falls
+ * through rather than turning flags off.
  * Opt-in-only flags skip both wildcards and default to off on every channel. Local-only flags are off outside local and
  * dev builds, whatever the environment or config say.
  * A remote kill switch belongs above `OPENCODE_FLAGS` here.
@@ -276,18 +276,16 @@ export function resolve(input: {
       .map((item): [string, boolean] => (item.startsWith("-") ? [item.slice(1), false] : [item, true])),
   )
   const all = env.get(ConfigFlag.wildcard) === true
-  const experimental = input.entries.findLast(
-    (entry): entry is Document => entry.type === "document" && entry.info.experimental !== undefined,
-  )?.info.experimental
-  const allFlags =
+  const latest = (key: ConfigFlag.Key | "all_flags") =>
     input.entries.findLast(
-      (entry): entry is Document => entry.type === "document" && entry.info.experimental?.all_flags !== undefined,
-    )?.info.experimental?.all_flags === true
+      (entry): entry is Document => entry.type === "document" && entry.info.experimental?.[key] !== undefined,
+    )?.info.experimental?.[key]
+  const allFlags = latest("all_flags") === true
   return Record.map(ConfigFlag.registry, (_, key): State => {
     if (ConfigFlag.localOnly.has(key) && !onByDefault(input.channel)) return { enabled: false, source: "default" }
     const optInOnly = ConfigFlag.optInOnly.has(key)
     const override = env.get(key) ?? (all && !optInOnly ? true : undefined)
-    const configured = experimental?.[key] ?? (allFlags && !optInOnly ? true : undefined)
+    const configured = latest(key) ?? (allFlags && !optInOnly ? true : undefined)
     const [enabled, source]: [boolean, State["source"]] =
       override !== undefined
         ? [override, "env"]
@@ -325,6 +323,197 @@ MCP_CLIENT_SOURCE = '''\
 '''
 
 
+# The WI#1312 control surface: exact v2.7.0 text at every decision point the
+# compile-out rewrites, plus the two plugin files it replaces whole.
+MCP_INDEX = "packages/core/src/mcp/index.ts"
+IDENTITY = "packages/core/src/identity.ts"
+IDENTITY_PLUGIN = "packages/core/src/config/plugin/identity.ts"
+CONFIG_PROVIDER_PLUGIN = "packages/core/src/config/plugin/provider.ts"
+FOLD_PROVIDER = "packages/core/src/plugin/provider/configured.ts"
+LITELLM_PLUGIN = "packages/core/src/plugin/provider/litellm.ts"
+
+MCP_INDEX_SOURCE = '''\
+      const readSaved = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        for (const key of yield* savedKeys(entry)) {
+          const saved = Option.getOrUndefined(McpResilience.decodeSaved(yield* kv.get(key)))
+          if (!saved) continue
+          // Saved skills are checked with the SDK's skill schema, so the SDK loads only when there are some to use.
+          if (saved.skills.length === 0) return { tools: saved.tools, instructions: saved.instructions, skills: [] }
+          const { McpClient } = yield* Effect.promise(() => import("./client.js"))
+          return { tools: saved.tools, instructions: saved.instructions, skills: McpClient.decodeSkills(saved.skills) }
+        }
+        return undefined
+      })
+      // The identity a server signs in with: the one it names.
+      const identityOf = (config: Mcp.ServerConfig | undefined) =>
+        config?.type === "remote" && config.identity ? config.identity : undefined
+      const entry: ServerEntry = {
+        connection: Result.isFailure(target)
+          ? McpConnection.invalid(base.events, target.failure)
+          : connection({
+                name,
+                target: target.success,
+                directory: location.directory,
+                clientInfo: options?.clientInfo,
+                skills: true,
+                apps,
+              }),
+      }
+      const attach = Effect.fnUntraced(function* (name: ServerName, transport: Transport) {
+        const result = yield* McpClient.connect({
+          server: name,
+          target: { type: "attached", transport },
+          directory: location.directory,
+          elicitation,
+          clientInfo: options?.clientInfo,
+          skills: true,
+        }).pipe(
+          Effect.tap((connection) => Effect.sync(() => connection.onClose(() => {})))
+        )
+        return result
+      })
+'''
+
+IDENTITY_SOURCE = '''\
+export * as Identity from "./identity.js"
+
+import type { Entry } from "@opencode/schema/config"
+import { ConfigIdentity } from "@opencode/schema/config/identity"
+
+const PLACEHOLDER = /\\{identity:([^}]+)\\}/g
+
+/** Identities from every config document, a later document replacing an earlier one's identity of the same ID. */
+export const configured = (entries: readonly Entry[]): Record<string, ConfigIdentity.Info> =>
+  Object.assign({}, ...entries.flatMap((entry) => (entry.type === "document" ? [entry.info.identities ?? {}] : [])))
+
+/** The identities header values reference as `{identity:<id>}`. */
+export const referenced = (headers: Readonly<Record<string, string>> | undefined) =>
+  new Set(Object.values(headers ?? {}).flatMap((value) => Array.from(value.matchAll(PLACEHOLDER), (m) => m[1])))
+'''
+
+IDENTITY_PLUGIN_SOURCE = '''\
+export * as ConfigIdentityPlugin from "./identity.js"
+
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+import { FetchHttpClient } from "effect/http"
+import { Config } from "../../config.js"
+import { Identity } from "../../identity.js"
+import { Integration } from "../../integration.js"
+import { ConfigEntryObserver } from "./entry-observer.js"
+
+export const Plugin = define({
+  id: "opencode.config.identity",
+  effect: Effect.fn(function* (ctx) {
+    const config = yield* Config.Service
+    const integrations = yield* Integration.Service
+    const fetch = yield* FetchHttpClient.Fetch
+    const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, integrations.reload())
+    yield* integrations.transform((editor) => {
+      const identities = Identity.configured(loaded.entries)
+      for (const [providerID, provider] of Identity.providers(loaded.entries)) {
+        const identity = identities[provider.identity]
+        if (!identity) continue
+        const integrationID = Integration.ID.make(providerID)
+        editor.identity(integrationID)
+        if (identity.type !== "oidc") continue
+        editor.update(integrationID, (integration) => {
+          if (provider.name) integration.name = provider.name
+        })
+        editor.method.update(
+          Identity.signIn({
+            integrationID,
+            id: provider.identity,
+            identity,
+            fetch,
+            required: true,
+          }),
+          { first: true },
+        )
+      }
+    })
+  }),
+})
+'''
+
+CONFIG_PROVIDER_PLUGIN_SOURCE = '''\
+export * as ConfigProviderPlugin from "./provider.js"
+
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+
+export const Plugin = define({
+  id: "opencode.config.provider",
+  effect: Effect.fn(function* (ctx) {
+    yield* ctx.integration.transform((integrations) => {
+      for (const [id, provider] of configuredProviders(loaded.entries)) {
+        const integrationID = id
+        if (provider.identity && !integrations.get(integrationID)) continue
+        if (!integrations.get(integrationID)) {
+          integrations.method.update({
+            integrationID,
+            method: { type: "key", label: "Manually enter API Key" },
+          })
+        }
+      }
+    })
+    yield* ctx.provider.transform((providers) => {
+      for (const [id, item] of configuredProviders(loaded.entries)) {
+        const providerID = id
+        const named = item.identity
+        if (named)
+          providers.update(providerID, (provider) => {
+            provider.experimental = { ...provider.experimental, identity: named }
+          })
+      }
+    })
+  }),
+})
+'''
+
+FOLD_PROVIDER_SOURCE = '''\
+export function foldProvider(entries: readonly Entry[], id: string) {
+  const items = entries
+    .filter((entry): entry is Document => entry.type === "document")
+    .flatMap((entry) => (entry.info.providers?.[id] ? [entry.info.providers[id]] : []))
+  return {
+    env: items.flatMap((item) => item.env ?? []),
+    canonical: items.findLast((item) => item.canonical !== undefined)?.canonical,
+    identity: items.findLast((item) => item.identity)?.identity,
+    package: items.findLast((item) => item.package !== undefined)?.package,
+  }
+}
+'''
+
+LITELLM_PLUGIN_SOURCE = '''\
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+import { Config } from "../../config.js"
+
+export const LiteLLMPlugin = define({
+  id: "opencode.provider.litellm",
+  effect: Effect.fn(function* (ctx) {
+    const config = yield* Effect.serviceOption(Config.Service)
+    const contract = yield* fetch(`${root}/.well-known/litellm-cli-auth`)
+    yield* ctx.integration.transform((editor) => editor)
+  }),
+})
+'''
+
+
+def write_control_files(root: pathlib.Path) -> None:
+    for relative, source in (
+        (MCP_INDEX, MCP_INDEX_SOURCE),
+        (IDENTITY, IDENTITY_SOURCE),
+        (IDENTITY_PLUGIN, IDENTITY_PLUGIN_SOURCE),
+        (CONFIG_PROVIDER_PLUGIN, CONFIG_PROVIDER_PLUGIN_SOURCE),
+        (FOLD_PROVIDER, FOLD_PROVIDER_SOURCE),
+        (LITELLM_PLUGIN, LITELLM_PLUGIN_SOURCE),
+    ):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(source, encoding="utf-8")
+
+
 def write_flag_files(root: pathlib.Path) -> None:
     for relative, source in (
         (FLAG_REGISTRY, REGISTRY_SOURCE),
@@ -343,7 +532,7 @@ def write_flag_files(root: pathlib.Path) -> None:
     )
     artifacts = root / "packages/core/src/plugin/provider/opencode-artifacts.ts"
     artifacts.write_text("export const watches = OpencodeWatches\n", encoding="utf-8")
-    # v2.5.1: the server machine handler READS the ambient override reference to
+    # v2.7.0: the server machine handler READS the ambient override reference to
     # resolve the `machines` flag; WATCH_FILE_COUNTS records the one reader.
     machine = root / "packages/server/src/handlers/machine.ts"
     machine.parent.mkdir(parents=True, exist_ok=True)
@@ -500,7 +689,7 @@ class FlagPinAnchorTests(unittest.TestCase):
     def test_pinned_shape_passes_and_the_tunnel_is_still_stubbed(self) -> None:
         result = run_guard(self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("v2.5.1 flag registry and pin anchors match", result.stdout)
+        self.assertIn("v2.7.0 flag registry and pin anchors match", result.stdout)
         self.assertIn("disabled MCP events", result.stdout)
         self.assertIn(STUB_MARK, (self.root / MODULE).read_text(encoding="utf-8"))
         connection = (self.root / MCP_CONNECTION).read_text(encoding="utf-8")
@@ -525,11 +714,11 @@ class FlagPinAnchorTests(unittest.TestCase):
             "the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.\",\n",
             "",
         )
-        self.assert_fails("differs from the reviewed v2.5.1 text", "may predate the flag")
+        self.assert_fails("differs from the reviewed v2.7.0 text", "may predate the flag")
 
     def test_new_flag_fails_until_reviewed(self) -> None:
         self.edit(FLAG_REGISTRY, "  todo:", '  remote_control: "Let a hosted service drive the session.",\n  todo:')
-        self.assert_fails("differs from the reviewed v2.5.1 text", "remote_control")
+        self.assert_fails("differs from the reviewed v2.7.0 text", "remote_control")
 
     def test_removed_other_flag_fails_until_reviewed(self) -> None:
         self.edit(
@@ -537,7 +726,7 @@ class FlagPinAnchorTests(unittest.TestCase):
             '  media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",\n',
             "",
         )
-        self.assert_fails("differs from the reviewed v2.5.1 text", "media_blob")
+        self.assert_fails("differs from the reviewed v2.7.0 text", "media_blob")
 
     def test_reshaped_registry_fails_closed(self) -> None:
         self.edit(FLAG_REGISTRY, "export const registry = {", "export const registry: Registry = {")
@@ -582,7 +771,7 @@ class FlagPinAnchorTests(unittest.TestCase):
                 (self.root / MODULE).write_text(REAL_MODULE, encoding="utf-8")
                 (self.root / FLAG_RESOLVER).write_text(RESOLVER_SOURCE, encoding="utf-8")
                 self.edit(FLAG_RESOLVER, old, new)
-                self.assert_fails("differs from the reviewed v2.5.1 text")
+                self.assert_fails("differs from the reviewed v2.7.0 text")
 
     def test_moved_flag_files_fail_closed(self) -> None:
         for relative in (FLAG_REGISTRY, FLAG_FACADE, FLAG_RESOLVER, CONSOLE_PLUGIN):
@@ -600,7 +789,7 @@ class FlagPinAnchorTests(unittest.TestCase):
             "Store new session media once in a deduplicated blob table",
             "Store media once in a table",
         )
-        self.assert_fails("differs from the reviewed v2.5.1 text")
+        self.assert_fails("differs from the reviewed v2.7.0 text")
 
     def test_watching_computed_but_unused_fails_closed(self) -> None:
         # `watching` is computed and then ignored: the flag no longer decides
@@ -692,7 +881,7 @@ class FlagPinAnchorTests(unittest.TestCase):
         )
         (self.root / MCP_CONNECTION).write_text(old_block, encoding="utf-8")
         self.assert_fails(
-            "no longer has the sole reviewed v2.5.1 event-enabled connect",
+            "no longer has the sole reviewed v2.7.0 event-enabled connect",
             "events=true calls: 1",
         )
 
@@ -734,9 +923,158 @@ class FlagPinAnchorTests(unittest.TestCase):
         )
         result = run_guard(self.root)
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("differs from the reviewed v2.5.1 text", result.stderr)
+        self.assertIn("differs from the reviewed v2.7.0 text", result.stderr)
         self.assertIn("may predate the flag", result.stderr)
         self.assertNotIn("always on", result.stderr)
+
+
+class UnflaggedControlTests(unittest.TestCase):
+    """WI#1312: v2.7.0 removed the mcp_skills, identities and litellm flags, so
+    the wrapper's negatives became silent no-ops. Every decision point is
+    compiled out, and every drift in its reviewed text fails closed."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name) / "opencode"
+        self.root.mkdir()
+        write_tree(self.root, with_tunnel=True)
+        write_flag_files(self.root)
+        write_control_files(self.root)
+
+    def read(self, relative: str) -> str:
+        return (self.root / relative).read_text(encoding="utf-8")
+
+    def assert_fails(self, *fragments: str) -> None:
+        result = run_guard(self.root)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for fragment in fragments:
+            self.assertIn(fragment, result.stderr)
+        # The controls run before the tunnel is stubbed, so a failed build
+        # never leaves a half-prepared tree behind.
+        self.assertNotIn(STUB_MARK, (self.root / MODULE).read_text(encoding="utf-8"))
+
+    def rebuild(self) -> None:
+        """A fresh reviewed tree, so each drift case starts from the pin."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name) / "opencode"
+        self.root.mkdir()
+        write_tree(self.root, with_tunnel=True)
+        write_flag_files(self.root)
+        write_control_files(self.root)
+
+    def test_controls_are_compiled_out(self) -> None:
+        result = run_guard(self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("compiled out the unflagged v2.7.0 MCP skills", result.stdout)
+
+        mcp = self.read(MCP_INDEX)
+        self.assertNotIn("skills: true", mcp)
+        self.assertEqual(mcp.count("skills: false,"), 2)
+        self.assertIn("const identityOf = (_config: Mcp.ServerConfig | undefined) => undefined", mcp)
+        self.assertIn("return { tools: saved.tools, instructions: saved.instructions, skills: [] }", mcp)
+        self.assertNotIn("McpClient.decodeSkills(saved.skills)", mcp)
+
+        identity = self.read(IDENTITY)
+        self.assertIn("export const configured = (_entries: readonly Entry[])", identity)
+        self.assertIn("export const referenced = (_headers: Readonly<Record<string, string>> | undefined)", identity)
+        self.assertNotIn("entry.info.identities", identity)
+
+        provider = self.read(CONFIG_PROVIDER_PLUGIN)
+        self.assertIn("if (false && provider.identity && !integrations.get(integrationID)) continue", provider)
+        self.assertIn("const named = false ? item.identity : undefined", provider)
+        self.assertIn("identity: undefined as string | undefined,", self.read(FOLD_PROVIDER))
+
+        for relative, plugin_id in ((IDENTITY_PLUGIN, "opencode.config.identity"),
+                                     (LITELLM_PLUGIN, "opencode.provider.litellm")):
+            stub = self.read(relative)
+            self.assertIn(f'id: "{plugin_id}"', stub)
+            self.assertIn("effect: Effect.fn(function* (_ctx) {})", stub)
+            self.assertNotIn("editor.identity(", stub)
+        self.assertNotIn("/.well-known/litellm-cli-auth", self.read(LITELLM_PLUGIN))
+        self.assertIn(STUB_MARK, self.read(MODULE))
+
+    def test_pin_without_the_control_surface_passes(self) -> None:
+        for relative in (MCP_INDEX, IDENTITY, IDENTITY_PLUGIN, CONFIG_PROVIDER_PLUGIN,
+                         FOLD_PROVIDER, LITELLM_PLUGIN):
+            (self.root / relative).unlink()
+        result = run_guard(self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no unflagged v2.7.0 control surface", result.stdout)
+
+    def test_moved_control_file_fails_closed(self) -> None:
+        for relative in (MCP_INDEX, IDENTITY, IDENTITY_PLUGIN, CONFIG_PROVIDER_PLUGIN,
+                         FOLD_PROVIDER, LITELLM_PLUGIN):
+            with self.subTest(relative=relative):
+                self.rebuild()
+                (self.root / relative).unlink()
+                self.assert_fails("is gone", relative)
+
+    def test_reshaped_decision_point_fails_closed(self) -> None:
+        for relative, old, new in (
+            (MCP_INDEX,
+             "                clientInfo: options?.clientInfo,\n                skills: true,\n",
+             "                clientInfo: options?.clientInfo,\n                skills: spec.skills,\n"),
+            (MCP_INDEX,
+             "          clientInfo: options?.clientInfo,\n          skills: true,\n",
+             "          clientInfo: options?.clientInfo,\n          skills: input.skills,\n"),
+            (MCP_INDEX, "        config?.type === \"remote\" && config.identity ? config.identity : undefined\n",
+             "        config?.identity\n"),
+            (IDENTITY, "  Object.assign({}, ...entries.flatMap((entry) => (entry.type === \"document\" ? [entry.info.identities ?? {}] : [])))\n",
+             "  Object.assign({}, ...entries.map((entry) => entry.info.identities ?? {}))\n"),
+            (IDENTITY, "  new Set(Object.values(headers ?? {}).flatMap((value) => Array.from(value.matchAll(PLACEHOLDER), (m) => m[1])))\n",
+             "  new Set(Object.keys(headers ?? {}))\n"),
+            (CONFIG_PROVIDER_PLUGIN, "        if (provider.identity && !integrations.get(integrationID)) continue\n",
+             "        if (provider.identity) continue\n"),
+            (CONFIG_PROVIDER_PLUGIN, "        const named = item.identity\n",
+             "        const named = item.identity ?? undefined\n"),
+            (FOLD_PROVIDER, "    identity: items.findLast((item) => item.identity)?.identity,\n",
+             "    identity: items.at(-1)?.identity,\n"),
+        ):
+            with self.subTest(relative=relative, old=old[:40]):
+                self.rebuild()
+                path = self.root / relative
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1, old)
+                path.write_text(text.replace(old, new), encoding="utf-8")
+                self.assert_fails("no longer holds the sole reviewed v2.7.0 text")
+
+    def test_second_site_for_a_control_fails_closed(self) -> None:
+        # A second site upstream adds later must fail the build, not ship open.
+        for relative, marker in (
+            ("packages/core/src/mcp/second.ts", "const spec = { skills: true, }\n"),
+            ("packages/core/src/config/plugin/second-identity.ts", "editor.identity(integrationID)\n"),
+            ("packages/core/src/plugin/provider/second-litellm.ts",
+             "const url = `${root}/.well-known/litellm-cli-auth`\n"),
+        ):
+            with self.subTest(marker=marker):
+                self.rebuild()
+                other = self.root / relative
+                other.parent.mkdir(parents=True, exist_ok=True)
+                other.write_text(marker, encoding="utf-8")
+                self.assert_fails("the WI#1312 compile-out left", relative)
+
+    def test_reshaped_plugin_head_fails_closed(self) -> None:
+        for relative, old, new in (
+            (IDENTITY_PLUGIN, 'import { ConfigEntryObserver } from "./entry-observer.js"\n', ""),
+            (LITELLM_PLUGIN, "    const config = yield* Effect.serviceOption(Config.Service)\n", ""),
+        ):
+            with self.subTest(relative=relative):
+                self.rebuild()
+                path = self.root / relative
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(text.count(old), 1, old)
+                path.write_text(text.replace(old, new), encoding="utf-8")
+                self.assert_fails("no longer holds the sole reviewed v2.7.0 head text", relative)
+
+    def test_extra_plugin_export_fails_closed(self) -> None:
+        # A whole-file stub must never drop an export other modules import.
+        self.rebuild()
+        (self.root / LITELLM_PLUGIN).write_text(
+            self.read(LITELLM_PLUGIN) + "export const LiteLLMContract = 1\n", encoding="utf-8"
+        )
+        self.assert_fails("no longer exports exactly", "LiteLLMContract")
 
 
 def load_python_module(name: str, path: pathlib.Path):
@@ -756,6 +1094,15 @@ class RegistryParityTests(unittest.TestCase):
         )
         self.assertEqual(compile_out.REVIEWED_FLAGS, exposure.REVIEWED_FLAGS)
         self.assertEqual(len(compile_out.REVIEWED_FLAGS), 22)
+        self.assertNotIn("env_secrets", compile_out.REVIEWED_FLAGS)
+        self.assertNotIn("mcp_skills", compile_out.REVIEWED_FLAGS)
+        self.assertNotIn("identities", compile_out.REVIEWED_FLAGS)
+        self.assertNotIn("litellm", compile_out.REVIEWED_FLAGS)
+        self.assertNotIn("opencode_api", compile_out.REVIEWED_FLAGS)
+        self.assertNotIn("compaction_jobs", compile_out.REVIEWED_FLAGS)
+        for added in ("bifrost", "portkey", "session_asset", "side_threads",
+                      "sidebar_multi_select", "tool_updates"):
+            self.assertIn(added, compile_out.REVIEWED_FLAGS)
 
     def test_parsed_registry_equality_is_enforced(self) -> None:
         compile_out = load_python_module("compile_out_remote_tunnel_equality", SCRIPT)
