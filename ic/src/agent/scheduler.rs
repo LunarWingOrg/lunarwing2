@@ -631,9 +631,7 @@ impl Scheduler {
         // concurrent worker interference (Issue #807: non-transactional context updates).
         if let Some(ref store) = self.store {
             let saved = match deadline {
-                Some(deadline) => {
-                    tokio::time::timeout_at(deadline, store.save_job(&ctx)).await
-                }
+                Some(deadline) => tokio::time::timeout_at(deadline, store.save_job(&ctx)).await,
                 None => Ok(store.save_job(&ctx).await),
             };
             match saved {
@@ -645,7 +643,10 @@ impl Scheduler {
                 Ok(Err(error)) => {
                     if !self.save_landed(job_id).await {
                         return Err(self
-                            .fail_recorded_dispatch(job_id, format!("failed to persist job: {error}"))
+                            .fail_recorded_dispatch(
+                                job_id,
+                                format!("failed to persist job: {error}"),
+                            )
                             .await);
                     }
                     tracing::warn!(
@@ -683,8 +684,7 @@ impl Scheduler {
     /// is driven terminal here — otherwise a Pending context would keep holding
     /// a `max_jobs` slot with no way for the owner to see or cancel it.
     async fn fail_recorded_dispatch(&self, job_id: Uuid, reason: String) -> JobError {
-        self.release_recorded_dispatch(job_id, reason.clone())
-            .await;
+        self.release_recorded_dispatch(job_id, reason.clone()).await;
         JobError::Failed { id: job_id, reason }
     }
 
@@ -713,10 +713,7 @@ impl Scheduler {
     ///
     /// Returns the expiry error and releases the recorded job when the deadline
     /// has passed; returns `None` when admission may still proceed.
-    async fn refuse_expired_dispatch(
-        &self,
-        admitted: AdmittedDispatch,
-    ) -> Option<JobError> {
+    async fn refuse_expired_dispatch(&self, admitted: AdmittedDispatch) -> Option<JobError> {
         if tokio::time::Instant::now() < admitted.deadline {
             return None;
         }
@@ -1368,7 +1365,12 @@ mod tests {
         max_parallel_jobs: usize,
         max_tokens_per_job: u64,
     ) -> Scheduler {
-        make_test_scheduler_with_store(context_max_jobs, max_parallel_jobs, max_tokens_per_job, None)
+        make_test_scheduler_with_store(
+            context_max_jobs,
+            max_parallel_jobs,
+            max_tokens_per_job,
+            None,
+        )
     }
 
     /// Scheduler over a supplied store, so persistence faults can be injected.
@@ -1559,7 +1561,14 @@ mod tests {
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
 
         let first = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
             .await
             .unwrap(); // safety: test-only setup
         assert!(!first.replayed); // safety: test-only assertion
@@ -1581,7 +1590,14 @@ mod tests {
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
 
         let keyed = sched
-            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
             .await
             .unwrap(); // safety: test-only setup
         let separate = sched
@@ -2001,12 +2017,20 @@ mod tests {
 
         let refused = call.await.expect("join").expect_err("expired dispatch"); // safety: test-only setup
         assert!(matches!(refused, JobError::Failed { .. })); // safety: test-only assertion
-        assert_eq!(store.save_attempts(), 1, "the save was started, then abandoned"); // safety: test-only assertion
+        assert_eq!(
+            store.save_attempts(),
+            1,
+            "the save was started, then abandoned"
+        ); // safety: test-only assertion
 
         // The record is terminal, so it no longer holds the only slot, and no
         // worker was ever started for it.
         for job_id in sched.context_manager.all_jobs().await {
-            let ctx = sched.context_manager.get_context(job_id).await.expect("ctx"); // safety: test-only setup
+            let ctx = sched
+                .context_manager
+                .get_context(job_id)
+                .await
+                .expect("ctx"); // safety: test-only setup
             assert!(!ctx.state.is_parallel_blocking(), "slot must be released"); // safety: test-only assertion
             assert_ne!(ctx.state, JobState::InProgress, "no worker may have run"); // safety: test-only assertion
         }

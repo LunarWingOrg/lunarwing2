@@ -569,7 +569,9 @@ impl JobStore for FaultingJobStoreDb {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         if self.fail_next_save.swap(false, Ordering::Relaxed) {
-            return Err(DatabaseError::Query("injected save_job failure".to_string()));
+            return Err(DatabaseError::Query(
+                "injected save_job failure".to_string(),
+            ));
         }
         self.inner.save_job(ctx).await?;
         if self.lose_next_save_ack.swap(false, Ordering::Relaxed) {
@@ -590,7 +592,9 @@ impl JobStore for FaultingJobStoreDb {
         status: JobState,
         failure_reason: Option<&str>,
     ) -> Result<(), DatabaseError> {
-        self.inner.update_job_status(id, status, failure_reason).await
+        self.inner
+            .update_job_status(id, status, failure_reason)
+            .await
     }
 
     async fn mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError> {
@@ -1049,8 +1053,6 @@ impl SandboxStore for FaultingSettingsDb {
         self.inner.delete_sandbox_job_cascade(job_id).await
     }
 }
-
-
 
 #[cfg(all(test, feature = "libsql"))]
 mod tests {

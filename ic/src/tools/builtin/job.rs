@@ -1240,8 +1240,7 @@ impl CreateJobTool {
     ) -> Result<ToolOutput, ToolError> {
         let start = std::time::Instant::now();
         let mut metadata = serde_json::json!({ "max_iterations": max_iterations });
-        let fingerprint =
-            crate::agent::dispatch_fingerprint(title, description, Some(&metadata));
+        let fingerprint = crate::agent::dispatch_fingerprint(title, description, Some(&metadata));
 
         let created = match dispatch_key {
             Some(key) => {
@@ -1256,13 +1255,7 @@ impl CreateJobTool {
                     );
                 }
                 self.context_manager
-                    .create_job_for_user_keyed(
-                        &ctx.user_id,
-                        title,
-                        description,
-                        metadata,
-                        key,
-                    )
+                    .create_job_for_user_keyed(&ctx.user_id, title, description, metadata, key)
                     .await
             }
             None => self
@@ -4072,7 +4065,10 @@ mod tests {
         });
 
         tokio::time::advance(Duration::from_secs(46)).await;
-        let result = call.await.expect("join").expect("the tool call must not time out"); // safety: test
+        let result = call
+            .await
+            .expect("join")
+            .expect("the tool call must not time out"); // safety: test
         let output = result.expect("dispatch must succeed"); // safety: test
         let job_id = output.result["job_id"].as_str().expect("a job ID"); // safety: test
         assert!(!job_id.is_empty()); // safety: test
@@ -4109,7 +4105,12 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for call in calls {
             let output = call.await.expect("join").expect("execute"); // safety: test
-            ids.insert(output.result["job_id"].as_str().expect("job id").to_string()); // safety: test
+            ids.insert(
+                output.result["job_id"]
+                    .as_str()
+                    .expect("job id")
+                    .to_string(),
+            ); // safety: test
         }
         assert_eq!(ids.len(), 1, "one key must resolve to one job"); // safety: test
         assert_eq!(manager.all_jobs().await.len(), 1); // safety: test
