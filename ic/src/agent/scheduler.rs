@@ -297,7 +297,16 @@ impl Scheduler {
         let _guard = self.keyed_dispatch.lock().await;
 
         if let Some(existing) = self.find_dispatch_by_key(user_id, dispatch_key).await? {
-            return self.replay_dispatch(existing, dispatch_key, &fingerprint).await;
+            if let Some(record) = self
+                .replay_dispatch(existing, dispatch_key, &fingerprint)
+                .await?
+            {
+                return Ok(DispatchOutcome {
+                    job_id: record.job_id,
+                    replayed: true,
+                    state: record.state,
+                });
+            }
         }
 
         // The replay key must land in the recorded metadata, so a keyed dispatch
@@ -340,17 +349,18 @@ impl Scheduler {
         })
     }
 
-    /// Answer a replay of a key that already has a record.
+    /// Check a replay of a key that already has a record against the request.
     ///
-    /// A record that was released before it ever ran is dropped and dispatched
-    /// afresh — the caller never received an acknowledgement for it, so handing
-    /// back a job that will never run would be a false success.
+    /// Returns the record to reuse, or `None` when it was released before it
+    /// ever ran: the caller never received an acknowledgement for it, so the
+    /// key is cleared and the same call dispatches afresh. Handing back a job
+    /// that will never run would be a false success.
     async fn replay_dispatch(
         &self,
         existing: DispatchRecord,
         dispatch_key: &str,
         fingerprint: &str,
-    ) -> Result<DispatchOutcome, JobError> {
+    ) -> Result<Option<DispatchRecord>, JobError> {
         if existing.fingerprint != fingerprint {
             return Err(JobError::Failed {
                 id: existing.job_id,
@@ -361,19 +371,8 @@ impl Scheduler {
         }
         if existing.released {
             self.release_dispatch_record(existing.job_id).await;
-            return Err(JobError::Failed {
-                id: existing.job_id,
-                reason: format!(
-                    "dispatch_key '{dispatch_key}' was released before it ran; submit it again \
-                     to dispatch afresh"
-                ),
-            });
         }
-        Ok(DispatchOutcome {
-            job_id: existing.job_id,
-            replayed: true,
-            state: existing.state,
-        })
+        Ok(existing)
     }
 
     /// The job's state as the caller should see it in an acknowledgement.

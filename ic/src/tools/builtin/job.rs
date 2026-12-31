@@ -443,6 +443,11 @@ fn worker_max_iterations(params: &serde_json::Value) -> Result<u32, ToolError> {
 /// Absent, null or blank means "no replay protection": the call behaves like an
 /// ordinary one-off submission. A supplied key is bounded so it cannot be used
 /// to grow job metadata without limit.
+///
+/// A key resolves inside this process only: job metadata is in-memory state, and
+/// both stores reload a job with `metadata: null`. A replay therefore has to
+/// reuse the key from the first attempt in the same daemon, and a caller that
+/// retries must reuse a non-blank key rather than generating a fresh one.
 fn local_dispatch_key(params: &serde_json::Value) -> Result<Option<String>, ToolError> {
     let Some(value) = params.get("dispatch_key") else {
         return Ok(None);
@@ -457,7 +462,9 @@ fn local_dispatch_key(params: &serde_json::Value) -> Result<Option<String>, Tool
     if key.is_empty() {
         return Ok(None);
     }
-    if key.len() > MAX_DISPATCH_KEY_LEN {
+    // Count characters, not bytes: the schema and the error both say
+    // characters, and a multi-byte key must not be rejected below the limit.
+    if key.chars().count() > MAX_DISPATCH_KEY_LEN {
         return Err(ToolError::InvalidParameters(format!(
             "dispatch_key must be at most {MAX_DISPATCH_KEY_LEN} characters"
         )));
@@ -2517,8 +2524,10 @@ impl Tool for CreateJobTool {
                         "description": "Optional replay key for one logical submission. If the acknowledgement \
                                         is lost, calling create_job again with the same dispatch_key and the \
                                         same title/description/max_iterations returns the job ID the first \
-                                        call created instead of starting a second job. Reusing a key for a \
-                                        different request is an error. Omit it for an ordinary one-off job."
+                                        call created instead of starting a second job, together with that \
+                                        job's current status. Reusing a key for a different request is an \
+                                        error. The key resolves within this process only, so a retry must \
+                                        reuse the key from the first attempt. Omit it for an ordinary one-off job."
                     }
                 },
                 "required": ["title", "description"]
