@@ -438,6 +438,16 @@ fn worker_max_iterations(params: &serde_json::Value) -> Result<u32, ToolError> {
     Ok(value as u32)
 }
 
+/// One local dispatch request, grouped so the scheduled path stays within the
+/// argument cap.
+struct LocalDispatch<'a> {
+    title: &'a str,
+    description: &'a str,
+    max_iterations: u32,
+    dispatch_key: Option<&'a str>,
+    user_id: &'a str,
+}
+
 /// Parse the optional local `dispatch_key` replay token (WI#1330).
 ///
 /// Absent, null or blank means "no replay protection": the call behaves like an
@@ -1124,11 +1134,13 @@ impl CreateJobTool {
             Some(scheduler) => {
                 self.execute_local_scheduled(
                     scheduler,
-                    title,
-                    description,
-                    max_iterations,
-                    dispatch_key,
-                    &ctx.user_id,
+                    LocalDispatch {
+                        title,
+                        description,
+                        max_iterations,
+                        dispatch_key,
+                        user_id: &ctx.user_id,
+                    },
                     self.execution_timeout()
                         .checked_sub(std::time::Duration::from_secs(1))
                         .map(|budget| tokio::time::Instant::now() + budget),
@@ -1160,14 +1172,17 @@ impl CreateJobTool {
     async fn execute_local_scheduled(
         &self,
         scheduler: Arc<crate::agent::Scheduler>,
-        title: &str,
-        description: &str,
-        max_iterations: u32,
-        dispatch_key: Option<&str>,
-        user_id: &str,
+        request: LocalDispatch<'_>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ToolOutput, ToolError> {
         let start = std::time::Instant::now();
+        let LocalDispatch {
+            title,
+            description,
+            max_iterations,
+            dispatch_key,
+            user_id,
+        } = request;
         let user_id = user_id.to_string();
         let title = title.to_string();
         let description = description.to_string();
@@ -1189,7 +1204,7 @@ impl CreateJobTool {
                     .await
                     .map(|outcome| (outcome.job_id, outcome.replayed, outcome.state)),
                 None => scheduler
-                    .dispatch_job(&user_id, &title, &description, Some(metadata))
+                    .dispatch_job_until(&user_id, &title, &description, Some(metadata), deadline)
                     .await
                     .map(|job_id| (job_id, false, JobState::InProgress)),
             }

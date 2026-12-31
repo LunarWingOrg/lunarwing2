@@ -312,6 +312,23 @@ impl Scheduler {
         description: &str,
         metadata: Option<serde_json::Value>,
     ) -> Result<Uuid, JobError> {
+        self.dispatch_job_until(user_id, title, description, metadata, None)
+            .await
+    }
+
+    /// Dispatch a job whose admission must finish before `deadline`.
+    ///
+    /// A request that is still being recorded when the caller stops waiting is
+    /// refused and released, so work nobody is waiting for cannot start later
+    /// (WI#1330 BNT-3).
+    pub async fn dispatch_job_until(
+        &self,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: Option<serde_json::Value>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Uuid, JobError> {
         let approval_context = self.autonomous_approval_context(user_id).await;
         self.dispatch_job_inner(
             user_id,
@@ -319,6 +336,7 @@ impl Scheduler {
             description,
             metadata,
             Some(approval_context),
+            deadline,
         )
         .await
     }
@@ -341,6 +359,7 @@ impl Scheduler {
             description,
             metadata,
             Some(approval_context),
+            None,
         )
         .await
     }
@@ -353,10 +372,14 @@ impl Scheduler {
         description: &str,
         metadata: Option<serde_json::Value>,
         approval_context: Option<ApprovalContext>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Uuid, JobError> {
         let admitted = self
-            .record_dispatch(user_id, title, description, metadata, None, None)
+            .record_dispatch(user_id, title, description, metadata, deadline, None)
             .await?;
+        if let Some(expired) = self.refuse_expired_dispatch(admitted).await {
+            return Err(expired);
+        }
         self.activate_dispatch(admitted.job_id, approval_context)
             .await?;
         Ok(admitted.job_id)
@@ -398,17 +421,16 @@ impl Scheduler {
             None => self.keyed_dispatch.lock().await,
         };
 
-        if let Some(existing) = self.find_dispatch_by_key(user_id, dispatch_key).await? {
-            if let Some(record) = self
+        if let Some(existing) = self.find_dispatch_by_key(user_id, dispatch_key).await?
+            && let Some(record) = self
                 .replay_dispatch(existing, dispatch_key, &fingerprint)
                 .await?
-            {
-                return Ok(DispatchOutcome {
-                    job_id: record.job_id,
-                    replayed: true,
-                    state: record.state,
-                });
-            }
+        {
+            return Ok(DispatchOutcome {
+                job_id: record.job_id,
+                replayed: true,
+                state: record.state,
+            });
         }
 
         // The replay key must land in the recorded metadata, so a keyed dispatch
