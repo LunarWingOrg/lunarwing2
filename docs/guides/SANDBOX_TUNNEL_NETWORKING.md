@@ -590,7 +590,10 @@ version; the DNS boundary rests on them:
 > enabled. The three DNS source files listed below matched byte-for-byte.
 > Enrolled startup, adoption and join, tenant regeneration, saved profile and
 > identity continuity, peer traffic, live DNS and routing, and authorized
-> rollback still need verification before rollout.
+> rollback still need verification before rollout. A 2026-12-31 prerequisite
+> check found the authorized tenant, isolated management service, setup key,
+> controlled peers and `nft`-capable image digests still missing; see the
+> record's per-case blocking table.
 
 - **Verify the intended mode on the enrolled sidecar.** Record the image digest,
   local flags and identified peer results for a compatible pair. Check fallback
