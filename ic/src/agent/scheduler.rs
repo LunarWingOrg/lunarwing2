@@ -526,9 +526,6 @@ impl Scheduler {
         // concurrent worker interference (Issue #807: non-transactional context updates).
         if let Some(ref store) = self.store {
             let saved = match deadline {
-                // An admitted request that outlives its deadline is dropped
-                // rather than persisted-and-launched: the caller already gave
-                // up, so starting the work later would be a surprise.
                 Some(deadline) => {
                     tokio::time::timeout_at(deadline, store.save_job(&ctx)).await
                 }
@@ -536,15 +533,32 @@ impl Scheduler {
             };
             match saved {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    return Err(self
-                        .fail_recorded_dispatch(job_id, format!("failed to persist job: {e}"))
-                        .await);
+                // A save that reported an error may still have landed. The
+                // caller is still waiting, so ask the store by ID rather than
+                // trusting the key: a row means the job really was recorded,
+                // and activating it is the recovery a replay is entitled to.
+                Ok(Err(error)) => {
+                    if !self.save_landed(job_id).await {
+                        return Err(self
+                            .fail_recorded_dispatch(job_id, format!("failed to persist job: {error}"))
+                            .await);
+                    }
+                    tracing::warn!(
+                        job_id = %job_id,
+                        "save_job reported an error but the row exists; treating the job as recorded: {error}"
+                    );
                 }
+                // The deadline passed mid-write, so nothing may start this
+                // late — the record is released whether or not the row landed.
                 Err(_) => {
-                    // The write outcome is unknown: it may or may not land.
-                    // Reconcile it by ID before anyone re-dispatches this key.
-                    self.reconcile_uncertain_save(job_id).await;
+                    self.release_recorded_dispatch(
+                        job_id,
+                        format!(
+                            "{DISPATCH_EXPIRED_REASON_PREFIX} save_job outlived the dispatch deadline"
+                        ),
+                    )
+                    .await;
+                    self.release_dispatch_record(job_id).await;
                     return Err(JobError::Failed {
                         id: job_id,
                         reason: "dispatch deadline expired while persisting the job".to_string(),
@@ -570,36 +584,24 @@ impl Scheduler {
         JobError::Failed { id: job_id, reason }
     }
 
-    /// Settle a `save_job` whose result was lost.
+    /// Whether a `save_job` whose result was not acknowledged left a row.
     ///
-    /// The write may or may not have landed, so neither "retry it" nor "assume
-    /// it worked" is safe on its own. Ask the store whether a row exists for
-    /// this ID: a row means the job was accepted, and activation is the retry
-    /// that the caller is entitled to. An unreadable store leaves the record
-    /// held rather than guessing.
-    async fn reconcile_uncertain_save(&self, job_id: Uuid) {
+    /// The write may or may not have landed, so a replay key alone cannot
+    /// establish acceptance. An unreadable store answers "no": no worker was
+    /// ever started for this ID, so releasing the record cannot duplicate work.
+    async fn save_landed(&self, job_id: Uuid) -> bool {
         let Some(ref store) = self.store else {
-            return;
+            return false;
         };
         match store.get_job(job_id).await {
-            Ok(Some(_)) => tracing::info!(
-                job_id = %job_id,
-                "Unacknowledged save_job did land; the record stands for a replay"
-            ),
-            Ok(None) => {
-                self.release_recorded_dispatch(
-                    job_id,
-                    format!("{DISPATCH_EXPIRED_REASON_PREFIX} save_job never landed"),
-                )
-                .await;
-                // Nothing was persisted, so the record is an in-memory
-                // artifact only; clearing it frees the key for a fresh attempt.
-                self.release_dispatch_record(job_id).await;
+            Ok(landed) => landed.is_some(),
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    "Cannot tell whether save_job landed; releasing the record: {error}"
+                );
+                false
             }
-            Err(error) => tracing::warn!(
-                job_id = %job_id,
-                "Cannot reconcile an unacknowledged save_job; holding the record: {error}"
-            ),
         }
     }
 
