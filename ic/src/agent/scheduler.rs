@@ -141,6 +141,98 @@ pub(crate) fn dispatch_fingerprint(
     hex::encode(hasher.finalize())
 }
 
+/// Unit-test helpers shared with sibling modules (WI#1330).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::config::SafetyConfig;
+    use crate::llm::{
+        CompletionRequest, CompletionResponse, LlmError, LlmProvider, ToolCompletionRequest,
+        ToolCompletionResponse,
+    };
+    use crate::safety::SafetyLayer;
+    use crate::tools::ToolRegistry;
+
+    /// Minimal LLM provider stub; a dispatched worker fails instantly.
+    struct StubLlm;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for StubLlm {
+        fn model_name(&self) -> &str {
+            "stub"
+        }
+        fn cost_per_token(&self) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+            (rust_decimal::Decimal::ZERO, rust_decimal::Decimal::ZERO)
+        }
+        async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            Err(LlmError::RequestFailed {
+                provider: "stub".into(),
+                reason: "not implemented".into(),
+            })
+        }
+        async fn complete_with_tools(
+            &self,
+            _req: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, LlmError> {
+            Err(LlmError::RequestFailed {
+                provider: "stub".into(),
+                reason: "not implemented".into(),
+            })
+        }
+    }
+
+    /// Scheduler over a supplied store, for the WI#1330 persistence tests.
+    ///
+    /// The context manager allows `context_max_jobs` and the scheduler
+    /// `max_parallel_jobs`: the two caps are independent, so a test can fill one
+    /// while the other still has room.
+    pub(crate) fn scheduler_with_store(
+        store: Arc<dyn Database>,
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+    ) -> Scheduler {
+        let mut config = AgentConfig::for_testing();
+        config.max_parallel_jobs = max_parallel_jobs;
+        let safety = Arc::new(SafetyLayer::new(&SafetyConfig {
+            max_output_length: 100_000,
+            injection_check_enabled: false,
+        }));
+        Scheduler::new(
+            config,
+            Arc::new(ContextManager::new(context_max_jobs.max(1))),
+            Arc::new(StubLlm) as Arc<dyn LlmProvider>,
+            safety,
+            SchedulerDeps {
+                tools: Arc::new(ToolRegistry::new()),
+                extension_manager: None,
+                store: Some(store),
+                hooks: Arc::new(HookRegistry::default()),
+            },
+        )
+    }
+
+    /// A scheduler over a libSQL store behind the WI#1330 job-store fault
+    /// injector, plus the injector handle and the temp dir guard.
+    #[cfg(feature = "libsql")]
+    pub(crate) async fn make_faulting_scheduler(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+    ) -> (
+        Scheduler,
+        Arc<crate::db::recording::FaultingJobStoreDb>,
+        tempfile::TempDir,
+    ) {
+        let (inner, dir) = crate::testing::test_db().await;
+        let faulting = Arc::new(crate::db::recording::FaultingJobStoreDb::new(inner));
+        let sched = scheduler_with_store(
+            faulting.clone() as Arc<dyn Database>,
+            context_max_jobs,
+            max_parallel_jobs,
+        );
+        (sched, faulting, dir)
+    }
+}
+
 /// Schedules and manages parallel job execution.
 pub struct Scheduler {
     config: AgentConfig,
@@ -1263,6 +1355,16 @@ mod tests {
         max_parallel_jobs: usize,
         max_tokens_per_job: u64,
     ) -> Scheduler {
+        make_test_scheduler_with_store(context_max_jobs, max_parallel_jobs, max_tokens_per_job, None)
+    }
+
+    /// Scheduler over a supplied store, so persistence faults can be injected.
+    fn make_test_scheduler_with_store(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+        max_tokens_per_job: u64,
+        store: Option<Arc<dyn Database>>,
+    ) -> Scheduler {
         let config = AgentConfig {
             name: "test".to_string(),
             max_parallel_jobs,
@@ -1312,10 +1414,24 @@ mod tests {
             SchedulerDeps {
                 tools,
                 extension_manager: None,
-                store: None,
+                store,
                 hooks,
             },
         )
+    }
+
+    /// A scheduler over a libSQL store behind the WI#1330 job-store fault
+    /// injector, plus the injector handle and the temp dir guard.
+    #[cfg(feature = "libsql")]
+    async fn make_faulting_scheduler(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+    ) -> (
+        Scheduler,
+        Arc<crate::db::recording::FaultingJobStoreDb>,
+        tempfile::TempDir,
+    ) {
+        test_support::make_faulting_scheduler(context_max_jobs, max_parallel_jobs).await
     }
 
     /// WI#380 guard: the test helper's `handle_message_timeout` must track the
@@ -1638,6 +1754,178 @@ mod tests {
                 "cancelled dispatch left an orphan Pending job"
             ); // safety: test-only assertion
         }
+    }
+
+    /// WI#1330 BNT-1: a `save_job` that definitely fails must release the
+    /// record, so it stops holding a `max_jobs` slot and a replay dispatches
+    /// afresh instead of reporting a job that never started.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn failed_save_releases_the_slot_and_replays_fresh() {
+        let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+        store.fail_next_save();
+
+        let rejected = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .await;
+        assert!(rejected.is_err(), "a rejected save must not acknowledge"); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 1); // safety: test-only assertion
+        assert!(
+            sched.context_manager.all_jobs().await.is_empty(),
+            "a record with no row must not survive"
+        ); // safety: test-only assertion
+
+        // The one slot is free again, so a different submission is admitted.
+        let other = sched
+            .dispatch_job("user1", "other", "different work", None)
+            .await
+            .expect("the released slot must be usable"); // safety: test-only setup
+        sched.stop(other).await.expect("stop"); // safety: test-only setup
+
+        // And the replayed key dispatches afresh rather than reporting the
+        // dead job.
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+            .await
+            .expect("a fresh attempt after a definite failure"); // safety: test-only setup
+        assert!(!replay.replayed); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 2); // safety: test-only assertion
+    }
+
+    /// WI#1330 BNT-1: a `save_job` that committed but lost its acknowledgement
+    /// must be reconciled by job ID. The job really was recorded, so the replay
+    /// recovers the original ID and launches exactly one worker.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn lost_save_ack_recovers_the_original_id() {
+        let (sched, store, _dir) = make_faulting_scheduler(5, 5).await;
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+        store.lose_next_save_ack();
+
+        let first = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .await
+            .expect("a row that landed is a recorded job"); // safety: test-only setup
+        assert!(!first.replayed); // safety: test-only assertion
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+            .await
+            .expect("replay"); // safety: test-only setup
+        assert!(replay.replayed); // safety: test-only assertion
+        assert_eq!(replay.job_id, first.job_id, "recover by the original ID"); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 1, "one save, one launch"); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330 BNT-2: a replay reports the job's state as observed, so a job
+    /// that has since finished is not described as still running.
+    #[tokio::test]
+    async fn replay_reports_the_observed_state() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let first = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+            .await
+            .expect("first dispatch"); // safety: test-only setup
+        for state in [JobState::Completed, JobState::Failed, JobState::Cancelled] {
+            sched
+                .context_manager
+                .update_context(first.job_id, |ctx| {
+                    let from = ctx.state;
+                    // Drive through the legal path so the state machine is respected.
+                    if from == JobState::Pending {
+                        let _ = ctx.transition_to(JobState::InProgress, None);
+                    }
+                    let _ = ctx.transition_to(state, Some("test".to_string()));
+                })
+                .await
+                .expect("update"); // safety: test-only setup
+
+            let replay = sched
+                .dispatch_job_keyed("user1", "build", "run the build", meta.clone(), "submit-1", None)
+                .await
+                .expect("replay"); // safety: test-only setup
+            assert!(replay.replayed); // safety: test-only assertion
+            assert_eq!(replay.job_id, first.job_id); // safety: test-only assertion
+            assert_eq!(replay.state, state, "replay must report the observed state"); // safety: test-only assertion
+        }
+    }
+
+    /// WI#1330 BNT-3: a request that is still queued when its caller stops
+    /// waiting must never start later, and must not strand a slot.
+    #[tokio::test(start_paused = true)]
+    async fn queued_request_that_expired_never_launches() {
+        let sched = Arc::new(make_test_scheduler_with_capacity(5, 5));
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        // A holds the replay lock inside its own save for longer than B's
+        // deadline allows.
+        let holder = {
+            let sched = Arc::clone(&sched);
+            let meta = meta.clone();
+            tokio::spawn(async move {
+                sched
+                    .dispatch_job_keyed("user1", "slow", "slow dispatch", meta, "key-a", None)
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let queued = {
+            let sched = Arc::clone(&sched);
+            let meta = meta.clone();
+            tokio::spawn(async move {
+                sched
+                    .dispatch_job_keyed("user2", "queued", "queued dispatch", meta, "key-b", Some(deadline))
+                    .await
+            })
+        };
+
+        // B's deadline passes while A still holds the lock.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let refused = queued.await.expect("join").expect_err("expired request"); // safety: test-only setup
+        assert!(matches!(refused, JobError::Failed { .. })); // safety: test-only assertion
+        assert!(
+            sched
+                .context_manager
+                .find_job_by_metadata("user2", DISPATCH_KEY_METADATA, "key-b")
+                .await
+                .is_none(),
+            "a request refused before admission must leave no job"
+        ); // safety: test-only assertion
+
+        // A is still waiting on its save; it must not have launched.
+        assert!(!holder.is_finished()); // safety: test-only assertion
+        holder.abort();
+        let _ = holder.await;
+    }
+
+    /// WI#1330 BNT-5: a dispatch that spends 45 seconds inside `save_job`
+    /// still resolves, and the record must not strand a slot if the caller
+    /// gives up first.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_delayed_inside_save_job_past_thirty_seconds() {
+        let (sched, store, _dir) = make_faulting_scheduler(5, 5).await;
+        store.delay_saves(Duration::from_secs(45));
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let call = tokio::spawn({
+            let sched = Arc::new(sched);
+            let meta = meta.clone();
+            async move {
+                sched
+                    .dispatch_job_keyed("user1", "slow", "slow dispatch", meta, "key-slow", None)
+                    .await
+            }
+        });
+        tokio::time::advance(Duration::from_secs(46)).await;
+        let outcome = call.await.expect("join").expect("delayed dispatch must resolve"); // safety: test-only setup
+        assert!(!outcome.replayed); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 1); // safety: test-only assertion
     }
 
     #[tokio::test]

@@ -4032,6 +4032,130 @@ mod tests {
         assert_eq!(manager.all_jobs().await.len(), 2); // safety: test
     }
 
+    /// WI#1330 BNT-5: the tool-call ceiling must not cut off a local dispatch
+    /// that spends 45 seconds inside `save_job`. The delay is a paused Tokio
+    /// timer, so the regression costs no real seconds, and the assertion goes
+    /// through the same timed boundary the agent loop uses — restoring the old
+    /// 30-second local ceiling makes this test fail.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn timed_local_dispatch_survives_a_save_job_slower_than_thirty_seconds() {
+        use crate::db::recording::FaultingJobStoreDb;
+
+        let (inner, _dir) = crate::testing::test_db().await;
+        let store = Arc::new(FaultingJobStoreDb::new(inner));
+        store.delay_saves(Duration::from_secs(45));
+        let scheduler = Arc::new(crate::agent::scheduler::test_support::scheduler_with_store(
+            store.clone() as Arc<dyn crate::db::Database>,
+            5,
+            5,
+        ));
+        let slot: SchedulerSlot = Arc::new(RwLock::new(Some(scheduler)));
+        let tool = CreateJobTool::new(Arc::new(ContextManager::new(5))).with_scheduler_slot(slot);
+        let registry = crate::tools::ToolRegistry::new();
+        let ctx = JobContext::default();
+
+        let call = tokio::spawn(async move {
+            let (result, _elapsed) = crate::tools::execute::execute_timed_tool(
+                &registry,
+                &tool,
+                serde_json::json!({
+                    "title": "slow build",
+                    "description": "dispatch that outlives the old ceiling",
+                    "dispatch_key": "submit-slow",
+                }),
+                &ctx,
+                tool.execution_timeout(),
+            )
+            .await;
+            result
+        });
+
+        tokio::time::advance(Duration::from_secs(46)).await;
+        let result = call.await.expect("join").expect("the tool call must not time out"); // safety: test
+        let output = result.expect("dispatch must succeed"); // safety: test
+        let job_id = output.result["job_id"].as_str().expect("a job ID"); // safety: test
+        assert!(!job_id.is_empty()); // safety: test
+        assert_eq!(output.result["status"], serde_json::json!("in_progress")); // safety: test
+        assert_eq!(output.result["replayed"], serde_json::json!(false)); // safety: test
+        assert_eq!(store.save_attempts(), 1, "one save for one job"); // safety: test
+    }
+
+    /// WI#1330 BNT-4: two overlapping unscheduled calls with one key resolve to
+    /// one job, because the key is reserved in the same locked step that
+    /// creates the job.
+    #[tokio::test]
+    async fn concurrent_unscheduled_keyed_calls_create_one_job() {
+        let manager = Arc::new(ContextManager::new(5));
+        let ctx = JobContext::default();
+
+        let mut calls = Vec::new();
+        for _ in 0..4 {
+            let tool = CreateJobTool::new(Arc::clone(&manager));
+            let ctx = ctx.clone();
+            calls.push(tokio::spawn(async move {
+                tool.execute(
+                    serde_json::json!({
+                        "title": "Replay job",
+                        "description": "do the work",
+                        "dispatch_key": "submit-1",
+                    }),
+                    &ctx,
+                )
+                .await
+            }));
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        for call in calls {
+            let output = call.await.expect("join").expect("execute"); // safety: test
+            ids.insert(output.result["job_id"].as_str().expect("job id").to_string()); // safety: test
+        }
+        assert_eq!(ids.len(), 1, "one key must resolve to one job"); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 1); // safety: test
+    }
+
+    /// WI#1330 BNT-2: a replayed unscheduled job reports the state its record
+    /// actually holds, not an assumed `pending`.
+    #[tokio::test]
+    async fn unscheduled_replay_reports_the_observed_state() {
+        let manager = Arc::new(ContextManager::new(5));
+        let tool = CreateJobTool::new(Arc::clone(&manager));
+        let ctx = JobContext::default();
+        let params = serde_json::json!({
+            "title": "Replay job",
+            "description": "do the work",
+            "dispatch_key": "submit-1",
+        });
+
+        let first = tool.execute(params.clone(), &ctx).await.expect("first"); // safety: test
+        let job_id = first.result["job_id"].as_str().expect("job id").to_string(); // safety: test
+        let job_id = Uuid::parse_str(&job_id).expect("uuid"); // safety: test
+        manager
+            .update_context(job_id, |job| {
+                let _ = job.transition_to(JobState::Cancelled, Some("test".to_string()));
+            })
+            .await
+            .expect("update"); // safety: test
+
+        let replay = tool.execute(params, &ctx).await.expect("replay"); // safety: test
+        assert_eq!(replay.result["replayed"], serde_json::json!(true)); // safety: test
+        assert_eq!(replay.result["status"], serde_json::json!("cancelled")); // safety: test
+    }
+
+    /// WI#1330 BNT-6: the key limit is counted in characters, as the schema and
+    /// the error message both say.
+    #[test]
+    fn local_dispatch_key_limit_counts_characters() {
+        let key = "é".repeat(MAX_DISPATCH_KEY_LEN);
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({ "dispatch_key": key })).expect("at the limit"), // safety: test
+            Some(key)
+        ); // safety: test
+        let too_long = "é".repeat(MAX_DISPATCH_KEY_LEN + 1);
+        assert!(local_dispatch_key(&serde_json::json!({ "dispatch_key": too_long })).is_err()); // safety: test
+    }
+
     /// WI#325: the cron_mission tool surfaces the supervisor/owner gate errors
     /// instead of panicking or silently succeeding.
     #[tokio::test]
