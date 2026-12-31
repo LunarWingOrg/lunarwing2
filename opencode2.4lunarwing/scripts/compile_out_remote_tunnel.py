@@ -319,25 +319,27 @@ UNFLAGGED_CONTROL_REWRITES = (
 # identity integration and no "Sign in with <identity>" method, and so is the
 # LiteLLM plugin. Both reviewed files are anchored by digest, so any upstream
 # change fails the build instead of being half-rewritten.
-IDENTITY_PLUGIN_DIGEST = "8eaf0f5a5bf98c0c2d0bf8073e5889760f376dcda3619ef38d5a998515138c1e"
-# The LiteLLM plugin is replaced whole the same way: v2.5.1 with the flag off
-# returned before its body ran, so LiteLLM was not offered in /connect, no proxy
-# sign-in was registered and no model list was loaded.
-LITELLM_PLUGIN_DIGEST = "5721f4a375f7827357de3da0150cd505957b576a5d3fef8e2c77fd558e91163e"
-LITELLM_PLUGIN_STUB = """\
-import { define } from "@opencode/plugin/effect/plugin"
-import { Effect } from "effect"
-
-// LUNARWING WI#1312: the litellm flag is gone at v2.7.0. v2.5.1 with the flag off
-// returned before this plugin's body ran, so workers never offered LiteLLM in
-// /connect, signed in to a proxy, or loaded the models it allows; it now does
-// nothing.
-export const LiteLLMPlugin = define({
-  id: "opencode.provider.litellm",
-  effect: Effect.fn(function* (_ctx) {}),
-})
-"""
-IDENTITY_PLUGIN_STUB = """\
+# The identity config plugin and the LiteLLM plugin are replaced whole by no-op
+# stubs: v2.5.1 with the flag off registered no identity integration and no
+# "Sign in with <identity>" method, and returned before the LiteLLM plugin body
+# ran, so LiteLLM was not offered in /connect. Each reviewed file is anchored by
+# its head text and by the exact set of names it exports, so an upstream change
+# to either file fails the build instead of being half-rewritten, and a second
+# export that other modules import can never be dropped silently.
+PLUGIN_STUBS = (
+    (
+        IDENTITY_PLUGIN,
+        'export * as ConfigIdentityPlugin from "./identity.js"\n'
+        "\n"
+        'import { define } from "@opencode/plugin/effect/plugin"\n'
+        'import { Effect } from "effect"\n'
+        'import { FetchHttpClient } from "effect/http"\n'
+        'import { Config } from "../../config.js"\n'
+        'import { Identity } from "../../identity.js"\n'
+        'import { Integration } from "../../integration.js"\n'
+        'import { ConfigEntryObserver } from "./entry-observer.js"\n',
+        frozenset({"ConfigIdentityPlugin", "Plugin"}),
+        """\
 export * as ConfigIdentityPlugin from "./identity.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
@@ -350,7 +352,40 @@ export const Plugin = define({
   id: "opencode.config.identity",
   effect: Effect.fn(function* (_ctx) {}),
 })
-"""
+""",
+    ),
+    (
+        LITELLM_PLUGIN,
+        "export const LiteLLMPlugin = define({\n"
+        '  id: "opencode.provider.litellm",\n'
+        "  effect: Effect.fn(function* (ctx) {\n"
+        "    const config = yield* Effect.serviceOption(Config.Service)\n",
+        frozenset({"LiteLLMPlugin"}),
+        """\
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+
+// LUNARWING WI#1312: the litellm flag is gone at v2.7.0. v2.5.1 with the flag off
+// returned before this plugin's body ran, so workers never offered LiteLLM in
+// /connect, signed in to a proxy, or loaded the models it allows; it now does
+// nothing.
+export const LiteLLMPlugin = define({
+  id: "opencode.provider.litellm",
+  effect: Effect.fn(function* (_ctx) {}),
+})
+""",
+    ),
+)
+EXPORT_RE = re.compile(
+    r"^export (?:\* as (\w+)|(?:const|let|var|function|class|interface|type) (\w+))", re.M
+)
+
+
+def exported_names(text: str) -> set[str]:
+    """The names a module exports at its top level."""
+    return {namespace or name for namespace, name in EXPORT_RE.findall(text)}
+
+
 def fail(message: str) -> "SystemExit":
     print(f"FATAL: {message}", file=sys.stderr)
     return SystemExit(1)
@@ -530,7 +565,9 @@ def compile_out_unflagged_controls(root: pathlib.Path, sources: dict[pathlib.Pat
     instead of shipping the surface open. A pin that predates these surfaces
     has none of their files or references: log and pass, as for the tunnel.
     """
-    control_paths = {path for path, _, _ in UNFLAGGED_CONTROL_REWRITES} | {IDENTITY_PLUGIN}
+    control_paths = {path for path, _, _ in UNFLAGGED_CONTROL_REWRITES} | {
+        path for path, _, _, _ in PLUGIN_STUBS
+    }
     if not any((root / path).is_file() for path in control_paths):
         print("compile_out_remote_tunnel: pin has no unflagged v2.7.0 control surface; nothing to compile out")
         return
@@ -552,16 +589,18 @@ def compile_out_unflagged_controls(root: pathlib.Path, sources: dict[pathlib.Pat
                 "refusing to leave the unflagged surface open"
             )
         patched[path] = patched[path].replace(reviewed, compiled)
-    for path, expected, stub in (
-        (IDENTITY_PLUGIN, IDENTITY_PLUGIN_DIGEST, IDENTITY_PLUGIN_STUB),
-        (LITELLM_PLUGIN, LITELLM_PLUGIN_DIGEST, LITELLM_PLUGIN_STUB),
-    ):
-        digest = hashlib.sha256((root / path).read_bytes()).hexdigest()
-        if digest != expected:
+    for path, head, exports, stub in PLUGIN_STUBS:
+        if patched[path].count(head) != 1:
             raise fail(
-                f"{path} differs from the reviewed v2.7.0 text — its compile-out is "
-                "unverified for this source; re-read it and update this anchor in the same "
+                f"{path} no longer holds the sole reviewed v2.7.0 head text — its compile-out "
+                "is unverified for this source; re-read it and update this anchor in the same "
                 "commit (WI#1312)"
+            )
+        if exported_names(patched[path]) != set(exports):
+            raise fail(
+                f"{path} no longer exports exactly {sorted(exports)} — the whole-file compile-out "
+                "would drop an export other modules import; re-read it and update this anchor "
+                "in the same commit (WI#1312)"
             )
         patched[path] = stub
 
