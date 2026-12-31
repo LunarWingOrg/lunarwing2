@@ -28,6 +28,99 @@ import traceback
 TENSORZERO_URL = "http://192.168.1.157:3000"
 PROXY_PORT = 3002
 
+# TensorZero's OpenAI-compatible surface lives under /openai/v1.
+OPENAI_SURFACE = "/openai/v1"
+# The daemon's openai_compatible client dials LLM_BASE_URL (mt-admin renders
+# http://127.0.0.1:<proxy_port>/v1 for a proxy tenant) and appends
+# /chat/completions; the model-list probe appends /models. Those client paths
+# already carry the version segment the upstream surface supplies, so the join
+# below must not add a second one (WI#1329).
+CLIENT_VERSION_PREFIX = "/v1"
+
+
+def split_request_target(target: str) -> tuple[str, str]:
+    """Split an incoming request target into (path, query).
+
+    ``urllib`` keeps the query string inside ``self.path``, and query values
+    such as ``?path=/openai`` must never be mistaken for a path prefix.
+    """
+    path, separator, query = target.partition("?")
+    return path, (separator + query)
+
+
+def has_path_segment(path: str, segment: str) -> bool:
+    """True when ``path`` starts with ``segment`` on a segment boundary."""
+    return path == segment or path.startswith(segment + "/")
+
+
+def strip_path_suffix(path: str, suffix: str) -> str:
+    """Drop one trailing ``suffix`` from ``path`` when present."""
+    if suffix and path.endswith(suffix):
+        return path[: -len(suffix)]
+    return path
+
+
+def split_upstream(upstream: str) -> tuple[str, str]:
+    """Split the configured upstream into (root, surface).
+
+    An upstream that already points at TensorZero's OpenAI-compatible surface
+    (``.../openai/v1`` or ``.../openai``) keeps that surface; anything else is a
+    root that still needs one. Trailing slashes never create an empty segment.
+    """
+    base = upstream.rstrip("/")
+    for surface in (OPENAI_SURFACE, "/openai"):
+        base = strip_path_suffix(base, surface)
+    return base.rstrip("/"), OPENAI_SURFACE
+
+
+def split_client_path(path: str) -> tuple[str, str]:
+    """Split an incoming path into (surface, route).
+
+    The surface is ``/openai/v1`` when the client already addressed the
+    upstream's versioned surface (legacy prefixed client), else ``""`` — a
+    daemon path such as ``/v1/chat/completions`` or a legacy ``/models`` only
+    carries the version segment (or none) and the surface supplies it.
+    """
+    for surface in (OPENAI_SURFACE, "/openai"):
+        if has_path_segment(path, surface):
+            rest = path[len(surface):]
+            if surface == "/openai" and has_path_segment(rest, CLIENT_VERSION_PREFIX):
+                rest = rest[len(CLIENT_VERSION_PREFIX):]
+            return OPENAI_SURFACE, (rest or "/")
+
+    if has_path_segment(path, CLIENT_VERSION_PREFIX):
+        return "", (path[len(CLIENT_VERSION_PREFIX):] or "/")
+
+    return "", path
+
+
+def upstream_path(upstream: str, target: str) -> str:
+    """Join an incoming request target onto the configured upstream base.
+
+    The result is always ``<upstream authority + mount>/openai/v1/<route>``:
+
+    * an upstream already ending in ``/openai/v1`` (or ``/openai``) keeps its
+      own surface instead of gaining a second one;
+    * an incoming path that already carries the ``/openai`` surface keeps it
+      (legacy prefixed client);
+    * an incoming path that carries only the daemon's ``/v1`` segment loses it,
+      because the surface supplies the version exactly once;
+    * a legacy unversioned path (``/models``) is completed to the surface.
+
+    Query strings and any reverse-proxy mount prefix are preserved.
+    """
+    root, upstream_surface = split_upstream(upstream)
+    path, query = split_request_target(target)
+
+    if not path.startswith("/"):
+        path = "/" + path
+
+    client_surface, route = split_client_path(path)
+    if not route.startswith("/"):
+        route = "/" + route
+
+    return root + (client_surface or upstream_surface) + route + query
+
 
 def clean_response(data: dict) -> dict:
     """Strip TensorZero-specific fields, return strict OpenAI-compatible response."""
@@ -103,7 +196,7 @@ class LunarWingProxyHandler(http.server.BaseHTTPRequestHandler):
         # Health check / model list passthrough
         try:
             req = urllib.request.Request(
-                TENSORZERO_URL + ("/openai/v1" + self.path if not self.path.startswith("/openai") else self.path),
+                upstream_path(TENSORZERO_URL, self.path),
                 headers={"Content-Type": "application/json"},
                 method="GET",
             )
@@ -132,7 +225,7 @@ class LunarWingProxyHandler(http.server.BaseHTTPRequestHandler):
             out_body = json.dumps(data).encode("utf-8")
 
             req = urllib.request.Request(
-                TENSORZERO_URL + ("/openai/v1" + self.path if not self.path.startswith("/openai") else self.path),
+                upstream_path(TENSORZERO_URL, self.path),
                 data=out_body,
                 headers={
                     "Content-Type": "application/json",
