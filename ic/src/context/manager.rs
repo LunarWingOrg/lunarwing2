@@ -206,6 +206,28 @@ impl ContextManager {
             .collect()
     }
 
+    /// Find one user's job whose metadata carries `key` with the given string
+    /// value (WI#1330 replay lookup).
+    ///
+    /// Returns the oldest match so a key that somehow recorded twice resolves
+    /// to the job the first call created. Job metadata is in-memory only —
+    /// `JobStore::get_job` reconstructs contexts with `metadata: null` — so a
+    /// replay resolves within the process that accepted the original call.
+    pub async fn find_job_by_metadata(
+        &self,
+        user_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Option<Uuid> {
+        let contexts = self.contexts.read().await;
+        contexts
+            .values()
+            .filter(|ctx| ctx.user_id == user_id)
+            .filter(|ctx| ctx.metadata.get(key).and_then(serde_json::Value::as_str) == Some(value))
+            .min_by_key(|ctx| ctx.created_at)
+            .map(|ctx| ctx.job_id)
+    }
+
     /// Get count of active jobs.
     pub async fn active_count(&self) -> usize {
         self.contexts

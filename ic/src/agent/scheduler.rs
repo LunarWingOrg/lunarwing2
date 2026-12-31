@@ -58,6 +58,65 @@ pub struct SchedulerDeps {
     pub hooks: Arc<HookRegistry>,
 }
 
+/// Job metadata key holding the caller-supplied replay key (WI#1330).
+pub const DISPATCH_KEY_METADATA: &str = "dispatch_key";
+/// Job metadata key holding the request fingerprint a replay must match.
+pub const DISPATCH_FINGERPRINT_METADATA: &str = "dispatch_fingerprint";
+
+/// Result of a keyed dispatch: the job it created, or the one an earlier call
+/// with the same key already created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchOutcome {
+    /// The job this logical submission resolves to.
+    pub job_id: Uuid,
+    /// True when an earlier call with the same key already created the job.
+    pub replayed: bool,
+}
+
+/// A previously recorded dispatch located by its replay key.
+struct DispatchRecord {
+    job_id: Uuid,
+    fingerprint: String,
+}
+
+/// Fingerprint one dispatch request so a replay can be told apart from a new
+/// submission that happens to reuse the same key.
+///
+/// Only the fields that identify the request are hashed; `dispatch_key` and the
+/// fingerprint itself are excluded so the value is stable across replays.
+pub(crate) fn dispatch_fingerprint(
+    title: &str,
+    description: &str,
+    metadata: Option<&serde_json::Value>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(description.as_bytes());
+    hasher.update([0u8]);
+    if let Some(metadata) = metadata
+        && let Some(object) = metadata.as_object()
+    {
+        let mut keys: Vec<&String> = object
+            .keys()
+            .filter(|key| {
+                key.as_str() != DISPATCH_KEY_METADATA
+                    && key.as_str() != DISPATCH_FINGERPRINT_METADATA
+            })
+            .collect();
+        keys.sort();
+        for key in keys {
+            hasher.update(key.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(object[key].to_string().as_bytes());
+            hasher.update([0u8]);
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
 /// Schedules and manages parallel job execution.
 pub struct Scheduler {
     config: AgentConfig,
@@ -176,6 +235,114 @@ impl Scheduler {
         approval_context: Option<ApprovalContext>,
     ) -> Result<Uuid, JobError> {
         let job_id = self
+            .record_dispatch(user_id, title, description, metadata)
+            .await?;
+        self.activate_dispatch(job_id, approval_context).await?;
+        Ok(job_id)
+    }
+
+    /// WI#1330: dispatch a job that a caller may replay after losing the
+    /// acknowledgement.
+    ///
+    /// `dispatch_key` identifies one logical submission. The first call records
+    /// the job and returns its ID; every later call with the same key and the
+    /// same request returns that ID again without creating a second job. A key
+    /// that was already used for a different request is rejected rather than
+    /// silently reusing the wrong job. Callers that cannot supply a key get the
+    /// plain `dispatch_job` behaviour.
+    pub async fn dispatch_job_keyed(
+        &self,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: Option<serde_json::Value>,
+        dispatch_key: &str,
+    ) -> Result<DispatchOutcome, JobError> {
+        let fingerprint = dispatch_fingerprint(title, description, metadata.as_ref());
+        if let Some(existing) = self
+            .find_dispatch_by_key(user_id, dispatch_key)
+            .await?
+            .map(|job| (job.job_id, job.fingerprint))
+        {
+            let (job_id, stored) = existing;
+            if stored != fingerprint {
+                return Err(JobError::Failed {
+                    id: job_id,
+                    reason: format!(
+                        "dispatch_key '{dispatch_key}' was already used for a different job request"
+                    ),
+                });
+            }
+            return Ok(DispatchOutcome {
+                job_id,
+                replayed: true,
+            });
+        }
+
+        let metadata = metadata.map(|mut meta| {
+            if let Some(object) = meta.as_object_mut() {
+                object.insert(
+                    DISPATCH_KEY_METADATA.to_string(),
+                    serde_json::json!(dispatch_key),
+                );
+                object.insert(
+                    DISPATCH_FINGERPRINT_METADATA.to_string(),
+                    serde_json::json!(fingerprint),
+                );
+            }
+            meta
+        });
+
+        let approval_context = self.autonomous_approval_context(user_id).await;
+        let job_id = self
+            .record_dispatch(user_id, title, description, metadata)
+            .await?;
+        self.activate_dispatch(job_id, Some(approval_context))
+            .await?;
+        Ok(DispatchOutcome {
+            job_id,
+            replayed: false,
+        })
+    }
+
+    /// Look up a recorded dispatch by its replay key, scoped to the owner.
+    async fn find_dispatch_by_key(
+        &self,
+        user_id: &str,
+        dispatch_key: &str,
+    ) -> Result<Option<DispatchRecord>, JobError> {
+        let job_id = self
+            .context_manager
+            .find_job_by_metadata(user_id, DISPATCH_KEY_METADATA, dispatch_key)
+            .await;
+        let Some(job_id) = job_id else {
+            return Ok(None);
+        };
+        let ctx = self.context_manager.get_context(job_id).await?;
+        let fingerprint = ctx
+            .metadata
+            .get(DISPATCH_FINGERPRINT_METADATA)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(Some(DispatchRecord {
+            job_id,
+            fingerprint,
+        }))
+    }
+
+    /// Create the job context, apply metadata and budget, and persist the row.
+    ///
+    /// This is the half of dispatch that must survive a cancelled caller: it
+    /// leaves the job durably recorded so a replay can find it again.
+    async fn record_dispatch(
+        &self,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<Uuid, JobError> {
+        let job_id = self
             .context_manager
             .create_job_for_user(user_id, title, description)
             .await?;
@@ -238,8 +405,52 @@ impl Scheduler {
             })?;
         }
 
-        self.schedule_with_context(job_id, approval_context).await?;
         Ok(job_id)
+    }
+
+    /// Hand a recorded job to a worker, releasing its capacity slot when
+    /// activation definitely fails.
+    ///
+    /// WI#1330: a definite pre-dispatch failure (capacity, invalid transition)
+    /// must not leave a Pending context consuming a `max_jobs` slot forever, so
+    /// the job is driven to a terminal state before the error propagates.
+    /// `Pending` only reaches `InProgress` or `Cancelled`, so an undispatched
+    /// job is cancelled — `Failed` is reachable only from a state the job never
+    /// entered.
+    async fn activate_dispatch(
+        &self,
+        job_id: Uuid,
+        approval_context: Option<ApprovalContext>,
+    ) -> Result<(), JobError> {
+        let Err(error) = self.schedule_with_context(job_id, approval_context).await else {
+            return Ok(());
+        };
+
+        let reason = format!("job dispatch failed: {error}");
+        if let Err(transition_error) = self
+            .context_manager
+            .update_context(job_id, |ctx| {
+                ctx.transition_to(JobState::Cancelled, Some(reason.clone()))
+            })
+            .await
+        {
+            tracing::warn!(
+                job_id = %job_id,
+                "Failed to release undispatched job: {transition_error}"
+            );
+        }
+        if let Some(ref store) = self.store
+            && let Err(persist_error) = store
+                .update_job_status(job_id, JobState::Cancelled, Some(&reason))
+                .await
+        {
+            tracing::warn!(
+                job_id = %job_id,
+                "Failed to persist undispatched job cancellation: {persist_error}"
+            );
+        }
+        tracing::warn!(job_id = %job_id, "Job dispatch failed: {error}");
+        Err(error)
     }
 
     async fn autonomous_approval_context(&self, user_id: &str) -> ApprovalContext {
