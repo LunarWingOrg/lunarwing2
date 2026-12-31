@@ -655,9 +655,7 @@ impl JobStore for FaultingJobStoreDb {
     async fn get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError> {
         self.read_attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_next_read.swap(false, Ordering::Relaxed) {
-            return Err(DatabaseError::Query(
-                "injected get_job failure".to_string(),
-            ));
+            return Err(DatabaseError::Query("injected get_job failure".to_string()));
         }
         let delay = self.read_delay_ms.swap(0, Ordering::Relaxed);
         if delay != 0 {

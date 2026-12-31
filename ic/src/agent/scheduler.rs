@@ -2222,6 +2222,126 @@ mod tests {
         }
     }
 
+    /// WI#1332: a cancellation whose first guarded update finds no row must
+    /// recheck the original ID. The insert commits before the next attempt, so
+    /// the original row ends `cancelled` with the reason and completion time
+    /// recovery recorded, and no further writes are needed.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn late_insert_after_a_zero_row_cancellation_is_cancelled() {
+        use crate::db::JobStore;
+
+        let (_sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        let job = JobContext::with_user("alice", "work", "build");
+        let id = job.job_id;
+        let completed_at = chrono::Utc::now();
+        store.arm_late_insert(job).await;
+
+        Scheduler::persist_dispatch_cancellation(store.clone(), id, "expired".into(), completed_at)
+            .await;
+
+        assert_eq!(store.cancellation_attempts(), 2); // safety: test-only assertion
+        let saved = store.get_job(id).await.unwrap().unwrap(); // safety: test-only setup
+        assert_eq!(saved.state, JobState::Cancelled); // safety: test-only assertion
+        assert!(saved.started_at.is_none()); // safety: test-only assertion
+        // libSQL stores millisecond precision, so compare at that resolution.
+        assert_eq!(
+            saved.completed_at.unwrap().timestamp_millis(),
+            completed_at.timestamp_millis()
+        ); // safety: test-only assertion
+        assert_eq!(
+            store.get_agent_job_failure_reason(id).await.unwrap(),
+            Some("expired".to_string())
+        ); // safety: test-only assertion
+    }
+
+    /// WI#1332: a recheck that cannot read the row leaves the outcome open, so
+    /// recovery still cancels an insert that lands after the failing read.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn unreadable_recheck_still_cancels_a_later_insert() {
+        use crate::db::JobStore;
+
+        let (_sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        let job = JobContext::with_user("alice", "work", "build");
+        let id = job.job_id;
+        let completed_at = chrono::Utc::now();
+        store.arm_late_insert(job).await;
+        store.fail_next_read();
+
+        Scheduler::persist_dispatch_cancellation(store.clone(), id, "expired".into(), completed_at)
+            .await;
+
+        assert_eq!(store.cancellation_attempts(), 3); // safety: test-only assertion
+        let saved = store.get_job(id).await.unwrap().unwrap(); // safety: test-only setup
+        assert_eq!(saved.state, JobState::Cancelled); // safety: test-only assertion
+        assert_eq!(
+            store.get_agent_job_failure_reason(id).await.unwrap(),
+            Some("expired".to_string())
+        ); // safety: test-only assertion
+    }
+
+    /// WI#1332: a row that never appears must not extend the budget. Recovery
+    /// stops after the three configured attempts and leaves history alone.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_stops_within_the_budget_when_no_row_ever_appears() {
+        use crate::db::JobStore;
+
+        let (_sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        let id = Uuid::new_v4();
+        let started = Instant::now();
+
+        Scheduler::persist_dispatch_cancellation(
+            store.clone(),
+            id,
+            "expired".into(),
+            chrono::Utc::now(),
+        )
+        .await;
+
+        assert_eq!(store.cancellation_attempts(), 3); // safety: test-only assertion
+        assert_eq!(store.read_attempts(), 3); // safety: test-only assertion
+        // The backoff is 0 + 1 + 2 seconds, so the budget ends well inside the
+        // 5 + 10 + 20 second write limits it also bounds.
+        assert!(started.elapsed() < Duration::from_secs(4)); // safety: test-only assertion
+        assert!(store.get_job(id).await.unwrap().is_none()); // safety: test-only assertion
+    }
+
+    /// WI#1332: the recheck reads only the original ID, so a replacement job
+    /// that reused the slot and the replay key is never touched.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn recheck_preserves_a_replacement_job() {
+        use crate::db::JobStore;
+
+        let (_sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        let original = JobContext::with_user("alice", "work", "build");
+        let original_id = original.job_id;
+        store.arm_late_insert(original).await;
+
+        // The slot and key are already free, so an explicit retry starts a
+        // replacement while recovery still owns the original ID.
+        let replacement = JobContext::with_user("alice", "work", "build");
+        let replacement_id = replacement.job_id;
+        store.save_job(&replacement).await.unwrap(); // safety: test-only setup
+
+        Scheduler::persist_dispatch_cancellation(
+            store.clone(),
+            original_id,
+            "expired".into(),
+            chrono::Utc::now(),
+        )
+        .await;
+
+        let saved = store.get_job(original_id).await.unwrap().unwrap(); // safety: test-only setup
+        assert_eq!(saved.state, JobState::Cancelled); // safety: test-only assertion
+        let untouched = store.get_job(replacement_id).await.unwrap().unwrap(); // safety: test-only setup
+        assert_eq!(untouched.state, JobState::Pending); // safety: test-only assertion
+        assert!(untouched.started_at.is_none()); // safety: test-only assertion
+        assert!(untouched.completed_at.is_none()); // safety: test-only assertion
+    }
+
     /// WI#1330 BNT-3: admission past the deadline is refused, and the recorded
     /// job is released so it stops holding a slot. Paused Tokio time means the
     /// 45-second delay inside `save_job` costs no real seconds.
