@@ -157,6 +157,7 @@ impl<M: CompletionModel> RigAdapter<M> {
             None,
             request.temperature,
             request.max_tokens,
+            request.stop_sequences.as_deref(),
             self.cache_retention,
         )
     }
@@ -181,6 +182,7 @@ impl<M: CompletionModel> RigAdapter<M> {
             tool_choice,
             request.temperature,
             request.max_tokens,
+            request.stop_sequences.as_deref(),
             self.cache_retention,
         )?;
         Ok((rig_request, known_tool_names))
@@ -567,6 +569,47 @@ fn extract_cache_creation<T: Serialize>(raw: &T) -> u32 {
         .unwrap_or(0)
 }
 
+/// Compose `additional_params` from the cache-control injection and the
+/// caller's stop sequences.
+///
+/// rig-core's `CompletionRequest` has no stop field, so `additional_params` is
+/// the only carrier (WI#1320). Both registry protocols place the same
+/// `{"stop": [...]}` entry on their own wire contract:
+///
+/// - OpenAI Chat Completions flattens `additional_params` into the request
+///   root, so the model sees `stop`.
+/// - Native Ollama lifts `think`/`keep_alive` and merges the remaining fields
+///   into `options`, so the model sees `options.stop`. Pre-wrapping the value
+///   in `options` would produce `options.options.stop`.
+///
+/// `None` (omitted, or stripped as an unsupported parameter) stays absent; an
+/// explicit list is forwarded verbatim, in order.
+fn build_additional_params(
+    cache_retention: CacheRetention,
+    stop_sequences: Option<&[String]>,
+) -> Option<serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    match cache_retention {
+        CacheRetention::None => {}
+        CacheRetention::Short => {
+            params.insert(
+                "cache_control".to_string(),
+                serde_json::json!({"type": "ephemeral"}),
+            );
+        }
+        CacheRetention::Long => {
+            params.insert(
+                "cache_control".to_string(),
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"}),
+            );
+        }
+    }
+    if let Some(stops) = stop_sequences {
+        params.insert("stop".to_string(), serde_json::json!(stops));
+    }
+    (!params.is_empty()).then(|| serde_json::Value::Object(params))
+}
+
 /// Build a rig-core CompletionRequest from our internal types.
 ///
 /// When `cache_retention` is not `None`, injects a top-level `cache_control`
@@ -575,6 +618,8 @@ fn extract_cache_creation<T: Serialize>(raw: &T) -> u32 {
 /// the request root — which is exactly what Anthropic's **automatic caching**
 /// expects. The API auto-places the cache breakpoint at the last cacheable
 /// block and moves it forward as conversations grow.
+///
+/// `stop_sequences` rides the same carrier; see [`build_additional_params`].
 #[allow(clippy::too_many_arguments)]
 fn build_rig_request(
     preamble: Option<String>,
@@ -583,6 +628,7 @@ fn build_rig_request(
     tool_choice: Option<RigToolChoice>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    stop_sequences: Option<&[String]>,
     cache_retention: CacheRetention,
 ) -> Result<RigRequest, LlmError> {
     // rig-core requires at least one message in chat_history
@@ -595,16 +641,7 @@ fn build_rig_request(
         reason: format!("Failed to build chat history: {}", e),
     })?;
 
-    // Inject top-level cache_control for Anthropic automatic prompt caching.
-    let additional_params = match cache_retention {
-        CacheRetention::None => None,
-        CacheRetention::Short => Some(serde_json::json!({
-            "cache_control": {"type": "ephemeral"}
-        })),
-        CacheRetention::Long => Some(serde_json::json!({
-            "cache_control": {"type": "ephemeral", "ttl": "1h"}
-        })),
-    };
+    let additional_params = build_additional_params(cache_retention, stop_sequences);
 
     Ok(RigRequest {
         model: None,
@@ -2555,6 +2592,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             CacheRetention::Short,
         )
         .unwrap();
@@ -2578,6 +2616,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             CacheRetention::Long,
         )
         .unwrap();
@@ -2595,6 +2634,7 @@ mod tests {
             Some("You are helpful.".to_string()),
             vec![RigMessage::user("Hello")],
             Vec::new(),
+            None,
             None,
             None,
             None,
