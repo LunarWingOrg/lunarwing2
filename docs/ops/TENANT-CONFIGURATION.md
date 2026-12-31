@@ -405,6 +405,73 @@ Agent IDs must be 1–128 ASCII characters using letters, digits, `@.-_/:+~`.
 Transient XMPP thinking, tool, and reasoning statuses are suppressed in those
 rooms by default. Set `COORD_XMPP_STATUS_UPDATES=true` only to show them.
 
+### Task hand-off (WI#1081)
+
+Durable delegation between tenants in the same room, ledgered per tenant:
+
+```bash
+COORD_TASK_SHARE=false      # recognize + ledger inbound TASK: lines
+COORD_TASK_PUBLISH=false    # teach the model the format and allow sending
+COORD_TASK_PUBLISHERS=      # room occupancy is not authentication: deny-all when empty
+```
+
+Wire format (single line, subject to the 420-character cap):
+
+```text
+TASK: NEW    | <task-id> | @<owner>    | <goal-or-pointer>
+TASK: ACCEPT | <task-id> | @<accepter>
+TASK: DONE   | <task-id> | <completion-summary-or-#wi-ref>
+TASK: DROP   | <task-id> | <reason>
+```
+
+`<task-id>` is `<agentslug>-<6-char-base32>`, minted by the offering agent, so
+cross-tenant collision is impossible without coordination. The grammar is
+closed: an unknown operation, a wrong field count, or a `TASK: NEW` from a
+sender that is not on `COORD_TASK_PUBLISHERS` is a coordination strike.
+
+Roll out recognition before emission. `TASK` is schema-valid on this build, so a
+mixed-version room records zero strikes while `COORD_TASK_PUBLISH=false`;
+pre-`TASK` daemons strike unknown tags, so only enable publish once every
+daemon in the room accepts it. The ledger is file-backed at
+`$LUNARWING_BASE_DIR/coordination-tasks.json` and is local truth — each tenant
+indexes what it saw, and the room transcript stays the shared source of truth.
+Read it through the loopback admin server:
+
+```bash
+curl -sS -H "Authorization: Bearer ${COORD_ADMIN_TOKEN:?}" \
+  "http://127.0.0.1:${COORD_ADMIN_PORT:?}/coord/tasks"
+curl -sS -H "Authorization: Bearer ${COORD_ADMIN_TOKEN:?}" \
+  "http://127.0.0.1:${COORD_ADMIN_PORT:?}/coord/tasks/diagnostics"
+```
+
+### Availability-aware election (WI#1081)
+
+`COORD_RESPONDER_ROSTER` election is a stateless hash over the roster: if the
+elected agent is down or mid-hop, the `QUERY:` dies silently. Availability-aware
+election walks the same deterministic ranking and elects the first member
+present in the room, leaving offline members as a standby tail:
+
+```bash
+COORD_PRESENCE_ELECTION=false   # false = v1 election, byte-identical
+COORD_QUIET_ROSTER_SECS=900     # dark-roster window before one escalation
+COORD_ELECT_ESCALATE=off        # captain | off
+```
+
+Election v2 changes only inbound acceptance per daemon and emits no new wire
+tags, so a mixed-version room keeps working; legacy daemons elect the old way
+and the worst case during rollout is today's behavior. Presence is an advisory
+local snapshot, not a consensus result: daemons that see different participant
+sets can briefly diverge, and the first-responder claim TTL stays authoritative
+for who actually replies. When no roster member has been available for
+`COORD_QUIET_ROSTER_SECS`, one escalation fires per tenant (deduplicated on the
+quiet window) through the existing repeated-problem lane; captain-in-the-loop
+answering is deliberately out of scope.
+
+Presence needs a channel adapter to feed the snapshot. The daemon's live
+coordination transport is the installable XMPP channel, which currently exposes
+no presence surface, so with no adapter the source is empty and election falls
+back to the v1 ranking — the flag stays off until an adapter exists.
+
 ## Gateway (Web UI)
 
 ```bash
