@@ -1,164 +1,138 @@
-# WI#1314 — TensorMoon deployment comparison: Chat Completions invalid input
+# WI#1314 — Chat Completions on a pre-fix gateway and TensorMoon
 
-Evidence record for [work item #1314](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1314),
-the TensorMoon/proxy deployment check for the gateway validation change.
-Recorded 2026-12-31 by SweetieBot. `ic/src` is unchanged; this record
-observes deployments only.
+Recorded by SweetieBot on 2026-12-31 for [#1314](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1314).
 
-The gateway fix is on `master` at `c3a465829` and on `490677abd`:
-`d593d1d8a` merged !3606, and `412a9880f` added its review fixes. The client-visible contract is in
-[`GATEWAY_CHAT_API.md`](../guides/GATEWAY_CHAT_API.md#openai-compatible-chat-completions):
-HTTP 400 `invalid_request_error` before provider dispatch or SSE.
+**The tested gateway returned no HTTP 400 input rejections.** At a 200-token
+limit, streaming requests with malformed arguments and the valid `{}` control
+both returned HTTP 500 before any server-sent events (SSE). At 400 tokens,
+both returned HTTP 200 with SSE. TensorMoon, queried directly, returned HTTP
+400 for mixed `stop` values and an unsupported `tool_choice` in both stream
+modes. The optional LunarWing proxy was absent, so its behavior remains unknown.
 
-## Identified deployments
+## Targets and routing evidence
 
-All three tenants on this host were identified from the daemon startup banner
-in `<tenant home>/lunarwing/logs/lunarwing.err` (see
-[`DEBUG_LOG.md`](../guides/DEBUG_LOG.md)), the tenant checkout `HEAD` and the
-binary timestamp. The package version alone does not identify a build.
+All times are UTC on 2026-12-31 unless a build date is shown.
 
-| Tenant | Init | Gateway bind | Running revision | Built (UTC) | Per-tenant proxy |
+| Target | Checked | Revision and version | Route and evidence |
+| --- | --- | --- | --- |
+| A — loopback gateway | 06:15–06:16 | `e3570c68`, package `2.2.6`, built `2026-12-21T03:15:00Z` | `POST /v1/chat/completions` reached the daemon's own listener. Its configuration pointed directly to B. |
+| B — configured upstream | 06:15–06:16 | Revision **unknown**; TensorMoon reported `2026.6.0` | Direct POST to `chat/completions` relative to the configured API base, bypassing A. The status response and `x-tensorzero-gateway-version` agreed. No deployment manifest was available. |
+| Optional per-tenant LunarWing proxy | 06:17 | N/A — not deployed | The registry marked the proxy disabled. No proxy configuration, OpenRC service file or listener was present. `mt-admin status` reported `unknown`. |
+
+The [daemon startup banner](../guides/DEBUG_LOG.md) identified A's build,
+corroborated by the checkout revision and binary timestamp. Two other
+pre-fix builds (`39fac98a` and `bee7c73b`) shared A's `openai_compat.rs`
+blob `857b45912d`. **Only A was exercised as a LunarWing gateway.**
+The direct requests to B were independent of the requests to A. There was
+no gateway-through-proxy run.
+
+## Synthetic cases
+
+Requests to both targets specified the same model and covered all six cases
+with `stream=false` and `stream=true`. The tool calls in assistant history
+describe past interactions; the gateway does not run them on a worker.
+
+1. **Malformed arguments:** truncated JSON in an assistant tool call's
+   `function.arguments`, followed by its matching tool result and a user message.
+2. **Valid `{}` control:** the same history with `function.arguments` set to
+   the valid JSON string `"{}"`.
+3. **Mixed `stop`:** `["STOP", 7]`.
+4. **Named `tool_choice`:** select `get_time` by name with `get_weather` and
+   `get_time` available as function tools.
+5. **Unsupported `tool_choice`:** the string `"unsupported"` with the same tools.
+6. **Valid options control:** `{}` arguments, both function tools,
+   `tool_choice: "auto"` and ordered stops `["STOP", "END"]`.
+
+## Results by token limit
+
+`SSE` means a `text/event-stream` body started. An HTTP status describes
+the response from the target named in that column.
+
+### Preliminary gateway run — `max_tokens: 24`
+
+Several gateway requests produced the same empty-response diagnostic seen
+in the main run. The preliminary record does not identify the affected cases
+or stream settings. Individual statuses and SSE outcomes are unknown.
+
+### Main comparison — `max_tokens: 200`
+
+The 06:15 gateway sweep and direct upstream comparison produced these results.
+For the upstream 400s, the message named the field shown; `error.type` was
+absent. The gateway 500s had `error.type: "server_error"` and identified no
+invalid input field.
+
+| Case | `stream` | A: loopback gateway (HTTP) | SSE | B: TensorMoon direct (HTTP) | SSE |
 | --- | --- | --- | --- | --- | --- |
-| `kawarimi-rehearsal2` | OpenRC | `127.0.0.1:10070` | `e3570c68` (v2.2.6) | 2026-12-21T03:15:00Z | not deployed |
-| `kawarimi-rehearsal` | OpenRC | `127.0.0.1:10020` | `39fac98a` (v2.2.6) | 2026-12-20T09:30:14Z | not deployed |
-| `scootaloo` | OpenRC | `0.0.0.0:10010` | `bee7c73b` (v2.2.5) | 2026-12-19T18:02:55Z | not deployed |
-
-**None of the deployed gateways contains the fix.** `d593d1d8a` / `412a9880f`
-are ancestors of `master` `c3a465829` and of
-`aragents/kimil00p/v2.2.7.0` `490677abd`; the latest tag is `v2.2.6.1`, and no
-`v2.2.7.0` tag exists. The three deployed revisions are all pre-`d593d1d8a`.
-
-**No LunarWing per-tenant proxy is deployed on this host**, so the
-gateway-through-proxy path is `N/A`:
-
-- `/etc/lunarwing/ports.json` records `enable_proxy: false` for all three tenants.
-- No tenant has `env/proxy.env`; the proxy ports (10014, 10024, 10074) have no listener.
-- No `/etc/init.d/lunarwing-proxy-*` exists; `lunarwing-mt-admin.sh status`
-  reports `lunarwing-proxy-<tenant>: unknown` (not installed).
-- `GATEWAY_HOST=127.0.0.1` on the tested tenant; no reverse proxy is in front of it.
-
-**TensorMoon upstream.** The tenant's configured LLM endpoint is a TensorMoon
-gateway reporting version `2026.6.0` (`/status` and the
-`x-tensorzero-gateway-version` response header). Its deployed revision is
-**unknown**: no deployment manifest is readable from this host and SSH key
-access to the host was refused (`Permission denied (publickey,password)`).
-The daemon dials this endpoint directly (`LLM_BASE_URL`); no proxy is in the path.
-
-### Record fields
-
-| Field | Direct gateway | LunarWing proxy |
-| --- | --- | --- |
-| Target name | `kawarimi-rehearsal2` (loopback gateway) | not deployed |
-| Checked at (UTC) | 2026-12-31T06:15Z–06:16Z | 2026-12-31T06:17Z |
-| Deployed revision | `e3570c68` | N/A |
-| Source of revision | startup banner, checkout `HEAD`, binary mtime | registry, init, listener evidence above |
-| Package version | 2.2.6 | N/A |
-| Active route | `POST /v1/chat/completions` → daemon → TensorMoon `2026.6.0` | N/A |
-| Advertised support | [Gateway Chat API contract](../guides/GATEWAY_CHAT_API.md#openai-compatible-chat-completions) | N/A |
-
-| Field | TensorMoon upstream |
-| --- | --- |
-| Target name | `kawarimi-rehearsal2`'s configured TensorMoon test upstream (NetBird overlay) |
-| Checked at (UTC) | 2026-12-31T06:15Z–06:16Z |
-| Deployed revision | **unknown** — only the version `2026.6.0` is readable; no manifest access |
-| Package version | `2026.6.0` |
-| Routing evidence | `LLM_BASE_URL` in `/home/kawarimi-rehearsal2/lunarwing/env/lunarwing.env`; tenant has no proxy |
-| Serving component | TensorMoon itself (`x-tensorzero-gateway-version: 2026.6.0`) |
-
-## Method
-
-Synthetic requests only, no credentials or raw bodies recorded. Every case used
-`model: "tensorzero::function_name::lunarwing"` and `max_tokens: 200`, with
-`stream: false` and `stream: true`.
-
-- **Gateway path:** `POST http://127.0.0.1:10070/v1/chat/completions` on
-  `kawarimi-rehearsal2` with its gateway bearer token.
-- **TensorMoon path:** `POST <LLM_BASE_URL>/chat/completions` on the same
-  upstream with the tenant's LLM bearer token, bypassing the LunarWing gateway,
-  to attribute each rejection to the component that returned it.
-
-Cases:
-
-1. **Malformed arguments** — assistant history tool call with truncated
-   `function.arguments` (`{"location": "Paris"`), followed by the matching tool
-   result and a user message.
-2. **Valid `{}` control** — the same history with `arguments: "{}"`.
-3. **Mixed `stop` array** — `stop: ["STOP", 7]`.
-4. **Named `tool_choice`** — `{"type":"function","function":{"name":"get_time"}}`
-   with two function tools (`get_weather`, `get_time`).
-5. **Unsupported `tool_choice`** — `tool_choice: "unsupported"` with the same tools.
-6. **Valid control** — `{}` arguments history, both tools, `tool_choice: "auto"`,
-   `stop: ["STOP", "END"]`.
-
-## Results
-
-`SSE started` is `yes` only when the response began a `text/event-stream` body.
-No gateway case returned HTTP 400 `invalid_request_error`.
-
-| Case | Stream | Gateway (`e3570c68`) | SSE | TensorMoon `2026.6.0` (direct) | SSE |
-| --- | --- | --- | --- | --- | --- |
-| 1. Malformed arguments | false | 200 JSON, dispatched (`finish_reason=length`) | no | 200 JSON (accepted) | no |
-| 2. Valid `{}` control | false | 200 JSON, dispatched (`finish_reason=length`) | no | 200 JSON | no |
-| 3. Mixed `stop` | false | 200 JSON, dispatched (`finish_reason=stop`) | no | 400 `stop: data did not match any variant of untagged enum StopSequences` | no |
+| 1. Malformed arguments | false | 200 JSON, `finish_reason=length` | no | 200 JSON | no |
+| 2. Valid `{}` control | false | 200 JSON, `finish_reason=length` | no | 200 JSON | no |
+| 3. Mixed `stop` | false | 200 JSON, `finish_reason=stop` | no | 400 `stop` | no |
 | 4. Named `tool_choice` | false | 200 JSON, tool call `get_time` | no | 200 JSON, tool call `get_time` | no |
-| 5. Unsupported `tool_choice` | false | 200 JSON, tool call `get_time` | no | 400 `tool_choice: Invalid tool choice string: unsupported` | no |
-| 6. Valid control | false | 200 JSON, dispatched (`finish_reason=stop`) | no | 200 JSON, tool call `get_weather` | no |
-| 1. Malformed arguments | true | 200 SSE (`x-lunarwing-streaming: simulated`) | yes | 200 SSE | yes |
-| 2. Valid `{}` control | true | 200 SSE (`x-lunarwing-streaming: simulated`) | yes | 200 SSE | yes |
-| 3. Mixed `stop` | true | 200 SSE (`x-lunarwing-streaming: simulated`) | yes | 400 `stop: ...` | no |
-| 4. Named `tool_choice` | true | 200 SSE (`x-lunarwing-streaming: simulated`) | yes | 200 SSE | yes |
-| 5. Unsupported `tool_choice` | true | 200 SSE (`x-lunarwing-streaming: simulated`) | yes | 400 `tool_choice: ...` | no |
-| 6. Valid control | true | 200 SSE (`x-lunarwing-streaming: simulated`) | yes | 200 SSE | yes |
+| 5. Unsupported `tool_choice` | false | 200 JSON, tool call `get_time` | no | 400 `tool_choice` | no |
+| 6. Valid options control | false | 200 JSON, `finish_reason=stop` | no | 200 JSON, tool call `get_weather` | no |
+| 1. Malformed arguments | true | 500 `server_error` | no | 200 SSE | yes |
+| 2. Valid `{}` control | true | 500 `server_error` | no | 200 SSE | yes |
+| 3. Mixed `stop` | true | 200 SSE | yes | 400 `stop` | no |
+| 4. Named `tool_choice` | true | 200 SSE | yes | 200 SSE | yes |
+| 5. Unsupported `tool_choice` | true | 200 SSE | yes | 400 `tool_choice` | no |
+| 6. Valid options control | true | 200 SSE | yes | 200 SSE | yes |
 
-Gateway error responses that were observed are HTTP 500 with
-`error.type: "server_error"` and the message
-`Provider tensorzero::function_name::lunarwing request failed: ResponseError: Response contained no message or tool call (empty)`.
-In the 06:15 sweep this appeared for stream=true cases 1 and 2 after three
-`Retrying after transient error provider=tensorzero::function_name::lunarwing`
-warnings in the tenant daemon log; a repeat at `max_tokens: 400` returned 200 SSE
-for both (twice). It is a provider-side empty completion, not a validation
-result, and no SSE had started before it. The initial 24-token sweep hit the same
-provider empty-response error on several gateway rows.
+### Gateway repeats — `max_tokens: 400`
 
-## Component attribution
+| Case | `stream` | Target | Repeats | HTTP result each time | SSE |
+| --- | --- | --- | --- | --- | --- |
+| 1. Malformed arguments | true | A | 2 | 200 SSE | yes |
+| 2. Valid `{}` control | true | A | 2 | 200 SSE | yes |
 
-| Observed response | Component | Evidence |
-| --- | --- | --- |
-| `x-lunarwing-streaming: simulated`, `object: chat.completion` / `chat.completion.chunk`, SSE from loopback `:10070` | LunarWing gateway `e3570c68` | response headers/body; listener pid owned by the tenant daemon |
-| 500 `server_error` naming the provider, preceded by retry warnings | LunarWing gateway mapping a provider error after dispatch | tenant daemon log (`lunarwing.err`) retry warnings; latency ~13–14 s |
-| 400 `{"error":{"message":"stop: ..."}}` / `{"error":{"message":"tool_choice: ..."}}`, no `type` field, `x-tensorzero-gateway-version: 2026.6.0` | TensorMoon `2026.6.0` itself, before inference | direct request to the upstream; 4–7 ms response |
-| 200 JSON/SSE from the upstream endpoint | TensorMoon `2026.6.0` (forwarding to the model provider) | direct request; version header |
+The repeats do not establish why the original requests failed.
 
-No response came from a LunarWing proxy because none is deployed.
+## What the evidence establishes
 
-## Discrepancies and disposition
+Source references below use A's deployed revision, `e3570c68`.
 
-1. **Stale deployed gateways.** On `e3570c68` (and the other pre-fix tenants)
-   malformed `function.arguments` is accepted and forwarded (pre-fix source
-   coerces it to `{}`), the mixed `stop` array is filtered to its string entries,
-   a named `tool_choice` becomes `required`, and an unsupported `tool_choice` is
-   ignored. This differs from the documented contract (HTTP 400
-   `invalid_request_error`). **Owner:** tenant upgrade operator on this host.
-   **Disposition:** upgrade the tenant to a build from `c3a465829` or later
-   (v2.2.7.0 line), then repeat this matrix and expect gateway 400s before
-   dispatch/SSE.
-2. **TensorMoon accepts malformed assistant history (200)** and **rejects
-   mixed `stop` and unknown `tool_choice` at 400 itself**. This is TensorMoon's
-   own validation, not the gateway's; the deployed gateway never sends it those
-   shapes because it coerces them first. No `ic/src` change follows from this
-   observation; the gateway fix moves the rejection ahead of dispatch.
-3. **TensorMoon revision unknown** (version `2026.6.0` only). **Owner:** the
-   TensorMoon deployment host operator; leave its revision unknown until a
-   manifest is readable.
-4. **Proxy path untested (N/A).** No tenant here enables the per-tenant
-   LunarWing proxy. If `--enable-proxy` is later enabled, repeat the matrix
-   through `gateway → lunarwing-proxy → TensorMoon` and attribute rejections
-   separately.
-5. Stop-sequence forwarding from the gateway to Rig-backed providers inside the
-   daemon is [#1320](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1320)'s
-   scope; this record covers only the client-visible response.
+**Gateway dispatch and errors.** The daemon logged three retry warnings
+before the streaming failures. LunarWing calls the LLM layer before returning
+JSON or opening simulated SSE (`ic/src/channels/web/openai_compat.rs:518–560,609–631`).
+When the first choice yields no usable content, Rig's response conversion
+emits `Response contained no message or tool call (empty)`
+(`ic/vendor/rig-core/src/providers/openai/completion/mod.rs:1124–1184`).
+The gateway mapped that error to HTTP 500 after dispatch
+(`openai_compat.rs:315–356`). Neither failure was an input rejection.
+Successful gateway streams carried `x-lunarwing-streaming: simulated`.
 
-Related: [#1319](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1319)
-(the closed gateway scope), [#1315](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1315)
-(the Responses deployment record template), and
-[`GATEWAY_CHAT_API.md`](../guides/GATEWAY_CHAT_API.md#openai-compatible-chat-completions).
+**Attribution limits.** The direct route and version header identify TensorMoon
+as B's HTTP responder. The observations do not establish what B received
+from A on any individual request, whether inference ran, which downstream
+provider handled a request, or the upstream cause of the two failures.
+
+**Input conversion.** The gateway substitutes `{}` for malformed
+arguments, keeps only string stops and converts a named choice to `required`
+(`openai_compat.rs:225–240,298–313,409–420`). It passes an unsupported choice
+string through to the tool request (`openai_compat.rs:455–456`); the Rig
+adapter drops it (`ic/src/llm/rig_adapter.rs:396–402`). These conversions
+explain why the inputs can pass gateway validation. A returned tool name or
+`finish_reason=stop` cannot confirm what was forwarded.
+
+## Disposition
+
+- **Gateway upgrade operator:** A predates the [gateway fix](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1319)
+  (`412a9880f`, merged in !3606 as `d593d1d8a`). Both the release target
+  `490677abd` and `master` at `c3a465829` contain it. On an authorized
+  post-upgrade comparison, verify the deployed revision and repeat both
+  stream settings. The [gateway contract](../guides/GATEWAY_CHAT_API.md#openai-compatible-chat-completions)
+  requires HTTP 400 `invalid_request_error` before dispatch or SSE for cases
+  1, 3, 4 and 5. Cases 2 and 6 are valid controls. The 22 gateway HTTP tests
+  passed in [CI job 293593](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/293593)
+  at `b306fb53d`; they used a mock provider and establish no deployment result.
+- **TensorMoon operator:** supply a deployment revision or image digest when
+  available. The reported version alone cannot identify the build. Retain B's
+  direct responses as a comparison for any authorized rerun.
+- **Maintainer:** decide whether proxy absence on this host satisfies
+  [#1314](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1314)
+  or whether to require an authorized post-upgrade comparison. For any future
+  proxy-enabled run, first verify the active route in light of
+  [#1329](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1329).
+  That separate routing issue could not have caused these results.
+
+Downstream stop forwarding remains with [#1320](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1320).
+The [Responses inventory](WI1315_RESPONSES_CAPABILITY_RECORD.md) covers a
+different endpoint.
