@@ -185,6 +185,8 @@ struct ChannelRuntimeState {
     wasm_channel_router: Arc<WasmChannelRouter>,
     wasm_channel_owner_ids: std::collections::HashMap<String, i64>,
     wasm_channel_owner_actor_ids: std::collections::HashMap<String, String>,
+    /// Per-channel explicit owner push targets (WI#1333 escape hatch).
+    wasm_channel_owner_routing_targets: std::collections::HashMap<String, String>,
     /// Global `tool_activity` flag forwarded to hot-activated WASM channels.
     tool_activity: bool,
 }
@@ -799,6 +801,7 @@ impl ExtensionManager {
         wasm_channel_router: Arc<WasmChannelRouter>,
         wasm_channel_owner_ids: std::collections::HashMap<String, i64>,
         wasm_channel_owner_actor_ids: std::collections::HashMap<String, String>,
+        wasm_channel_owner_routing_targets: std::collections::HashMap<String, String>,
     ) {
         *self.channel_runtime.write().await = Some(ChannelRuntimeState {
             channel_manager,
@@ -807,8 +810,22 @@ impl ExtensionManager {
             wasm_channel_router,
             wasm_channel_owner_ids,
             wasm_channel_owner_actor_ids,
+            wasm_channel_owner_routing_targets,
             tool_activity: false,
         });
+    }
+
+    /// Set the per-channel explicit owner push targets (WI#1333).
+    ///
+    /// Call after [`Self::set_channel_runtime`]; before runtime state exists
+    /// this is a no-op (hot activation is impossible then anyway).
+    pub async fn set_channel_owner_routing_targets(
+        &self,
+        targets: std::collections::HashMap<String, String>,
+    ) {
+        if let Some(rt) = self.channel_runtime.write().await.as_mut() {
+            rt.wasm_channel_owner_routing_targets = targets;
+        }
     }
 
     async fn running_channel_manager(&self) -> Option<Arc<ChannelManager>> {
@@ -874,6 +891,43 @@ impl ExtensionManager {
         self.current_channel_owner_id(name)
             .await
             .map(|owner_id| owner_id.to_string())
+    }
+
+    /// Resolve the explicit owner push target for a channel (WI#1333).
+    ///
+    /// Runtime map first, then the persisted setting. Blank values are treated
+    /// as unset so an operator can clear the escape hatch without deleting it.
+    async fn current_channel_owner_routing_target(&self, name: &str) -> Option<String> {
+        {
+            let rt_guard = self.channel_runtime.read().await;
+            if let Some(target) = rt_guard
+                .as_ref()
+                .and_then(|rt| rt.wasm_channel_owner_routing_targets.get(name))
+            {
+                let target = target.trim();
+                if !target.is_empty() {
+                    return Some(target.to_string());
+                }
+            }
+        }
+
+        let store = self.store.as_ref()?;
+        let key = format!("channels.wasm_channel_owner_routing_targets.{name}");
+        match store.get_setting(&self.user_id, &key).await {
+            Ok(Some(serde_json::Value::String(target))) => {
+                let target = target.trim();
+                (!target.is_empty()).then(|| target.to_string())
+            }
+            Ok(Some(_)) | Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(
+                    channel = %name,
+                    %error,
+                    "Failed to read persisted WASM channel owner routing target"
+                );
+                None
+            }
+        }
     }
 
     async fn current_channel_owner_id(&self, name: &str) -> Option<i64> {
@@ -5512,6 +5566,7 @@ impl ExtensionManager {
                 .cloned()
                 .or_else(|| wasm_channel_owner_ids.get(name).map(ToString::to_string)),
             wasm_channel_owner_ids.get(name).copied(),
+            self.current_channel_owner_routing_target(name).await,
         )
         .await
     }
@@ -5524,6 +5579,7 @@ impl ExtensionManager {
         wasm_channel_router: &Arc<WasmChannelRouter>,
         owner_actor_id: Option<String>,
         owner_id: Option<i64>,
+        owner_routing_target: Option<String>,
     ) -> Result<ActivateResult, ExtensionError> {
         let channel_name = loaded.name().to_string();
         let webhook_secret_name = loaded.webhook_secret_name();
@@ -5539,7 +5595,12 @@ impl ExtensionManager {
             .ok()
             .map(|s| s.expose().to_string());
 
-        let channel_arc = Arc::new(loaded.channel.with_owner_actor_id(owner_actor_id));
+        let channel_arc = Arc::new(
+            loaded
+                .channel
+                .with_owner_actor_id(owner_actor_id)
+                .with_owner_routing_target(owner_routing_target),
+        );
 
         // Inject runtime config (tunnel_url, webhook_secret, owner_id)
         {
@@ -11024,6 +11085,7 @@ done
                 Arc::new(crate::channels::wasm::WasmChannelRouter::new()),
                 HashMap::new(),
                 HashMap::new(),
+                HashMap::new(),
             )
             .await;
         Ok((manager, channels, dir))
@@ -11145,6 +11207,7 @@ done
                 router,
                 owner_ids,
                 HashMap::new(),
+                HashMap::new(),
             )
             .await;
 
@@ -11193,6 +11256,7 @@ done
                 router,
                 numeric_ids,
                 actor_ids,
+                HashMap::new(),
             )
             .await;
 
@@ -11307,6 +11371,7 @@ done
                 pairing_store,
                 router,
                 owner_ids,
+                HashMap::new(),
                 HashMap::new(),
             )
             .await;
