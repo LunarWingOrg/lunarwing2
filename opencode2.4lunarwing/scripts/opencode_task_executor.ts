@@ -153,6 +153,22 @@ function sessionPermissions(): Array<{ action: string; resource: string; effect:
     // rewrites the WI#324 task binding, and move must not bypass confinement.
     { action: "opencode_session_move", resource: "*", effect: "deny" },
     { action: "opencode_session_rename", resource: "*", effect: "deny" },
+    // WI#1312: v2.5.1 kept `opencode_api` a local-only flag, so a release
+    // build never let a Code Mode script call this server's own HTTP API with
+    // fetch("opencode:///api/...") in-process and already signed in. v2.7.0
+    // removed the flag and made it a permission action, which the default
+    // agent's `* * allow` permits. Deny it for the session: the curated
+    // allow-list still includes session, prompt, permission and job routes,
+    // which the headless worker never asked the model to reach.
+    { action: "opencode_api", resource: "*", effect: "deny" },
+    // WI#1312: v2.7.0 added opencode.session.create / opencode.session.prompt
+    // (CrossSessionTools) and gave opencode.session.interrupt its own
+    // permission action. The first two let a task spawn and drive further
+    // sessions; the third stops a session's jobs and subagents. None is part
+    // of the worker's single-task contract, so all three are denied.
+    { action: "opencode_session_create", resource: "*", effect: "deny" },
+    { action: "opencode_session_prompt", resource: "*", effect: "deny" },
+    { action: "opencode_session_interrupt", resource: "*", effect: "deny" },
   ]
 }
 
