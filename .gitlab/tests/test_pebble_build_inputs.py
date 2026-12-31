@@ -189,6 +189,13 @@ class LockDeltaTests(unittest.TestCase):
         # mention, so swapping the two RUN steps fails even when the COPY
         # lines stay in order.
         self._assert_patch_apply_order(dockerfile)
+        # BNQ-2: the release build runs the focused converter tests and a
+        # zero-match filter fails the image build.
+        self.assertIn(
+            "cargo test --release --locked --bin pebble convert_messages_",
+            dockerfile,
+        )
+        self.assertIn("grep -Eq 'test result: ok\\. [1-9][0-9]* passed'", dockerfile)
 
     def _assert_patch_apply_order(self, dockerfile: str) -> None:
         commands = (
