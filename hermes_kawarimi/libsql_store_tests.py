@@ -25,7 +25,12 @@ from datetime import datetime, timezone
 
 from hermes_kawarimi import libsql_store
 from hermes_kawarimi.embeddings import EmbeddingSettings
+from hermes_kawarimi.kanban import HermesKanbanBoard, HermesKanbanTask
+from hermes_kawarimi.mapper import map_agent, message_row_id
 from hermes_kawarimi.model import (
+    HermesAgentSnapshot,
+    HermesMessage,
+    HermesSession,
     MappedAgent,
     MappedConversation,
     MappedJob,
@@ -456,9 +461,63 @@ class PopulateTest(_LibSqlTestCase):
         self.populate(agent)
         self.assertEqual(self.rows("SELECT COUNT(*) FROM memory_documents")[0][0], 2)
 
-    def test_retired_messages_are_deleted(self) -> None:
-        from hermes_kawarimi.mapper import message_row_id
+    def test_duplicate_path_indexes_only_the_final_document(self) -> None:
+        first = MappedMemoryDoc("notes/a.md", "firstbody")
+        last = MappedMemoryDoc("notes/a.md", "lastbody", {"revision": 2})
+        vector = libsql_store.f32_blob(_vector(DIMENSION))
+        embedded = []
 
+        def embed(_settings, texts):
+            embedded.extend(texts)
+            return [_vector(DIMENSION) for _ in texts]
+
+        libsql_store.embed_batch = embed
+        for docs, writes in (([first, last], 1), ([last], 0), ([first, last], 0)):
+            counts = self.populate(MappedAgent(memory_docs=docs))
+            self.assertEqual(counts["memory_docs"], 1)
+            self.assertEqual((counts["chunks"], counts["embedded_chunks"]), (writes, writes))
+            self.assertEqual(embedded, ["lastbody"])
+            self.assertEqual(self.rows(
+                "SELECT d.content, json_extract(d.metadata, '$.revision'), "
+                "d.indexed_at IS NOT NULL, "
+                "c.content, c.embedding FROM memory_documents d JOIN memory_chunks c "
+                "ON c.document_id = d.id"
+            ), [("lastbody", 2, 1, "lastbody", vector)])
+            self.assertEqual(self.rows(
+                "SELECT COUNT(*) FROM memory_chunks_fts WHERE memory_chunks_fts MATCH 'firstbody'"
+            ), [(0,)])
+            self.assertEqual(self.rows(
+                "SELECT c.content FROM vector_top_k('idx_memory_chunks_embedding', vector(?), 3) v "
+                "JOIN memory_chunks c ON v.id = c._rowid JOIN memory_chunks_fts "
+                "ON memory_chunks_fts.rowid = c._rowid WHERE memory_chunks_fts MATCH 'lastbody'",
+                (vector,),
+            ), [("lastbody",)])
+
+    def test_replay_heals_an_earlier_duplicate_path_with_stale_indexed_text(self) -> None:
+        agent = MappedAgent(memory_docs=[MappedMemoryDoc("notes/a.md", "lastbody")])
+        self.populate(agent)
+        conn = self.connect()
+        conn.execute("UPDATE memory_chunks SET content = 'firstbody'")
+        conn.commit()
+        self.assertEqual(self.populate(agent)["embedded_chunks"], 1)
+        self.assertEqual(self.rows(
+            "SELECT rowid FROM memory_chunks_fts WHERE memory_chunks_fts MATCH 'firstbody'"
+        ), [])
+        self.assertEqual(self.rows("SELECT content FROM memory_chunks"), [("lastbody",)])
+        self.assertEqual(self.populate(agent)["chunks"], 0)
+
+    def test_ignored_chunk_insert_cannot_stamp_a_document_current(self) -> None:
+        conn = self.connect()
+        conn.execute(
+            "CREATE TRIGGER skip_chunk BEFORE INSERT ON memory_chunks "
+            "BEGIN SELECT RAISE(IGNORE); END"
+        )
+        conn.commit()
+        with self.assertRaises(libsql_store.LibSqlStoreError):
+            self.populate()
+        self.assertEqual(self.rows("SELECT id FROM memory_documents"), [])
+
+    def test_retired_messages_are_deleted(self) -> None:
         agent = _agent()
         conversation = agent.conversations[0]
         retired = message_row_id("s1", 42)
@@ -509,6 +568,169 @@ class PopulateTest(_LibSqlTestCase):
 @unittest.skipUnless(
     libsql_store.driver_available(), "the libsql driver is not installed"
 )
+class HistoryTest(_LibSqlTestCase):
+    dimension = None
+
+    def test_owner_conflicts_rollback_but_same_owner_can_replay(self) -> None:
+        session = HermesSession("s1", "cli", 1, messages=[HermesMessage(1, "user", "first", 1)])
+        task = HermesKanbanTask("task", "original")
+        snap = HermesAgentSnapshot(
+            "/x", markdown_docs={"notes/a.md": "abc"}, sessions=[session],
+            kanban=HermesKanbanBoard("/x/kanban.db", tasks=[task]),
+        )
+        self.populate(map_agent(snap))
+        session.messages[0].content = "updated"
+        task.title = "replayed"
+        self.populate(map_agent(snap))
+        events = self.rows("SELECT id, job_id, data FROM job_events")
+        self.assertTrue(events)
+
+        session.messages[0].content = "other"
+        task.title = "other"
+        for sessions in ([session], []):  # Also exercise the job guard independently.
+            snap.sessions = sessions
+            with self.assertRaises(libsql_store.LibSqlStoreError):
+                libsql_store.populate(self.primary, "owner2", map_agent(snap))
+            self.assertEqual(self.rows("SELECT user_id FROM memory_documents"), [(OWNER,)])
+            self.assertEqual(self.rows("SELECT user_id FROM conversations"), [(OWNER,)])
+            self.assertEqual(self.rows("SELECT content FROM conversation_messages"), [("updated",)])
+            self.assertEqual(self.rows("SELECT user_id, title FROM agent_jobs"),
+                             [(OWNER, "replayed")])
+            self.assertEqual(self.rows("SELECT id, job_id, data FROM job_events"), events)
+
+    def test_non_hermes_job_preserves_events_and_rolls_back_other_changes(self) -> None:
+        agent = _agent()
+        self.populate(agent)
+        conn = self.connect()
+        conn.execute("UPDATE agent_jobs SET source = 'direct'")
+        conn.commit()
+        events = self.rows("SELECT id, data FROM job_events")
+        agent.memory_docs[0].content = "replacement"
+        agent.conversations[0].messages[0].content = "replacement"
+        agent.jobs[0].events.clear()
+        with self.assertRaises(libsql_store.LibSqlStoreError):
+            self.populate(agent)
+        self.assertEqual(self.rows("SELECT id, data FROM job_events"), events)
+        self.assertEqual(self.rows("SELECT content FROM conversation_messages"), [("hi",)])
+        self.assertEqual(self.rows(
+            "SELECT COUNT(*) FROM memory_chunks_fts WHERE memory_chunks_fts MATCH 'hello'"
+        ), [(1,)])
+
+    def test_rejects_non_hermes_input_job(self) -> None:
+        agent = _agent()
+        agent.jobs[0].source = "sandbox"
+        with self.assertRaises(libsql_store.LibSqlStoreError):
+            self.populate(agent)
+        self.assertEqual(self.rows("SELECT id FROM agent_jobs"), [])
+
+    def test_cannot_move_inject_or_retire_messages_across_conversations(self) -> None:
+        original = _agent().conversations[0]
+        original.messages[0].id = message_row_id("s1", 42)
+        self.populate(MappedAgent(conversations=[original]))
+        other = _agent().conversations[0]
+        other.messages[0].id = original.messages[0].id
+        other.messages[0].content = "replacement"
+        with self.assertRaises(libsql_store.LibSqlStoreError):
+            self.populate(MappedAgent(conversations=[other]))
+        other.messages[0].conversation_id = original.id
+        with self.assertRaises(libsql_store.LibSqlStoreError):
+            self.populate(MappedAgent(conversations=[other]))
+        other.messages.clear()
+        other.retired_message_ids = [42]
+        with self.assertRaises(libsql_store.LibSqlStoreError):
+            self.populate(MappedAgent(conversations=[other]))
+        self.assertEqual(self.rows("SELECT id FROM conversations"), [(original.id,)])
+        self.assertEqual(self.rows("SELECT conversation_id, content FROM conversation_messages"),
+                         [(original.id, "hi")])
+
+    def _exchange(self) -> HermesAgentSnapshot:
+        session = HermesSession("s1", "cli", 1, messages=[
+            HermesMessage(1, "user", "question", 1),
+            HermesMessage(2, "assistant", None, 1, '[{"function":{}}]'),
+            HermesMessage(3, "tool", "remembered", 1, tool_call_id="A"),
+            HermesMessage(4, "assistant", "answer", 1),
+        ])
+        return HermesAgentSnapshot("/x", sessions=[session])
+
+    def _native_question(self, rowid: int) -> None:
+        conn = self.connect()
+        conn.execute(
+            "INSERT INTO conversation_messages "
+            "(rowid, id, conversation_id, role, content, created_at) "
+            "SELECT ?, ?, conversation_id, 'user', 'native', created_at "
+            "FROM conversation_messages LIMIT 1",
+            (rowid, f"native-{rowid}"),
+        )
+        conn.commit()
+
+    def _history(self) -> list:
+        return self.rows(
+            "SELECT rowid, id, role FROM conversation_messages ORDER BY created_at, rowid"
+        )
+
+    def test_tied_repair_reuses_folded_result_slot_before_native_question(self) -> None:
+        snap = self._exchange()
+        self.populate(map_agent(snap))
+        self._native_question(4)
+        before = self._history()
+        self.assertEqual([row[2] for row in before], ["user", "tool", "assistant", "user"])
+        snap.sessions[0].messages[1].tool_calls = '[{"id":"A","name":"memory"}]'
+        for _ in range(2):
+            self.populate(map_agent(snap))
+            self.assertEqual(self._history(), [
+                before[0], (before[1][0], message_row_id("s1", 2), "tool_calls"), *before[2:],
+            ])
+            call = self.rows("SELECT content FROM conversation_messages WHERE role = 'tool_calls'")
+            self.assertIn("remembered", call[0][0])
+
+    def test_repair_recovers_previously_displaced_call_at_libsql_precision(self) -> None:
+        snap = self._exchange()
+        snap.sessions[0].messages[1].tool_calls = '[{"id":"A","name":"memory"}]'
+        for msg in snap.sessions[0].messages:
+            msg.timestamp += msg.id / 10000  # all four format to the same millisecond
+        self.populate(map_agent(snap))
+        self._native_question(4)
+        before = self._history()
+        conn = self.connect()
+        conn.execute("UPDATE conversation_messages SET rowid = 5 WHERE role = 'tool_calls'")
+        conn.commit()
+        self.populate(map_agent(snap))
+        self.assertEqual(self._history(), before)
+
+    def test_unrepresentable_tied_repair_rolls_back(self) -> None:
+        snap = self._exchange()
+        del snap.sessions[0].messages[2]  # No result slot to reclaim.
+        self.populate(map_agent(snap))
+        self._native_question(0)
+        self._native_question(3)
+        before = self._history()
+        snap.sessions[0].messages[1].tool_calls = '[{"id":"A","name":"memory"}]'
+        snap.markdown_docs["notes/a.md"] = "replacement"
+        with self.assertRaises(libsql_store.LibSqlStoreError):
+            self.populate(map_agent(snap))
+        self.assertEqual(self._history(), before)
+        self.assertEqual(self.rows("SELECT id FROM memory_documents"), [])
+
+    def test_repair_cannot_reuse_a_rowid_occupied_at_another_timestamp(self) -> None:
+        snap = self._exchange()
+        del snap.sessions[0].messages[2]
+        self.populate(map_agent(snap))
+        self._native_question(0)
+        self._native_question(3)
+        conn = self.connect()
+        conn.execute("UPDATE conversation_messages SET created_at = '2026-01-01T00:00:00.000Z' "
+                     "WHERE rowid = 0")
+        conn.commit()
+        before = self._history()
+        snap.sessions[0].messages[1].tool_calls = '[{"id":"A","name":"memory"}]'
+        with self.assertRaisesRegex(libsql_store.LibSqlStoreError, "rowid"):
+            self.populate(map_agent(snap))
+        self.assertEqual(self._history(), before)
+
+
+@unittest.skipUnless(
+    libsql_store.driver_available(), "the libsql driver is not installed"
+)
 class ReplicaTest(_LibSqlTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -519,24 +741,49 @@ class ReplicaTest(_LibSqlTestCase):
         self.replica = self.root / "replica.db"
         shutil.copy(self.primary, self.replica)
 
-    def test_fresh_replica_matches_the_primary(self) -> None:
+    def test_file_copy_matches_the_compared_fields(self) -> None:
         report = libsql_store.compare_replica(self.primary, self.replica)
-        self.assertTrue(report.in_sync, report.differences)
+        self.assertTrue(report.matches, report.differences)
 
-    def test_same_id_content_change_is_detected(self) -> None:
+    def test_same_id_content_change_reports_identifiers_without_memory_text(self) -> None:
         conn = self.connect()
-        conn.execute("UPDATE memory_chunks SET content = 'changed' WHERE chunk_index = 0")
+        chunk_id = conn.execute("SELECT id FROM memory_chunks").fetchone()[0]
+        conn.execute("UPDATE memory_chunks SET content = 'replacement text' WHERE chunk_index = 0")
         conn.commit()
         report = libsql_store.compare_replica(self.primary, self.replica)
-        self.assertFalse(report.in_sync)
-        self.assertIn("notes/a.md", report.differences[0])
+        self.assertFalse(report.matches)
+        details = " ".join(report.differences)
+        self.assertIn(chunk_id, details)
+        self.assertNotIn("hello world", details)
+        self.assertNotIn("replacement text", details)
+
+    def test_equal_counts_do_not_hide_scope_body_vector_or_index_changes(self) -> None:
+        for sql, label in (
+            ("UPDATE memory_documents SET user_id = 'other'", "memory_documents"),
+            ("UPDATE memory_documents SET agent_id = 'agent'", "memory_documents"),
+            ("UPDATE memory_documents SET content = 'private body'", "memory_documents"),
+            ("UPDATE conversations SET user_id = 'other'", "conversations"),
+            ("UPDATE agent_jobs SET user_id = 'other'", "agent_jobs"),
+            ("UPDATE memory_chunks SET embedding = NULL", "memory_chunks"),
+            ("DROP INDEX idx_memory_chunks_embedding", "idx_memory_chunks_embedding"),
+        ):
+            with self.subTest(sql=sql):
+                copy = self.root / f"{uuid.uuid4()}.db"
+                shutil.copy(self.primary, copy)
+                conn = self.connect(copy)
+                conn.execute(sql)
+                conn.commit()
+                report = libsql_store.compare_replica(self.primary, copy)
+                self.assertFalse(report.matches)
+                self.assertIn(label, " ".join(report.differences))
+                self.assertNotIn("private body", str(report))
 
     def test_row_count_difference_is_reported(self) -> None:
         conn = self.connect(self.replica)
         conn.execute("DELETE FROM job_events")
         conn.commit()
         report = libsql_store.compare_replica(self.primary, self.replica)
-        self.assertFalse(report.in_sync)
+        self.assertFalse(report.matches)
         self.assertIn("job_events", report.differences[0])
 
     def test_missing_table_is_reported_not_raised(self) -> None:
@@ -544,7 +791,7 @@ class ReplicaTest(_LibSqlTestCase):
         conn.execute("DROP TABLE settings")
         conn.commit()
         report = libsql_store.compare_replica(self.primary, self.replica)
-        self.assertFalse(report.in_sync)
+        self.assertFalse(report.matches)
         self.assertIn("settings", " ".join(report.differences))
 
 

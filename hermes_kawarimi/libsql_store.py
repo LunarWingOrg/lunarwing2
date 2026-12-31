@@ -6,10 +6,8 @@ PostgreSQL schema with four differences that matter to a writer:
 * timestamps are **TEXT** in ``%Y-%m-%dT%H:%M:%fZ`` form (``_fmt_ts``), not
   ``TIMESTAMPTZ``;
 * ``metadata`` / ``value`` / ``data`` are **TEXT** JSON, not ``JSONB``;
-* ``conversation_messages`` has no ``write_order`` identity column, so message
-  order is insertion order (rowid) and the PostgreSQL tie-repair machinery does
-  not apply — rows are written in source order and retired rows are deleted by
-  id;
+* ``conversation_messages`` breaks timestamp ties by ``rowid``. Repairs use
+  the same ordering rules as PostgreSQL, but rowids must be free table-wide;
 * when embeddings are enabled the daemon rebuilds ``memory_chunks.embedding``
   as ``F32_BLOB(N)`` and indexes it with ``libsql_vector_idx``
   (``ic/src/db/libsql/workspace.rs::ensure_vector_index``), which **rejects a
@@ -33,6 +31,8 @@ import json
 import struct
 import time
 import uuid
+from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,7 +44,9 @@ from hermes_kawarimi.embeddings import (
     embed_batch,
     is_search_indexable_path,
 )
-from hermes_kawarimi.model import MappedAgent, MappedConversation, MappedMemoryDoc
+from hermes_kawarimi.message_order import misordered_messages, retired_row_ids
+from hermes_kawarimi.model import MappedAgent, MappedConversation, MappedMemoryDoc, MappedMessage
+from hermes_kawarimi.tool_transcript import TOOL_CALLS_ROLE, TOOL_ROLE
 
 _SCHEMA_SENTINEL_TABLE = "memory_documents"
 _SCHEMA_POLL_INTERVAL = 2.0
@@ -54,7 +56,7 @@ _SCHEMA_POLL_INTERVAL = 2.0
 VECTOR_DIMENSION_ROW = 0
 VECTOR_INDEX_NAME = "idx_memory_chunks_embedding"
 
-# Tables compared when an independent replica is checked against the primary.
+# Compare counts for all of these tables. Keep secrets out of row comparisons.
 COMPARED_TABLES = (
     "memory_documents",
     "memory_chunks",
@@ -65,6 +67,13 @@ COMPARED_TABLES = (
     "settings",
     "secrets",
 )
+_COMPARED_FIELDS = {
+    "memory_documents": "id, user_id, agent_id, path, content, indexed_at",
+    "memory_chunks": "id, document_id, chunk_index, content, embedding",
+    "conversations": "id, user_id",
+    "conversation_messages": "id, conversation_id",
+    "agent_jobs": "id, user_id, source",
+}
 
 
 class LibSqlStoreError(Exception):
@@ -183,7 +192,10 @@ def populate(
     warnings: list[str] | None = None,
     require_indexed_vectors: bool = False,
 ) -> dict[str, int]:
-    """Write every mapped row into the libSQL database in one transaction.
+    """Write mapped data except secrets in one transaction.
+
+    The final document at each path supplies both the stored row and its
+    search projection. Source-derived history ids cannot change owners.
 
     ``require_indexed_vectors`` refuses to write when the tenant has embedding
     settings but no vector index: the runtime's ``vector_top_k`` search cannot
@@ -195,19 +207,18 @@ def populate(
             "the libsql driver is not installed; it is the only writer that can "
             "maintain libsql_vector_idx() (pip install -r hermes_kawarimi/requirements.txt)"
         )
+    docs = list({doc.path: doc for doc in mapped.memory_docs}.values())
     conn = _connect(path)
     try:
         cur = conn.cursor()
         dimension = vector_index_dimension(cur)
         _check_vector_index(cur, dimension, embeddings, require_indexed_vectors)
-        dirty = _write_memory_docs(cur, owner_id, mapped.memory_docs)
+        dirty = _write_memory_docs(cur, owner_id, docs)
         for conv in mapped.conversations:
             _write_conversation(cur, owner_id, conv)
         _write_settings(cur, owner_id, mapped)
         _write_jobs(cur, owner_id, mapped)
-        counts = _write_chunks(
-            cur, owner_id, mapped.memory_docs, dirty, embeddings, warnings, dimension
-        )
+        counts = _write_chunks(cur, dirty, embeddings, warnings, dimension)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -216,7 +227,7 @@ def populate(
         conn.close()
 
     return {
-        "memory_docs": len(mapped.memory_docs),
+        "memory_docs": len(docs),
         "conversations": len(mapped.conversations),
         "messages": mapped.message_count,
         "settings": len(mapped.settings),
@@ -252,87 +263,82 @@ def _check_vector_index(
 # --------------------------------------------------------------------------- #
 
 
-def _write_memory_docs(cur, owner_id: str, docs: list[MappedMemoryDoc]) -> list[str]:
-    """Upsert every document; return the paths whose projection is now stale."""
-    dirty: list[str] = []
+def _write_memory_docs(
+    cur, owner_id: str, docs: list[MappedMemoryDoc]
+) -> list[tuple[str, MappedMemoryDoc]]:
+    """Upsert each path once and return only the documents needing new chunks."""
+    dirty = []
     for doc in docs:
         metadata = json.dumps({**doc.metadata, "kawarimi_index_version": 1})
-        if _invalidate_document(cur, owner_id, doc, metadata):
-            _retire_chunks(cur, owner_id, doc.path)
-            dirty.append(doc.path)
-        elif _insert_document(cur, owner_id, doc, metadata):
-            dirty.append(doc.path)
+        document_id = _insert_document(cur, owner_id, doc, metadata)
+        if document_id is None:
+            document_id = _invalidate_document(cur, owner_id, doc, metadata)
+        if document_id is not None:
+            dirty.append((document_id, doc))
     return dirty
 
 
-def _invalidate_document(cur, owner_id: str, doc: MappedMemoryDoc, metadata: str) -> bool:
-    """Clear the outbox marker when the stored row no longer matches the source.
-
-    Same rule as the PostgreSQL writer (WI#1251): a changed, unversioned or
-    unindexed row clears ``indexed_at`` and retires its chunks; an identical
-    versioned indexed row keeps the projection it already has.
-    """
-    cur.execute(
-        "UPDATE memory_documents SET content = ?, metadata = ?, "
-        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), indexed_at = NULL "
-        "WHERE user_id = ? AND agent_id IS NULL AND path = ? "
-        "AND (indexed_at IS NULL "
-        "OR (content <> '' AND NOT EXISTS (SELECT 1 FROM memory_chunks "
-        "WHERE document_id = memory_documents.id)) "
-        "OR content IS NOT ? OR metadata IS NOT ?)",
-        (doc.content, metadata, owner_id, doc.path, doc.content, metadata),
-    )
-    return _changes(cur) > 0
-
-
-def _insert_document(cur, owner_id: str, doc: MappedMemoryDoc, metadata: str) -> bool:
-    """Insert a document that is not there yet; False when it already existed.
+def _insert_document(cur, owner_id: str, doc: MappedMemoryDoc, metadata: str) -> str | None:
+    """Return the new document id, or None to check the existing scoped row.
 
     ``INSERT OR IGNORE`` is required: the uniqueness that matters is the
     expression index ``idx_memory_documents_unique_path(user_id,
     COALESCE(agent_id, ''), path)``, which a column-list ``ON CONFLICT`` cannot
     name — a NULL ``agent_id`` would raise ``UNIQUE constraint failed`` instead.
     """
+    document_id = str(uuid.uuid4())
     cur.execute(
         "INSERT OR IGNORE INTO memory_documents "
         "(id, user_id, agent_id, path, content, metadata) VALUES (?, ?, NULL, ?, ?, ?)",
-        (str(uuid.uuid4()), owner_id, doc.path, doc.content, metadata),
+        (document_id, owner_id, doc.path, doc.content, metadata),
     )
-    return _changes(cur) > 0
+    return document_id if _changes(cur) else None
 
 
-def _retire_chunks(cur, owner_id: str, path: str) -> None:
-    """Drop the chunk projection of one document (idempotent)."""
+def _invalidate_document(cur, owner_id: str, doc: MappedMemoryDoc, metadata: str) -> str | None:
+    """Retire a changed or stale projection within the existing write transaction."""
+    row = cur.execute(
+        "SELECT id, indexed_at IS NOT NULL AND content IS ? AND metadata IS ? "
+        "FROM memory_documents WHERE user_id = ? AND agent_id IS NULL AND path = ?",
+        (doc.content, metadata, owner_id, doc.path),
+    ).fetchone()
+    if row is None:
+        raise LibSqlStoreError("Document insert failed without a matching owner and path")
+    document_id, unchanged = row
+    if unchanged:
+        # Earlier duplicate-path writes could stamp the first body's chunks as
+        # current for the last body. Check text before trusting that marker.
+        texts = chunk_document(doc.content) if is_search_indexable_path(doc.path) else []
+        stored = cur.execute(
+            "SELECT chunk_index, content FROM memory_chunks "
+            "WHERE document_id = ? ORDER BY chunk_index",
+            (document_id,),
+        ).fetchall()
+        if stored == list(enumerate(texts)):
+            return None
     cur.execute(
-        "DELETE FROM memory_chunks WHERE document_id IN ("
-        "SELECT id FROM memory_documents "
-        "WHERE user_id = ? AND agent_id IS NULL AND path = ?)",
-        (owner_id, path),
+        "UPDATE memory_documents SET content = ?, metadata = ?, "
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), indexed_at = NULL WHERE id = ?",
+        (doc.content, metadata, document_id),
     )
+    cur.execute("DELETE FROM memory_chunks WHERE document_id = ?", (document_id,))
+    return document_id
 
 
 def _write_chunks(
     cur,
-    owner_id: str,
-    docs: list[MappedMemoryDoc],
-    dirty: list[str],
+    dirty: list[tuple[str, MappedMemoryDoc]],
     embeddings: EmbeddingSettings | None,
     warnings: list[str] | None,
     index_dimension: int | None,
 ) -> dict[str, int]:
     """Rebuild chunks for the documents this run changed, then stamp them."""
     counts = {"chunks": 0, "embedded_chunks": 0}
-    if not dirty:
-        return counts
-    stale = set(dirty)
-    for doc in docs:
-        if doc.path not in stale or not is_search_indexable_path(doc.path):
+    for document_id, doc in dirty:
+        if not is_search_indexable_path(doc.path):
             continue
         texts = chunk_document(doc.content)
         if not texts:
-            continue
-        document_id = _document_id(cur, owner_id, doc.path)
-        if document_id is None:
             continue
         vectors = _embed_chunks(embeddings, texts, warnings)
         _insert_chunks(cur, document_id, texts, vectors, counts, index_dimension, warnings)
@@ -340,18 +346,10 @@ def _write_chunks(
         # projection is current, so the runtime repair sweep must not re-chunk.
         cur.execute(
             "UPDATE memory_documents SET indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
-            "WHERE user_id = ? AND agent_id IS NULL AND path = ?",
-            (owner_id, doc.path),
+            "WHERE id = ?",
+            (document_id,),
         )
     return counts
-
-
-def _document_id(cur, owner_id: str, path: str) -> str | None:
-    row = cur.execute(
-        "SELECT id FROM memory_documents WHERE user_id = ? AND agent_id IS NULL AND path = ?",
-        (owner_id, path),
-    ).fetchone()
-    return None if row is None else str(row[0])
 
 
 def _insert_chunks(
@@ -368,10 +366,12 @@ def _insert_chunks(
         vector = vectors[index] if vectors else None
         blob = _vector_blob(vector, index_dimension, warnings)
         cur.execute(
-            "INSERT OR IGNORE INTO memory_chunks (id, document_id, chunk_index, content, "
+            "INSERT INTO memory_chunks (id, document_id, chunk_index, content, "
             "embedding) VALUES (?, ?, ?, ?, ?)",
             (str(uuid.uuid4()), document_id, index, text, blob),
         )
+        if _changes(cur) != 1:
+            raise LibSqlStoreError("Cannot mark an incomplete chunk projection as indexed")
         counts["chunks"] += 1
         if blob is not None:
             counts["embedded_chunks"] += 1
@@ -421,9 +421,9 @@ def _write_conversation(cur, owner_id: str, conv: MappedConversation) -> None:
         "INSERT INTO conversations (id, channel, user_id, thread_id, started_at, "
         "last_activity, metadata) VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT (id) DO UPDATE SET channel = excluded.channel, "
-        "user_id = excluded.user_id, thread_id = excluded.thread_id, "
+        "thread_id = excluded.thread_id, "
         "started_at = excluded.started_at, last_activity = excluded.last_activity, "
-        "metadata = excluded.metadata",
+        "metadata = excluded.metadata WHERE conversations.user_id = excluded.user_id",
         (
             conv.id,
             conv.channel,
@@ -434,40 +434,78 @@ def _write_conversation(cur, owner_id: str, conv: MappedConversation) -> None:
             json.dumps(conv.metadata),
         ),
     )
+    if _changes(cur) != 1:
+        raise LibSqlStoreError("Conversation id belongs to another owner")
     _write_messages(cur, conv)
 
 
 def _write_messages(cur, conv: MappedConversation) -> None:
-    """Upsert in source order, then delete the rows the transcript fold consumed.
-
-    Insertion order is rowid order, and libSQL reads messages by
-    ``(created_at, rowid)`` — there is no ``write_order`` column to repair, so
-    writing in source order is the ordering.
-    """
-    for msg in conv.messages:
-        cur.execute(
-            "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET role = excluded.role, "
-            "content = excluded.content, created_at = excluded.created_at, "
-            "conversation_id = excluded.conversation_id",
-            (msg.id, msg.conversation_id, msg.role, msg.content, _fmt_ts(msg.created_at)),
-        )
-    retired = _retired_row_ids(conv)
+    """Snapshot native boundaries before upserts obscure which calls are new."""
+    retired = set(retired_row_ids(conv))
     for row_id in retired:
+        if cur.execute(
+            "SELECT 1 FROM conversation_messages WHERE id = ? AND conversation_id <> ?",
+            (row_id, conv.id),
+        ).fetchone():
+            raise LibSqlStoreError("Retired message belongs to another conversation")
+
+    # Group at the stored millisecond precision, even for distinct source times.
+    tool_times = {
+        _fmt_ts(msg.created_at) for msg in conv.messages if msg.role in (TOOL_CALLS_ROLE, TOOL_ROLE)
+    }
+    prior = {}
+    for timestamp in tool_times:
+        rows = cur.execute(
+            "SELECT id, rowid FROM conversation_messages "
+            "WHERE conversation_id = ? AND created_at = ? ORDER BY rowid",
+            (conv.id, timestamp),
+        ).fetchall()
+        prior[timestamp] = dict(rows)
+
+    written = defaultdict(list)
+    for msg in conv.messages:
+        if msg.conversation_id != conv.id:
+            raise LibSqlStoreError("Mapped message belongs to another conversation")
+        timestamp = _fmt_ts(msg.created_at)
+        rowid = _upsert_message(cur, msg, timestamp)
+        if timestamp in prior:
+            written[timestamp].append((msg, rowid))
+
+    moves = []
+    for timestamp, group in written.items():
+        try:
+            moves.extend(misordered_messages(group, prior[timestamp], retired))
+        except RuntimeError as exc:
+            raise LibSqlStoreError(f"Conversation {conv.id} at {timestamp}: {exc}") from exc
+
+    for row_id in retired.union(msg.id for msg, _ in moves):
         cur.execute(
             "DELETE FROM conversation_messages WHERE id = ? AND conversation_id = ?",
             (row_id, conv.id),
         )
+    for msg, rowid in moves:
+        # A gap at this timestamp may belong to a different conversation or time.
+        cur.execute(
+            "INSERT INTO conversation_messages "
+            "(rowid, id, conversation_id, role, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (rowid) DO NOTHING",
+            (rowid, msg.id, conv.id, msg.role, msg.content, _fmt_ts(msg.created_at)),
+        )
+        if _changes(cur) != 1:
+            raise LibSqlStoreError("Cannot repair tied Hermes messages: rowid already in use")
 
 
-def _retired_row_ids(conv: MappedConversation) -> list[str]:
-    """Rows the transcript fold consumed, identified by the mapper's own ids."""
-    from hermes_kawarimi.mapper import message_row_id
-
-    session_id = conv.metadata.get("hermes_session_id")
-    if not session_id:
-        return []
-    return [message_row_id(session_id, mid) for mid in conv.retired_message_ids]
+def _upsert_message(cur, msg: MappedMessage, timestamp: str) -> int:
+    rows = cur.execute(
+        "INSERT INTO conversation_messages (id, conversation_id, role, content, created_at) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET role = excluded.role, "
+        "content = excluded.content, created_at = excluded.created_at "
+        "WHERE conversation_messages.conversation_id = excluded.conversation_id RETURNING rowid",
+        (msg.id, msg.conversation_id, msg.role, msg.content, timestamp),
+    ).fetchall()
+    if not rows:
+        raise LibSqlStoreError("Message id belongs to another conversation")
+    return rows[0][0]
 
 
 # --------------------------------------------------------------------------- #
@@ -487,6 +525,8 @@ def _write_settings(cur, owner_id: str, mapped: MappedAgent) -> None:
 
 def _write_jobs(cur, owner_id: str, mapped: MappedAgent) -> None:
     for job in mapped.jobs:
+        if job.source != "hermes":
+            raise LibSqlStoreError("Only Hermes jobs can be imported")
         cur.execute(
             "INSERT INTO agent_jobs (id, title, description, category, status, source, user_id, "
             "job_mode, estimated_time_secs, repair_attempts, success, failure_reason, "
@@ -494,11 +534,12 @@ def _write_jobs(cur, owner_id: str, mapped: MappedAgent) -> None:
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (id) DO UPDATE SET title = excluded.title, "
             "description = excluded.description, category = excluded.category, "
-            "status = excluded.status, user_id = excluded.user_id, "
+            "status = excluded.status, "
             "estimated_time_secs = excluded.estimated_time_secs, "
             "repair_attempts = excluded.repair_attempts, success = excluded.success, "
             "failure_reason = excluded.failure_reason, created_at = excluded.created_at, "
-            "started_at = excluded.started_at, completed_at = excluded.completed_at",
+            "started_at = excluded.started_at, completed_at = excluded.completed_at "
+            "WHERE agent_jobs.user_id = excluded.user_id AND agent_jobs.source = 'hermes'",
             (
                 job.id,
                 job.title,
@@ -517,6 +558,8 @@ def _write_jobs(cur, owner_id: str, mapped: MappedAgent) -> None:
                 _fmt_opt_ts(job.completed_at),
             ),
         )
+        if _changes(cur) != 1:
+            raise LibSqlStoreError("Job id belongs to another owner or a non-Hermes job")
         # The trail is a projection of the source board: replace, never append.
         cur.execute("DELETE FROM job_events WHERE job_id = ?", (job.id,))
         for event in job.events:
@@ -579,78 +622,65 @@ def insert_secrets(
 
 
 # --------------------------------------------------------------------------- #
-# replica verification
+# local snapshot comparison
 # --------------------------------------------------------------------------- #
 
 
 @dataclass
 class ReplicaReport:
-    """How an independent replica differs from the primary it was synced from."""
+    """Differences in selected fields of two local files."""
 
     differences: list[str] = field(default_factory=list)
 
     @property
-    def in_sync(self) -> bool:
+    def matches(self) -> bool:
+        """Only the compared fields match; synchronization and search are unverified."""
         return not self.differences
 
 
 def compare_replica(primary: Path, replica: Path) -> ReplicaReport:
-    """Compare a freshly synchronized replica with the committed primary.
+    """Compare two quiescent local snapshots, reporting counts and ids only.
 
-    The backend exposes no sync primitive the importer can drive, so replica
-    visibility is verified out of band: read both databases and compare row
-    counts plus, per document, the chunk ids and content. Comparing ids and
-    content (rather than only counts) is what catches an update that keeps the
-    same ids.
+    This cannot inspect the remote primary, establish replication progress,
+    or exercise the runtime's scoped full-text and vector searches.
     """
     report = ReplicaReport()
-    left = _connect(primary)
-    try:
-        right = _connect(replica)
+    with closing(_connect(primary)) as left, closing(_connect(replica)) as right:
+        for table in COMPARED_TABLES:
+            _compare_table(left, right, table, report)
         try:
-            for table in COMPARED_TABLES:
-                _compare_counts(left, right, table, report)
-            _compare_chunks(left, right, report)
-        finally:
-            right.close()
-    finally:
-        left.close()
+            expected = vector_index_present(left), vector_index_dimension(left)
+            actual = vector_index_present(right), vector_index_dimension(right)
+            if expected != actual:
+                report.differences.append(f"{VECTOR_INDEX_NAME}: presence or dimension differs")
+        except Exception:
+            report.differences.append(f"{VECTOR_INDEX_NAME}: cannot compare")
     return report
 
 
-def _compare_counts(left, right, table: str, report: ReplicaReport) -> None:
+def _compare_table(left, right, table: str, report: ReplicaReport) -> None:
+    """Stream selected columns in id order and report the first mismatch per table."""
     try:
         expected = left.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         actual = right.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-    except Exception as exc:  # a table the replica has not migrated yet
-        report.differences.append(f"{table}: cannot compare ({exc})")
-        return
-    if int(expected) != int(actual):
-        report.differences.append(f"{table}: primary has {expected} rows, replica has {actual}")
-
-
-def _compare_chunks(left, right, report: ReplicaReport) -> None:
-    """Per document: the ordered (chunk id, content) pairs must be identical."""
-    query = (
-        "SELECT d.path, c.id, c.content FROM memory_chunks c "
-        "JOIN memory_documents d ON d.id = c.document_id "
-        "ORDER BY d.path, c.chunk_index, c.id"
-    )
-    try:
-        expected = left.execute(query).fetchall()
-        actual = right.execute(query).fetchall()
-    except Exception as exc:
-        report.differences.append(f"memory_chunks: cannot compare ({exc})")
-        return
-    if len(expected) != len(actual):
-        report.differences.append(
-            f"memory_chunks: primary has {len(expected)} chunk rows, replica has {len(actual)}"
-        )
-    for index, (want, got) in enumerate(zip(expected, actual)):
-        if tuple(want) != tuple(got):
-            report.differences.append(
-                f"memory_chunks[{index}] ({want[0]}): primary {want[1:]} != replica {got[1:]}"
-            )
+        if expected != actual:
+            report.differences.append(f"{table}: primary has {expected} rows, replica has {actual}")
+            return
+        fields = _COMPARED_FIELDS.get(table)
+        if fields is None:
+            return
+        query = f"SELECT {fields} FROM {table} ORDER BY id"
+        primary_rows = iter(left.execute(query).fetchone, None)
+        replica_rows = iter(right.execute(query).fetchone, None)
+        for want, got in zip(primary_rows, replica_rows, strict=True):
+            if want != got:
+                report.differences.append(
+                    f"{table}: mismatch at primary id {want[0]}, replica id {got[0]}"
+                )
+                return
+    except Exception:
+        # Even driver errors can contain values from a failed query.
+        report.differences.append(f"{table}: cannot compare")
 
 
 def _fmt_ts(value: datetime) -> str:

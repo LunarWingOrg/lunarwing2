@@ -211,10 +211,14 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   wrong-dimension vector NULL instead of letting the index abort the import,
   inserts documents with `INSERT OR IGNORE` (the NULL-agent uniqueness is the
   expression index `idx_memory_documents_unique_path`, which no column-list
-  `ON CONFLICT` can name), breaks message timestamp ties with `rowid`, and
-  reports row counts through `changes()` rather than the driver's accumulating
-  `rowcount`. `libsql_store.compare_replica` compares a fresh replica with the
-  committed primary by counts and per-document chunk ids and content.
+  `ON CONFLICT` can name) and checks writes through `changes()`. The final
+  document per path supplies both the body and the search projection.
+  Re-import refuses owner, message parent and job source conflicts. Tied tool
+  exchanges reuse available `rowid` positions within native message boundaries;
+  an unsafe repair rolls back the transaction. Secrets commit separately.
+  `libsql_store.compare_replica` checks selected fields of local snapshots,
+  including document scope, chunk text, vectors and vector index presence.
+  A match cannot establish remote synchronization or search coverage.
   Still open, and the reason managed imports stay refused: mt-admin renders
   `DATABASE_BACKEND=postgres` unconditionally and has no libSQL quiesce verb,
   and a replica tenant cannot be written through its primary. Traced in

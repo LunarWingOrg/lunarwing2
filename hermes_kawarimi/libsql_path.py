@@ -22,10 +22,9 @@ Three independent prerequisites gate a managed libSQL import:
 3. **Replica verification.** With the non-default ``libsql-remote-replica``
    feature (WI#331), the driver delegates writes to the primary. The database
    handle returned by ``LibSqlBackend::shared_db()`` can pull frames from it.
-   ``libsql_store.compare_replica`` compares a freshly synchronized replica
-   with the committed primary (counts plus per-document chunk ids and content),
-   but a replica tenant still has to be written through its primary, which no
-   importer path does yet.
+   ``libsql_store.compare_replica`` compares selected fields in local files.
+   Delegated writes, independent synchronization and scoped search checks
+   after commit and restart remain open.
 
 Nothing here writes to a database. It classifies a tenant env and reports the
 blocking conditions, which keeps unsupported imports fail-closed.
@@ -74,14 +73,12 @@ PROVISION_GAPS = (
 
 WRITE_GAPS = (
     (
-        "the writers are PostgreSQL-dialect only: loader._populate and "
-        "loader._insert_secrets depend on psycopg2, so the managed --apply path "
-        "still reaches libsql_store.populate only through a deliberate operator step"
+        "the managed --apply path uses loader._populate and loader._insert_secrets "
+        "through psycopg2; libsql_store is a separate local writer"
     ),
     (
-        "libSQL has no conversation_messages.write_order column; "
-        "libsql_store writes messages in source order and breaks timestamp ties "
-        "with rowid instead of the PostgreSQL repair machinery"
+        "managed imports must use libsql_store's rowid tie repair for libSQL "
+        "because it has no conversation_messages.write_order column"
     ),
     (
         "a remote replica must be written through its primary: the importer writes "

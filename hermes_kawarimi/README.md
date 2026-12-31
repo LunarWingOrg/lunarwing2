@@ -132,14 +132,14 @@ any previous separate result row untouched. After correcting the source, a
 subsequent import can associate the output and retire that separate row.
 
 When timestamps tie, Hermes orders messages by source id. PostgreSQL uses
-`write_order` (migration V29). Before writing tied calls or results, the
-loader records the existing order, including native messages. A repaired
-call stays with its exchange, even when a later native question has the
-same timestamp. If an earlier repair already displaced the answer, re-import
+`write_order` (migration V29) and local libSQL uses `rowid`. Before writing
+tied calls or results, the loader records the existing order, including native
+messages. A repaired call stays with its exchange, even when a later native
+question has the same timestamp. If an earlier repair displaced the answer, re-import
 uses the source question and call sequence to bring it back. The loader
 reuses slots freed by consumed results or shifts imported rows to make room
 on the original question's side of the native message. UUIDs,
-timestamps and native `write_order` values stay unchanged. If there is no
+timestamps and native message positions stay unchanged. If there is no
 room between those neighbors, the import reports the conflict and rolls
 back the database transaction. Check the source timestamps before retrying.
 
@@ -376,7 +376,7 @@ The dialect differences from `loader.py` are all handled in `libsql_store.py`:
 | Driver | `psycopg2` | `libsql` |
 | Placeholders / time | `%s`, `NOW()`, `::vector` | `?`, `strftime`, f32 blobs |
 | Schema wait | `to_regclass('public.memory_documents')` | `sqlite_master` |
-| Message order | `write_order` identity column + tie repair | no `write_order` column — source order, rowid tie-breaker, retired rows deleted by id |
+| Message order | `write_order` identity column + tie repair | `rowid` tie repair at millisecond precision; an occupied target rowid aborts the transaction |
 | Document upsert | `ON CONFLICT (user_id, agent_id, path)` | `INSERT OR IGNORE` (see below) |
 | Row counts | `cursor.rowcount` | `SELECT changes()` — the driver's `rowcount` accumulates |
 
@@ -389,25 +389,47 @@ index `idx_memory_documents_unique_path(user_id, COALESCE(agent_id, ''), path)`
 'idx_memory_documents_unique_path'` there; `INSERT OR IGNORE` covers the
 expression index and reports zero changes for an identical re-import.
 
-Populating a tenant that already exists therefore needs no new provisioning
-path when it is done deliberately:
+For a **local file only**, stop the daemon and all other writers, then back up
+the migrated database. This example assumes a tenant `env`, an existing
+vector index and a `mapped` agent from `map_agent`. Never edit a replica file:
+the primary will not receive those changes.
 
 ```python
 from hermes_kawarimi import libsql_store
+from hermes_kawarimi.embeddings import settings_from_env
 
+if libsql_store.remote_replica_requested(env):
+    raise libsql_store.LibSqlStoreError("Refusing to edit a local replica")
+owner = env["LUNARWING_OWNER_ID"]
+master_key = env["SECRETS_MASTER_KEY"]
+warnings = []
 path = libsql_store.resolve_path(env)          # LIBSQL_PATH or <base>/lunarwing.db
 libsql_store.wait_for_schema(path, 90)         # the daemon must have migrated it
 counts = libsql_store.populate(
-    path, env["LUNARWING_OWNER_ID"], mapped,
+    path, owner, mapped,
     embeddings=settings_from_env(env), warnings=warnings,
     require_indexed_vectors=True,
 )
-stored, notes = libsql_store.insert_secrets(path, env["SECRETS_MASTER_KEY"], owner, mapped)
+stored, notes = libsql_store.insert_secrets(path, master_key, owner, mapped)
+warnings.extend(notes)
 ```
 
-The daemon must be stopped for the populate window — it owns the database file.
-`libsql_store.populate` runs in one transaction and rolls the whole import back
-on any failure, and an identical re-import rewrites nothing.
+`populate` commits documents, chunks, conversations, messages, settings, jobs
+and events together. It rolls back on a conversation or job owner conflict,
+a message with a different parent, a non-Hermes job or an unsafe history repair.
+Source IDs are shared across owners within a file. Use separate databases for
+imports of the same sessions or tasks under different owners.
+
+The final document at each path supplies the body, metadata, chunks and
+embeddings. Counts reflect unique paths and newly inserted chunks. Re-import
+checks the stored chunk text and order even when `indexed_at` is set, so it
+can repair stale text left by an earlier duplicate path. An identical replay
+keeps unchanged indexed chunks, but can update timestamps and replaces the job
+event trail, so event IDs can change.
+
+`insert_secrets` runs in a **separate transaction** after `populate` commits.
+It can store a subset of the secrets. Check `stored` and `warnings` before
+restarting the daemon. A secret failure leaves the populated data committed.
 
 ### 3. Remote replica — write to the primary and verify a fresh replica
 
@@ -427,13 +449,17 @@ verification step. The required sequence is:
    exposes the `libsql::Database` handle. Its `sync()` pulls frames from the
    primary; use `sync_until(index)` when the writer has a replication index
    for the commit (`ic/vendor/libsql/src/database.rs:333–350,402–412`).
-3. Compare a direct read of the primary with the fresh replica:
-   `libsql_store.compare_replica(primary, replica)` compares row counts per
-   table and, per document, the ordered `(chunk id, content)` pairs — so an
-   update that keeps the same ids is caught. Repeat it after a daemon restart.
-   A successful pull alone cannot establish that the intended rows reached the
-   primary. The comparison is a local-file check; nothing in the importer
-   writes through a primary, so a replica tenant stays refused.
+3. Read the primary and fresh replica independently after commit and again
+   after a daemon restart. Compare stable document and chunk IDs, paths,
+   content, owner and agent scope. Run scoped full-text and vector queries
+   on both, checking that other owners and agents cannot see the import.
+
+`libsql_store.compare_replica(primary, replica)` is a partial comparison of
+two quiescent **local files**. `report.matches` covers table counts, selected
+ownership and parent IDs, document text and index markers, chunk positions,
+text and embeddings, and vector index presence and recorded dimension.
+Differences identify tables and rows without printing memory text. Matching
+files cannot prove a primary commit, synchronization or working search.
 
 ### What lands the support
 
@@ -445,11 +471,10 @@ verification step. The required sequence is:
    re-import, rollback, tenant isolation, and a primary/replica comparison after
    commit and after restart.
 
-Done so far: the writer (item 2 of the previous list) — `libsql_store.py` plus
-positive tests for indexed vector writes, full-text projection, identical
-re-import, rollback, the wrong-dimension case and replica divergence. The seven
-existing refusal controls in `loader_tests.py::BackendSelectionTest` still pass
-and are kept.
+The local writer tests cover indexed vector writes, full-text projection,
+re-import, owner conflicts, tied history repair, rollback, the wrong-dimension
+case and local snapshot differences. `loader_tests.py::BackendSelectionTest`
+checks that managed imports still require PostgreSQL.
 
 ## Workspace files
 
