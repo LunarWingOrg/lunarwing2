@@ -7,6 +7,7 @@ with a reason that names the prerequisite.
 
 from __future__ import annotations
 
+import sys
 import unittest
 
 from hermes_kawarimi import libsql_path
@@ -137,7 +138,9 @@ class VectorIndexDimensionTest(unittest.TestCase):
 
     def test_disabled_means_no_index(self) -> None:
         self.assertIsNone(libsql_path.vector_index_dimension({}))
-        self.assertIsNone(libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": "false"}))
+        self.assertIsNone(
+            libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": "false"})
+        )
 
     def test_only_runtime_truthy_values_enable_the_index(self) -> None:
         for raw in ("true", "TRUE", "1"):
@@ -145,9 +148,11 @@ class VectorIndexDimensionTest(unittest.TestCase):
                 self.assertEqual(
                     libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": raw}), 1536
                 )
-        for raw in ("yes", "on", "enabled", ""):
+        for raw in ("yes", "on", "enabled", "", " true ", "1 "):
             with self.subTest(raw=raw):
-                self.assertIsNone(libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": raw}))
+                self.assertIsNone(
+                    libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": raw})
+                )
 
     def test_explicit_positive_dimension_wins(self) -> None:
         env = {
@@ -156,6 +161,13 @@ class VectorIndexDimensionTest(unittest.TestCase):
             "EMBEDDING_MODEL": "nomic-embed-text",
         }
         self.assertEqual(libsql_path.vector_index_dimension(env), 384)
+
+    def test_migration_accepts_an_optional_plus_and_leading_zeroes(self) -> None:
+        for raw in ("+384", "00384", "+00384"):
+            with self.subTest(raw=raw):
+                env = {"EMBEDDING_ENABLED": "1", "EMBEDDING_DIMENSION": raw}
+                self.assertEqual(libsql_path.vector_index_dimension(env), 384)
+                self.assertEqual(libsql_path.parity_errors(env), [])
 
     def test_known_model_default(self) -> None:
         env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_MODEL": "all-minilm"}
@@ -166,10 +178,12 @@ class VectorIndexDimensionTest(unittest.TestCase):
         self.assertEqual(libsql_path.vector_index_dimension(env), 1536)
 
     def test_absent_model_uses_the_runtime_default_model(self) -> None:
-        self.assertEqual(libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": "1"}), 1536)
+        self.assertEqual(
+            libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": "1"}), 1536
+        )
 
-    def test_unparseable_or_non_positive_dimension_falls_back_to_the_model(self) -> None:
-        for raw in ("0", "-1", "abc", ""):
+    def test_invalid_dimension_falls_back_to_the_model(self) -> None:
+        for raw in ("0", "-1", "abc", "", "+", "++1", "3_84", " 384 ", "３８４"):
             with self.subTest(raw=raw):
                 env = {
                     "EMBEDDING_ENABLED": "true",
@@ -184,22 +198,83 @@ class ParityTest(unittest.TestCase):
         env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_MODEL": "all-minilm"}
         self.assertEqual(libsql_path.parity_errors(env), [])
 
-    def test_looser_truthy_value_is_flagged(self) -> None:
-        errors = libsql_path.parity_errors({"EMBEDDING_ENABLED": "yes"})
-        self.assertEqual(len(errors), 1)
-        self.assertIn("not a runtime truthy value", errors[0])
+    def test_disabled_on_both_sides_skips_dimension_checks(self) -> None:
+        for enabled in ("", "false", "0", "off", "no", "disabled", "unknown"):
+            for dim in ("0", "-1", "3_84", "65537"):
+                with self.subTest(enabled=enabled, dim=dim):
+                    env = _libsql_env(
+                        EMBEDDING_ENABLED=enabled, EMBEDDING_DIMENSION=dim
+                    )
+                    assessment = libsql_path.assess(env)
+                    self.assertFalse(assessment.supported)
+                    self.assertIsNone(assessment.vector_dimension)
+                    self.assertEqual(assessment.parity_errors, [])
+                    self.assertNotIn("EMBEDDING_", assessment.refusal)
+
+    def test_importer_only_opt_in_is_flagged(self) -> None:
+        for raw in ("yes", "ON", " true ", "1 "):
+            with self.subTest(raw=raw):
+                errors = libsql_path.parity_errors({"EMBEDDING_ENABLED": raw})
+                self.assertEqual(len(errors), 1)
+                self.assertIn("EMBEDDING_ENABLED", errors[0])
+                self.assertIn("skips vector index setup", errors[0])
 
     def test_non_positive_dimension_is_flagged(self) -> None:
-        env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"}
-        errors = libsql_path.parity_errors(env)
-        self.assertTrue(any("not positive" in err for err in errors))
+        for raw in ("0", "-1"):
+            with self.subTest(raw=raw):
+                env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": raw}
+                errors = libsql_path.parity_errors(env)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("not positive", errors[0])
+                self.assertIn("1536", errors[0])
 
     def test_dimension_mismatch_is_flagged(self) -> None:
-        # The importer refuses to embed at dimension 0 while the runtime would
-        # build an F32_BLOB(1536) column.
-        env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"}
-        errors = libsql_path.parity_errors(env)
-        self.assertTrue(any("does not match" in err for err in errors))
+        for raw in ("3_84", " 384 ", "３８４"):
+            with self.subTest(raw=raw):
+                env = _libsql_env(
+                    EMBEDDING_ENABLED="true",
+                    EMBEDDING_MODEL="mxbai-embed-large",
+                    EMBEDDING_DIMENSION=raw,
+                )
+                assessment = libsql_path.assess(env)
+                self.assertEqual(assessment.vector_dimension, 1024)
+                self.assertEqual(len(assessment.parity_errors), 1)
+                self.assertIn("libsql_vector_idx", assessment.refusal)
+                self.assertIn("1024", assessment.refusal)
+                self.assertIn("384", assessment.refusal)
+
+    def test_migration_uses_model_name_verbatim(self) -> None:
+        env = _libsql_env(EMBEDDING_ENABLED="true", EMBEDDING_MODEL=" all-minilm ")
+        self.assertEqual(libsql_path.vector_index_dimension(env), 1536)
+        self.assertIn("384", libsql_path.refusal(env))
+
+    def test_matching_fallback_is_not_a_mismatch(self) -> None:
+        for raw in ("3_84", "abc"):
+            with self.subTest(raw=raw):
+                env = _libsql_env(
+                    EMBEDDING_ENABLED="1",
+                    EMBEDDING_MODEL="all-minilm",
+                    EMBEDDING_DIMENSION=raw,
+                )
+                self.assertEqual(libsql_path.parity_errors(env), [])
+
+    def test_index_limit_is_checked_after_usize_resolution(self) -> None:
+        maximum = 2 * sys.maxsize + 1
+        for value in (1, 65536, 65537, maximum, maximum + 1):
+            with self.subTest(value=value):
+                env = _libsql_env(EMBEDDING_ENABLED="1", EMBEDDING_DIMENSION=str(value))
+                assessment = libsql_path.assess(env)
+                if value <= 65536:
+                    self.assertEqual(assessment.vector_dimension, value)
+                    self.assertEqual(assessment.parity_errors, [])
+                elif value <= maximum:
+                    self.assertEqual(assessment.vector_dimension, value)
+                    self.assertIn("ensure_vector_index", assessment.refusal)
+                    self.assertIn("1..=65536", assessment.refusal)
+                else:
+                    self.assertEqual(assessment.vector_dimension, 1536)
+                    self.assertIn("does not match", assessment.refusal)
+                    self.assertNotIn("1..=65536", assessment.refusal)
 
     def test_matching_explicit_dimension_is_not_flagged(self) -> None:
         env = {
@@ -215,10 +290,22 @@ class ReplicaGapTest(unittest.TestCase):
         self.assertEqual(libsql_path.replica_gaps(_libsql_env()), [])
 
     def test_replica_needs_the_cargo_feature_and_a_sync_check(self) -> None:
-        gaps = libsql_path.replica_gaps(_libsql_env(LIBSQL_URL="libsql://x", LIBSQL_AUTH_TOKEN="t"))
+        gaps = libsql_path.replica_gaps(
+            _libsql_env(LIBSQL_URL="libsql://x", LIBSQL_AUTH_TOKEN="t")
+        )
         self.assertEqual(len(gaps), 2)
         self.assertTrue(any("libsql-remote-replica" in gap for gap in gaps))
-        self.assertTrue(any("sync primitive" in gap for gap in gaps))
+        joined = " ".join(gaps)
+        for detail in (
+            "delegate writes to the primary",
+            "shared_db()",
+            "sync()",
+            "sync_until()",
+            "pull frames",
+            "fresh replica",
+            "restart",
+        ):
+            self.assertIn(detail, joined)
 
     def test_replica_without_a_token_names_the_token(self) -> None:
         gaps = libsql_path.replica_gaps(_libsql_env(LIBSQL_URL="libsql://x"))
@@ -267,16 +354,23 @@ class LoaderIntegrationTest(unittest.TestCase):
         from hermes_kawarimi import loader
         from hermes_kawarimi.config import ImportPlan
 
+        env = self._libsql_env()
+        env.update(EMBEDDING_ENABLED="false", EMBEDDING_DIMENSION="0")
         with (
             mock.patch.object(os, "geteuid", return_value=0),
-            mock.patch.object(loader.secrets_ops, "ensure_dependencies", return_value=True),
-            mock.patch.object(loader.secrets_ops, "list_tenants", return_value=["kageho"]),
             mock.patch.object(
-                loader.secrets_ops, "parse_tenant_env", return_value=self._libsql_env()
+                loader.secrets_ops, "ensure_dependencies", return_value=True
             ),
-            self.assertRaisesRegex(loader.ImportError_, "DATABASE_BACKEND=postgres"),
+            mock.patch.object(
+                loader.secrets_ops, "list_tenants", return_value=["kageho"]
+            ),
+            mock.patch.object(loader.secrets_ops, "parse_tenant_env", return_value=env),
+            self.assertRaisesRegex(
+                loader.ImportError_, "DATABASE_BACKEND=postgres"
+            ) as refusal,
         ):
             loader.preflight(ImportPlan(tenant="kageho", force=True, apply=True))
+        self.assertNotIn("EMBEDDING_", str(refusal.exception))
 
 
 class PrerequisiteTest(unittest.TestCase):
@@ -296,6 +390,8 @@ class PrerequisiteTest(unittest.TestCase):
         joined = " ".join(libsql_path.WRITE_GAPS)
         self.assertIn("idx_memory_documents_unique_path", joined)
         self.assertIn("COALESCE(agent_id, '')", joined)
+        self.assertNotIn("ON CONFLICT DO UPDATE", joined)
+        self.assertNotIn("IS DISTINCT FROM", joined)
 
     def test_write_gaps_name_the_missing_write_order_column(self) -> None:
         joined = " ".join(libsql_path.WRITE_GAPS)

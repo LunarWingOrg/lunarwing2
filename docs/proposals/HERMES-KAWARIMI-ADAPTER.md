@@ -200,13 +200,18 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
 - **Phase 2 — libSQL (open, #1318):** requires managed provisioning, a writer
   compatible with the runtime vector index and verified replica sync. Traced in
   `hermes_kawarimi/README.md` ("libSQL tenants"): mt-admin renders
-  `DATABASE_BACKEND=postgres` unconditionally and has no libSQL quiesce verb; a
-  writer must bind `N * 4` little-endian f32 bytes into `F32_BLOB(N)` through a
-  libSQL engine (standard `sqlite3` cannot maintain `libsql_vector_idx()`) and
-  needs its own dialect for the `idx_memory_documents_unique_path` conflict
-  target and the missing `conversation_messages.write_order` column; a replica
-  needs the non-default `libsql-remote-replica` feature and an out-of-band sync
-  check, since the backend exposes no sync primitive.
+  `DATABASE_BACKEND=postgres` unconditionally and has no libSQL quiesce verb.
+  A libSQL writer must use the migration's dimension (`1..=65536`) and bind
+  `N * 4` little-endian f32 bytes for each non-NULL embedding. The vector
+  index checks dimensions on insert; standard `sqlite3` cannot maintain it.
+  NULL-agent upserts must match `idx_memory_documents_unique_path` using
+  `COALESCE(agent_id, '')`. Message timestamp ties use `rowid`.
+- **Remote replicas (open, #1318):** gate on `libsql-remote-replica` and use
+  the configured replica connection to delegate writes to the primary.
+  `LibSqlBackend::shared_db()` exposes `sync()` and `sync_until()` to pull
+  frames. These calls cannot publish direct local file edits. The importer
+  still needs to verify committed rows and search results independently on
+  the primary and a freshly synchronized replica, then repeat after restart.
 - **Phase 2 — BND-1 (low priority, #1318):** an empty imported document is
   never stamped `indexed_at`, so each identical re-import re-runs the
   `updated_at = NOW()` arm for it. Redundant write only; the projection and

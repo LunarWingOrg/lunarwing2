@@ -260,8 +260,9 @@ works immediately, even with NULL embeddings. An identical indexed re-import
 keeps the existing chunks. Internal engine runtime and mission paths are excluded.
 
 **Managed default:** mt-admin renders a PostgreSQL tenant without embedding
-settings. The importer reads only the provisioned tenant environment. With
-no `EMBEDDING_ENABLED=true`, it makes no embedding requests. Configure the
+settings. The importer reads only the provisioned tenant environment. It
+enables embeddings for `true`, `1`, `yes` or `on`, ignoring case and surrounding
+whitespace. Otherwise it makes no embedding requests. Configure the
 tenant's embedding provider and model for runtime backfill, including when
 settings or credentials are stored in the database or require the LunarWing
 Cloud session. Startup processes up to 100 missing vectors per backfill pass.
@@ -280,11 +281,10 @@ produce warnings and leave NULL vectors for backfill.
 **Still refused, with the reason traced.** Managed imports require PostgreSQL.
 The loader refuses `libsql`, `turso`, `sqlite`, any non-canonical
 `DATABASE_BACKEND` and remote replicas (`LIBSQL_URL`), even with `--force`.
-`hermes_kawarimi/libsql_path.py` is the single place that classifies a tenant
-env and lists what is still missing, so the refusal shrinks as prerequisites
-land instead of staying a bare backend string. `libsql_path_tests.py` holds the
-controls: PostgreSQL acceptance is unchanged, and every unsupported shape stays
-fail-closed.
+`hermes_kawarimi/libsql_path.py` classifies the tenant environment, lists
+missing prerequisites and reports differences in embedding settings.
+`libsql_path_tests.py` checks PostgreSQL acceptance and refusal of unsupported
+configurations.
 
 ### 1. Provisioning — mt-admin cannot create a libSQL tenant
 
@@ -308,71 +308,90 @@ To provision the intended backend, mt-admin would need:
 - a libSQL quiesce verb, because the daemon owns the database file and a writer
   must not race populate. `start-pg` / `stop-pg` are PostgreSQL-only today.
 
-Until then the loader refuses **before** provisioning whenever a tenant env
-already selects libSQL (the `--force` reuse path in `loader.preflight`), and
-again after `add-tenant` renders a PostgreSQL env. Because mt-admin renders
-PostgreSQL first, the post-provision check can never see a libSQL env — the
-pre-provision check on an existing tenant is the only one that can fire.
+For `--force` reuse, `loader.preflight` checks the existing environment and
+refuses libSQL **before** provisioning. The loader also checks the rendered
+environment after provisioning, before starting the daemon.
 
 ### 2. Writes — what a vector-index-compatible writer must do
 
-The runtime creates the index itself: `LibSqlBackend::run_migrations`
-(`ic/src/db/libsql/mod.rs:389`) calls
-`workspace::resolve_embedding_dimension`, then `ensure_vector_index`
-(`ic/src/db/libsql/workspace.rs:105`) rebuilds `memory_chunks` with
-`embedding F32_BLOB(N)` and creates
+`LibSqlBackend::run_migrations` (`ic/src/db/libsql/mod.rs:402–407`) calls
+`workspace::resolve_embedding_dimension` before persisted settings are available.
+The migration reads the raw environment values without trimming whitespace:
+
+1. `EMBEDDING_ENABLED` must be `true` (ASCII case-insensitive) or `1`.
+   Otherwise the migration skips vector index setup. The importer also accepts
+   `yes` and `on`. The assessment flags that difference and skips dimension
+   diagnostics when both sides disable embeddings.
+2. A positive `EMBEDDING_DIMENSION` that parses as Rust `usize` takes precedence:
+   optional `+`, ASCII decimal digits, within the host's unsigned pointer range.
+   Zero, negative values, overflow and invalid syntax fall back to the default
+   for the exact `EMBEDDING_MODEL` name. The importer skips embedding for a
+   non-positive dimension. Python also accepts `3_84` as 384, while the
+   migration falls back to 1024 for `mxbai-embed-large`.
+3. `ensure_vector_index` (`ic/src/db/libsql/workspace.rs:121–126`) checks
+   `1..=65536` **after** resolution. For example, 65537 parses successfully
+   and then fails index setup.
+
+When the stored dimension changes, `ensure_vector_index` rebuilds
+`memory_chunks` with `embedding F32_BLOB(N)` and creates
 `idx_memory_chunks_embedding ON memory_chunks(libsql_vector_idx(embedding))`.
-Search then needs that index: `vector_top_k('idx_memory_chunks_embedding', …)`
-(`ic/src/db/libsql/workspace.rs:1381`) falls back to FTS-only when it is absent.
+Vector search uses this index via `vector_top_k`; when the index is absent,
+search falls back to full text.
 
 A writer that keeps the index valid must therefore:
 
-- bind the embedding as exactly `N * 4` little-endian f32 bytes — the same
-  encoding `insert_chunk` / `replace_chunks` use (`libsql::Value::Blob` over
-  `f.to_le_bytes()`). `F32_BLOB(N)` enforces the byte length at the libSQL
-  level, and `ensure_vector_index` NULLs any row whose `length(embedding)`
-  differs;
+- bind each non-NULL embedding as `N * 4` little-endian f32 bytes, matching
+  `insert_chunk` and `replace_chunks`. `F32_BLOB(N)` declares the shape.
+  The vector index checks the dimension on insert. For example, an unindexed
+  `F32_BLOB(3)` accepts an eight-byte blob, but the index rejects its two
+  components. Only a rebuild clears wrong-length embeddings to NULL; if the
+  stored dimension already matches, setup returns without scanning the rows
+  (`ic/src/db/libsql/workspace.rs:148–154,209–224`);
 - write through a libSQL engine. Python's standard `sqlite3` driver does not
   provide `libsql_vector_idx()`, so an index created by the daemon cannot be
-  maintained from it, and no libSQL driver is declared in `requirements.txt`;
-- resolve `N` the way the runtime does — `EMBEDDING_ENABLED` must be `true` or
-  `1`, then a positive `EMBEDDING_DIMENSION`, else
-  `default_dimension_for_model(EMBEDDING_MODEL)`. `libsql_path` mirrors this
-  and flags the two divergences it found: the importer's own truthy set also
-  accepts `yes`/`on`, and a non-positive `EMBEDDING_DIMENSION` makes the
-  importer refuse to embed while the runtime falls back to the model default.
-  Neither can affect a PostgreSQL tenant, whose V9 migration left `embedding` as
-  an unconstrained `vector` and dropped the HNSW index.
+  maintained from it, and no libSQL driver is declared in `requirements.txt`.
 
-The existing writers are also PostgreSQL-dialect only, which is why they cannot
-simply be pointed at libSQL:
+These diagnostics leave PostgreSQL imports unchanged. The pinned libSQL
+engine supports `ON CONFLICT … DO UPDATE` and `IS DISTINCT FROM`. The writer
+still needs the following changes:
 
-| Writer | PostgreSQL-only construct | libSQL shape |
+| Writer | Current PostgreSQL path | libSQL requirement |
 |---|---|---|
 | `_populate`, `_insert_secrets` | `psycopg2`; `secrets_ops.insert_secret` is psycopg2 too | needs a libSQL driver |
-| all writers | `%s` placeholders, `ON CONFLICT DO UPDATE`, `IS DISTINCT FROM`, `NOW()`, `::vector` | `?` placeholders, `strftime`, `F32_BLOB` |
+| SQL and parameter binding | `%s` placeholders, `NOW()`, `::vector` | `?` placeholders, `strftime`, f32 blobs |
 | `_wait_for_schema` | `to_regclass('public.memory_documents')` | `sqlite_master` |
 | `_prior_message_orders` | `id::text`, `= ANY(%s::timestamptz[])`, `FOR UPDATE` | no `FOR UPDATE`; rowid tie-breaker |
 | `_write_messages` | `RETURNING write_order` | **no `write_order` column** — migration 29 only adds an index, so the tie-breaker is the implicit rowid |
-| `_write_memory_docs` | `ON CONFLICT (user_id, agent_id, path)` | enforced by `idx_memory_documents_unique_path(user_id, COALESCE(agent_id, ''), path)`, which that conflict target does **not** match (verified: the insert raises `UNIQUE constraint failed: index 'idx_memory_documents_unique_path'`) |
+| `_write_memory_docs` | `ON CONFLICT (user_id, agent_id, path)` | target `idx_memory_documents_unique_path` for NULL-agent imports |
 
-The last row is the one that would break an identical re-import first: PostgreSQL
-V21 uses `UNIQUE NULLS NOT DISTINCT (user_id, agent_id, path)`, which the
-conflict target does match, while libSQL needs
+PostgreSQL V21 uses `UNIQUE NULLS NOT DISTINCT (user_id, agent_id, path)`.
+The libSQL table's plain unique constraint treats NULLs as distinct. A repeat
+import with `agent_id IS NULL` conflicts on the separate expression index
+(`ic/src/db/libsql_migrations.rs:204–219`), so the upsert must target
 `ON CONFLICT (user_id, COALESCE(agent_id, ''), path)`.
 
-### 3. Remote replica — synchronization cannot be verified yet
+### 3. Remote replica — write to the primary and verify a fresh replica
 
 A replica needs `LIBSQL_URL` **and** `LIBSQL_AUTH_TOKEN`
 (`ic/src/config/database.rs:153`; `from_config_parts` errors when the token is
 missing). `LibSqlBackend::new_remote_replica` exists only behind the non-default
 `libsql-remote-replica` cargo feature, because the libsql 0.6.0 remote chain
 carries accepted RustSec advisories (`ic/deny.toml`, WI#331/WI#418); a default
-build fails closed rather than silently going local-only. The backend exposes no
-sync primitive at all, so there is nothing to call from the daemon to force or
-observe a push. Verification therefore has to be out-of-band until that changes:
-read the remote (or a second replica) after populate and compare row counts and
-chunk `id`s per `document_id`, then repeat after a daemon restart.
+build refuses the replica. The importer currently has no replica write or
+verification step. The required sequence is:
+
+1. Open the configured remote replica through `LibSqlBackend::from_config_parts`.
+   Run the import transaction through that connection so the driver delegates
+   writes to the primary. Wait for commit there. Editing the local file directly
+   cannot publish rows to the primary through a later sync.
+2. Open an independent replica at a fresh path. `LibSqlBackend::shared_db()`
+   exposes the `libsql::Database` handle. Its `sync()` pulls frames from the
+   primary; use `sync_until(index)` when the writer has a replication index
+   for the commit (`ic/vendor/libsql/src/database.rs:333–350,402–412`).
+3. Compare a direct read of the primary with the fresh replica: check tenant
+   and agent scope, document counts, chunk IDs per document and search results.
+   Repeat the independent comparison after a daemon restart. A successful
+   pull alone cannot establish that the intended rows reached the primary.
 
 ### What lands the support
 
@@ -380,8 +399,8 @@ chunk `id`s per `document_id`, then repeat after a daemon restart.
 2. A libSQL writer module (driver, `?` placeholders, `F32_BLOB` blobs, the
    libSQL conflict target, a rowid-based message tie-breaker) with its own
    populate transaction.
-3. `libsql-remote-replica` builds for the rehearsal host, plus an out-of-band
-   replica comparison step.
+3. `libsql-remote-replica` builds for the rehearsal host, delegated writes and
+   an independent comparison of the primary and a fresh replica.
 4. Positive tests for deliberate provisioning, indexed vector writes and replica
    visibility, keeping the seven existing refusal controls in
    `loader_tests.py::BackendSelectionTest`.

@@ -1,9 +1,8 @@
 """The managed libSQL import path: what it needs, and why it is still refused.
 
-The importer supports PostgreSQL only. This module is the single place that
-decides *why* a libSQL tenant cannot be populated yet, so the refusal is
-traceable instead of a bare ``DATABASE_BACKEND=postgres`` string, and so the
-gap list shrinks automatically as the prerequisites land.
+The importer supports PostgreSQL only. This module reports the outstanding
+prerequisites and any differences between the importer's embedding settings
+and the libSQL migration.
 
 Three independent prerequisites gate a managed libSQL import:
 
@@ -12,16 +11,16 @@ Three independent prerequisites gate a managed libSQL import:
    unconditionally, and the only database lifecycle verbs (``start-pg`` /
    ``stop-pg``) are PostgreSQL-only, so no managed tenant can be created with a
    libSQL backend.
-2. **Vector-index-compatible writes.** The runtime creates
+2. **Vector-index-compatible writes.** With embeddings enabled, the runtime sets up
    ``idx_memory_chunks_embedding`` over ``libsql_vector_idx(embedding)`` with an
-   ``F32_BLOB(N)`` column during ``run_migrations()``. A writer must bind
-   exactly ``N * 4`` little-endian f32 bytes through a libSQL engine; Python's
-   standard ``sqlite3`` driver does not provide ``libsql_vector_idx()`` and
+   ``F32_BLOB(N)`` column during ``run_migrations()``. The index checks vector
+   dimensions on insert. A writer must bind exactly ``N * 4`` little-endian
+   f32 bytes through a libSQL engine; Python's standard ``sqlite3`` driver
    cannot maintain that index.
-3. **Replica verification.** A remote replica needs the non-default
-   ``libsql-remote-replica`` cargo feature (WI#331) and a sync primitive. The
-   backend exposes no sync call, so synchronization cannot be verified from the
-   daemon side.
+3. **Replica verification.** With the non-default ``libsql-remote-replica``
+   feature (WI#331), the driver delegates writes to the primary. The database
+   handle returned by ``LibSqlBackend::shared_db()`` can pull frames from it.
+   The importer still needs a remote writer and independent verification.
 
 Nothing here writes to a database. It classifies a tenant env and reports the
 blocking conditions, which keeps unsupported imports fail-closed.
@@ -29,15 +28,16 @@ blocking conditions, which keeps unsupported imports fail-closed.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 
 from hermes_kawarimi import embeddings as embeddings_module
 
-# The runtime treats only these as "enabled" (ic/src/db/libsql/workspace.rs
-# resolve_embedding_dimension). The importer's own _bool is looser, so an
-# operator value such as "yes" would embed chunks against a tenant whose vector
-# index was never created.
+# ic/src/db/libsql/workspace.rs resolves a positive usize first, then
+# ensure_vector_index checks the separate index size limit.
 RUNTIME_TRUE = ("true", "1")
+_USIZE_MAX = 2 * sys.maxsize + 1
+MAX_INDEX_DIMENSION = 65_536
 
 # The runtime's dimension fallback chain is EMBEDDING_DIMENSION (only when it
 # parses and is > 0), then default_dimension_for_model(EMBEDDING_MODEL).
@@ -57,30 +57,36 @@ UNKNOWN = "unknown"
 _RUNTIME_POSTGRES = ("postgres", "postgresql", "pg")
 _RUNTIME_LIBSQL = ("libsql", "turso", "sqlite")
 
-# Static, verified gaps. Each names the file that has to change.
+# Prerequisites shared by local and replicated libSQL tenants.
 PROVISION_GAPS = (
-    "mt-admin has no backend option: ic/scripts/mt-admin-lib/06-env-generation.sh "
-    "renders DATABASE_BACKEND=postgres and a PostgreSQL DATABASE_URL for every tenant",
-    "mt-admin's only database lifecycle verbs (start-pg / stop-pg) are "
-    "PostgreSQL-only, so the populate window cannot be reached for a libSQL tenant",
-    "no libSQL tenant env (LIBSQL_PATH / LIBSQL_URL / LIBSQL_AUTH_TOKEN) is "
-    "rendered, and no secret-bearing token path exists for it",
+    (
+        "mt-admin has no backend option: ic/scripts/mt-admin-lib/06-env-generation.sh "
+        "renders DATABASE_BACKEND=postgres and a PostgreSQL DATABASE_URL for every tenant"
+    ),
+    "mt-admin needs a libSQL equivalent of the start-pg / stop-pg populate window",
+    "mt-admin needs to render LIBSQL_PATH / LIBSQL_URL and deliver LIBSQL_AUTH_TOKEN securely",
 )
 
 WRITE_GAPS = (
-    "the populate path is psycopg2-only (loader._populate, loader._insert_secrets "
-    "via lunarwing_mt_onboard.secrets_ops.insert_secret)",
-    "no libSQL driver is declared in hermes_kawarimi/requirements.txt, and "
-    "Python's standard sqlite3 cannot maintain libsql_vector_idx()",
-    "PostgreSQL-only SQL in the writers: %s placeholders, ON CONFLICT DO UPDATE, "
-    "IS DISTINCT FROM, ::vector casts, NOW(), to_regclass, id::text, "
-    "= ANY(%s::timestamptz[]), FOR UPDATE and RETURNING write_order",
-    "libSQL has no conversation_messages.write_order column (migration 29 only "
-    "adds an index; the tie-breaker is the implicit rowid), so the message "
-    "reconciliation in loader._write_messages needs its own dialect",
-    "libSQL memory_documents uniqueness is the expression index "
-    "idx_memory_documents_unique_path(user_id, COALESCE(agent_id, ''), path), "
-    "which ON CONFLICT (user_id, agent_id, path) does not match",
+    "loader._populate and loader._insert_secrets depend on psycopg2",
+    (
+        "no libSQL driver is declared in hermes_kawarimi/requirements.txt, and "
+        "Python's standard sqlite3 cannot maintain libsql_vector_idx()"
+    ),
+    (
+        "the writers use psycopg2 %s placeholders and PostgreSQL constructs: "
+        "::vector casts, NOW(), to_regclass, id::text, = ANY(%s::timestamptz[]) "
+        "and FOR UPDATE"
+    ),
+    (
+        "libSQL has no conversation_messages.write_order column; "
+        "loader._write_messages must break timestamp ties using rowid"
+    ),
+    (
+        "for a NULL agent_id, libSQL enforces memory_documents uniqueness through "
+        "idx_memory_documents_unique_path(user_id, COALESCE(agent_id, ''), path), "
+        "which ON CONFLICT (user_id, agent_id, path) does not match"
+    ),
 )
 
 
@@ -106,7 +112,9 @@ class Assessment:
         """A single operator-facing reason, or None when the env is supported."""
         if self.supported:
             return None
-        parts = [f"managed imports require DATABASE_BACKEND={POSTGRES}; refusing to populate"]
+        parts = [
+            f"managed imports require DATABASE_BACKEND={POSTGRES}; refusing to populate"
+        ]
         if self.backend == LIBSQL_REMOTE:
             parts.append("libSQL remote replicas are unsupported")
         elif self.backend == LIBSQL_LOCAL:
@@ -143,59 +151,63 @@ def classify(env: dict[str, str]) -> str:
     return UNKNOWN
 
 
+def _positive_usize(raw: str) -> int | None:
+    """Match Rust's positive ``str::parse::<usize>()`` values on this host."""
+    value = 0
+    for digit in raw.removeprefix("+"):
+        if not "0" <= digit <= "9":
+            return None
+        value = value * 10 + int(digit)
+        if value > _USIZE_MAX:
+            return None
+    return value or None
+
+
 def vector_index_dimension(env: dict[str, str]) -> int | None:
-    """The dimension the runtime's ``ensure_vector_index()`` would use.
+    """The dimension passed to ``ensure_vector_index()``, before its range check.
 
     Mirrors ``ic/src/db/libsql/workspace.rs::resolve_embedding_dimension``:
     embeddings must be enabled, an explicit positive ``EMBEDDING_DIMENSION``
     wins, otherwise the model's default dimension applies. ``None`` means the
-    runtime creates no vector index at all.
+    migration skips index setup. Rust reads the raw values without trimming.
     """
-    enabled = env.get("EMBEDDING_ENABLED", "").strip()
+    enabled = env.get("EMBEDDING_ENABLED", "")
     if enabled.lower() not in RUNTIME_TRUE:
         return None
-    explicit = env.get("EMBEDDING_DIMENSION", "").strip()
-    if explicit:
-        try:
-            parsed = int(explicit)
-        except ValueError:
-            parsed = 0
-        if parsed > 0:
-            return parsed
-    model = env.get("EMBEDDING_MODEL", "").strip() or DEFAULT_MODEL
+    explicit = _positive_usize(env.get("EMBEDDING_DIMENSION", ""))
+    if explicit is not None:
+        return explicit
+    model = env.get("EMBEDDING_MODEL", DEFAULT_MODEL)
     return embeddings_module.default_dimension_for_model(model)
 
 
 def parity_errors(env: dict[str, str]) -> list[str]:
-    """Env values the runtime and the importer would read differently."""
-    errors: list[str] = []
-    raw_enabled = env.get("EMBEDDING_ENABLED", "").strip()
-    if raw_enabled and raw_enabled.lower() not in RUNTIME_TRUE:
-        errors.append(
-            f"EMBEDDING_ENABLED={raw_enabled!r} is not a runtime truthy value "
-            "(the runtime accepts only 'true'/'1'), so the importer would embed "
-            "chunks against a vector index that is never created"
-        )
-    raw_dimension = env.get("EMBEDDING_DIMENSION", "").strip()
-    if raw_dimension:
-        try:
-            parsed = int(raw_dimension)
-        except ValueError:
-            parsed = 1  # unparseable: both sides fall back to the model default
-        if parsed < 1:
-            errors.append(
-                f"EMBEDDING_DIMENSION={raw_dimension!r} is not positive: the runtime "
-                "falls back to the model default while the importer refuses to embed"
-            )
+    """Compare the importer settings with libSQL migration and index setup."""
+    importer = embeddings_module.settings_from_env(env)
     runtime_dim = vector_index_dimension(env)
-    if runtime_dim is not None:
-        importer_dim = embeddings_module.settings_from_env(env).dimension
-        if importer_dim != runtime_dim:
+    errors = []
+    if runtime_dim is None:
+        if importer.enabled:
             errors.append(
-                f"vector index dimension {runtime_dim} (runtime) does not match the "
-                f"importer's {importer_dim}; an F32_BLOB({runtime_dim}) column would "
-                "reject the written vectors"
+                f"EMBEDDING_ENABLED={env['EMBEDDING_ENABLED']!r} enables embeddings in "
+                "the importer but the libSQL migration skips vector index setup "
+                "(expected 'true' or '1' without surrounding whitespace)"
             )
+    elif runtime_dim > MAX_INDEX_DIMENSION:
+        errors.append(
+            f"ensure_vector_index rejects dimension {runtime_dim} outside "
+            f"1..={MAX_INDEX_DIMENSION}"
+        )
+    elif importer.dimension < 1:
+        errors.append(
+            f"EMBEDDING_DIMENSION={importer.dimension} is not positive: the importer "
+            f"skips embedding while the migration uses the model default {runtime_dim}"
+        )
+    elif importer.dimension != runtime_dim:
+        errors.append(
+            f"vector index dimension {runtime_dim} does not match the importer's "
+            f"{importer.dimension}; libsql_vector_idx rejects mismatched vectors on insert"
+        )
     return errors
 
 
@@ -204,14 +216,21 @@ def replica_gaps(env: dict[str, str]) -> list[str]:
     if not env.get("LIBSQL_URL", "").strip():
         return []
     gaps = [
-        "a remote replica requires the non-default cargo feature "
-        "libsql-remote-replica (WI#331), which default builds do not compile in "
-        "because the libsql 0.6.0 remote chain carries accepted RustSec advisories",
-        "the backend exposes no sync primitive, so replica synchronization cannot "
-        "be verified from the daemon; an out-of-band read of the remote is required",
+        (
+            "a remote replica requires the non-default cargo feature "
+            "libsql-remote-replica (WI#331), which default builds do not compile in "
+            "because the libsql 0.6.0 remote chain carries accepted RustSec advisories"
+        ),
+        (
+            "the importer must delegate writes to the primary and independently compare "
+            "a fresh replica with it after commit and restart; sync() and sync_until() "
+            "on LibSqlBackend::shared_db() pull frames and cannot publish local file edits"
+        ),
     ]
     if not env.get("LIBSQL_AUTH_TOKEN", "").strip():
-        gaps.append("LIBSQL_URL is set without LIBSQL_AUTH_TOKEN, which the runtime rejects")
+        gaps.append(
+            "LIBSQL_URL is set without LIBSQL_AUTH_TOKEN, which the runtime rejects"
+        )
     return gaps
 
 
