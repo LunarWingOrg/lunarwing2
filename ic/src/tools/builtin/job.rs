@@ -3895,8 +3895,114 @@ mod tests {
         assert!(props.contains_key("title")); // safety: test
         assert!(props.contains_key("description")); // safety: test
         assert!(props.contains_key("max_iterations")); // safety: test
+        assert!(props.contains_key("dispatch_key")); // safety: test
         assert!(!props.contains_key("wait")); // safety: test
         assert!(!props.contains_key("mode")); // safety: test
+    }
+
+    /// WI#1330: the local description must describe the asynchronous dispatch
+    /// contract and the replay key, not the removed 30-second ceiling.
+    #[test]
+    fn local_description_documents_async_dispatch_and_replay_key() {
+        let manager = Arc::new(ContextManager::new(5));
+        let tool = CreateJobTool::new(manager);
+
+        let description = tool.description();
+        assert!(!description.contains("30-second")); // safety: test
+        assert!(description.contains("dispatch_key")); // safety: test
+        assert!(description.contains("cancel_job")); // safety: test
+    }
+
+    /// WI#1330: `dispatch_key` is optional, trimmed, and bounded.
+    #[test]
+    fn local_dispatch_key_parsing() {
+        assert_eq!(local_dispatch_key(&serde_json::json!({})).unwrap(), None); // safety: test
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({"dispatch_key": null})).unwrap(), // safety: test
+            None
+        );
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({"dispatch_key": "   "})).unwrap(), // safety: test
+            None
+        );
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({"dispatch_key": " k1 "})).unwrap(), // safety: test
+            Some("k1".to_string())
+        );
+        assert!(local_dispatch_key(&serde_json::json!({"dispatch_key": 7})).is_err()); // safety: test
+        assert!(
+            local_dispatch_key(&serde_json::json!({
+                "dispatch_key": "x".repeat(MAX_DISPATCH_KEY_LEN + 1)
+            }))
+            .is_err()
+        ); // safety: test
+    }
+
+    /// WI#1330: a replay of the same logical submission returns the job the
+    /// first call created; a distinct submission still gets its own ID; a key
+    /// reused for a different request is rejected.
+    #[tokio::test]
+    async fn unscheduled_dispatch_key_replay_returns_original_job() {
+        let manager = Arc::new(ContextManager::new(5));
+        let tool = CreateJobTool::new(Arc::clone(&manager));
+        let ctx = JobContext::default();
+
+        let first = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Replay job",
+                    "description": "do the work",
+                    "dispatch_key": "submit-1",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(); // safety: test
+        let first_id = first.result["job_id"].as_str().unwrap().to_string(); // safety: test
+        assert_eq!(first.result["replayed"], serde_json::json!(false)); // safety: test
+
+        let replay = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Replay job",
+                    "description": "do the work",
+                    "dispatch_key": "submit-1",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(); // safety: test
+        assert_eq!(replay.result["job_id"].as_str().unwrap(), first_id); // safety: test
+        assert_eq!(replay.result["replayed"], serde_json::json!(true)); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 1); // safety: test
+
+        // A separate intentional submission with identical text gets its own ID.
+        let separate = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Replay job",
+                    "description": "do the work",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(); // safety: test
+        assert_ne!(separate.result["job_id"].as_str().unwrap(), first_id); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 2); // safety: test
+
+        // Reusing the key for a different request is an error, not a silent reuse.
+        let conflict = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Different job",
+                    "description": "different work",
+                    "dispatch_key": "submit-1",
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(conflict.is_err()); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 2); // safety: test
     }
 
     /// WI#325: the cron_mission tool surfaces the supervisor/owner gate errors
@@ -3963,7 +4069,11 @@ mod tests {
                 .contains("call this create_job tool directly")
         );
         assert!(tool.description().contains("not extensions, MCP servers"));
-        assert!(tool.description().contains("30-second local-job default"));
+        assert!(
+            tool.description()
+                .contains("the local-job tool ceiling does not apply")
+        );
+        assert!(!tool.description().contains("30-second"));
         assert!(
             tool.description()
                 .contains("default to asynchronous dispatch")
@@ -5504,13 +5614,39 @@ mod tests {
         );
     }
 
+    /// WI#1330: the local branch shares the long-job ceiling. A dispatch that
+    /// legitimately runs past 30 seconds must not fail the tool call.
     #[test]
-    fn test_execution_timeout_sandbox() {
+    fn test_execution_timeout_local_uses_long_job_ceiling() {
         let manager = Arc::new(ContextManager::new(5));
 
-        // Without sandbox: default timeout
+        // Without sandbox and without external workers.
         let tool = CreateJobTool::new(Arc::clone(&manager));
-        assert_eq!(tool.execution_timeout(), Duration::from_secs(30)); // safety: test
+        assert_eq!(tool.execution_timeout(), LONG_JOB_TOOL_TIMEOUT); // safety: test
+        assert!(tool.execution_timeout() > Duration::from_secs(30)); // safety: test
+    }
+
+    /// WI#1330: sandbox and external-worker deadlines are untouched.
+    #[test]
+    fn test_execution_timeout_sandbox_and_external_workers_unchanged() {
+        use crate::config::ExternalWorkerConfig;
+
+        let manager = Arc::new(ContextManager::new(5));
+
+        let workers = Arc::new(ExternalWorkerManager::new(vec![ExternalWorkerConfig {
+            timeout_ms: 900_000,
+            ..ExternalWorkerConfig::test_config("opencode", "ws://127.0.0.1:20007/ws/agent")
+        }]));
+        let external =
+            CreateJobTool::new(Arc::clone(&manager)).with_external_workers(workers, None);
+        assert_eq!(external.execution_timeout(), Duration::from_secs(960)); // safety: test
+
+        let short = Arc::new(ExternalWorkerManager::new(vec![ExternalWorkerConfig {
+            timeout_ms: 60_000,
+            ..ExternalWorkerConfig::test_config("opencode", "ws://127.0.0.1:20007/ws/agent")
+        }]));
+        let bounded = CreateJobTool::new(manager).with_external_workers(short, None);
+        assert_eq!(bounded.execution_timeout(), LONG_JOB_TOOL_TIMEOUT); // safety: test
     }
 
     #[tokio::test]
