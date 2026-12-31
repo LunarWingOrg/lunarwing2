@@ -61,38 +61,45 @@
 # naive-use guard.
 #
 # One environment variable is forced on every start (WI#609, !2398 AAV-1;
-# WI#785 AGN-2; WI#947; WI#984). OPENCODE_FLAGS pins off Console event
-# watches, the Console artifact publisher, MCP-provided skills, machine paths,
-# home memory and per-project config overlays (the six from v2.4.2), plus the
-# v2.4.3 browser-stream tunnel and Code Mode agents, plus the five v2.5.1
-# surfaces (WI#1159). MCP skills are another
-# remote instruction channel, machine paths can act on another machine's
-# files and processes, the memory/overlay surfaces add persistent instructions
-# and configuration, browser_stream_tunnel is a remote-desktop relay path the
-# worker must not open for itself (WI#357), and codemode_agents lets one
-# script fan out nested jobs and model spend the lane did not request. The
-# v2.5.1 additions are env_secrets (write-only secrets injected into shell
-# commands), identities (a provider or remote MCP server sends a named
-# identity's token as a bearer token), litellm (a second provider sign-in
-# path), mcp_apps (an MCP server's interactive app calling that server's
-# tools) and codemode_repl (Code Mode declarations persisted across
-# execute calls).
+# WI#785 AGN-2; WI#947; WI#984; WI#1312). OPENCODE_FLAGS pins off Console event
+# watches, the Console artifact publisher, machine paths, home memory and
+# per-project config overlays (the six from v2.4.2, minus MCP-provided skills),
+# plus the v2.4.3 browser-stream tunnel and Code Mode agents, plus the v2.5.1
+# surfaces that still have a flag (mcp_apps and codemode_repl), plus the two
+# v2.7.0 provider sign-ins (portkey and bifrost). Machine paths can act on
+# another machine's files and processes, the memory/overlay surfaces add
+# persistent instructions and configuration, browser_stream_tunnel is a
+# remote-desktop relay path the worker must not open for itself (WI#357),
+# codemode_agents lets one script fan out nested jobs and model spend the lane
+# did not request, mcp_apps is an MCP server's interactive app calling that
+# server's tools, codemode_repl keeps Code Mode declarations across execute
+# calls, and portkey/bifrost are alternative provider sign-in paths around the
+# lane's own endpoint.
+#
+# v2.7.0 removed the mcp_skills, identities, litellm and env_secrets flags, so
+# their negatives would be silent no-ops here (upstream ignores an unknown
+# OPENCODE_FLAGS entry). MCP skills, configured identities and LiteLLM sign-in
+# are therefore compiled out of the image at their own decision points
+# (scripts/compile_out_remote_tunnel.py, WI#1312); env_secrets was removed
+# upstream and nothing reads its table.
 # Upstream resolves a flag from OPENCODE_FLAGS first (a comma-separated list),
-# then from `experimental.<key>` or all_flags in the highest-priority
-# applicable config document, which can be a project's own opencode.json in
-# the task-writable workspace, then from the channel default. A leading `-`
-# turns a flag off, so this value keeps all thirteen off whatever the caller's
-# environment or a workspace file says. It replaces the inherited value
-# instead of extending it: the lane runs with no flag opt-ins, so
-# OPENCODE_FLAGS=all must not survive. An operator's own `-<key>` entries are
-# dropped with it; the wrapper owns this variable.
+# then from `experimental.<key>` in the highest-priority applicable config
+# document that sets that key, then from all_flags in the highest-priority
+# document that sets all_flags, then from the channel default. That document
+# can be a project's own opencode.json in the task-writable workspace, so at
+# v2.7.0 an unrelated project flag no longer suppresses an inherited global
+# one; a leading `-` here still outranks both. This value keeps all eleven off
+# whatever the caller's environment or a workspace file says. It replaces the
+# inherited value instead of extending it: the lane runs with no flag opt-ins,
+# so OPENCODE_FLAGS=all must not survive. An operator's own `-<key>` entries
+# are dropped with it; the wrapper owns this variable.
 #
 # v2.4.2 removed `mcp_events` as a flag and made event negotiation
 # unconditional, so the old negative is deliberately gone. The builder now
 # compiles that negotiation to `events: false` instead. `automations` also
 # stopped being a flag; the root-owned managed config pins it false above
 # every workspace document. exposure_policy_assert.py rejects any negative
-# that is absent from the reviewed v2.5.1 registry, so a future removal fails
+# that is absent from the reviewed v2.7.0 registry, so a future removal fails
 # closed instead of becoming another silent no-op.
 #
 # What this does not cover: each pin gates only its own surface — not what a
@@ -194,5 +201,5 @@ for arg in "$@"; do
 done
 [ "$want_host" = 0 ] || refuse "--hostname" "missing value — the worker's opencode server must bind loopback only"
 
-export OPENCODE_FLAGS="-console_watches,-artifacts,-mcp_skills,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-env_secrets,-identities,-litellm,-mcp_apps,-codemode_repl"
+export OPENCODE_FLAGS="-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl"
 exec "$REAL_OPENCODE" "$@"

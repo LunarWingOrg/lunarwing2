@@ -14,7 +14,7 @@ Assertions (opencode2 lane):
   2. config/opencode2.json pins "update": "disable".
   3. config/opencode2.json carries the shell deny rules for the
      self-exposure subcommands (control 2, config layer), and sets neither
-     experimental.all_flags nor any pinned-off v2.5.1 registry flag. Every
+     experimental.all_flags nor any pinned-off v2.7.0 registry flag. Every
      negative in the wrapper pin must name a reviewed registry key (WI#947):
      a removed flag fails instead of passing as a silent no-op.
   4. entrypoint.sh starts the server with a password and a loopback default
@@ -26,7 +26,7 @@ Assertions (opencode2 lane):
      service/pair subcommands, the --service flag, every --hostname
      occurrence, and `auth login` with an http(s) target (the well-known
      remote-config registration, WI#750) (control 2, wrapper layer). It also forces
-     the reviewed thirteen-negative OPENCODE_FLAGS pin right before it execs the real
+     the reviewed eleven-negative OPENCODE_FLAGS pin right before it execs the real
      binary (WI#609, !2398 AAV-1; WI#785 AGN-2; WI#947): those two statements
      must be the last two code lines, and no other code line may launch the
      binary or touch the variable.
@@ -97,71 +97,79 @@ OPENTUNNEL_MARKERS = (b"opentunnel.xyz", b"@opentunnel/client", b"@opentunnel/pr
 # sync with sessionPermissions() in scripts/opencode_task_executor.ts.
 REQUIRED_SHELL_DENIES = tuple(f"*opencode {sub} *" for sub in ("service", "pair", "serve"))
 
-# WI#947/WI#984/WI#1159: the complete v2.5.1 registry.
+# WI#947/WI#984/WI#1159/WI#1312: the complete v2.7.0 registry.
 # compile_out_remote_tunnel.py parses the real registry and its test asserts
 # that both copies stay identical.
 REVIEWED_FLAGS = (
     "artifacts",
+    "bifrost",
     "browser_stream_tunnel",
     "codemode_agents",
     "codemode_repl",
-    "compaction_jobs",
     "console_watches",
-    "env_secrets",
     "full_codemode",
     "home_memory",
-    "identities",
-    "litellm",
     "machines",
     "mcp_apps",
-    "mcp_skills",
     "media_blob",
     "model_promotions",
     "model_speeds",
-    "opencode_api",
+    "portkey",
     "project_overlay",
     "rich_media",
+    "session_asset",
+    "side_threads",
+    "sidebar_multi_select",
     "sqlite_fts",
     "todo",
+    "tool_updates",
 )
 # Explicit negatives outrank every workspace config document. Keep the two
 # existing Console surfaces off, close the four instruction/machine/
 # persistence paths that experimental.all_flags could otherwise open, pin
-# off the v2.4.4 browser-stream relay and Code Mode agent fan-out, and close
-# the five v2.5.1 surfaces the review found reachable from a workspace
-# document or the `all` wildcard:
-#   env_secrets   — write-only environment secrets injected into shell
-#                   commands; a workspace document could name a secret and
-#                   have it injected into every shell the agent runs.
-#   identities    — lets a provider or remote MCP server name an identity and
-#                   send its token as a bearer token; an outbound credential
-#                   channel the lane did not configure.
-#   litellm       — offers a new provider sign-in (proxy or key) and loads
-#                   the models it allows; an alternative provider path
-#                   around the lane's own endpoint.
+# off the v2.4.4 browser-stream relay and Code Mode agent fan-out, keep the
+# v2.5.1 surfaces that still have a flag, and close the two v2.7.0 provider
+# sign-ins a workspace document or the `all` wildcard could otherwise open:
+#   portkey      — offers Portkey in /connect and loads the models its key can
+#                  use from its Model Catalog; an alternative provider path
+#                  around the lane's own endpoint.
+#   bifrost      — offers Bifrost in /connect and loads the models a Bifrost
+#                  virtual key can use from the gateway; the same class of
+#                  alternative provider path.
+# The four v2.5.1 additions the review found reachable keep their flags and
+# stay pinned:
 #   mcp_apps      — renders an MCP server's interactive app in a frame that
 #                   can call that server's tools; app-only tools are hidden
 #                   from the model, so it changes what a server can do.
 #   codemode_repl — keeps Code Mode declarations alive across execute calls,
 #                   persisted to SQLite; persistent state across tasks.
-# The remaining v2.5.1 additions keep their release-channel defaults and are
-# not pinned: model_promotions (model-picker metadata), rich_media (TUI
-# video display; no server surface in this lane) and full_codemode's new
-# codemode_repl dependency above.
-# mcp_events and automations are deliberately absent: neither is a registry
-# key at v2.5.1; their controls are the compile-out and managed setting.
+# v2.7.0 removed the mcp_skills, identities, litellm and env_secrets flags, so
+# they are deliberately absent here: a wrapper negative for a flag that no
+# longer exists is a silent no-op. MCP skills, configured identities and
+# LiteLLM sign-in are compiled out at their own decision points instead
+# (scripts/compile_out_remote_tunnel.py, WI#1312); env_secrets was removed
+# upstream and nothing reads its table. The remaining v2.5.1 additions keep
+# their release-channel defaults and are not pinned: model_promotions
+# (model-picker metadata), rich_media (TUI video display; no server surface in
+# this lane) and full_codemode's codemode_repl dependency above.
+# The v2.7.0 additions session_asset (a read-only session asset index),
+# tool_updates (in-place tool updates on supporting models), side_threads and
+# sidebar_multi_select (client-side /btw threads and sidebar selection) keep
+# their release-channel defaults: none opens a new outbound channel or a
+# remote instruction source.
+# mcp_events, automations and opencode_api are deliberately absent: none is a
+# registry key at v2.7.0; their controls are the compile-out, the managed
+# setting, and the session permission rule.
 PINNED_OFF_FLAGS = (
     "console_watches",
     "artifacts",
-    "mcp_skills",
     "machines",
     "home_memory",
     "project_overlay",
     "browser_stream_tunnel",
     "codemode_agents",
-    "env_secrets",
-    "identities",
-    "litellm",
+    "portkey",
+    "bifrost",
     "mcp_apps",
     "codemode_repl",
 )
@@ -172,7 +180,7 @@ REAL_BINARY_PATH = "/usr/local/lib/opencode2/opencode"
 # SHA-256 over the wrapper's code lines (comments and blank lines stripped),
 # so ANY code edit — including one the shape checks below do not name — needs
 # a review of this checker in the same commit (WI#609 ABH-2).
-WRAPPER_CODE_DIGEST = "74c5ab86ad642564c47b6fab60cdc9d6c559ceb7faf6b05b3b015fbc4315309d"
+WRAPPER_CODE_DIGEST = "ac27f85967acb1d99230751dcf8ad84302b5484abe090301c0f1997240d71350"
 # Shell features that can make the wrapper's tail unreachable or change what
 # its last two lines mean. The wrapper needs none of them. Dot-sourcing is
 # refused wherever it appears, not only at a line start.
@@ -419,9 +427,9 @@ def check(message: str) -> None:
 
 
 def check_flag_registry() -> None:
-    """Reject a wrapper negative that v2.5.1 would silently ignore."""
+    """Reject a wrapper negative that v2.7.0 would silently ignore."""
     if len(set(REVIEWED_FLAGS)) != len(REVIEWED_FLAGS):
-        fail("the reviewed v2.5.1 flag registry contains a duplicate key")
+        fail("the reviewed v2.7.0 flag registry contains a duplicate key")
         return
     unknown = sorted(set(PINNED_OFF_FLAGS) - set(REVIEWED_FLAGS))
     if unknown:
@@ -429,7 +437,7 @@ def check_flag_registry() -> None:
              "upstream ignores unknown OPENCODE_FLAGS entries; re-read the registry "
              "and replace the control before bumping (WI#947)")
         return
-    check(f"wrapper pin names only reviewed v2.5.1 registry keys: {list(PINNED_OFF_FLAGS)}")
+    check(f"wrapper pin names only reviewed v2.7.0 registry keys: {list(PINNED_OFF_FLAGS)}")
 
 
 def check_config(lane: pathlib.Path, config_name: str, is_v2: bool) -> None:
