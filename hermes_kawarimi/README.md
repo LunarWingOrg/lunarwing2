@@ -277,11 +277,114 @@ produce warnings and leave NULL vectors for backfill.
 
 ## libSQL tenants
 
-**Deferred under #1318.** Managed imports require PostgreSQL. The loader
-refuses `libsql`, `turso`, `sqlite` and remote replicas (`LIBSQL_URL`), even
-with `--force`. Supporting them requires a provisioning path, a writer that
-maintains the runtime's `libsql_vector_idx()` index and verified replica sync.
-Python's standard SQLite driver cannot maintain that index.
+**Still refused, with the reason traced.** Managed imports require PostgreSQL.
+The loader refuses `libsql`, `turso`, `sqlite`, any non-canonical
+`DATABASE_BACKEND` and remote replicas (`LIBSQL_URL`), even with `--force`.
+`hermes_kawarimi/libsql_path.py` is the single place that classifies a tenant
+env and lists what is still missing, so the refusal shrinks as prerequisites
+land instead of staying a bare backend string. `libsql_path_tests.py` holds the
+controls: PostgreSQL acceptance is unchanged, and every unsupported shape stays
+fail-closed.
+
+### 1. Provisioning — mt-admin cannot create a libSQL tenant
+
+`ic/scripts/mt-admin-lib/06-env-generation.sh:1641` renders
+`DATABASE_BACKEND=postgres` and a PostgreSQL `DATABASE_URL` into every tenant
+env, unconditionally. There is no backend option on `add-tenant`
+(`ic/scripts/lunarwing-mt-admin.sh:330`) and no libSQL env render at all, so
+`LIBSQL_PATH` / `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` never reach a managed tenant.
+The only database lifecycle verbs are `start-pg` / `stop-pg`
+(`ic/scripts/lunarwing-mt-admin.sh:574`), so the populate window the loader needs
+(`stop-writers` → `stop-tenant` → `start-pg`) has no libSQL equivalent.
+
+To provision the intended backend, mt-admin would need:
+
+- a backend choice on `add-tenant` (or an explicit `LUNARWING_MT_DATABASE_BACKEND`)
+  that renders `DATABASE_BACKEND=libsql`, `LIBSQL_PATH=<state dir>/lunarwing.db`
+  (`ic/src/config/database.rs::default_libsql_path` uses
+  `LUNARWING_BASE_DIR/lunarwing.db`) and, for a replica, `LIBSQL_URL` plus a
+  `LIBSQL_AUTH_TOKEN` delivered through the existing secret-bearing env path —
+  never argv;
+- a libSQL quiesce verb, because the daemon owns the database file and a writer
+  must not race populate. `start-pg` / `stop-pg` are PostgreSQL-only today.
+
+Until then the loader refuses **before** provisioning whenever a tenant env
+already selects libSQL (the `--force` reuse path in `loader.preflight`), and
+again after `add-tenant` renders a PostgreSQL env. Because mt-admin renders
+PostgreSQL first, the post-provision check can never see a libSQL env — the
+pre-provision check on an existing tenant is the only one that can fire.
+
+### 2. Writes — what a vector-index-compatible writer must do
+
+The runtime creates the index itself: `LibSqlBackend::run_migrations`
+(`ic/src/db/libsql/mod.rs:389`) calls
+`workspace::resolve_embedding_dimension`, then `ensure_vector_index`
+(`ic/src/db/libsql/workspace.rs:105`) rebuilds `memory_chunks` with
+`embedding F32_BLOB(N)` and creates
+`idx_memory_chunks_embedding ON memory_chunks(libsql_vector_idx(embedding))`.
+Search then needs that index: `vector_top_k('idx_memory_chunks_embedding', …)`
+(`ic/src/db/libsql/workspace.rs:1381`) falls back to FTS-only when it is absent.
+
+A writer that keeps the index valid must therefore:
+
+- bind the embedding as exactly `N * 4` little-endian f32 bytes — the same
+  encoding `insert_chunk` / `replace_chunks` use (`libsql::Value::Blob` over
+  `f.to_le_bytes()`). `F32_BLOB(N)` enforces the byte length at the libSQL
+  level, and `ensure_vector_index` NULLs any row whose `length(embedding)`
+  differs;
+- write through a libSQL engine. Python's standard `sqlite3` driver does not
+  provide `libsql_vector_idx()`, so an index created by the daemon cannot be
+  maintained from it, and no libSQL driver is declared in `requirements.txt`;
+- resolve `N` the way the runtime does — `EMBEDDING_ENABLED` must be `true` or
+  `1`, then a positive `EMBEDDING_DIMENSION`, else
+  `default_dimension_for_model(EMBEDDING_MODEL)`. `libsql_path` mirrors this
+  and flags the two divergences it found: the importer's own truthy set also
+  accepts `yes`/`on`, and a non-positive `EMBEDDING_DIMENSION` makes the
+  importer refuse to embed while the runtime falls back to the model default.
+  Neither can affect a PostgreSQL tenant, whose V9 migration left `embedding` as
+  an unconstrained `vector` and dropped the HNSW index.
+
+The existing writers are also PostgreSQL-dialect only, which is why they cannot
+simply be pointed at libSQL:
+
+| Writer | PostgreSQL-only construct | libSQL shape |
+|---|---|---|
+| `_populate`, `_insert_secrets` | `psycopg2`; `secrets_ops.insert_secret` is psycopg2 too | needs a libSQL driver |
+| all writers | `%s` placeholders, `ON CONFLICT DO UPDATE`, `IS DISTINCT FROM`, `NOW()`, `::vector` | `?` placeholders, `strftime`, `F32_BLOB` |
+| `_wait_for_schema` | `to_regclass('public.memory_documents')` | `sqlite_master` |
+| `_prior_message_orders` | `id::text`, `= ANY(%s::timestamptz[])`, `FOR UPDATE` | no `FOR UPDATE`; rowid tie-breaker |
+| `_write_messages` | `RETURNING write_order` | **no `write_order` column** — migration 29 only adds an index, so the tie-breaker is the implicit rowid |
+| `_write_memory_docs` | `ON CONFLICT (user_id, agent_id, path)` | enforced by `idx_memory_documents_unique_path(user_id, COALESCE(agent_id, ''), path)`, which that conflict target does **not** match (verified: the insert raises `UNIQUE constraint failed: index 'idx_memory_documents_unique_path'`) |
+
+The last row is the one that would break an identical re-import first: PostgreSQL
+V21 uses `UNIQUE NULLS NOT DISTINCT (user_id, agent_id, path)`, which the
+conflict target does match, while libSQL needs
+`ON CONFLICT (user_id, COALESCE(agent_id, ''), path)`.
+
+### 3. Remote replica — synchronization cannot be verified yet
+
+A replica needs `LIBSQL_URL` **and** `LIBSQL_AUTH_TOKEN`
+(`ic/src/config/database.rs:153`; `from_config_parts` errors when the token is
+missing). `LibSqlBackend::new_remote_replica` exists only behind the non-default
+`libsql-remote-replica` cargo feature, because the libsql 0.6.0 remote chain
+carries accepted RustSec advisories (`ic/deny.toml`, WI#331/WI#418); a default
+build fails closed rather than silently going local-only. The backend exposes no
+sync primitive at all, so there is nothing to call from the daemon to force or
+observe a push. Verification therefore has to be out-of-band until that changes:
+read the remote (or a second replica) after populate and compare row counts and
+chunk `id`s per `document_id`, then repeat after a daemon restart.
+
+### What lands the support
+
+1. mt-admin backend option + libSQL env render + a libSQL quiesce verb.
+2. A libSQL writer module (driver, `?` placeholders, `F32_BLOB` blobs, the
+   libSQL conflict target, a rowid-based message tie-breaker) with its own
+   populate transaction.
+3. `libsql-remote-replica` builds for the rehearsal host, plus an out-of-band
+   replica comparison step.
+4. Positive tests for deliberate provisioning, indexed vector writes and replica
+   visibility, keeping the seven existing refusal controls in
+   `loader_tests.py::BackendSelectionTest`.
 
 ## Workspace files
 
@@ -672,6 +775,19 @@ searchable text instead of leaving it behind. A row that fails to rebuild
 stays pending and is reported in the daemon log; startup follow-up does not
 silently treat it as complete.
 
+### BND-1 (low priority, tracked under #1318)
+
+An **empty** imported document never gets `indexed_at` stamped: `_write_chunks`
+returns early when `chunk_document` yields no text, so the stamp is skipped
+while the row stays `indexed_at IS NULL`. `_write_memory_docs` treats a `NULL`
+marker as stale on every run, so each identical re-import re-executes the
+`UPDATE ... SET updated_at = NOW()` arm for that row. The body, the metadata and
+the chunk projection are unchanged; only the timestamp moves. It is a redundant
+write, not a correctness problem — boot repair skips empty documents, so nothing
+churns at runtime. Fixing it means stamping `indexed_at` for a document that
+owns no chunks, which would change what `repair_stale_index_at_boot` considers
+eligible and needs its own review.
+
 ### Reconciling an import that was already affected
 
 Imports performed **before** this fix are not repaired automatically: their
@@ -821,7 +937,9 @@ a silent skip and never an executed payload.
 - **A Mem0 API read needs an operator-named endpoint.** Without
   `--mem0-api-base` a `platform` / self-hosted store is still reported as not
   carried; the home's own `MEM0_HOST` is deliberately not used.
-- **Managed imports are PostgreSQL-only.** See [libSQL tenants](#libsql-tenants).
+- **Managed imports are PostgreSQL-only.** The refusal is fail-closed and the
+  missing provisioning, writer and replica prerequisites are traced in
+  [libSQL tenants](#libsql-tenants).
 - **Imported jobs are inert.** A card is history: cancelling or restarting it
   through the job API will not find a scheduler runtime, because the work was
   never LunarWing's.
@@ -829,6 +947,11 @@ a silent skip and never an executed payload.
   compares the original Hermes manifest with the installed one, and the
   budget check models discovery and the two selectors separately. Neither
   proves a live tenant selected a skill; that still needs a tenant rehearsal.
+- **The supervised skill rehearsal has not run.** It needs a disposable tenant
+  and separate approval, and this run had neither: the only registered tenant
+  is `dash`. Staging without `--start`, reconciling workspace and provider
+  warnings and invoking a benign skill under supervision remain open under
+  #1318.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
   linear in the collection (about 8s for 7,000 points on the reference host),
   and a Mem0 API read is linear in the store's page count.
