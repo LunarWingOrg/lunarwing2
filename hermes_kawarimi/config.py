@@ -44,12 +44,20 @@ class ImportPlan:
     copy_dirs: str = ""
     # Operator-approved Mem0 API base URL. "" means no API read at all.
     mem0_api_base: str = ""
+    # Database backend mt-admin provisions for the tenant: "postgres" (default)
+    # or "libsql-local". An empty value means the mt-admin default.
+    database_backend: str = ""
 
     def validate(self) -> str | None:
         if not self.tenant.strip():
             return "tenant name is required"
         if self.with_nanocode:
             return "Nanocode worker is retired; remove it from the saved import plan"
+        if self.database_backend.strip() not in ("", "postgres", "libsql-local"):
+            return (
+                f"unsupported database backend {self.database_backend!r}: mt-admin "
+                "provisions 'postgres' or 'libsql-local' only"
+            )
         # Reuse the mt-admin-compatible name rules; imported lazily so this
         # module stays importable without the sibling package present.
         try:
@@ -78,6 +86,7 @@ class ImportPlan:
             "include_archived": self.include_archived,
             "copy_dirs": self.copy_dirs,
             "mem0_api_base": self.mem0_api_base,
+            "database_backend": self.database_backend,
         }
 
     def copy_dir_list(self) -> list[str]:
@@ -127,6 +136,7 @@ class ImportPlan:
             include_archived=_bool(data.get("include_archived", False)),
             copy_dirs=_str(data.get("copy_dirs", "")),
             mem0_api_base=_str(data.get("mem0_api_base", "")),
+            database_backend=_str(data.get("database_backend", "")),
         )
 
     @classmethod
