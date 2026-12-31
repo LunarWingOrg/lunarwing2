@@ -21,9 +21,8 @@ set -euo pipefail
 #  3. never treat an unselected lane as a failure, and never silently skip an
 #     inspect failure.
 #
-# Everything is stubbed after sourcing: no registry, runtime, container or
-# tenant account is touched, and no network request is made (curl is replaced
-# by a PATH shim for the gateway cases).
+# The real setup and selection helpers use fixture files. Runtime and gateway
+# calls are stubbed; no host registry, container, tenant or network is needed.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MT_ADMIN="$SCRIPT_DIR/../lunarwing-mt-admin.sh"
@@ -52,7 +51,7 @@ require_cmd() { return 0; }
 # control row red. Section 13 runs the real helpers in a child shell with its
 # own PATH, so the gate itself is still exercised end to end.
 postsmoke_resolve_runtime() { printf 'podman'; }
-postsmoke_runtime_available() { return 0; }
+postsmoke_has_executable() { return 0; }
 
 GATEWAY_PORT=20000
 ports_get() {  # <tenant> <slot>
@@ -561,8 +560,8 @@ fi
 #        tools the row needs. The container runtime and curl are recorders, so a
 #        row can assert that NOTHING was probed.
 #
-#        Each row asserts the command's own exit status, the prerequisite line,
-#        zero gateway calls, zero container calls and no verdict line.
+#        Failure cases assert the command's own exit status, the prerequisite
+#        line on stderr, zero gateway calls, zero container calls and no verdict.
 
 # Tools the shipped code paths need; a row's PATH is this directory plus its own
 # bin/, so "jq missing" really means jq is not reachable.
@@ -592,14 +591,16 @@ main postsmoke-probe "$@"
 CHILD
 chmod +x "$fixture/real-gate.sh"
 
-# <case> <jq: yes|no> <docker: yes|no> <podman: yes|no> <saved: name or ->
+# <case> <jq> <docker> <podman> <saved: name or ->
 #          <override: name or -> <selected worker: yes|no> [init: systemd|openrc]
+# Each tool is executable (yes), absent (no) or a regular file with mode 0644 (nonexec).
 # Runs `main postsmoke-probe acorn` against the real helpers and sets REAL_RC,
-# REAL_OUT, GATEWAY_CALLS, CONTAINER_CALLS.
+# REAL_OUT, REAL_ERR, GATEWAY_CALLS, CONTAINER_CALLS.
 run_real_setup() {
-  local row_case="$1" want_jq="$2" want_docker="$3" want_podman="$4"
+  local row_case="$1"
+  local -A tools=([jq]="$2" [docker]="$3" [podman]="$4")
   local saved="$5" override="$6" selected="$7" init="${8:-systemd}"
-  local root="$fixture/real/$row_case" bin registry rt
+  local root="$fixture/real/$row_case" bin registry tool rt
   bin="$root/bin"
   registry="$root/ports.json"
   rm -rf "$root"
@@ -610,14 +611,18 @@ run_real_setup() {
   # init's preflight path.
   : > "$root/init/$init-marker"
 
-  if [[ "$want_jq" == yes ]]; then ln -s /usr/bin/jq "$bin/jq"; fi
-  # A present runtime is a recorder that answers a running container: reaching it
+  # Create the non-executable files separately; never chmod the real jq symlink.
+  for tool in jq docker podman; do
+    if [[ "${tools[$tool]}" == nonexec ]]; then
+      : > "$bin/$tool"
+      chmod 0644 "$bin/$tool"
+    fi
+  done
+  if [[ "${tools[jq]}" == yes ]]; then ln -s /usr/bin/jq "$bin/jq"; fi
+  # An executable runtime is a recorder that answers a running container: reaching it
   # at all means a surface was probed, which a setup failure must never do.
   for rt in docker podman; do
-    case "$rt" in
-      docker) [[ "$want_docker" == yes ]] || continue ;;
-      podman) [[ "$want_podman" == yes ]] || continue ;;
-    esac
+    [[ "${tools[$rt]}" == yes ]] || continue
     { printf '#!/bin/sh\nprintf "%s %%s\\n" "$*" >> "%s"\n' "$rt" "$root/container.log"
       printf 'case "$*" in *inspect*) printf "true\\n" ;; esac\nexit 0\n'
     } > "$bin/$rt"
@@ -654,23 +659,21 @@ run_real_setup() {
   if [[ "$override" != "-" ]]; then env_args+=("LUNARWING_CONTAINER_RUNTIME=$override"); fi
 
   REAL_RC=0
-  REAL_OUT="$(env -i "${env_args[@]}" /usr/bin/bash "$fixture/real-gate.sh" acorn 2>&1)" || REAL_RC=$?
+  REAL_OUT="$(env -i "${env_args[@]}" /usr/bin/bash "$fixture/real-gate.sh" acorn 2>"$root/stderr")" || REAL_RC=$?
+  REAL_ERR="$(<"$root/stderr")"
   GATEWAY_CALLS="$(wc -l < "$root/gateway.log" | tr -d '[:space:]')"
   CONTAINER_CALLS="$(wc -l < "$root/container.log" | tr -d '[:space:]')"
 }
 
 # A setup failure must name the missing prerequisite, exit 2 and probe nothing.
 assert_setup_failure() {  # <label> <expected stderr substring> <row>
-  local label="$1" needle="$2" row="$3"
-  if ((REAL_RC == 2)) \
-      && [[ "$REAL_OUT" == *"$needle"* ]] \
-      && [[ "$REAL_OUT" != *"post-smoke verdict"* ]] \
-      && [[ "$REAL_OUT" != *"HEALTHY:"* ]] \
-      && [[ "$REAL_OUT" != *"UNHEALTHY:"* ]] \
-      && ((GATEWAY_CALLS == 0)) && ((CONTAINER_CALLS == 0)); then
+  local label="$1" needle="$2" row="$3" output="$REAL_OUT$REAL_ERR"
+  if ((REAL_RC == 2 && GATEWAY_CALLS == 0 && CONTAINER_CALLS == 0)) \
+      && [[ "$REAL_ERR" == *"$needle"* ]] \
+      && [[ "$output" != *"post-smoke verdict"* && "$output" != *HEALTHY* && "$output" != *REGRESSED* ]]; then
     pass "$label ($row)"
   else
-    fail "$label ($row; rc=$REAL_RC, gateway=$GATEWAY_CALLS, container=$CONTAINER_CALLS, out: $REAL_OUT)"
+    fail "$label ($row; rc=$REAL_RC, gateway=$GATEWAY_CALLS, container=$CONTAINER_CALLS, out: $REAL_OUT, err: $REAL_ERR)"
   fi
 }
 
@@ -710,7 +713,41 @@ for init in systemd openrc; do
   done
 done
 
-# 13d. Controls: detection is untouched. A present podman with no docker still
+# 13d. Bash can resolve a mode-0644 file on PATH. Deny execute permission to
+#      one prerequisite at a time, keeping the other usable. As in 13c, seed
+#      the explicit choice to avoid any attempt to persist it on the host.
+check_setup_permissions() {  # <runtime> <choice> <init> <selected>
+  local rt="$1" choice="$2" init="$3" selected="$4" saved=- override=-
+  local row="$choice-$rt-$init-$selected"
+  local -A runtimes=([docker]=no [podman]=no)
+  case "$choice" in
+    saved) saved="$rt" ;;
+    explicit) saved="$rt"; override="$rt" ;;
+  esac
+
+  runtimes[$rt]=yes
+  run_real_setup "nonexec-jq-$row" nonexec "${runtimes[docker]}" "${runtimes[podman]}" \
+    "$saved" "$override" "$selected" "$init"
+  assert_setup_failure "non-executable jq is exit 2 before registry lookup" \
+    "post-smoke probe could not run: jq is unavailable" "$row"
+
+  runtimes[$rt]=nonexec
+  run_real_setup "nonexec-runtime-$row" yes "${runtimes[docker]}" "${runtimes[podman]}" \
+    "$saved" "$override" "$selected" "$init"
+  assert_setup_failure "non-executable $rt is exit 2 before any probe" \
+    "container runtime '$rt' has no executable on PATH" "$row"
+}
+for init in systemd openrc; do
+  for selected in no yes; do
+    for rt in docker podman; do
+      for choice in auto saved explicit; do
+        check_setup_permissions "$rt" "$choice" "$init" "$selected"
+      done
+    done
+  done
+done
+
+# 13e. Controls: detection is untouched. A present podman with no docker still
 #      auto-resolves, and a saved choice whose executable exists still probes the
 #      selected lane, so the verdict is unchanged by this item.
 run_real_setup "podman-present" yes no yes - - no systemd
@@ -730,7 +767,7 @@ else
   fail "a saved runtime whose executable exists still probes the selected lane (rc=$REAL_RC, gateway=$GATEWAY_CALLS, container=$CONTAINER_CALLS, out: $REAL_OUT)"
 fi
 
-# 13e. The dispatch boundary is untouched: bad usage still exits 1, never 2.
+# 13f. The dispatch boundary is untouched: bad usage still exits 1, never 2.
 run_real_setup "bad-usage" yes no yes - - no systemd
 REAL_RC=0
 REAL_OUT="$(env -i "PATH=$fixture/real/bad-usage/bin:$TOOLS_DIR" \

@@ -16,8 +16,8 @@
 # harness (or an operator) runs AFTER the smokes, whose verdict distinguishes
 # "passed readiness then degraded" from a clean pass.
 #
-# Read-only by construction: nothing here starts, stops, restarts or rewrites a
-# container, unit, registry entry or file. Every observation is bounded.
+# The probe leaves tenant state untouched. Before it runs, the dispatcher
+# can persist an explicit LUNARWING_CONTAINER_RUNTIME choice for the host.
 #
 # Two probe directions, deliberately:
 #
@@ -212,15 +212,12 @@ postsmoke_resolve_runtime() {
   printf '%s' "$rt"
 }
 
-# True when the resolved runtime has an executable on PATH.
-#
-# A saved or explicitly selected choice is a NAME, not a proof:
-# `detect_container_runtime` returns it without checking that the binary is
-# still installed, so a removed executable used to reach inspect/exec and turn
-# a setup failure into an inspect failure (exit 1) or a clean pass (exit 0).
-postsmoke_runtime_available() {  # <runtime>
-  [[ -n "${1:-}" ]] || return 1
-  command -v "$1" >/dev/null 2>&1
+# Bash can report a non-executable file for `command -v`. Check the file
+# itself for both jq and the chosen runtime without contacting a daemon.
+postsmoke_has_executable() {  # <command>
+  local path
+  path="$(type -P "$1")" || return 1
+  [[ -f "$path" && -x "$path" ]]
 }
 
 # Report the first missing prerequisite on stderr and return 2. No gateway and
@@ -234,7 +231,7 @@ postsmoke_runtime_available() {  # <runtime>
 # masked by whatever the registry lookup answers.
 postsmoke_setup_gate() {  # <tenant>
   local name="$1" rt=""
-  if ! command -v jq >/dev/null 2>&1; then
+  if ! postsmoke_has_executable jq; then
     say "post-smoke probe could not run: jq is unavailable" >&2
     return 2
   fi
@@ -242,7 +239,7 @@ postsmoke_setup_gate() {  # <tenant>
     say "post-smoke probe could not run: no container runtime available (docker/podman could not be resolved)" >&2
     return 2
   fi
-  if ! postsmoke_runtime_available "$rt"; then
+  if ! postsmoke_has_executable "$rt"; then
     say "post-smoke probe could not run: container runtime '$rt' has no executable on PATH" >&2
     return 2
   fi
