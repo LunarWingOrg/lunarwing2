@@ -127,8 +127,11 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   `--start` and saving a plan are separate choices.
   The live path (psycopg2/root) is imported lazily so dry-run needs neither.
 - **Owner-scope continuity is inherent** (all rows minted under the tenant owner).
-- **PostgreSQL only.** mt-admin provisions PostgreSQL. Local libSQL and
-  `LIBSQL_URL` replicas are refused before population, including on reuse.
+- **PostgreSQL only.** mt-admin provisions PostgreSQL. Local libSQL,
+  non-canonical `DATABASE_BACKEND` values and `LIBSQL_URL` replicas are refused
+  before population, including on reuse. `hermes_kawarimi/libsql_path.py` owns
+  the classification and the list of open prerequisites, so the refusal stays
+  fail-closed and its reason shrinks as prerequisites land.
 - **Secrets never on argv**; reuse the runtime-matching crypto; secret names
   validated (`^[a-zA-Z0-9_/-]+$`).
 - **Idempotent** re-import: deterministic `uuid5` + `ON CONFLICT DO UPDATE`
@@ -195,7 +198,19 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   enabled. Explicit tenant env settings can enable import-time embeddings.
   Invalid vectors and provider failures leave NULL vectors with a warning.
 - **Phase 2 — libSQL (open, #1318):** requires managed provisioning, a writer
-  compatible with the runtime vector index and verified replica sync.
+  compatible with the runtime vector index and verified replica sync. Traced in
+  `hermes_kawarimi/README.md` ("libSQL tenants"): mt-admin renders
+  `DATABASE_BACKEND=postgres` unconditionally and has no libSQL quiesce verb; a
+  writer must bind `N * 4` little-endian f32 bytes into `F32_BLOB(N)` through a
+  libSQL engine (standard `sqlite3` cannot maintain `libsql_vector_idx()`) and
+  needs its own dialect for the `idx_memory_documents_unique_path` conflict
+  target and the missing `conversation_messages.write_order` column; a replica
+  needs the non-default `libsql-remote-replica` feature and an out-of-band sync
+  check, since the backend exposes no sync primitive.
+- **Phase 2 — BND-1 (low priority, #1318):** an empty imported document is
+  never stamped `indexed_at`, so each identical re-import re-runs the
+  `updated_at = NOW()` arm for it. Redundant write only; the projection and
+  body are unchanged.
 - **Phase 2 — workspace files:** `<home>/workspace` and `--copy-dir` share a
   budget and destination. The copier skips source links and known credentials,
   refuses path collisions and leaves existing tenant files and modes intact.
@@ -207,7 +222,8 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   results are reported and local facts are preserved.
 - **Still deferred:** Hermes `skills/` (executable) → LunarWing wasm tools;
   secret decrypt-verify in the loader; supervised verification of tenant
-  skill selection and execution (#1318).
+  skill selection and execution (#1318) — the rehearsal needs a disposable
+  tenant and separate approval, and no authorized tenant was available.
 
 ## 8. Open questions
 
