@@ -31,7 +31,7 @@ pub use coordination::{
     valid_coordination_agent_id,
 };
 pub use coordination_task::{
-    CoordTaskLedger, CoordTaskHook, TaskDiagnostics, TaskRecord, TaskShareLimits, TaskState,
+    CoordTaskHook, CoordTaskLedger, TaskDiagnostics, TaskRecord, TaskShareLimits, TaskState,
 };
 pub use hook::{Hook, HookContext, HookError, HookEvent, HookFailureMode, HookOutcome, HookPoint};
 pub use registry::HookRegistry;

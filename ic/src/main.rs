@@ -765,24 +765,21 @@ async fn async_main() -> anyhow::Result<()> {
     // tenant saw in the room; the room transcript stays the shared truth.
     let coordination_task_ledger = (coordination_config.is_actionable()
         && coordination_config.task_share_enabled)
-        .then(|| {
-            std::sync::Arc::new(lunarwing::hooks::CoordTaskLedger::with_default_path())
-        });
-    let coordination_task_diagnostics = coordination_config.is_actionable().then(|| {
-        std::sync::Arc::new(lunarwing::hooks::TaskDiagnostics::default())
-    });
+        .then(|| std::sync::Arc::new(lunarwing::hooks::CoordTaskLedger::with_default_path()));
+    let coordination_task_diagnostics = coordination_config
+        .is_actionable()
+        .then(|| std::sync::Arc::new(lunarwing::hooks::TaskDiagnostics::default()));
     // WI#1081 design 2: room presence is an advisory local snapshot. The
     // daemon's live coordination transport is the installable XMPP channel,
     // which exposes no presence surface, so this starts empty and election
     // falls back to the v1 hash ranking until an adapter feeds it.
-    let coordination_presence = coordination_config.is_actionable().then(|| {
-        std::sync::Arc::new(lunarwing::hooks::CoordinationPresence::new())
-    });
-    let coordination_presence_source: Option<
-        std::sync::Arc<dyn lunarwing::hooks::PresenceSource>,
-    > = coordination_presence
-        .clone()
-        .map(|presence| presence as std::sync::Arc<dyn lunarwing::hooks::PresenceSource>);
+    let coordination_presence = coordination_config
+        .is_actionable()
+        .then(|| std::sync::Arc::new(lunarwing::hooks::CoordinationPresence::new()));
+    let coordination_presence_source: Option<std::sync::Arc<dyn lunarwing::hooks::PresenceSource>> =
+        coordination_presence
+            .clone()
+            .map(|presence| presence as std::sync::Arc<dyn lunarwing::hooks::PresenceSource>);
     let coordination_summary = lunarwing::hooks::register_coordination_hooks_with_tasks(
         &components.hooks,
         coordination_config.clone(),

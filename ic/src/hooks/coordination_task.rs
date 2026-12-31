@@ -239,11 +239,12 @@ impl TaskDiagnostics {
             .enumerate()
             .map(|(index, label)| (*label, self.applied[index].load(Ordering::Relaxed)))
             .collect();
-        counts.extend(
-            ALL_REASONS
-                .iter()
-                .map(|reason| (reason.label(), self.drops[reason.index()].load(Ordering::Relaxed))),
-        );
+        counts.extend(ALL_REASONS.iter().map(|reason| {
+            (
+                reason.label(),
+                self.drops[reason.index()].load(Ordering::Relaxed),
+            )
+        }));
         counts
     }
 }
@@ -375,7 +376,11 @@ pub fn parse_task_op(content: &str, max_chars: usize) -> Result<TaskOp, TaskDrop
         .get(TASK_TAG.len() + 1..)
         .ok_or(TaskDropReason::MalformedFields)?;
     let fields: Vec<&str> = body.split('|').map(str::trim).collect();
-    let op = fields.first().copied().unwrap_or_default().to_ascii_uppercase();
+    let op = fields
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     match (op.as_str(), fields.len()) {
         ("NEW", 4) => Ok(TaskOp::New {
             task_id: required_task_id(fields[1])?,
@@ -501,7 +506,10 @@ impl CoordTaskLedger {
         }
         Self {
             path,
-            inner: Mutex::new(LedgerState { tasks, dirty: false }),
+            inner: Mutex::new(LedgerState {
+                tasks,
+                dirty: false,
+            }),
         }
     }
 
@@ -1032,9 +1040,15 @@ mod tests {
         let done =
             parse_task_op("TASK: DONE | rarity-a2c3d4 | done", 420).expect("test fixture parses");
 
-        assert_eq!(ledger.apply(CHANNEL, "rarity", &new, false), TaskApply::Applied);
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &new, false),
+            TaskApply::Applied
+        );
         // Exact replays never mutate twice.
-        assert_eq!(ledger.apply(CHANNEL, "rarity", &new, false), TaskApply::Duplicate);
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &new, false),
+            TaskApply::Duplicate
+        );
         assert_eq!(
             ledger.apply(CHANNEL, "applejack", &accept, false),
             TaskApply::Applied
@@ -1065,7 +1079,10 @@ mod tests {
             .expect("test fixture parses");
         let accept = parse_task_op("TASK: ACCEPT | rarity-a2c3d4 | @applejack", 420)
             .expect("test fixture parses");
-        assert_eq!(ledger.apply(CHANNEL, "rarity", &new, false), TaskApply::Applied);
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &new, false),
+            TaskApply::Applied
+        );
         assert_eq!(
             ledger.apply(CHANNEL, "applejack", &accept, false),
             TaskApply::Applied
@@ -1125,7 +1142,10 @@ mod tests {
         let hook = hook(Arc::new(ledger), &["rarity"]);
         let outcome = hook
             .execute(
-                &inbound("fluttershy", "TASK: NEW | rarity-a2c3d4 | @applejack | goal"),
+                &inbound(
+                    "fluttershy",
+                    "TASK: NEW | rarity-a2c3d4 | @applejack | goal",
+                ),
                 &HookContext::default(),
             )
             .await;

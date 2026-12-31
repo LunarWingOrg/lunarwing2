@@ -474,7 +474,10 @@ impl CoordinationHookConfig {
             crate::hooks::coordination_knowledge::KNOWLEDGE_SHARE_TAG,
             crate::hooks::coordination_task::TASK_TAG,
         ] {
-            if !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+            if !tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+            {
                 tags.push(tag.to_string());
             }
         }
@@ -499,7 +502,11 @@ impl CoordinationHookConfig {
                 self.task_publish_enabled,
             ),
         ] {
-            if publish_enabled && !tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+            if publish_enabled
+                && !tags
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(tag))
+            {
                 tags.push(tag.to_string());
             }
         }
@@ -1103,8 +1110,19 @@ impl EngagementPolicyHook {
         content: &str,
     ) -> Result<HookOutcome, HookError> {
         let correlation = correlation_id(channel, actor, content);
-        let elected = match self.presence.as_ref().filter(|_| self.presence_election_enabled) {
-            Some(presence) => self.elect_available(presence.as_ref(), channel, &correlation).await,
+        let mut dark_roster = false;
+        let elected = match self
+            .presence
+            .as_ref()
+            .filter(|_| self.presence_election_enabled)
+            .and_then(|presence| presence.occupants(channel))
+        {
+            Some(occupants) => {
+                self.elect_available(&occupants, channel, &correlation, &mut dark_roster)
+                    .await
+            }
+            // No presence view of this room: v1, unchanged. An adapter that has
+            // not reported a room yet must never silence its queries.
             None => elected_responder(&correlation, &self.responder_roster),
         };
         match elected {
@@ -1112,8 +1130,13 @@ impl EngagementPolicyHook {
             Some(_) => Ok(HookOutcome::reject(
                 "coord: another agent elected for query",
             )),
-            None => Ok(HookOutcome::reject(
+            // An empty room legitimately elects nobody. Only the dark-roster
+            // path escalates; an empty roster keeps v1's plain rejection.
+            None if dark_roster => Ok(HookOutcome::reject(
                 "coord: no responder available for query",
+            )),
+            None => Ok(HookOutcome::reject(
+                "coord: another agent elected for query",
             )),
         }
     }
@@ -1126,17 +1149,16 @@ impl EngagementPolicyHook {
     /// authoritative for who actually replies.
     async fn elect_available<'a>(
         &'a self,
-        presence: &dyn PresenceSource,
+        occupants: &[String],
         channel: &str,
         correlation: &str,
+        dark_roster: &mut bool,
     ) -> Option<&'a str> {
-        // No view of this room: fall back to v1 rather than guessing.
-        let occupants = presence.occupants(channel)?;
         let anyone_available = self.responder_roster.iter().any(|member| {
-            member.eq_ignore_ascii_case(&self.agent_id)
-                || roster_member_present(member, &occupants)
+            member.eq_ignore_ascii_case(&self.agent_id) || roster_member_present(member, occupants)
         });
         if !anyone_available {
+            *dark_roster = true;
             self.note_quiet_roster(channel, correlation).await;
             return None;
         }
@@ -1144,7 +1166,7 @@ impl EngagementPolicyHook {
         elected_responder_v2(
             correlation,
             &self.responder_roster,
-            &occupants,
+            occupants,
             &self.agent_id,
         )
     }
@@ -2870,10 +2892,7 @@ mod tests {
         let last = ranked[ranked.len() - 1];
         // The lowest-ranked member still answers when it is the local agent and
         // nobody else is in the room.
-        assert_eq!(
-            elected_responder_v2(&id, &roster, &[], last),
-            Some(last)
-        );
+        assert_eq!(elected_responder_v2(&id, &roster, &[], last), Some(last));
     }
 
     #[tokio::test]
@@ -2881,14 +2900,18 @@ mod tests {
         let state = test_state();
         let window = Duration::from_millis(50);
         // Nothing dark yet: no escalation.
-        assert!(state.note_roster_dark("coord@conference.example", window).await.is_none());
-        tokio::time::sleep(window * 2).await;
-        assert_eq!(
+        assert!(
             state
                 .note_roster_dark("coord@conference.example", window)
                 .await
-                .is_some(),
-            true
+                .is_none()
+        );
+        tokio::time::sleep(window * 2).await;
+        assert!(
+            state
+                .note_roster_dark("coord@conference.example", window)
+                .await
+                .is_some()
         );
         // A second unanswered query inside the dedup window must not escalate.
         assert!(
@@ -2898,7 +2921,9 @@ mod tests {
                 .is_none()
         );
         // Recovery clears the window so a later outage can escalate again.
-        state.mark_roster_available("coord@conference.example").await;
+        state
+            .mark_roster_available("coord@conference.example")
+            .await;
         assert!(
             state
                 .note_roster_dark("coord@conference.example", window)
@@ -2984,6 +3009,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_presence_view_falls_back_to_v1_election() {
+        let roster = vec!["Rarity".to_string(), "Applejack".to_string()];
+        let id = correlation_id("coord@conference.example", "operator", "QUERY: status");
+        let v1 = elected_responder(&id, &roster)
+            .expect("a non-empty roster elects someone")
+            .to_string();
+        // An adapter that has never reported this room must not silence it.
+        let presence = CoordinationPresence::new();
+        let hook = EngagementPolicyHook::new_with_roster(
+            test_state(),
+            v1.clone(),
+            vec![v1.to_ascii_lowercase()],
+            roster,
+        )
+        .with_presence_election(
+            Arc::new(presence),
+            Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
+            false,
+        );
+        let event = inbound("operator", "coord@conference.example", "QUERY: status");
+        assert!(matches!(
+            hook.execute(&event, &ctx()).await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn emptied_room_view_is_dark_roster_not_a_v1_fallback() {
+        let roster = vec!["Rarity".to_string(), "Applejack".to_string()];
+        let presence = CoordinationPresence::new();
+        presence.join("coord@conference.example", "rarity");
+        presence.leave("coord@conference.example", "rarity");
+        // A view exists and is empty: the room is dark, which is not the same
+        // as "no adapter reported this room".
+        assert_eq!(
+            presence.occupants("coord@conference.example"),
+            Some(Vec::new())
+        );
+        let hook = EngagementPolicyHook::new_with_roster(
+            test_state(),
+            "observer".to_string(),
+            vec!["observer".to_string()],
+            roster,
+        )
+        .with_presence_election(
+            Arc::new(presence),
+            Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
+            false,
+        );
+        let event = inbound("operator", "coord@conference.example", "QUERY: status");
+        assert!(matches!(
+            hook.execute(&event, &ctx()).await,
+            Ok(HookOutcome::Reject { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn task_tag_is_schema_valid_but_inert_without_publish() {
         let hook = TagSchemaHook::new(
             test_state(),
@@ -3016,16 +3098,16 @@ mod tests {
         );
         let content = "TASK: ACCEPT | rarity-a2c3d4 | @agent-1";
         assert!(matches!(
-            hook.execute(
-                &transformed("coord@conference.example", content),
-                &ctx()
-            )
-            .await,
+            hook.execute(&transformed("coord@conference.example", content), &ctx())
+                .await,
             Ok(HookOutcome::Reject { .. })
         ));
         assert!(matches!(
-            hook.execute(&outbound("peer", "coord@conference.example", content), &ctx())
-                .await,
+            hook.execute(
+                &outbound("peer", "coord@conference.example", content),
+                &ctx()
+            )
+            .await,
             Ok(HookOutcome::Reject { .. })
         ));
         let enabled = TagSchemaHook::new(
@@ -3037,10 +3119,7 @@ mod tests {
         .with_task_publish_enabled(true);
         assert!(matches!(
             enabled
-                .execute(
-                    &transformed("coord@conference.example", content),
-                    &ctx()
-                )
+                .execute(&transformed("coord@conference.example", content), &ctx())
                 .await,
             Ok(HookOutcome::Continue { .. })
         ));

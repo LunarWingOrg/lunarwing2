@@ -184,9 +184,7 @@ async fn get_task(
 }
 
 /// `GET /coord/tasks/diagnostics` — bounded, body-free applied/drop counters.
-async fn get_task_diagnostics(
-    State(state): State<CoordAdminState>,
-) -> Json<TaskDiagnosticsView> {
+async fn get_task_diagnostics(State(state): State<CoordAdminState>) -> Json<TaskDiagnosticsView> {
     let counts = state
         .task_diagnostics
         .as_ref()
@@ -771,7 +769,11 @@ mod tests {
         let client = reqwest::Client::new();
 
         // Unauthenticated reads must reject.
-        for path in ["/coord/tasks", "/coord/tasks/rarity-a2c3d4", "/coord/tasks/diagnostics"] {
+        for path in [
+            "/coord/tasks",
+            "/coord/tasks/rarity-a2c3d4",
+            "/coord/tasks/diagnostics",
+        ] {
             let resp = match client.get(format!("{base}{path}")).send().await {
                 Ok(resp) => resp,
                 Err(err) => panic!("unauthenticated GET {path} failed: {err}"),
@@ -797,9 +799,12 @@ mod tests {
         assert_eq!(tasks[0]["state"].as_str(), Some("offered"));
         assert_eq!(tasks[0]["owner"].as_str(), Some("applejack"));
 
-        let resp = match authed(&client, client.get(format!("{base}/coord/tasks/rarity-a2c3d4")))
-            .send()
-            .await
+        let resp = match authed(
+            &client,
+            client.get(format!("{base}/coord/tasks/rarity-a2c3d4")),
+        )
+        .send()
+        .await
         {
             Ok(resp) => resp,
             Err(err) => panic!("authorized GET /coord/tasks/{{id}} failed: {err}"),
@@ -807,17 +812,23 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Unknown id is a 404; a malformed id never reaches the ledger.
-        let resp = match authed(&client, client.get(format!("{base}/coord/tasks/rarity-a2c3d4x")))
-            .send()
-            .await
+        let resp = match authed(
+            &client,
+            client.get(format!("{base}/coord/tasks/rarity-a2c3d4x")),
+        )
+        .send()
+        .await
         {
             Ok(resp) => resp,
             Err(err) => panic!("authorized GET malformed task id failed: {err}"),
         };
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let resp = match authed(&client, client.get(format!("{base}/coord/tasks/other-a2c3d4")))
-            .send()
-            .await
+        let resp = match authed(
+            &client,
+            client.get(format!("{base}/coord/tasks/other-a2c3d4")),
+        )
+        .send()
+        .await
         {
             Ok(resp) => resp,
             Err(err) => panic!("authorized GET unknown task id failed: {err}"),
