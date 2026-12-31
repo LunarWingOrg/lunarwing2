@@ -947,6 +947,33 @@ assert.ok(contextPromptArgs[1].signal instanceof AbortSignal)
   }
 }
 
+// WI#1312: v2.7.0 removed the opencode_api flag (a v2.5.1 local-only flag, so a
+// release build never reached the server's own API from a Code Mode script) and
+// made it a permission action the default agent allows; it also added
+// opencode.session.create / opencode.session.prompt and gave
+// opencode.session.interrupt its own action. The session ruleset must deny all
+// four, wholly, after every allow rule.
+{
+  const rulesetSdk = makeSdk({})
+  await runTask(rulesetSdk.sdk)
+  const createInput = rulesetSdk.createArgs[0] as [
+    { permissions?: Array<{ action: string; resource: string; effect: string }> },
+  ]
+  const rules = createInput[0].permissions ?? []
+  for (const action of [
+    "opencode_api",
+    "opencode_session_create",
+    "opencode_session_prompt",
+    "opencode_session_interrupt",
+  ]) {
+    const matching = rules.filter((rule) => rule.action === action || rule.action === "*")
+    const last = matching[matching.length - 1]
+    assert.ok(last, `session ruleset must carry a rule for ${action}`)
+    assert.equal(last.resource, "*", `${action} deny must cover every resource`)
+    assert.equal(last.effect, "deny", `${action} must be wholly denied`)
+  }
+}
+
 
 // !1735 review KG-2 / !1699 JE-1: upstream v2.0.32 dropped the v2.0.24
 // `external_directory * ask` build-agent default, so workspace-external
