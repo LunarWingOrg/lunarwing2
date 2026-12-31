@@ -10,7 +10,7 @@ style as prepare_reproducible_build.py, which fails the build on drift):
 - Tunnel present (v2.0.26+): packages/cli/src/services/remote-tunnel.ts is
   replaced with a stub that fails closed (run/ensure die; hostname reports
   no tunnel so pairing degrades gracefully). The stub mirrors the v2.0.26
-  export surface, re-verified against the real v2.5.1 tree
+  export surface, re-verified against the real v2.7.0 tree
   (importers still use exactly run/ensure/hostname); if importers start
   using anything beyond it, or the module
   moves/renames (references remain but the expected path is gone), the build
@@ -31,7 +31,7 @@ is only as good as the pinned upstream source: an unknown OPENCODE_FLAGS entry
 is ignored without a word, and upstream ships a feature by deleting its flag.
 The build fails unless the parsed registry exactly equals REVIEWED_FLAGS, the
 registry, resolver facade and resolver implementation match their reviewed
-v2.5.1 digests, the removed aliases export/fallback stays absent, and the
+v2.7.0 digests, the removed aliases export/fallback stays absent, and the
 two-statement Console watch gate and wiring counts still hold. This remains a
 TEXT TRIPWIRE, necessary and not sufficient; the per-bump human re-read remains
 part of checklist item 7.
@@ -42,6 +42,15 @@ unconditional. Replace the sole production connection's `events: true` with
 handler and exposed-stream gates, and the absence of another event-enabled
 production connect call. Any drift fails before the tunnel is stubbed. `automations` is no longer
 a flag either; the root-owned managed config handles that separate control.
+
+Fourth job (WI#1312): v2.7.0 removed the `mcp_skills`, `identities` and
+`litellm` flags, so the wrapper's negatives for them became silent no-ops and
+upstream ships all three surfaces unconditionally. Each control is compiled out
+at its own decision point, restoring v2.5.1's flag-off behaviour, and every
+rewrite is anchored on the exact reviewed text: a moved, reshaped or duplicated
+call site fails the build instead of shipping the surface open. A pin that
+predates these surfaces has none of their files or references: log and pass, as
+for the tunnel.
 
 A pin that predates these surfaces has none of their files or references:
 log and pass, as for the tunnel.
@@ -112,35 +121,37 @@ MCP_CLIENT = pathlib.Path("packages/core/src/mcp/client.ts")
 # watch surface, so the three files above must be where and what we expect.
 FLAG_SURFACE_MARKERS = ("OPENCODE_FLAGS", "console_watch")
 PINNED_OFF_FLAG = "console_watches"
-# The complete v2.5.1 registry, reviewed by hand at d98c6c18. Keep identical
+# The complete v2.7.0 registry, reviewed by hand at 0bca64a0. Keep identical
 # to exposure_policy_assert.py; its suite and this suite both check the copy.
-# Removed flags (automations, mcp_events, video_generate, google_ai_plan,
-# mcp_resilience) must not remain as silent wrapper negatives. New
-# instruction/machine/persistence/credential flags are pinned off; the rest
-# keep their release-channel defaults.
+# v2.7.0 removed six keys (compaction_jobs, env_secrets, identities, litellm,
+# mcp_skills, opencode_api) and added six (bifrost, portkey, session_asset,
+# side_threads, sidebar_multi_select, tool_updates). The three removed keys the
+# wrapper pinned off are compiled out below; `opencode_api` is a permission
+# action now and `compaction_jobs` keeps its upstream default. A removed flag
+# must not remain as a silent wrapper negative.
 REVIEWED_FLAGS = (
     "artifacts",
+    "bifrost",
     "browser_stream_tunnel",
     "codemode_agents",
     "codemode_repl",
-    "compaction_jobs",
     "console_watches",
-    "env_secrets",
     "full_codemode",
     "home_memory",
-    "identities",
-    "litellm",
     "machines",
     "mcp_apps",
-    "mcp_skills",
     "media_blob",
     "model_promotions",
     "model_speeds",
-    "opencode_api",
+    "portkey",
     "project_overlay",
     "rich_media",
+    "session_asset",
+    "side_threads",
+    "sidebar_multi_select",
     "sqlite_fts",
     "todo",
+    "tool_updates",
 )
 REGISTRY_BLOCK_RE = re.compile(r"export const registry = \{(.*?)\n\} as const", re.S)
 REGISTRY_KEY_RE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_]*):", re.M)
@@ -154,8 +165,8 @@ REGISTRY_ALIAS_RE = re.compile(r"\bexport\s+const\s+aliases\b")
 # "anchor text unchanged", nothing more.
 FLAG_FILE_DIGESTS = {
     "packages/core/src/flag.ts": "f1f55f452b3fd8975da765b05aa2ae253676d39c9dffeb84ef8b1465467540ed",
-    "packages/core/src/flag/resolve.ts": "f1ac353f096591d6e23ea114dcb66e64a47f318198af589cecce9eec7cbe7c7e",
-    "packages/schema/src/config/flag.ts": "452b42760a43022fcf7fe7c2c0429625c33ee4f7a0e83e7e374a4a21339fb980",
+    "packages/core/src/flag/resolve.ts": "9c960d9930e663721c10044a2c5836df8e874ca41ed0dfa3fae7eefeca63bd46",
+    "packages/schema/src/config/flag.ts": "721936173eac153e8fd1dc70db474700bc80890fc1d7f3ced62f790432654f0d",
 }
 # The gate in the Console plugin: the first line computes `watching` from the
 # flag; the second line is its only use.
@@ -163,7 +174,7 @@ WATCH_GATE_LINES = (
     'const watching = allowed && next.remote?.watches === true && (yield* flags.enabled("console_watches"))',
     "yield* syncWatches(watching ? next.connection : undefined)",
 )
-# Counts of scanned files that name the watch wiring at v2.5.1: the Console
+# Counts of scanned files that name the watch wiring at v2.7.0: the Console
 # plugin, watches and artifacts files name `OpencodeWatches`. One scanned
 # source uses the literal `Flag.Overrides` access form: the server machine
 # handler (packages/server/src/handlers/machine.ts) READS the ambient override
@@ -194,7 +205,152 @@ MCP_CLIENT_EVENT_ANCHORS = (
     "client.getServerCapabilities()?.extensions?.[EVENTS]",
 )
 
+# ── WI#1312: the three controls v2.7.0 unflagged ────────────────────────────
+# v2.5.1 gated MCP skills, configured identities and LiteLLM sign-in behind
+# registry flags the wrapper pinned off. v2.7.0 removed all three flags and
+# ships the features unconditionally, so the wrapper's negatives became silent
+# no-ops (upstream ignores an unknown OPENCODE_FLAGS entry). Each control is
+# therefore compiled out at its own decision point, restoring v2.5.1's
+# flag-off behaviour, and every rewrite is anchored on the exact reviewed text:
+# a moved or reshaped call site fails the build instead of shipping open.
+MCP_INDEX = pathlib.Path("packages/core/src/mcp/index.ts")
+IDENTITY = pathlib.Path("packages/core/src/identity.ts")
+IDENTITY_PLUGIN = pathlib.Path("packages/core/src/config/plugin/identity.ts")
+CONFIG_PROVIDER_PLUGIN = pathlib.Path("packages/core/src/config/plugin/provider.ts")
+FOLD_PROVIDER = pathlib.Path("packages/core/src/plugin/provider/configured.ts")
+LITELLM_PLUGIN = pathlib.Path("packages/core/src/plugin/provider/litellm.ts")
 
+# (path, reviewed text, compiled-out text). Every `reviewed` string must occur
+# exactly once in the scanned tree, so a new call site fails the build.
+UNFLAGGED_CONTROL_REWRITES = (
+    # mcp_skills: the configured connection and the attach fallback both pass
+    # `skills: true`, which makes the client declare the SEP-2640 skills
+    # extension and list a remote server's skill files as instructions.
+    (
+        MCP_INDEX,
+        "                clientInfo: options?.clientInfo,\n"
+        "                skills: true,\n"
+        "                apps,\n",
+        "                clientInfo: options?.clientInfo,\n"
+        "                // LUNARWING WI#1312: the mcp_skills flag is gone at v2.7.0;\n"
+        "                // workers do not load skills an MCP server offers.\n"
+        "                skills: false,\n"
+        "                apps,\n",
+    ),
+    (
+        MCP_INDEX,
+        "          clientInfo: options?.clientInfo,\n"
+        "          skills: true,\n"
+        "        }).pipe(\n",
+        "          clientInfo: options?.clientInfo,\n"
+        "          // LUNARWING WI#1312: the mcp_skills flag is gone at v2.7.0;\n"
+        "          // workers do not load skills an MCP server offers.\n"
+        "          skills: false,\n"
+        "        }).pipe(\n",
+    ),
+    # mcp_skills: a listing saved before this control existed must not restore
+    # an MCP server's skills either.
+    (
+        MCP_INDEX,
+        "          if (saved.skills.length === 0) return { tools: saved.tools, instructions: saved.instructions, skills: [] }\n"
+        "          const { McpClient } = yield* Effect.promise(() => import(\"./client.js\"))\n"
+        "          return { tools: saved.tools, instructions: saved.instructions, skills: McpClient.decodeSkills(saved.skills) }\n",
+        "          // LUNARWING WI#1312: the mcp_skills flag is gone at v2.7.0; a listing\n"
+        "          // saved before this control existed must not restore skills either.\n"
+        "          return { tools: saved.tools, instructions: saved.instructions, skills: [] }\n",
+    ),
+    # identities: the service never resolves a configured identity, so no
+    # provider or remote MCP server can name one and send its token.
+    (
+        IDENTITY,
+        "export const configured = (entries: readonly Entry[]): Record<string, ConfigIdentity.Info> =>\n"
+        "  Object.assign({}, ...entries.flatMap((entry) => (entry.type === \"document\" ? [entry.info.identities ?? {}] : [])))\n",
+        "// LUNARWING WI#1312: the identities flag is gone at v2.7.0; no configured\n"
+        "// identity is ever resolved, so no token is fetched or sent.\n"
+        "export const configured = (_entries: readonly Entry[]): Record<string, ConfigIdentity.Info> => ({})\n",
+    ),
+    # identities: `{identity:<id>}` in a header value is left as written.
+    (
+        IDENTITY,
+        "export const referenced = (headers: Readonly<Record<string, string>> | undefined) =>\n"
+        "  new Set(Object.values(headers ?? {}).flatMap((value) => Array.from(value.matchAll(PLACEHOLDER), (m) => m[1])))\n",
+        "// LUNARWING WI#1312: no identity is referenced, so a `{identity:<id>}`\n"
+        "// placeholder in a header value is never filled in.\n"
+        "export const referenced = (_headers: Readonly<Record<string, string>> | undefined) => new Set<string>()\n",
+    ),
+    # identities: a provider that names an identity keeps its own key method.
+    (
+        CONFIG_PROVIDER_PLUGIN,
+        "        if (provider.identity && !integrations.get(integrationID)) continue\n",
+        "        // LUNARWING WI#1312: the identities flag is gone at v2.7.0; a provider\n"
+        "        // that names one keeps its own key method (v2.5.1 flag-off behaviour).\n"
+        "        if (false && provider.identity && !integrations.get(integrationID)) continue\n",
+    ),
+    # identities: no provider records the identity it names.
+    (
+        CONFIG_PROVIDER_PLUGIN,
+        "        const named = item.identity\n"
+        "        if (named)\n",
+        "        // LUNARWING WI#1312: the identities flag is gone at v2.7.0; no provider\n"
+        "        // records the identity it names.\n"
+        "        const named = false ? item.identity : undefined\n"
+        "        if (named)\n",
+    ),
+    # identities: the folded provider config carries no identity.
+    (
+        FOLD_PROVIDER,
+        "    identity: items.findLast((item) => item.identity)?.identity,\n",
+        "    // LUNARWING WI#1312: the identities flag is gone at v2.7.0; the folded\n"
+        "    // provider config never carries an identity.\n"
+        "    identity: undefined as string | undefined,\n",
+    ),
+    # identities: a remote MCP server never signs in with a named identity.
+    (
+        MCP_INDEX,
+        "      const identityOf = (config: Mcp.ServerConfig | undefined) =>\n"
+        "        config?.type === \"remote\" && config.identity ? config.identity : undefined\n",
+        "      // LUNARWING WI#1312: the identities flag is gone at v2.7.0; a remote MCP\n"
+        "      // server never signs in with a named identity (v2.5.1 flag-off behaviour).\n"
+        "      const identityOf = (_config: Mcp.ServerConfig | undefined) => undefined\n",
+    ),
+)
+
+# The identity config plugin is replaced whole by a no-op that registers no
+# identity integration and no "Sign in with <identity>" method, and so is the
+# LiteLLM plugin. Both reviewed files are anchored by digest, so any upstream
+# change fails the build instead of being half-rewritten.
+IDENTITY_PLUGIN_DIGEST = "8eaf0f5a5bf98c0c2d0bf8073e5889760f376dcda3619ef38d5a998515138c1e"
+# The LiteLLM plugin is replaced whole the same way: v2.5.1 with the flag off
+# returned before its body ran, so LiteLLM was not offered in /connect, no proxy
+# sign-in was registered and no model list was loaded.
+LITELLM_PLUGIN_DIGEST = "5721f4a375f7827357de3da0150cd505957b576a5d3fef8e2c77fd558e91163e"
+LITELLM_PLUGIN_STUB = """\
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+
+// LUNARWING WI#1312: the litellm flag is gone at v2.7.0. v2.5.1 with the flag off
+// returned before this plugin's body ran, so workers never offered LiteLLM in
+// /connect, signed in to a proxy, or loaded the models it allows; it now does
+// nothing.
+export const LiteLLMPlugin = define({
+  id: "opencode.provider.litellm",
+  effect: Effect.fn(function* (_ctx) {}),
+})
+"""
+IDENTITY_PLUGIN_STUB = """\
+export * as ConfigIdentityPlugin from "./identity.js"
+
+import { define } from "@opencode/plugin/effect/plugin"
+import { Effect } from "effect"
+
+// LUNARWING WI#1312: the identities flag is gone at v2.7.0. v2.5.1 with the flag
+// off registered no identity integration and no "Sign in with <identity>"
+// method; this plugin used to add both, so it now does nothing.
+export const Plugin = define({
+  id: "opencode.config.identity",
+  effect: Effect.fn(function* (_ctx) {}),
+})
+"""
 def fail(message: str) -> "SystemExit":
     print(f"FATAL: {message}", file=sys.stderr)
     return SystemExit(1)
@@ -268,13 +424,13 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
         "ConfigFlag.aliases" in files[path].read_text(encoding="utf-8")
         for path in (FLAG_FACADE, FLAG_RESOLVER)
     ):
-        raise fail("v2.5.1 must not reintroduce the removed flag aliases export or resolver fallback")
+        raise fail("v2.7.0 must not reintroduce the removed flag aliases export or resolver fallback")
 
     for relative, expected in FLAG_FILE_DIGESTS.items():
         actual = hashlib.sha256((root / relative).read_bytes()).hexdigest()
         if actual != expected:
             raise fail(
-                f"{relative} differs from the reviewed v2.5.1 text — the wrapper's "
+                f"{relative} differs from the reviewed v2.7.0 text — the wrapper's "
                 "OPENCODE_FLAGS pin is unverified for this source; re-read the flag code and "
                 f"update this anchor in the same commit (checklist item 7). "
                 f"{_registry_diagnosis(files[FLAG_REGISTRY])}"
@@ -286,7 +442,7 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
     registry = tuple(sorted(REGISTRY_KEY_RE.findall(registry_block.group(1))))
     if registry != REVIEWED_FLAGS:
         raise fail(
-            f"parsed v2.5.1 registry {list(registry)} differs from REVIEWED_FLAGS "
+            f"parsed v2.7.0 registry {list(registry)} differs from REVIEWED_FLAGS "
             f"{list(REVIEWED_FLAGS)} — update both policy checkers only after review"
         )
     plugin_lines = [
@@ -321,11 +477,11 @@ def check_flag_pin_anchor(root: pathlib.Path, sources: dict[pathlib.Path, str]) 
             + " — a new watches starter or overrides provider defeats the wrapper's pin (WI#609)"
         )
 
-    print("compile_out_remote_tunnel: v2.5.1 flag registry and pin anchors match")
+    print("compile_out_remote_tunnel: v2.7.0 flag registry and pin anchors match")
 
 
 def compile_out_mcp_events(root: pathlib.Path, sources: dict[pathlib.Path, str]) -> None:
-    """Disable the unconditional v2.5.1 MCP event extension, fail closed."""
+    """Disable the unconditional v2.7.0 MCP event extension, fail closed."""
     connection = root / MCP_CONNECTION
     client = root / MCP_CLIENT
     markers = ("McpEventTools", "events/stream", "McpClient.connect(")
@@ -342,7 +498,7 @@ def compile_out_mcp_events(root: pathlib.Path, sources: dict[pathlib.Path, str])
     event_enabled_calls = sum(text.count("events: true,") for text in sources.values())
     if event_enabled_calls != 1 or connection_text.count(MCP_CONNECT_BLOCK) != 1:
         raise fail(
-            f"{MCP_CONNECTION} no longer has the sole reviewed v2.5.1 event-enabled connect "
+            f"{MCP_CONNECTION} no longer has the sole reviewed v2.7.0 event-enabled connect "
             f"block (events=true calls: {event_enabled_calls}) — refusing to leave negotiation on"
         )
     drifted = [anchor for anchor in MCP_CLIENT_EVENT_ANCHORS if client_text.count(anchor) != 1]
@@ -357,6 +513,67 @@ def compile_out_mcp_events(root: pathlib.Path, sources: dict[pathlib.Path, str])
         raise fail("internal error: the MCP event compile-out did not produce one events=false")
     connection.write_text(disabled, encoding="utf-8")
     print(f"compile_out_remote_tunnel: disabled MCP events in {MCP_CONNECTION}")
+
+
+def compile_out_unflagged_controls(root: pathlib.Path, sources: dict[pathlib.Path, str]) -> None:
+    """WI#1312: compile out the three surfaces v2.7.0 unflagged, fail closed.
+
+    v2.5.1 gated MCP skills, configured identities and LiteLLM sign-in behind
+    registry flags the wrapper pinned off. v2.7.0 removed all three flags and
+    ships the features unconditionally, so the wrapper's negatives became
+    silent no-ops (upstream ignores an unknown OPENCODE_FLAGS entry). Each
+    control is compiled out at its own decision point, restoring v2.5.1's
+    flag-off behaviour.
+
+    Every rewrite is anchored on the exact reviewed text and must match
+    exactly once, so a moved, reshaped or duplicated call site fails the build
+    instead of shipping the surface open. A pin that predates these surfaces
+    has none of their files or references: log and pass, as for the tunnel.
+    """
+    control_paths = {path for path, _, _ in UNFLAGGED_CONTROL_REWRITES} | {IDENTITY_PLUGIN}
+    if not any((root / path).is_file() for path in control_paths):
+        print("compile_out_remote_tunnel: pin has no unflagged v2.7.0 control surface; nothing to compile out")
+        return
+    missing = sorted(str(path) for path in control_paths if not (root / path).is_file())
+    if missing:
+        raise fail(
+            f"unflagged v2.7.0 control code exists but {missing} is gone — upstream moved a "
+            "reviewed decision point; the equivalent worker restriction is unverified (WI#1312)"
+        )
+
+    # scan_sources() keys are root-joined paths; look each control up by its
+    # relative name so the lookup never depends on how the root was spelled.
+    by_relative = {path.relative_to(root): text for path, text in sources.items()}
+    patched = {path: by_relative[path] for path in control_paths}
+    for path, reviewed, compiled in UNFLAGGED_CONTROL_REWRITES:
+        if patched[path].count(reviewed) != 1:
+            raise fail(
+                f"{path} no longer holds the sole reviewed v2.7.0 text for a WI#1312 control — "
+                "refusing to leave the unflagged surface open"
+            )
+        patched[path] = patched[path].replace(reviewed, compiled)
+    for path, expected, stub in (
+        (IDENTITY_PLUGIN, IDENTITY_PLUGIN_DIGEST, IDENTITY_PLUGIN_STUB),
+        (LITELLM_PLUGIN, LITELLM_PLUGIN_DIGEST, LITELLM_PLUGIN_STUB),
+    ):
+        digest = hashlib.sha256((root / path).read_bytes()).hexdigest()
+        if digest != expected:
+            raise fail(
+                f"{path} differs from the reviewed v2.7.0 text — its compile-out is "
+                "unverified for this source; re-read it and update this anchor in the same "
+                "commit (WI#1312)"
+            )
+        patched[path] = stub
+
+    if "skills: true" in patched[MCP_INDEX]:
+        raise fail(f"internal error: the WI#1312 compile-out left a skills:true MCP connection in {MCP_INDEX}")
+
+    for path, text in patched.items():
+        (root / path).write_text(text, encoding="utf-8")
+    print(
+        "compile_out_remote_tunnel: compiled out the unflagged v2.7.0 MCP skills, "
+        "configured identities and LiteLLM sign-in surfaces (WI#1312)"
+    )
 
 
 def scan_sources(root: pathlib.Path) -> dict[pathlib.Path, str]:
@@ -393,6 +610,7 @@ def main() -> None:
 
     check_flag_pin_anchor(root, sources)
     compile_out_mcp_events(root, sources)
+    compile_out_unflagged_controls(root, sources)
 
     tunnel_deps = declared_tunnel_dependencies(root)
 
