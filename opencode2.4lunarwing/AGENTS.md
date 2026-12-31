@@ -198,15 +198,19 @@ See checklist item 7 in `docs/ops/WORKER-CONTAINERS.md`.
 - Turn on the Console event watches (flag `console_watches`, WI#609): they let
   OpenCode Console, a hosted third party, steer a session, which is a second
   instruction channel into the worker (WI#609, decision on !2398 AAV-1). At
-  v2.7.0 the wrapper forces eleven negatives on every start:
-  `OPENCODE_FLAGS=-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl`
+  v2.7.0 the wrapper forces twelve negatives on every start:
+  `OPENCODE_FLAGS=-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl,-session_asset`
   (WI#947, WI#984, WI#1159, WI#1312). The machine, home-memory and
   project-overlay negatives close paths that a workspace's
   `experimental.all_flags` could otherwise open; those negatives keep the
   browser-stream relay and Code Mode agent fan-out off. The WI#1159 additions
   that still have a flag close MCP Apps calling a server's tools and Code Mode
   declarations persisted across execute calls; the WI#1312 additions close the
-  two v2.7.0 provider sign-ins (Portkey and Bifrost).
+  two v2.7.0 provider sign-ins (Portkey and Bifrost) and prevent asset
+  listings from syncing session data to SQLite. Keep the `session_asset`
+  and `all_flags` opt-in tests in `scripts/session_asset_smoke.py` limited
+  to the candidate's disposable server base config. The asset handler reads
+  that location even for sessions in a project.
   v2.7.0 removed the `mcp_skills`, `identities`, `litellm` and `env_secrets`
   flags, so a negative for them would be a silent no-op. MCP-provided skills,
   configured identities and LiteLLM sign-in are compiled out at their own

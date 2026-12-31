@@ -97,7 +97,7 @@ These highlights cover v2.2.5.0 through v2.2.6.1, checked against the v2.2.7 dev
 - The GitLab WASM tool accepts `assignee_ids` on `update_issue`, and a search hit with a string in a numeric field no longer drops a whole `search_blobs` page.
 - [LunarVoice](projects/voice-sidecar/README.md) supports all 54 `kokoro-multi-lang-v1_0` voices. If `voice` is omitted or empty, LunarVoice uses `VOICE_TTS_DEFAULT_VOICE` (`af_heart`, speaker 3, by default). An unknown name returns HTTP 400 `unknown_voice`.
 - Engine V2 matches skills by name on re-import: a changed budget or exclusion updates the existing skill in place, a replaced body leaves one active copy, identical imports write nothing, and locally edited, archived, and demoted skills keep their changes.
-- Worker pins are held at Kimi Code 2.9.0, OpenCode v1.19.6 and v2.7.0, on shared Debian snapshot `20261219T084158Z`. A completed worker image push survives a lost BuildKit connection.
+- Worker pins are held at Kimi Code 2.9.0, OpenCode v1.19.6 and v2.5.1, on shared Debian snapshot `20261219T084158Z`. A completed worker image push survives a lost BuildKit connection.
 
 ## Getting started
 

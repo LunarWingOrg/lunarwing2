@@ -65,16 +65,18 @@
 # watches, the Console artifact publisher, machine paths, home memory and
 # per-project config overlays (the six from v2.4.2, minus MCP-provided skills),
 # plus the v2.4.3 browser-stream tunnel and Code Mode agents, plus the v2.5.1
-# surfaces that still have a flag (mcp_apps and codemode_repl), plus the two
-# v2.7.0 provider sign-ins (portkey and bifrost). Machine paths can act on
-# another machine's files and processes, the memory/overlay surfaces add
-# persistent instructions and configuration, browser_stream_tunnel is a
-# remote-desktop relay path the worker must not open for itself (WI#357),
+# surfaces that still have a flag (mcp_apps and codemode_repl), plus v2.7.0's
+# provider sign-ins (portkey and bifrost) and session asset index. Machine
+# paths can act on another machine's files and processes. Home memory and
+# overlays add persistent instructions and configuration. browser_stream_tunnel
+# is a remote-desktop relay the worker must not open for itself (WI#357).
 # codemode_agents lets one script fan out nested jobs and model spend the lane
 # did not request, mcp_apps is an MCP server's interactive app calling that
 # server's tools, codemode_repl keeps Code Mode declarations across execute
 # calls, and portkey/bifrost are alternative provider sign-in paths around the
-# lane's own endpoint.
+# lane's own endpoint. A session asset listing starts syncing SQLite rows for
+# that session. The route reads session_asset and all_flags from the server's
+# base configuration, so a project setting alone cannot test this pin.
 #
 # v2.7.0 removed the mcp_skills, identities, litellm and env_secrets flags, so
 # their negatives would be silent no-ops here (upstream ignores an unknown
@@ -88,7 +90,7 @@
 # document that sets all_flags, then from the channel default. That document
 # can be a project's own opencode.json in the task-writable workspace, so at
 # v2.7.0 an unrelated project flag no longer suppresses an inherited global
-# one; a leading `-` here still outranks both. This value keeps all eleven off
+# one; a leading `-` here still outranks both. This value keeps all twelve off
 # whatever the caller's environment or a workspace file says. It replaces the
 # inherited value instead of extending it: the lane runs with no flag opt-ins,
 # so OPENCODE_FLAGS=all must not survive. An operator's own `-<key>` entries
@@ -201,5 +203,5 @@ for arg in "$@"; do
 done
 [ "$want_host" = 0 ] || refuse "--hostname" "missing value — the worker's opencode server must bind loopback only"
 
-export OPENCODE_FLAGS="-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl"
+export OPENCODE_FLAGS="-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl,-session_asset"
 exec "$REAL_OPENCODE" "$@"

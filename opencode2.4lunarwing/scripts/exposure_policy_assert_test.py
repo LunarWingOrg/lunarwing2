@@ -28,7 +28,7 @@ WRAPPER = LANE_ROOT / "scripts" / "opencode-exposure-guard.sh"
 _PINNED_OFF_FLAGS = (
     "console_watches", "artifacts", "machines", "home_memory", "project_overlay",
     "browser_stream_tunnel", "codemode_agents", "portkey", "bifrost",
-    "mcp_apps", "codemode_repl",
+    "mcp_apps", "codemode_repl", "session_asset",
 )
 # WI#785 AGN-2: the wrapper pins every flag named here off, so the fixtures
 # below move with the checker's own tuple instead of a copied literal.
@@ -719,20 +719,12 @@ class ExposurePolicyAssertTests(unittest.TestCase):
         config_path = self.lane / "config" / "opencode2.json"
         base = json.loads(config_path.read_text())
         for experimental in (
-            {"console_watches": True},
+            *({flag: True} for flag in _PINNED_OFF_FLAGS),
             {"all_flags": True},
             {"console_watches": "true"},
             {"all_flags": None},
             {"todo": False, "console_watches": True},
-            {"artifacts": True},
             {"artifacts": "true"},
-            {"portkey": True},
-            {"bifrost": True},
-            {"machines": True},
-            {"home_memory": True},
-            {"project_overlay": True},
-            {"browser_stream_tunnel": True},
-            {"codemode_agents": True},
         ):
             with self.subTest(experimental=experimental):
                 config_path.write_text(json.dumps({**base, "experimental": experimental}))
@@ -780,6 +772,7 @@ class ExposurePolicyAssertTests(unittest.TestCase):
             ("after the exec", launch + "\n" + pin),
             ("unset again", pin + "unset OPENCODE_FLAGS\n" + launch),
             ("overwritten", pin + 'OPENCODE_FLAGS="all"\n' + launch),
+            ("missing session asset pin", pin.replace(",-session_asset", "") + launch),
             ("a different flag", 'export OPENCODE_FLAGS="-schedules"\n' + launch),
             ("turned on", 'export OPENCODE_FLAGS="console_watches"\n' + launch),
             # A second launch path before the pin: each of these passed the
@@ -1119,6 +1112,7 @@ class ExposureGuardWrapperTests(unittest.TestCase):
             fake.chmod(0o755)
             for inherited in (None, "", "all", "console_watches", "schedules,console_watches",
                               "-console_watches,console_watches", "-schedules,-artifacts",
+                              "session_asset", "all,session_asset",
                               "all,browser_stream_tunnel,codemode_agents",
                               "browser_stream_tunnel,codemode_agents"):
                 # Every start mode of entrypoint.sh (serve, run, acp), a

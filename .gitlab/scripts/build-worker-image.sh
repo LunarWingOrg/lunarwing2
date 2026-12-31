@@ -181,6 +181,7 @@ opencode2.4lunarwing/scripts/compile_out_remote_tunnel_test.py
 opencode2.4lunarwing/scripts/runtime_smoke.py
 opencode2.4lunarwing/scripts/runtime_smoke_test.py
 opencode2.4lunarwing/scripts/runtime_smoke_entrypoint.sh
+opencode2.4lunarwing/scripts/session_asset_smoke.py
 opencode2.4lunarwing/scripts/config_integrity.py
 opencode2.4lunarwing/scripts/config_integrity_test.py
 opencode2.4lunarwing/scripts/worker-download-retry.sh'

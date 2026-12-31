@@ -26,7 +26,7 @@ packages/*/package.json. The runtime-stage binary marker scan remains the
 backstop if upstream drifts past even this.
 
 Second job, same stage and same fail-closed style (WI#609, !2398 ABE-2;
-WI#947): the anchor for the wrapper's eight-negative feature-flag pin. The pin
+WI#947): the anchor for the wrapper's feature-flag pin. The pin
 is only as good as the pinned upstream source: an unknown OPENCODE_FLAGS entry
 is ignored without a word, and upstream ships a feature by deleting its flag.
 The build fails unless the parsed registry exactly equals REVIEWED_FLAGS, the
@@ -46,14 +46,10 @@ a flag either; the root-owned managed config handles that separate control.
 Fourth job (WI#1312): v2.7.0 removed the `mcp_skills`, `identities` and
 `litellm` flags, so the wrapper's negatives for them became silent no-ops and
 upstream ships all three surfaces unconditionally. Each control is compiled out
-at its own decision point, restoring v2.5.1's flag-off behaviour, and every
-rewrite is anchored on the exact reviewed text: a moved, reshaped or duplicated
-call site fails the build instead of shipping the surface open. A pin that
-predates these surfaces has none of their files or references: log and pass, as
-for the tunnel.
-
-A pin that predates these surfaces has none of their files or references:
-log and pass, as for the tunnel.
+at its own decision point, restoring v2.5.1's flag-off behaviour. Check the
+reviewed text in each designated file, the two plugins' exports and three
+markers across the patched sources. Skip this step if all control files
+are absent, as on pins predating these features.
 
 usage: compile_out_remote_tunnel.py [upstream repo root]
 """
@@ -125,10 +121,10 @@ PINNED_OFF_FLAG = "console_watches"
 # to exposure_policy_assert.py; its suite and this suite both check the copy.
 # v2.7.0 removed six keys (compaction_jobs, env_secrets, identities, litellm,
 # mcp_skills, opencode_api) and added six (bifrost, portkey, session_asset,
-# side_threads, sidebar_multi_select, tool_updates). The three removed keys the
-# wrapper pinned off are compiled out below; `opencode_api` is a permission
-# action now and `compaction_jobs` keeps its upstream default. A removed flag
-# must not remain as a silent wrapper negative.
+# side_threads, sidebar_multi_select, tool_updates). Upstream removed the
+# env_secrets experiment. The other three formerly pinned features are
+# compiled out below; `opencode_api` is a permission action now and
+# `compaction_jobs` keeps its upstream default.
 REVIEWED_FLAGS = (
     "artifacts",
     "bifrost",
@@ -158,7 +154,7 @@ REGISTRY_KEY_RE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_]*):", re.M)
 REGISTRY_ALIAS_RE = re.compile(r"\bexport\s+const\s+aliases\b")
 # THIS ANCHOR IS A TEXT TRIPWIRE, NECESSARY AND NOT SUFFICIENT. It fails the
 # build when the pinned source no longer holds the exact text this review
-# read: the whole-file digests of the two flag files below, the
+# read: the whole-file digests of the three flag files below, the
 # two-statement watch gate, and the counts of files that name the watch
 # wiring. It does not prove the pin holds; the per-bump human re-read of the
 # flag code (bump checklist item 7) remains the decision. Success means
@@ -211,8 +207,7 @@ MCP_CLIENT_EVENT_ANCHORS = (
 # ships the features unconditionally, so the wrapper's negatives became silent
 # no-ops (upstream ignores an unknown OPENCODE_FLAGS entry). Each control is
 # therefore compiled out at its own decision point, restoring v2.5.1's
-# flag-off behaviour, and every rewrite is anchored on the exact reviewed text:
-# a moved or reshaped call site fails the build instead of shipping open.
+# flag-off behaviour.
 MCP_INDEX = pathlib.Path("packages/core/src/mcp/index.ts")
 IDENTITY = pathlib.Path("packages/core/src/identity.ts")
 IDENTITY_PLUGIN = pathlib.Path("packages/core/src/config/plugin/identity.ts")
@@ -220,8 +215,9 @@ CONFIG_PROVIDER_PLUGIN = pathlib.Path("packages/core/src/config/plugin/provider.
 FOLD_PROVIDER = pathlib.Path("packages/core/src/plugin/provider/configured.ts")
 LITELLM_PLUGIN = pathlib.Path("packages/core/src/plugin/provider/litellm.ts")
 
-# (path, reviewed text, compiled-out text). Every `reviewed` string must occur
-# exactly once in the scanned tree, so a new call site fails the build.
+# (path, reviewed text, compiled-out text). Each snippet must occur exactly
+# once in its designated file. Only UNFLAGGED_CONTROL_MARKERS are checked
+# across the scanned sources after these rewrites and the plugin replacements.
 UNFLAGGED_CONTROL_REWRITES = (
     # mcp_skills: the configured connection and the attach fallback both pass
     # `skills: true`, which makes the client declare the SEP-2640 skills
@@ -315,17 +311,10 @@ UNFLAGGED_CONTROL_REWRITES = (
     ),
 )
 
-# The identity config plugin is replaced whole by a no-op that registers no
-# identity integration and no "Sign in with <identity>" method, and so is the
-# LiteLLM plugin. Both reviewed files are anchored by digest, so any upstream
-# change fails the build instead of being half-rewritten.
-# The identity config plugin and the LiteLLM plugin are replaced whole by no-op
-# stubs: v2.5.1 with the flag off registered no identity integration and no
-# "Sign in with <identity>" method, and returned before the LiteLLM plugin body
-# ran, so LiteLLM was not offered in /connect. Each reviewed file is anchored by
-# its head text and by the exact set of names it exports, so an upstream change
-# to either file fails the build instead of being half-rewritten, and a second
-# export that other modules import can never be dropped silently.
+# Replace both plugins with no-ops, as at v2.5.1 with their flags off: no
+# identity integration, "Sign in with <identity>" method or LiteLLM /connect
+# entry. Each file must contain its reviewed header once and match the
+# expected export names. Changes elsewhere in the plugin body can pass.
 PLUGIN_STUBS = (
     (
         IDENTITY_PLUGIN,
@@ -584,10 +573,9 @@ def compile_out_unflagged_controls(root: pathlib.Path, sources: dict[pathlib.Pat
     control is compiled out at its own decision point, restoring v2.5.1's
     flag-off behaviour.
 
-    Every rewrite is anchored on the exact reviewed text and must match
-    exactly once, so a moved, reshaped or duplicated call site fails the build
-    instead of shipping the surface open. A pin that predates these surfaces
-    has none of their files or references: log and pass, as for the tunnel.
+    Check each rewrite in its designated file and each plugin's header and
+    export set. Scan all patched sources for the three remaining markers
+    before writing the files. Older pins may lack all control files.
     """
     control_paths = {path for path, _, _ in UNFLAGGED_CONTROL_REWRITES} | {
         path for path, _, _, _ in PLUGIN_STUBS

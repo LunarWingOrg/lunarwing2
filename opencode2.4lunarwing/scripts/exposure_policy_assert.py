@@ -26,7 +26,7 @@ Assertions (opencode2 lane):
      service/pair subcommands, the --service flag, every --hostname
      occurrence, and `auth login` with an http(s) target (the well-known
      remote-config registration, WI#750) (control 2, wrapper layer). It also forces
-     the reviewed eleven-negative OPENCODE_FLAGS pin right before it execs the real
+     the twelve reviewed OPENCODE_FLAGS negatives right before it execs the real
      binary (WI#609, !2398 AAV-1; WI#785 AGN-2; WI#947): those two statements
      must be the last two code lines, and no other code line may launch the
      binary or touch the variable.
@@ -124,20 +124,19 @@ REVIEWED_FLAGS = (
     "todo",
     "tool_updates",
 )
-# Explicit negatives outrank every workspace config document. Keep the two
-# existing Console surfaces off, close the four instruction/machine/
-# persistence paths that experimental.all_flags could otherwise open, pin
-# off the v2.4.4 browser-stream relay and Code Mode agent fan-out, keep the
-# v2.5.1 surfaces that still have a flag, and close the two v2.7.0 provider
-# sign-ins a workspace document or the `all` wildcard could otherwise open:
+# Explicit negatives outrank base and workspace config. Alongside the Console
+# surfaces, machine paths, home memory, project overlays, browser-stream relay
+# and Code Mode agent fan-out, keep these v2.7.0 additions off:
 #   portkey      — offers Portkey in /connect and loads the models its key can
 #                  use from its Model Catalog; an alternative provider path
 #                  around the lane's own endpoint.
 #   bifrost      — offers Bifrost in /connect and loads the models a Bifrost
 #                  virtual key can use from the gateway; the same class of
 #                  alternative provider path.
-# The four v2.5.1 additions the review found reachable keep their flags and
-# stay pinned:
+#   session_asset — the listing route reads the server's base configuration.
+#                   A listing starts following the session and syncing its
+#                   asset index to SQLite (packages/core/src/session/asset.ts).
+# Two v2.5.1 additions still have flags and stay pinned:
 #   mcp_apps      — renders an MCP server's interactive app in a frame that
 #                   can call that server's tools; app-only tools are hidden
 #                   from the model, so it changes what a server can do.
@@ -152,11 +151,10 @@ REVIEWED_FLAGS = (
 # their release-channel defaults and are not pinned: model_promotions
 # (model-picker metadata), rich_media (TUI video display; no server surface in
 # this lane) and full_codemode's codemode_repl dependency above.
-# The v2.7.0 additions session_asset (a read-only session asset index),
-# tool_updates (in-place tool updates on supporting models), side_threads and
-# sidebar_multi_select (client-side /btw threads and sidebar selection) keep
-# their release-channel defaults: none opens a new outbound channel or a
-# remote instruction source.
+# The v2.7.0 additions tool_updates (in-place tool updates on supporting
+# models), side_threads and sidebar_multi_select (/btw threads and sidebar
+# selection) retain their release-channel defaults. None opens a new
+# outbound channel or a remote instruction source.
 # mcp_events, automations and opencode_api are deliberately absent: none is a
 # registry key at v2.7.0; their controls are the compile-out, the managed
 # setting, and the session permission rule.
@@ -172,6 +170,7 @@ PINNED_OFF_FLAGS = (
     "bifrost",
     "mcp_apps",
     "codemode_repl",
+    "session_asset",
 )
 FORBIDDEN_EXPERIMENTAL_FLAGS = ("all_flags", *PINNED_OFF_FLAGS)
 WRAPPER_FLAG_PIN = 'export OPENCODE_FLAGS="' + ",".join("-" + flag for flag in PINNED_OFF_FLAGS) + '"'
@@ -180,7 +179,7 @@ REAL_BINARY_PATH = "/usr/local/lib/opencode2/opencode"
 # SHA-256 over the wrapper's code lines (comments and blank lines stripped),
 # so ANY code edit — including one the shape checks below do not name — needs
 # a review of this checker in the same commit (WI#609 ABH-2).
-WRAPPER_CODE_DIGEST = "ac27f85967acb1d99230751dcf8ad84302b5484abe090301c0f1997240d71350"
+WRAPPER_CODE_DIGEST = "ce2cffcb6e8c268cc88942c73851b47cbec8597103bbdc8c902fbd6b56183733"
 # Shell features that can make the wrapper's tail unreachable or change what
 # its last two lines mean. The wrapper needs none of them. Dot-sourcing is
 # refused wherever it appears, not only at a line start.

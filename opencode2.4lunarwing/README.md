@@ -80,15 +80,18 @@ is `0bca64a044e2313bc4120aabb9b7eef995dcee1c` (tag resolved via git
 ls-remote, every gate re-verified on the fresh clone).
 The build compiles OpenTunnel out; the wrapper refuses service/pairing,
 self-upgrade (`upgrade`/`update`), and non-loopback serving, and sharing
-stays disabled. The wrapper starts the binary with eleven explicit negatives:
-`OPENCODE_FLAGS=-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl`.
+stays disabled. The wrapper starts the binary with twelve explicit negatives:
+`OPENCODE_FLAGS=-console_watches,-artifacts,-machines,-home_memory,-project_overlay,-browser_stream_tunnel,-codemode_agents,-portkey,-bifrost,-mcp_apps,-codemode_repl,-session_asset`.
 These keep the Console watches and artifact publisher, the machine,
 home-memory and project-overlay surfaces, the browser-stream tunnel, Code Mode
 agent fan-out, the MCP-Apps and Code-Mode-REPL surfaces and the two v2.7.0
 provider sign-ins off even when a workspace config sets
-`experimental.all_flags` (WI#947, WI#984, WI#1031, WI#1159, WI#1312). The
-builder checks that every negative names a real registry flag and fails on
-source drift.
+`experimental.all_flags` (WI#947, WI#984, WI#1031, WI#1159, WI#1312).
+The `session_asset` pin prevents asset listings from starting a persistent
+SQLite index. The candidate smoke checks that the route stays disabled when
+the **server base config** sets either `experimental.session_asset` or
+`experimental.all_flags` to true. The builder checks that every negative
+names a real registry flag and fails on source drift.
 
 v2.7.0 removed the `mcp_skills`, `identities`, `litellm` and `env_secrets`
 flags, so a wrapper negative for them would be a silent no-op. MCP-provided
