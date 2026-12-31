@@ -25,11 +25,34 @@ Run it **after** both smokes. Gate the run's status on its exit code.
 
 ## Exit codes
 
+These codes describe the probe after dispatch. An **OpenRC preflight refusal**
+also exits `1`, before the probe runs. Only report a measured regression when
+exit `1` comes with a `post-smoke verdict: REGRESSED (` line on stdout.
+
 | Code | Meaning | Harness action |
 |------|---------|----------------|
 | `0`  | every probed surface healthy **and every worker lane's selection was confirmed** | report a clean pass |
 | `1`  | at least one surface degraded/unreachable | **fail the run**: "passed readiness then degraded" |
-| `2`  | the probe could not run (bad usage, unknown tenant, no container runtime, no `jq`) **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+| `2`  | a **valid invocation** could not be measured: unknown tenant, no container runtime, no `jq`, **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+
+### Dispatch exception: bad usage exits `1`, not `2` (WI#1323)
+
+The table's `2` covers everything that happens **inside** `postsmoke_probe`
+(`ic/scripts/mt-admin-lib/19-postsmoke-probe.sh`). A *missing or empty* tenant
+argument never reaches it: the composition root's `postsmoke-probe` arm
+(`ic/scripts/lunarwing-mt-admin.sh`) checks `[[ -n "${1:-}" ]]` and calls `die`,
+and `die` (`mt-admin-lib/00-common.sh`) always exits `1`. So:
+
+```
+$ sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe
+error: usage: postsmoke-probe <name>      # exit 1
+```
+
+`1` from a **usage error** therefore means "you invoked the command wrong",
+not "the tenant degraded" — no surface was probed at all. Guard the argument
+before calling (the wiring below does), and never read that `1` as a measured
+regression. Changing `die` would alter every mt-admin command's exit code, so
+the distinction is documented rather than fixed.
 
 **Precedence when both apply:** a measured regression wins. A run with a
 degraded surface *and* an unconfirmable lane exits `1`, and the verdict line
@@ -44,6 +67,26 @@ An otherwise healthy run with an unconfirmable lane exits `2`:
 ```
 post-smoke verdict: INCONCLUSIVE (1 lane(s) NOT probed — worker selection unconfirmed)
 ```
+
+## Prerequisites are checked before anything is probed (WI#1328)
+
+Before reading the registry, the probe checks that `jq` and the selected
+container runtime resolve to **executable regular files** on `PATH`. A file
+without execute permission (for example, mode `0644`) fails the same check
+as an absent file. Setup stops at the first failure, names it on stderr and
+exits `2` without contacting the gateway or containers or printing a verdict.
+
+| Check | Reported as |
+|-------|-------------|
+| `jq` has an executable on `PATH` | `post-smoke probe could not run: jq is unavailable` |
+| a runtime choice can be resolved (auto-detect, saved `/etc/lunarwing/container-runtime`, or `LUNARWING_CONTAINER_RUNTIME`) | `post-smoke probe could not run: no container runtime available (docker/podman could not be resolved)` |
+| the resolved runtime **has an executable on `PATH`** | `post-smoke probe could not run: container runtime '<rt>' has no executable on PATH` |
+| the tenant is in the ports registry | `post-smoke probe could not run: tenant '<name>' not found in registry` |
+
+The registry reader needs `jq`. Checking it first prevents a misleading
+missing-tenant error. The probe then validates the runtime chosen by mt-admin
+and keeps that choice for the whole run. This check applies on systemd and
+OpenRC even when no workers are selected. It makes no daemon request.
 
 ## Unconfirmed worker selection (WI#1316)
 
@@ -123,23 +166,57 @@ so it survives any future loopback tightening.
 - Task containers are not probed: the bridge container is the lane's health
   surface (`curl :8443/health`); the task container's contract is a runner
   socket healthcheck, not an HTTP endpoint.
-- The command is **read-only**: it starts, stops, restarts and rewrites nothing.
-  Every observation is bounded by a timeout.
+- The probe is **read-only for tenants**. It leaves containers, units and the
+  ports registry untouched. Before the probe checks prerequisites, the
+  mt-admin dispatcher can save an explicit `LUNARWING_CONTAINER_RUNTIME`
+  choice to `/etc/lunarwing/container-runtime` for the whole host. Leave
+  the variable unset to avoid changing the saved choice.
 
 ## Suggested harness wiring
 
+This example assumes `sudo` and the dispatch preflight succeeded. If either
+can fail, retain stdout and check for the regression verdict as described
+above. Treat a refusal or a launch error (including `126` or `127`) as a
+failed invocation with no measurement.
+
 ```bash
 # after the browser smoke AND the external-worker smoke
-if ! sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
-  rc=$?
+if [[ -z "${tenant:-}" ]]; then
+  echo "post-smoke probe not run: no tenant name"   # dispatch would exit 1
   VERIFY_OK=false
-  if (( rc == 2 )); then
-    echo "post-smoke probe inconclusive — could not run, or a worker lane's selection could not be confirmed; not a clean pass"
-  else
-    echo "post-smoke regression: tenant degraded under smoke traffic"
-  fi
+  exit 1
+fi
+
+if sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe "$tenant"; then
+  rc=0
+else
+  rc=$?          # capture BEFORE any negation — see the trap below
+fi
+
+if (( rc == 0 )); then
+  echo "post-smoke probe: healthy and fully covered"
+elif (( rc == 2 )); then
+  VERIFY_OK=false
+  echo "post-smoke probe inconclusive — could not run, or a worker lane's selection could not be confirmed; not a clean pass"
+else
+  VERIFY_OK=false
+  echo "post-smoke regression: tenant degraded under smoke traffic"
 fi
 ```
+
+**Guard the tenant name first.** An empty argument makes the composition root
+`die` with exit `1` before any surface is probed (see the dispatch exception
+above), and a bare `1` would otherwise land in the regression arm and claim a
+degradation nobody measured. Exiting before the probe keeps "we did not run"
+separate from "we measured a regression".
+
+**Capture the exit code on the positive branch.** `if ! cmd; then rc=$?; fi`
+records the status of the *negation*, which is always `0`, so every nonzero
+verdict collapsed into the `else` arm and an inconclusive run printed
+"regression" with `rc=0` — sending the operator after a degradation that was
+never measured. Testing the command un-negated and reading `$?` first in the
+`else` branch preserves all three outcomes. Both nonzero results still set
+`VERIFY_OK=false`, so an inconclusive run never reads as a clean pass.
 
 The MR body should then distinguish "passed readiness then degraded" from a
 clean pass, rather than reporting `agent liveness: ALIVE` from a pre-smoke
@@ -166,11 +243,23 @@ constraints if the suite is ever wired in:
 bash ic/scripts/tests/test-mt-admin-postsmoke-probe.sh
 ```
 
-Fully stubbed: no registry, runtime, container, tenant account or network
-request. The probe direction is mutation-checked — flipping the worker probe to
+The harness uses temporary registries and stubs gateway and runtime calls.
+It needs no live container, tenant account or network connection.
+The probe direction is mutation-checked — flipping the worker probe to
 the host side fails four assertions rather than passing vacuously. The WI#1316
 rows assert the final command output and exit status for a valid on/off
 selection, a malformed selection, a malformed worker map, mixed
 healthy/unknown and degraded/unknown, and drive the real
 `mt-admin-lib/00-worker-selection.sh` gate over real registry documents; they
 fail against the pre-fix library.
+
+The WI#1328 cases run the real dispatcher and setup helpers with an isolated
+`PATH`. On both systemd and OpenRC fixtures, with and without Kimi selected,
+an absent or non-executable `jq` or runtime must produce exit `2`, a diagnostic
+on stderr, zero gateway and container calls, and no verdict. The permission
+cases cover Docker and Podman under automatic, saved and explicit selection.
+
+Both systemd success controls exit `0` with `HEALTHY` and one gateway call:
+
+- Podman alone on `PATH`, auto-detected, no workers selected: zero container calls.
+- Saved Docker with Kimi selected: two container calls, `container inspect` and `exec`.

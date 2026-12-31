@@ -235,6 +235,37 @@ LLM_MODEL=llama-3.2-3b-instruct-q4_K_M
 
 ---
 
+## Stop Sequences (`stop`)
+
+A caller can ask a completion to stop at a delimiter. The gateway validates the
+`stop` field and passes it to the provider as `stop_sequences`; `RigAdapter`
+forwards it to rig-core through `additional_params` (rig-core's own
+`CompletionRequest` has no stop field), which each protocol places on its own
+wire contract:
+
+| Protocol | Wire field | Notes |
+|---|---|---|
+| LunarWing Cloud (Chat Completions) | `stop` | Set directly on the request body. |
+| OpenAI Chat Completions | `stop` | `additional_params` is flattened into the request root. |
+| Native Ollama | `options.stop` | rig-core lifts `think`/`keep_alive` and merges the rest into `options`. |
+
+Behavior and limitations:
+
+- **Order is preserved** and an explicit list is forwarded verbatim.
+- **Omitted stops stay omitted.** `None` (and an empty `stop` array at the
+  gateway) sends no `stop` field at all — never an empty one.
+- **Unsupported-parameter handling still wins.** Listing `stop_sequences` in a
+  provider's `unsupported_params` (the registry entry in `providers.json`, or a
+  user override) strips the field before the request is built, for both plain
+  and tool requests. Use this for endpoints that reject `stop` with a 400.
+- **Native Ollama ignores `tool_choice`.** rig-core warns and drops it; that
+  limitation is unrelated to stop sequences but is visible in the same request.
+- Providers that reject an unknown top-level field must be configured with
+  `stop_sequences` in `unsupported_params`; the carrier is shared with
+  Anthropic-style top-level `cache_control` injection.
+
+---
+
 ## Using the Setup Wizard
 
 Instead of editing `.env` manually, run the onboarding wizard:

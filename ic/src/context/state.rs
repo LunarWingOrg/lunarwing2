@@ -159,6 +159,11 @@ pub struct JobContext {
     pub state: JobState,
     /// User ID that owns this job (for workspace scoping).
     pub user_id: String,
+    /// Provenance from `agent_jobs.source` (`direct`, `sandbox`, `hermes`, …).
+    /// Only `direct` rows are live agent work: the gateway rejects prompt,
+    /// cancel and restart on imported history rows regardless of their state
+    /// (WI#1326).
+    pub source: String,
     /// Per-tenant vision/OCR sidecar URL, propagated from Config for WASM tools.
     /// The WASM wrapper serializes the whole JobContext to Request.context, so this
     /// flows into the vision-analyze tool which reads it with host-wins precedence.
@@ -276,6 +281,7 @@ impl JobContext {
             job_id: Uuid::new_v4(),
             state: JobState::Pending,
             user_id: user_id.into(),
+            source: "direct".to_string(),
             vision_service_url: VISION_SERVICE_URL.clone(),
             requester_id: None,
             conversation_id: None,

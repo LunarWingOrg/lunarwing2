@@ -55,7 +55,7 @@ impl JobStore for LibSqlBackend {
                     ctx.description.as_str(),
                     opt_text(ctx.category.as_deref()),
                     status,
-                    "direct",
+                    ctx.source.as_str(),
                     ctx.user_id.as_str(),
                     opt_text_owned(ctx.budget.map(|d| d.to_string())),
                     opt_text(ctx.budget_token.as_deref()),
@@ -84,7 +84,7 @@ impl JobStore for LibSqlBackend {
                 SELECT id, conversation_id, title, description, category, status, user_id,
                        budget_amount, budget_token, bid_amount, estimated_cost, estimated_time_secs,
                        actual_cost, repair_attempts, max_tokens, total_tokens_used,
-                       created_at, started_at, completed_at
+                       created_at, started_at, completed_at, source
                 FROM agent_jobs WHERE id = ?1
                 "#,
                 params![id.to_string()],
@@ -106,6 +106,7 @@ impl JobStore for LibSqlBackend {
                     job_id: get_text(&row, 0).parse().unwrap_or_default(),
                     state,
                     user_id: get_text(&row, 6),
+                    source: get_text(&row, 19),
                     vision_service_url: crate::context::VISION_SERVICE_URL.clone(),
                     requester_id: None,
                     conversation_id: get_opt_text(&row, 1).and_then(|s| s.parse().ok()),

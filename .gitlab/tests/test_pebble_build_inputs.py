@@ -166,6 +166,31 @@ class LockDeltaTests(unittest.TestCase):
         build_script = (ROOT / ".gitlab/scripts/build-worker-image.sh").read_text(encoding="utf-8")
         self.assertIn(f"{patch}\n", build_script)
 
+    def test_wi1327_tool_result_merge_patch_is_a_checked_build_input(self):
+        # WI#1327: parallel tool calls convert into consecutive user messages
+        # that nano-gpt rejects with "missing tool_result blocks"; the patch
+        # must be a checked build input like the WI#477 request-event patch.
+        patch = "pebble4lunarwing/patches/wi1327-merge-tool-results.patch"
+        self.assertTrue((ROOT / patch).is_file())
+        dockerfile = (ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(f"COPY {patch} /tmp/wi1327-merge-tool-results.patch", dockerfile)
+        self.assertIn(
+            "git -C /build/pebble apply --check /tmp/wi1327-merge-tool-results.patch",
+            dockerfile,
+        )
+        self.assertIn(
+            "git -C /build/pebble apply /tmp/wi1327-merge-tool-results.patch",
+            dockerfile,
+        )
+        build_script = (ROOT / ".gitlab/scripts/build-worker-image.sh").read_text(encoding="utf-8")
+        self.assertIn(f"{patch}\n", build_script)
+        # The patch is applied after the WI#477 patch it builds on; it must
+        # still be ordered after it in the Dockerfile.
+        self.assertLess(
+            dockerfile.index("wi477-request-events.patch"),
+            dockerfile.index("wi1327-merge-tool-results.patch"),
+        )
+
     def test_matching_digest_does_not_authorize_package_addition(self):
         with tempfile.TemporaryDirectory() as temporary:
             upstream = pathlib.Path(temporary) / "upstream.lock"

@@ -157,6 +157,7 @@ impl<M: CompletionModel> RigAdapter<M> {
             None,
             request.temperature,
             request.max_tokens,
+            request.stop_sequences.as_deref(),
             self.cache_retention,
         )
     }
@@ -181,6 +182,7 @@ impl<M: CompletionModel> RigAdapter<M> {
             tool_choice,
             request.temperature,
             request.max_tokens,
+            request.stop_sequences.as_deref(),
             self.cache_retention,
         )?;
         Ok((rig_request, known_tool_names))
@@ -567,6 +569,47 @@ fn extract_cache_creation<T: Serialize>(raw: &T) -> u32 {
         .unwrap_or(0)
 }
 
+/// Compose `additional_params` from the cache-control injection and the
+/// caller's stop sequences.
+///
+/// rig-core's `CompletionRequest` has no stop field, so `additional_params` is
+/// the only carrier (WI#1320). Both registry protocols place the same
+/// `{"stop": [...]}` entry on their own wire contract:
+///
+/// - OpenAI Chat Completions flattens `additional_params` into the request
+///   root, so the model sees `stop`.
+/// - Native Ollama lifts `think`/`keep_alive` and merges the remaining fields
+///   into `options`, so the model sees `options.stop`. Pre-wrapping the value
+///   in `options` would produce `options.options.stop`.
+///
+/// `None` (omitted, or stripped as an unsupported parameter) stays absent; an
+/// explicit list is forwarded verbatim, in order.
+fn build_additional_params(
+    cache_retention: CacheRetention,
+    stop_sequences: Option<&[String]>,
+) -> Option<serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    match cache_retention {
+        CacheRetention::None => {}
+        CacheRetention::Short => {
+            params.insert(
+                "cache_control".to_string(),
+                serde_json::json!({"type": "ephemeral"}),
+            );
+        }
+        CacheRetention::Long => {
+            params.insert(
+                "cache_control".to_string(),
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"}),
+            );
+        }
+    }
+    if let Some(stops) = stop_sequences {
+        params.insert("stop".to_string(), serde_json::json!(stops));
+    }
+    (!params.is_empty()).then_some(serde_json::Value::Object(params))
+}
+
 /// Build a rig-core CompletionRequest from our internal types.
 ///
 /// When `cache_retention` is not `None`, injects a top-level `cache_control`
@@ -575,6 +618,8 @@ fn extract_cache_creation<T: Serialize>(raw: &T) -> u32 {
 /// the request root — which is exactly what Anthropic's **automatic caching**
 /// expects. The API auto-places the cache breakpoint at the last cacheable
 /// block and moves it forward as conversations grow.
+///
+/// `stop_sequences` rides the same carrier; see [`build_additional_params`].
 #[allow(clippy::too_many_arguments)]
 fn build_rig_request(
     preamble: Option<String>,
@@ -583,6 +628,7 @@ fn build_rig_request(
     tool_choice: Option<RigToolChoice>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    stop_sequences: Option<&[String]>,
     cache_retention: CacheRetention,
 ) -> Result<RigRequest, LlmError> {
     // rig-core requires at least one message in chat_history
@@ -595,16 +641,7 @@ fn build_rig_request(
         reason: format!("Failed to build chat history: {}", e),
     })?;
 
-    // Inject top-level cache_control for Anthropic automatic prompt caching.
-    let additional_params = match cache_retention {
-        CacheRetention::None => None,
-        CacheRetention::Short => Some(serde_json::json!({
-            "cache_control": {"type": "ephemeral"}
-        })),
-        CacheRetention::Long => Some(serde_json::json!({
-            "cache_control": {"type": "ephemeral", "ttl": "1h"}
-        })),
-    };
+    let additional_params = build_additional_params(cache_retention, stop_sequences);
 
     Ok(RigRequest {
         model: None,
@@ -1069,6 +1106,7 @@ mod tests {
     struct ScriptedCompletionModel {
         stream_items: Arc<Mutex<Option<Vec<ScriptedStreamItem>>>>,
         blocking_response: Arc<Mutex<Option<BlockingFixture>>>,
+        requests: Arc<Mutex<Vec<RigRequest>>>,
     }
 
     impl ScriptedCompletionModel {
@@ -1076,6 +1114,7 @@ mod tests {
             Self {
                 stream_items: Arc::new(Mutex::new(Some(items))),
                 blocking_response: Arc::new(Mutex::new(None)),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -1083,7 +1122,24 @@ mod tests {
             Self {
                 stream_items: Arc::new(Mutex::new(None)),
                 blocking_response: Arc::new(Mutex::new(Some(response))),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        fn record(&self, request: RigRequest) {
+            self.requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(request);
+        }
+
+        fn captured_request(&self) -> RigRequest {
+            self.requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .last()
+                .cloned()
+                .expect("scripted model should have captured a request")
         }
     }
 
@@ -1098,9 +1154,10 @@ mod tests {
 
         async fn completion(
             &self,
-            _request: RigRequest,
+            request: RigRequest,
         ) -> Result<rig_core::completion::CompletionResponse<Self::Response>, CompletionError>
         {
+            self.record(request);
             let response = self
                 .blocking_response
                 .lock()
@@ -1116,13 +1173,14 @@ mod tests {
 
         fn stream(
             &self,
-            _request: RigRequest,
+            request: RigRequest,
         ) -> impl std::future::Future<
             Output = Result<
                 RigStreamingCompletionResponse<Self::StreamingResponse>,
                 CompletionError,
             >,
         > + Send {
+            self.record(request);
             let items = self
                 .stream_items
                 .lock()
@@ -2555,6 +2613,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             CacheRetention::Short,
         )
         .unwrap();
@@ -2578,6 +2637,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             CacheRetention::Long,
         )
         .unwrap();
@@ -2598,6 +2658,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             CacheRetention::None,
         )
         .unwrap();
@@ -2605,6 +2666,583 @@ mod tests {
         assert!(
             req.additional_params.is_none(),
             "additional_params should be None when cache is disabled"
+        );
+    }
+
+    // -- WI#1320: stop sequences must reach the rig request --
+
+    fn stops(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    fn plain_request_with_stops(stop_sequences: Option<Vec<String>>) -> CompletionRequest {
+        let mut request = CompletionRequest::new(vec![ChatMessage::user("hi")]);
+        request.stop_sequences = stop_sequences;
+        request
+    }
+
+    fn tool_request_with_stops(stop_sequences: Option<Vec<String>>) -> ToolCompletionRequest {
+        let mut request = tool_stream_request();
+        request.stop_sequences = stop_sequences;
+        request
+    }
+
+    fn captured_stop(request: &RigRequest) -> Option<JsonValue> {
+        request
+            .additional_params
+            .as_ref()
+            .and_then(|params| params.get("stop").cloned())
+    }
+
+    fn streamed_script() -> Vec<ScriptedStreamItem> {
+        vec![Ok(RawStreamingChoice::FinalResponse(
+            TestStreamingResponse::new(7, 3, 0),
+        ))]
+    }
+
+    #[test]
+    fn test_build_rig_request_forwards_ordered_stop_sequences() {
+        let ordered = stops(&["END", "STOP"]);
+        let req = build_rig_request(
+            None,
+            vec![RigMessage::user("Hello")],
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(ordered.as_slice()),
+            CacheRetention::None,
+        )
+        .unwrap();
+
+        let params = req
+            .additional_params
+            .expect("stop sequences should produce additional_params");
+        assert_eq!(params["stop"], serde_json::json!(["END", "STOP"]));
+        assert!(
+            params.get("cache_control").is_none(),
+            "stop sequences must not conjure cache control"
+        );
+    }
+
+    #[test]
+    fn test_build_rig_request_keeps_stop_and_cache_control_together() {
+        let ordered = stops(&["END"]);
+        let req = build_rig_request(
+            None,
+            vec![RigMessage::user("Hello")],
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(ordered.as_slice()),
+            CacheRetention::Long,
+        )
+        .unwrap();
+
+        let params = req
+            .additional_params
+            .expect("cache control and stops should both survive");
+        assert_eq!(params["stop"], serde_json::json!(["END"]));
+        assert_eq!(params["cache_control"]["type"], "ephemeral");
+        assert_eq!(params["cache_control"]["ttl"], "1h");
+    }
+
+    #[test]
+    fn test_build_rig_request_omits_stop_when_absent() {
+        let req = build_rig_request(
+            None,
+            vec![RigMessage::user("Hello")],
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            CacheRetention::None,
+        )
+        .unwrap();
+
+        assert!(
+            req.additional_params.is_none(),
+            "omitted stops must stay absent, not an empty carrier"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_completion_forwards_stop_sequences() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete(plain_request_with_stops(Some(stops(&["END", "STOP"]))))
+            .await
+            .expect("blocking completion should succeed");
+
+        assert_eq!(
+            captured_stop(&model.captured_request()),
+            Some(serde_json::json!(["END", "STOP"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_completion_omits_stop_sequences_when_absent() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete(plain_request_with_stops(None))
+            .await
+            .expect("blocking completion should succeed");
+
+        assert_eq!(captured_stop(&model.captured_request()), None);
+    }
+
+    #[tokio::test]
+    async fn plain_stream_forwards_single_stop_sequence() {
+        let model = ScriptedCompletionModel::new(streamed_script());
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete_stream(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(
+            captured_stop(&model.captured_request()),
+            Some(serde_json::json!(["END"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_completion_forwards_stop_sequences_with_tool_choice() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+        let mut request = tool_request_with_stops(Some(stops(&["END", "STOP"])));
+        request.tool_choice = Some("required".to_string());
+
+        adapter
+            .complete_with_tools(request)
+            .await
+            .expect("tool completion should succeed");
+
+        let captured = model.captured_request();
+        assert_eq!(
+            captured_stop(&captured),
+            Some(serde_json::json!(["END", "STOP"]))
+        );
+        assert_eq!(captured.tool_choice, Some(RigToolChoice::Required));
+        assert_eq!(captured.tools.len(), 1);
+        assert_eq!(captured.tools[0].name, "search");
+    }
+
+    #[tokio::test]
+    async fn tool_stream_forwards_stop_sequences() {
+        let model = ScriptedCompletionModel::new(streamed_script());
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete_with_tools_stream(tool_request_with_stops(Some(stops(&["STOP"]))))
+            .await
+            .expect("tool stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(
+            captured_stop(&model.captured_request()),
+            Some(serde_json::json!(["STOP"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_stop_sequences_are_dropped_on_both_request_shapes() {
+        let plain_model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let plain_adapter = RigAdapter::new(plain_model.clone(), "test-model")
+            .with_unsupported_params(vec!["stop_sequences".to_string()]);
+
+        plain_adapter
+            .complete(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("blocking completion should succeed");
+
+        let tool_model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let tool_adapter = RigAdapter::new(tool_model.clone(), "test-model")
+            .with_unsupported_params(vec!["stop_sequences".to_string()]);
+
+        tool_adapter
+            .complete_with_tools(tool_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("tool completion should succeed");
+
+        assert_eq!(captured_stop(&plain_model.captured_request()), None);
+        assert_eq!(captured_stop(&tool_model.captured_request()), None);
+    }
+
+    #[tokio::test]
+    async fn unsupported_temperature_keeps_stop_sequences() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model")
+            .with_unsupported_params(vec!["temperature".to_string()]);
+        let mut request = plain_request_with_stops(Some(stops(&["END"])));
+        request.temperature = Some(0.7);
+        request.max_tokens = Some(64);
+
+        adapter
+            .complete(request)
+            .await
+            .expect("blocking completion should succeed");
+
+        let captured = model.captured_request();
+        assert_eq!(captured_stop(&captured), Some(serde_json::json!(["END"])));
+        assert_eq!(captured.temperature, None);
+        assert_eq!(captured.max_tokens, Some(64));
+    }
+
+    // -- WI#1320: the outgoing JSON on each registry protocol's wire contract --
+
+    #[derive(Clone)]
+    struct WireCaptureState {
+        body: &'static str,
+        requests: Arc<Mutex<Vec<JsonValue>>>,
+    }
+
+    struct WireCaptureFixture {
+        base_url: String,
+        requests: Arc<Mutex<Vec<JsonValue>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl WireCaptureFixture {
+        /// Serve `path` with a canned body and record every request JSON body.
+        async fn start(path: &'static str, body: &'static str) -> Self {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let state = WireCaptureState {
+                body,
+                requests: Arc::clone(&requests),
+            };
+            let app = Router::new()
+                .route(path, post(wire_capture_handler))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("wire capture fixture should bind");
+            let address = listener
+                .local_addr()
+                .expect("wire capture fixture should have an address");
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("wire capture fixture should serve requests");
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                requests,
+                server,
+            }
+        }
+
+        fn captured_request(&self) -> JsonValue {
+            self.requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .last()
+                .cloned()
+                .expect("wire capture fixture should capture a request")
+        }
+    }
+
+    impl Drop for WireCaptureFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn wire_capture_handler(
+        State(state): State<WireCaptureState>,
+        Json(request): Json<JsonValue>,
+    ) -> axum::response::Response {
+        state
+            .requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request);
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(state.body))
+            .expect("canned response should build")
+    }
+
+    const OPENAI_COMPLETION_BODY: &str = r#"{"id":"chatcmpl-test","object":"chat.completion","created":0,"model":"test-model","system_fingerprint":"fp_test","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
+
+    const OPENAI_STREAM_BODY: &str = "data: {\"id\":\"chatcmpl-test\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hel\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-test\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
+
+    const OLLAMA_COMPLETION_BODY: &str = r#"{"model":"llama3.2","created_at":"2023-08-04T19:22:45.499127Z","message":{"role":"assistant","content":"hello"},"done":true,"done_reason":"stop","prompt_eval_count":5,"eval_count":2}"#;
+
+    const OLLAMA_STREAM_BODY: &str = "{\"model\":\"llama3.2\",\"created_at\":\"2023-08-04T19:22:45.499127Z\",\"message\":{\"role\":\"assistant\",\"content\":\"hel\"},\"done\":false}\n{\"model\":\"llama3.2\",\"created_at\":\"2023-08-04T19:22:45.499127Z\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":5,\"eval_count\":2}\n";
+
+    fn openai_wire_adapter(
+        fixture: &WireCaptureFixture,
+        unsupported_params: Vec<String>,
+    ) -> Arc<dyn LlmProvider> {
+        let client = openai::Client::builder()
+            .api_key("test-key")
+            .base_url(&fixture.base_url)
+            .build()
+            .expect("OpenAI fixture client should build")
+            .completions_api();
+        Arc::new(
+            RigAdapter::new(client.completion_model("test-model"), "test-model")
+                .with_unsupported_params(unsupported_params),
+        )
+    }
+
+    fn ollama_wire_adapter(
+        fixture: &WireCaptureFixture,
+        unsupported_params: Vec<String>,
+    ) -> Arc<dyn LlmProvider> {
+        use rig_core::client::Nothing;
+        use rig_core::providers::ollama;
+
+        let client = ollama::Client::builder()
+            .base_url(&fixture.base_url)
+            .api_key(Nothing)
+            .build()
+            .expect("Ollama fixture client should build");
+        Arc::new(
+            RigAdapter::new(client.completion_model("test-model"), "test-model")
+                .with_unsupported_params(unsupported_params),
+        )
+    }
+
+    #[tokio::test]
+    async fn openai_wire_plain_request_carries_root_stop() {
+        let fixture = WireCaptureFixture::start("/chat/completions", OPENAI_COMPLETION_BODY).await;
+
+        openai_wire_adapter(&fixture, Vec::new())
+            .complete(plain_request_with_stops(Some(stops(&["END", "STOP"]))))
+            .await
+            .expect("OpenAI plain completion should succeed");
+
+        assert_eq!(
+            fixture.captured_request().get("stop"),
+            Some(&serde_json::json!(["END", "STOP"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_wire_plain_request_omits_stop_when_absent() {
+        let fixture = WireCaptureFixture::start("/chat/completions", OPENAI_COMPLETION_BODY).await;
+
+        openai_wire_adapter(&fixture, Vec::new())
+            .complete(plain_request_with_stops(None))
+            .await
+            .expect("OpenAI plain completion should succeed");
+
+        assert!(
+            fixture.captured_request().get("stop").is_none(),
+            "omitted stops must stay absent on the wire"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_wire_plain_stream_carries_root_stop() {
+        let fixture = WireCaptureFixture::start("/chat/completions", OPENAI_STREAM_BODY).await;
+
+        openai_wire_adapter(&fixture, Vec::new())
+            .complete_stream(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("OpenAI plain stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        let captured = fixture.captured_request();
+        assert_eq!(captured.get("stop"), Some(&serde_json::json!(["END"])));
+        assert_eq!(captured.get("stream"), Some(&JsonValue::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn openai_wire_tool_request_keeps_stop_tools_and_tool_choice() {
+        let fixture = WireCaptureFixture::start("/chat/completions", OPENAI_COMPLETION_BODY).await;
+        let mut request = tool_request_with_stops(Some(stops(&["END", "STOP"])));
+        request.tool_choice = Some("required".to_string());
+
+        openai_wire_adapter(&fixture, Vec::new())
+            .complete_with_tools(request)
+            .await
+            .expect("OpenAI tool completion should succeed");
+
+        let captured = fixture.captured_request();
+        assert_eq!(
+            captured.get("stop"),
+            Some(&serde_json::json!(["END", "STOP"]))
+        );
+        assert_eq!(
+            captured.get("tool_choice"),
+            Some(&JsonValue::from("required"))
+        );
+        assert_eq!(
+            captured.pointer("/tools/0/function/name"),
+            Some(&JsonValue::from("search"))
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_wire_tool_stream_carries_root_stop() {
+        let fixture = WireCaptureFixture::start("/chat/completions", OPENAI_STREAM_BODY).await;
+
+        openai_wire_adapter(&fixture, Vec::new())
+            .complete_with_tools_stream(tool_request_with_stops(Some(stops(&["STOP"]))))
+            .await
+            .expect("OpenAI tool stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        let captured = fixture.captured_request();
+        assert_eq!(captured.get("stop"), Some(&serde_json::json!(["STOP"])));
+        assert_eq!(captured.get("stream"), Some(&JsonValue::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn openai_wire_omits_stop_for_unsupported_provider() {
+        let fixture = WireCaptureFixture::start("/chat/completions", OPENAI_COMPLETION_BODY).await;
+
+        openai_wire_adapter(&fixture, vec!["stop_sequences".to_string()])
+            .complete(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("OpenAI plain completion should succeed");
+
+        assert!(
+            fixture.captured_request().get("stop").is_none(),
+            "configured unsupported parameter must keep stops off the wire"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_wire_plain_request_carries_options_stop() {
+        let fixture = WireCaptureFixture::start("/api/chat", OLLAMA_COMPLETION_BODY).await;
+
+        ollama_wire_adapter(&fixture, Vec::new())
+            .complete(plain_request_with_stops(Some(stops(&["END", "STOP"]))))
+            .await
+            .expect("Ollama plain completion should succeed");
+
+        let captured = fixture.captured_request();
+        assert_eq!(
+            captured.pointer("/options/stop"),
+            Some(&serde_json::json!(["END", "STOP"]))
+        );
+        assert!(
+            captured.pointer("/options/options/stop").is_none(),
+            "stop must not be double-wrapped inside options"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_wire_plain_request_omits_stop_when_absent() {
+        let fixture = WireCaptureFixture::start("/api/chat", OLLAMA_COMPLETION_BODY).await;
+
+        ollama_wire_adapter(&fixture, Vec::new())
+            .complete(plain_request_with_stops(None))
+            .await
+            .expect("Ollama plain completion should succeed");
+
+        let captured = fixture.captured_request();
+        assert!(
+            captured.pointer("/options/stop").is_none(),
+            "omitted stops must stay absent on the wire"
+        );
+        assert!(captured.pointer("/stop").is_none());
+    }
+
+    #[tokio::test]
+    async fn ollama_wire_plain_stream_carries_options_stop() {
+        let fixture = WireCaptureFixture::start("/api/chat", OLLAMA_STREAM_BODY).await;
+
+        ollama_wire_adapter(&fixture, Vec::new())
+            .complete_stream(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("Ollama plain stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        let captured = fixture.captured_request();
+        assert_eq!(
+            captured.pointer("/options/stop"),
+            Some(&serde_json::json!(["END"]))
+        );
+        assert_eq!(captured.get("stream"), Some(&JsonValue::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn ollama_wire_tool_request_carries_options_stop_with_tools() {
+        let fixture = WireCaptureFixture::start("/api/chat", OLLAMA_COMPLETION_BODY).await;
+
+        ollama_wire_adapter(&fixture, Vec::new())
+            .complete_with_tools(tool_request_with_stops(Some(stops(&["END", "STOP"]))))
+            .await
+            .expect("Ollama tool completion should succeed");
+
+        let captured = fixture.captured_request();
+        assert_eq!(
+            captured.pointer("/options/stop"),
+            Some(&serde_json::json!(["END", "STOP"]))
+        );
+        assert_eq!(
+            captured.pointer("/tools/0/function/name"),
+            Some(&JsonValue::from("search"))
+        );
+        // Native Ollama does not support `tool_choice`; rig-core warns and drops it.
+        assert!(captured.get("tool_choice").is_none());
+    }
+
+    #[tokio::test]
+    async fn ollama_wire_tool_stream_carries_options_stop() {
+        let fixture = WireCaptureFixture::start("/api/chat", OLLAMA_STREAM_BODY).await;
+
+        ollama_wire_adapter(&fixture, Vec::new())
+            .complete_with_tools_stream(tool_request_with_stops(Some(stops(&["STOP"]))))
+            .await
+            .expect("Ollama tool stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        let captured = fixture.captured_request();
+        assert_eq!(
+            captured.pointer("/options/stop"),
+            Some(&serde_json::json!(["STOP"]))
+        );
+        assert_eq!(captured.get("stream"), Some(&JsonValue::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn ollama_wire_omits_stop_for_unsupported_provider() {
+        let fixture = WireCaptureFixture::start("/api/chat", OLLAMA_COMPLETION_BODY).await;
+
+        ollama_wire_adapter(&fixture, vec!["stop_sequences".to_string()])
+            .complete(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("Ollama plain completion should succeed");
+
+        assert!(
+            fixture
+                .captured_request()
+                .pointer("/options/stop")
+                .is_none(),
+            "configured unsupported parameter must keep stops off the wire"
         );
     }
 

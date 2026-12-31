@@ -427,8 +427,14 @@ Commands:
     --with-kimi                    Also build the kimi worker Docker image
     --with-opencode2               Also build the OpenCode 2 worker Docker image
     --with-lunardepth              Also build and verify the LunarDepth worker image
-    --with-toolchains              Include toolchains in selected pebble, opencode,
-                                   and kimi worker images (default: slim)
+    --with-toolchains              Include toolchains in every worker image this
+                                   command builds, selected with --with-pebble,
+                                   --with-opencode, --with-kimi, --with-opencode2
+                                   and --with-lunardepth (all five; default: slim).
+                                   pebble/opencode/opencode2/kimi get the full
+                                   Rust/Go/C++ profile; lunardepth gets only its
+                                   optional python3-dev and build-essential
+                                   packages (no Rust/Go toolchain)
 
   build-all                        Build each tenant sequentially
     --with-wasm                    Also build WASM extensions
@@ -437,8 +443,14 @@ Commands:
     --with-kimi                    Also build the kimi worker Docker image
     --with-opencode2               Also build the OpenCode 2 worker Docker image
     --with-lunardepth              Also build and verify the LunarDepth worker image
-    --with-toolchains              Include toolchains in selected pebble, opencode,
-                                   and kimi worker images (default: slim)
+    --with-toolchains              Include toolchains in every worker image this
+                                   command builds, selected with --with-pebble,
+                                   --with-opencode, --with-kimi, --with-opencode2
+                                   and --with-lunardepth (all five; default: slim).
+                                   pebble/opencode/opencode2/kimi get the full
+                                   Rust/Go/C++ profile; lunardepth gets only its
+                                   optional python3-dev and build-essential
+                                   packages (no Rust/Go toolchain)
 
   build-pebble-worker             Build the pebble worker Docker image
     --no-cache                     Force a full rebuild without Docker cache
@@ -792,10 +804,13 @@ Commands:
                                    INSIDE its container after the smokes, so a
                                    tenant that passed readiness and degraded
                                    under smoke traffic is not reported as a
-                                   clean pass. Read-only. Exit 0 healthy,
-                                   1 regression, 2 probe could not run or a
-                                   worker lane's selection could not be
-                                   confirmed (WI#1316)
+                                   clean pass. Tenant checks are read-only;
+                                   an explicit runtime choice can be saved.
+                                   Exit 0 healthy, 1 regression, 2 setup failure
+                                   or unconfirmed worker selection (WI#1316).
+                                   Missing or non-executable jq or container
+                                   runtime: exit 2 before probing (WI#1328).
+                                   Bad usage or preflight refusal: exit 1
   worker-egress <name>             WI#424 control 1: report the worker egress
                                    allowlist read host-side (network, container
                                    attachment, live nftables chain); exit 1
@@ -1188,7 +1203,7 @@ main() {
             ;;
         esac
       done
-      [[ -n "$name" ]] || die "usage: build-tenant <name> [--with-wasm] [--require-wasm] [--with-pebble] [--with-opencode] [--with-kimi] [--with-opencode2] [--with-toolchains]"
+      [[ -n "$name" ]] || die "usage: build-tenant <name> [--with-wasm] [--require-wasm] [--with-pebble] [--with-opencode] [--with-kimi] [--with-opencode2] [--with-lunardepth] [--with-toolchains]"
       [[ "$require_wasm" != "true" || "$with_wasm" == "true" ]] || die "--require-wasm requires --with-wasm"
       build_tenant "$(sanitize_name "$name")" "$with_wasm" "$with_pebble" "$with_opencode" "$with_kimi" "$with_toolchains" "$require_wasm" "$with_opencode2" "$with_lunardepth"
       ;;

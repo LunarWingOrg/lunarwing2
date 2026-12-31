@@ -171,4 +171,8 @@ if not report.get("ok") or report.get("expected") != sys.argv[2]:
     raise SystemExit(f"/config mismatch: {report}")
 PY
 
+# WI#1312: only this isolated build has a disposable server base config.
+# Live worker-smoke checks must never change a tenant's global settings.
+as_runtime_user python3 /app/scripts/session_asset_smoke.py "$XDG_CONFIG_HOME/opencode"
+
 check_external_writes

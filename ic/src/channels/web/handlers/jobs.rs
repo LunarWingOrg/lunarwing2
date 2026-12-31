@@ -17,6 +17,26 @@ use crate::channels::web::types::*;
 use crate::history::ActivityId;
 use crate::orchestrator::job_cancel::{CancelPolicy, JobCancelError, JobCanceller};
 
+/// Whether an `agent_jobs.source` value names live, scheduler-owned agent
+/// work. Imported rows (`hermes`, …) are read-only history and the gateway
+/// rejects prompt, cancel and restart on them regardless of their state
+/// (WI#1326).
+fn is_live_agent_source(source: &str) -> bool {
+    source == "direct"
+}
+
+/// True when the scheduler currently holds a runtime for `job_id`.
+async fn scheduler_has_runtime(state: &GatewayState, job_id: Uuid) -> bool {
+    let Some(slot) = state.scheduler.as_ref() else {
+        return false;
+    };
+    let guard = slot.read().await;
+    match guard.as_ref() {
+        Some(scheduler) => scheduler.is_running(job_id).await,
+        None => false,
+    }
+}
+
 /// Query parameters for `GET /api/jobs`.
 #[derive(Debug, Deserialize)]
 pub struct JobListQuery {
@@ -330,12 +350,20 @@ pub async fn jobs_detail_handler(
                 (end - start).num_seconds().max(0) as u64
             });
 
-            // Only show prompt bar for jobs that have a running worker (Pending/InProgress).
-            // Stuck jobs have no active worker loop, so messages would be silently dropped.
-            let is_promptable = matches!(
-                ctx.state,
-                crate::context::JobState::Pending | crate::context::JobState::InProgress
-            );
+            // Imported history rows are read-only: they have no scheduler
+            // runtime, so they never offer prompt or restart controls
+            // (WI#1326).
+            let is_live_agent_job = is_live_agent_source(&ctx.source);
+            // Only show prompt bar for jobs that have a running worker
+            // (Pending/InProgress) and a scheduler runtime behind them.
+            // Stuck jobs have no active worker loop, so messages would be
+            // silently dropped.
+            let is_promptable = is_live_agent_job
+                && matches!(
+                    ctx.state,
+                    crate::context::JobState::Pending | crate::context::JobState::InProgress
+                )
+                && scheduler_has_runtime(state.as_ref(), job_id).await;
             // WI#475: prefer live in-memory state when present (it carries the
             // current stuck flag and attempt count); fall back to the
             // DB-reconstructed context's persisted `repair_attempts`.
@@ -373,7 +401,7 @@ pub async fn jobs_detail_handler(
                 browse_url: None,
                 job_mode: None,
                 transitions: Vec::new(),
-                can_restart: state.scheduler.is_some(),
+                can_restart: state.scheduler.is_some() && is_live_agent_job,
                 can_prompt: is_promptable && state.scheduler.is_some(),
                 job_kind: Some("agent".to_string()),
                 stuck,
@@ -517,6 +545,12 @@ pub async fn jobs_cancel_handler(
             Ok(Some(job)) => {
                 if job.user_id != user.user_id {
                     return Err((StatusCode::NOT_FOUND, "Job not found".to_string()));
+                }
+                if !is_live_agent_source(&job.source) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "Imported history jobs are read-only and cannot be cancelled".to_string(),
+                    ));
                 }
                 if job.state.is_active() {
                     // Try to stop via scheduler (aborts the worker task + updates
@@ -742,6 +776,12 @@ pub async fn jobs_restart_handler(
             if old_job.user_id != user.user_id {
                 return Err((StatusCode::NOT_FOUND, "Job not found".to_string()));
             }
+            if !is_live_agent_source(&old_job.source) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Imported history jobs are read-only and cannot be restarted".to_string(),
+                ));
+            }
             if old_job.state.is_active() {
                 return Err((
                     StatusCode::CONFLICT,
@@ -883,6 +923,13 @@ pub async fn jobs_prompt_handler(
             Ok(Some(agent_job)) => {
                 if agent_job.user_id != user.user_id {
                     return Err((StatusCode::NOT_FOUND, "Job not found".to_string()));
+                }
+                if !is_live_agent_source(&agent_job.source) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "Imported history jobs are read-only and cannot receive prompts"
+                            .to_string(),
+                    ));
                 }
             }
             Ok(None) => {
