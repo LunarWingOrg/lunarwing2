@@ -93,8 +93,16 @@ COPY pebble4lunarwing/scripts/verify_upstream_lock.py /tmp/verify-pebble-lock.py
 ARG PEBBLE_LOCK_SHA256=34e34b8e0284bcc0e38e6b6a01597dcc86441d1e00f435f42f101c03070fb1d6
 RUN python3 /tmp/verify-pebble-lock.py pebble/Cargo.lock \
     /tmp/pebble-upstream-Cargo.lock "${PEBBLE_LOCK_SHA256}"
+# WI#1327 (BNQ-2): gate the release build on the focused converter tests so
+# the parallel tool_result merge is proven during the image build. The grep
+# fails the build when the filter matches zero tests (e.g. a dropped test).
 RUN cp /tmp/pebble-upstream-Cargo.lock pebble/Cargo.lock && \
-    cd pebble && cargo build --release --locked --bin pebble
+    cd pebble && cargo build --release --locked --bin pebble && \
+    { cargo test --release --locked --bin pebble convert_messages_ \
+        > /tmp/pebble-converter-tests.log 2>&1 \
+      || { cat /tmp/pebble-converter-tests.log >&2; false; }; } && \
+    tail -n 40 /tmp/pebble-converter-tests.log && \
+    grep -Eq 'test result: ok\. [1-9][0-9]* passed' /tmp/pebble-converter-tests.log
 
 # --- Runtime ---
 FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS runtime
