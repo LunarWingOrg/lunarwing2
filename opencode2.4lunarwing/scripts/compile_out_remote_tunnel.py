@@ -376,14 +376,38 @@ export const LiteLLMPlugin = define({
 """,
     ),
 )
-EXPORT_RE = re.compile(
-    r"^export (?:\* as (\w+)|(?:const|let|var|function|class|interface|type) (\w+))", re.M
+EXPORT_DECL_RE = re.compile(
+    r"^export (?:\* as (\w+) from|(?:const|let|var|function\*?|class|interface|type|enum) (\w+))",
+    re.M,
 )
+EXPORT_LIST_RE = re.compile(r"^export \{([^}]*)\}", re.M)
+EXPORT_DEFAULT_RE = re.compile(r"^export default\b", re.M)
 
 
 def exported_names(text: str) -> set[str]:
-    """The names a module exports at its top level."""
-    return {namespace or name for namespace, name in EXPORT_RE.findall(text)}
+    """The names a module exports at its top level, in every export form."""
+    names = {namespace or name for namespace, name in EXPORT_DECL_RE.findall(text)}
+    for listed in EXPORT_LIST_RE.findall(text):
+        for item in listed.split(","):
+            parts = item.replace("type ", "").split()
+            if parts:
+                names.add(parts[-1])
+    if EXPORT_DEFAULT_RE.search(text):
+        names.add("default")
+    return names
+
+
+# Markers of the three unflagged surfaces that must not survive anywhere in the
+# scanned tree once the controls are compiled out: a second site upstream adds
+# later fails the build instead of shipping open.
+UNFLAGGED_CONTROL_MARKERS = (
+    # The MCP client only declares the SEP-2640 skills extension for this.
+    "skills: true",
+    # Registers an identity integration (the "Sign in with <identity>" surface).
+    "editor.identity(",
+    # LiteLLM's browser sign-in discovery endpoint.
+    "/.well-known/litellm-cli-auth",
+)
 
 
 def fail(message: str) -> "SystemExit":
@@ -604,8 +628,16 @@ def compile_out_unflagged_controls(root: pathlib.Path, sources: dict[pathlib.Pat
             )
         patched[path] = stub
 
-    if "skills: true" in patched[MCP_INDEX]:
-        raise fail(f"internal error: the WI#1312 compile-out left a skills:true MCP connection in {MCP_INDEX}")
+    final = {
+        path: patched.get(path.relative_to(root), text) for path, text in sources.items()
+    }
+    for marker in UNFLAGGED_CONTROL_MARKERS:
+        leftover = sorted(str(path.relative_to(root)) for path, text in final.items() if marker in text)
+        if leftover:
+            raise fail(
+                f"the WI#1312 compile-out left {marker!r} in {leftover} — a second site for a "
+                "surface v2.7.0 unflagged; review it and extend this control before bumping"
+            )
 
     for path, text in patched.items():
         (root / path).write_text(text, encoding="utf-8")
