@@ -86,11 +86,12 @@ pub struct DispatchOutcome {
 /// A keyed dispatch holds the replay lock while it waits for approval,
 /// storage and activation, so a request that outlives its deadline must be
 /// refused at the admission gate rather than start a worker long after the
-/// caller stopped waiting (WI#1330 BNT-3).
+/// caller stopped waiting (WI#1330 BNT-3). `None` means the caller set no
+/// deadline and admission is never refused.
 #[derive(Debug, Clone, Copy)]
 struct AdmittedDispatch {
     job_id: Uuid,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// A previously recorded dispatch located by its replay key.
@@ -694,10 +695,7 @@ impl Scheduler {
             }
         }
 
-        Ok(AdmittedDispatch {
-            job_id,
-            deadline: deadline.unwrap_or_else(tokio::time::Instant::now),
-        })
+        Ok(AdmittedDispatch { job_id, deadline })
     }
 
     /// Release a recorded job whose dispatch failed for a definite reason.
@@ -736,7 +734,9 @@ impl Scheduler {
     /// Returns the expiry error and releases the recorded job when the deadline
     /// has passed; returns `None` when admission may still proceed.
     async fn refuse_expired_dispatch(&self, admitted: AdmittedDispatch) -> Option<JobError> {
-        if tokio::time::Instant::now() < admitted.deadline {
+        // No deadline means the caller is still waiting for as long as it takes.
+        let deadline = admitted.deadline?;
+        if tokio::time::Instant::now() < deadline {
             return None;
         }
         self.release_recorded_dispatch(
