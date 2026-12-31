@@ -29,7 +29,12 @@ Run it **after** both smokes. Gate the run's status on its exit code.
 |------|---------|----------------|
 | `0`  | every probed surface healthy **and every worker lane's selection was confirmed** | report a clean pass |
 | `1`  | at least one surface degraded/unreachable | **fail the run**: "passed readiness then degraded" |
-| `2`  | the probe could not run (bad usage, unknown tenant, no container runtime, no `jq`) **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+| `2`  | the probe could not run (unknown tenant, no container runtime, no `jq`) **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+
+Bad usage is **not** a `2`: a missing or empty tenant argument is refused at
+dispatch and exits `1` before the probe runs, and so does an OpenRC preflight
+refusal. A caller must distinguish a dispatch error from a measured verdict —
+read the exit code of the command itself, not of a wrapper.
 
 **Precedence when both apply:** a measured regression wins. A run with a
 degraded surface *and* an unconfirmable lane exits `1`, and the verdict line
@@ -44,6 +49,34 @@ An otherwise healthy run with an unconfirmable lane exits `2`:
 ```
 post-smoke verdict: INCONCLUSIVE (1 lane(s) NOT probed — worker selection unconfirmed)
 ```
+
+## Prerequisites are checked before anything is probed (WI#1328)
+
+The probe resolves its prerequisites **before** it reads the registry or
+touches a surface, and every missing one is an exit `2` with a line on stderr
+naming it. Nothing is probed, so a setup failure can never print a `HEALTHY`
+or `REGRESSED` verdict that was never measured:
+
+| Check | Reported as |
+|-------|-------------|
+| `jq` on `PATH` | `post-smoke probe could not run: jq is unavailable` |
+| a runtime choice can be resolved (auto-detect, saved `/etc/lunarwing/container-runtime`, or `LUNARWING_CONTAINER_RUNTIME`) | `post-smoke probe could not run: no container runtime available (docker/podman could not be resolved)` |
+| the resolved runtime **has an executable on `PATH`** | `post-smoke probe could not run: container runtime '<rt>' has no executable on PATH` |
+| the tenant is in the ports registry | `post-smoke probe could not run: tenant '<name>' not found in registry` |
+
+The order matters. `jq` is checked first because the registry reader calls
+`require_cmd jq`, whose `die` exits `1` — the *regression* code — so reading
+the registry without `jq` reported a regression that was never measured. The
+runtime is resolved second, and a saved or explicitly selected name is treated
+as a name rather than a proof: `detect_container_runtime` returns it without
+checking the binary, so a removed executable used to reach `inspect`/`exec`
+and turn a setup failure into an inspect failure (`1`) or, with no lane
+selected, a clean pass (`0`). Runtime detection itself can fail inside a
+command substitution, which only ends the substitution; that failure is now
+read as "no runtime" instead of continuing with an empty one.
+
+Both checks are independent of worker selection: they hold whether or not a
+lane is selected, and whether or not the host init is systemd or OpenRC.
 
 ## Unconfirmed worker selection (WI#1316)
 
@@ -174,3 +207,14 @@ selection, a malformed selection, a malformed worker map, mixed
 healthy/unknown and degraded/unknown, and drive the real
 `mt-admin-lib/00-worker-selection.sh` gate over real registry documents; they
 fail against the pre-fix library.
+
+The WI#1328 rows run the **real** setup helpers — `tenant_exists_in_registry`,
+`detect_container_runtime`, `ensure_container_runtime` and `require_cmd` — with
+no stub over them, in a fixture whose `PATH` holds only the tools the row
+needs. They assert exit `2`, the prerequisite message, **zero** gateway calls
+and **zero** container calls for: `jq` missing; neither runtime present; a
+saved or explicitly selected runtime whose executable is missing; and a present
+`podman` with no `docker` (auto-detect still resolves). Each is repeated with
+and without a selected worker lane, and no row may print a `HEALTHY` or
+`REGRESSED` verdict. The rows are mutation-checked too: reverting
+`postsmoke_setup_gate` to the pre-fix ordering fails them.
