@@ -286,13 +286,20 @@ produce warnings and leave NULL vectors for backfill.
 
 ## libSQL tenants
 
-**Still refused, with the reason traced.** Managed imports require PostgreSQL.
-The loader refuses `libsql`, `turso`, `sqlite`, any non-canonical
-`DATABASE_BACKEND` and remote replicas (`LIBSQL_URL`), even with `--force`.
-`hermes_kawarimi/libsql_path.py` classifies the tenant environment, lists
-missing prerequisites and reports differences in embedding settings.
-`libsql_path_tests.py` checks PostgreSQL acceptance and refusal of unsupported
-configurations.
+**Still refused for managed imports, with the reason traced.** The managed
+`--apply` path requires PostgreSQL. The loader refuses `libsql`, `turso`,
+`sqlite`, any non-canonical `DATABASE_BACKEND` and remote replicas
+(`LIBSQL_URL`), even with `--force`. `hermes_kawarimi/libsql_path.py`
+classifies the tenant environment, lists missing prerequisites and reports
+differences in embedding settings. `libsql_path_tests.py` checks PostgreSQL
+acceptance and refusal of unsupported configurations.
+
+The **writer** prerequisite is closed: `hermes_kawarimi/libsql_store.py`
+populates a libSQL tenant through the `libsql` driver, which maintains the
+runtime's `libsql_vector_idx()` index. What remains open is **provisioning**
+(mt-admin cannot create a libSQL tenant) and **live verification** (no managed
+libSQL tenant, remote replica or rehearsal host exists to run acceptance 2
+against), so the managed refusal stays in place.
 
 ### 1. Provisioning — mt-admin cannot create a libSQL tenant
 
@@ -320,7 +327,7 @@ For `--force` reuse, `loader.preflight` checks the existing environment and
 refuses libSQL **before** provisioning. The loader also checks the rendered
 environment after provisioning, before starting the daemon.
 
-### 2. Writes — what a vector-index-compatible writer must do
+### 2. Writes — the vector-index-compatible writer (`libsql_store.py`)
 
 `LibSqlBackend::run_migrations` (`ic/src/db/libsql/mod.rs:402–407`) calls
 `workspace::resolve_embedding_dimension` before persisted settings are available.
@@ -346,37 +353,61 @@ When the stored dimension changes, `ensure_vector_index` rebuilds
 Vector search uses this index via `vector_top_k`; when the index is absent,
 search falls back to full text.
 
-A writer that keeps the index valid must therefore:
+`libsql_store.py` keeps that index valid:
 
-- bind each non-NULL embedding as `N * 4` little-endian f32 bytes, matching
-  `insert_chunk` and `replace_chunks`. `F32_BLOB(N)` declares the shape.
-  The vector index checks the dimension on insert. For example, an unindexed
-  `F32_BLOB(3)` accepts an eight-byte blob, but the index rejects its two
-  components. Only a rebuild clears wrong-length embeddings to NULL; if the
-  stored dimension already matches, setup returns without scanning the rows
-  (`ic/src/db/libsql/workspace.rs:148–154,209–224`);
-- write through a libSQL engine. Python's standard `sqlite3` driver does not
-  provide `libsql_vector_idx()`, so an index created by the daemon cannot be
-  maintained from it, and no libSQL driver is declared in `requirements.txt`.
+- every non-NULL embedding is bound as `N * 4` little-endian f32 bytes
+  (`f32_blob`), matching `insert_chunk` and `replace_chunks`. A vector whose
+  dimension differs from the tenant's index is **not** written: the index would
+  reject it and abort the whole transaction, so the chunk is left NULL with a
+  warning, which is the state the runtime backfill understands;
+- writes go through the `libsql` driver (declared in `requirements.txt`, pinned
+  in `.gitlab/requirements/python-tests.txt`). Python's standard `sqlite3`
+  has no `libsql_vector_idx()`, so it cannot maintain an index the daemon
+  created — `libsql_store_tests.py` asserts that;
+- `populate(..., require_indexed_vectors=True)` refuses a tenant whose chunk
+  table has no `idx_memory_chunks_embedding`, or whose recorded dimension
+  (`_migrations` version 0) disagrees with the importer's, instead of reporting
+  a working import that vector search cannot use.
 
-These diagnostics leave PostgreSQL imports unchanged. The pinned libSQL
-engine supports `ON CONFLICT … DO UPDATE` and `IS DISTINCT FROM`. The writer
-still needs the following changes:
+The dialect differences from `loader.py` are all handled in `libsql_store.py`:
 
-| Writer | Current PostgreSQL path | libSQL requirement |
+| Concern | PostgreSQL (`loader.py`) | libSQL (`libsql_store.py`) |
 |---|---|---|
-| `_populate`, `_insert_secrets` | `psycopg2`; `secrets_ops.insert_secret` is psycopg2 too | needs a libSQL driver |
-| SQL and parameter binding | `%s` placeholders, `NOW()`, `::vector` | `?` placeholders, `strftime`, f32 blobs |
-| `_wait_for_schema` | `to_regclass('public.memory_documents')` | `sqlite_master` |
-| `_prior_message_orders` | `id::text`, `= ANY(%s::timestamptz[])`, `FOR UPDATE` | no `FOR UPDATE`; rowid tie-breaker |
-| `_write_messages` | `RETURNING write_order` | **no `write_order` column** — migration 29 only adds an index, so the tie-breaker is the implicit rowid |
-| `_write_memory_docs` | `ON CONFLICT (user_id, agent_id, path)` | target `idx_memory_documents_unique_path` for NULL-agent imports |
+| Driver | `psycopg2` | `libsql` |
+| Placeholders / time | `%s`, `NOW()`, `::vector` | `?`, `strftime`, f32 blobs |
+| Schema wait | `to_regclass('public.memory_documents')` | `sqlite_master` |
+| Message order | `write_order` identity column + tie repair | no `write_order` column — source order, rowid tie-breaker, retired rows deleted by id |
+| Document upsert | `ON CONFLICT (user_id, agent_id, path)` | `INSERT OR IGNORE` (see below) |
+| Row counts | `cursor.rowcount` | `SELECT changes()` — the driver's `rowcount` accumulates |
 
 PostgreSQL V21 uses `UNIQUE NULLS NOT DISTINCT (user_id, agent_id, path)`.
-The libSQL table's plain unique constraint treats NULLs as distinct. A repeat
-import with `agent_id IS NULL` conflicts on the separate expression index
-(`ic/src/db/libsql_migrations.rs:204–219`), so the upsert must target
-`ON CONFLICT (user_id, COALESCE(agent_id, ''), path)`.
+The libSQL table's plain unique constraint treats NULLs as distinct, so a
+repeat import with `agent_id IS NULL` conflicts on the separate expression
+index `idx_memory_documents_unique_path(user_id, COALESCE(agent_id, ''), path)`
+(`ic/src/db/libsql_migrations.rs:204–219`). A column-list `ON CONFLICT
+(user_id, agent_id, path)` raises `UNIQUE constraint failed: index
+'idx_memory_documents_unique_path'` there; `INSERT OR IGNORE` covers the
+expression index and reports zero changes for an identical re-import.
+
+Populating a tenant that already exists therefore needs no new provisioning
+path when it is done deliberately:
+
+```python
+from hermes_kawarimi import libsql_store
+
+path = libsql_store.resolve_path(env)          # LIBSQL_PATH or <base>/lunarwing.db
+libsql_store.wait_for_schema(path, 90)         # the daemon must have migrated it
+counts = libsql_store.populate(
+    path, env["LUNARWING_OWNER_ID"], mapped,
+    embeddings=settings_from_env(env), warnings=warnings,
+    require_indexed_vectors=True,
+)
+stored, notes = libsql_store.insert_secrets(path, env["SECRETS_MASTER_KEY"], owner, mapped)
+```
+
+The daemon must be stopped for the populate window — it owns the database file.
+`libsql_store.populate` runs in one transaction and rolls the whole import back
+on any failure, and an identical re-import rewrites nothing.
 
 ### 3. Remote replica — write to the primary and verify a fresh replica
 
@@ -396,22 +427,29 @@ verification step. The required sequence is:
    exposes the `libsql::Database` handle. Its `sync()` pulls frames from the
    primary; use `sync_until(index)` when the writer has a replication index
    for the commit (`ic/vendor/libsql/src/database.rs:333–350,402–412`).
-3. Compare a direct read of the primary with the fresh replica: check tenant
-   and agent scope, document counts, chunk IDs per document and search results.
-   Repeat the independent comparison after a daemon restart. A successful
-   pull alone cannot establish that the intended rows reached the primary.
+3. Compare a direct read of the primary with the fresh replica:
+   `libsql_store.compare_replica(primary, replica)` compares row counts per
+   table and, per document, the ordered `(chunk id, content)` pairs — so an
+   update that keeps the same ids is caught. Repeat it after a daemon restart.
+   A successful pull alone cannot establish that the intended rows reached the
+   primary. The comparison is a local-file check; nothing in the importer
+   writes through a primary, so a replica tenant stays refused.
 
 ### What lands the support
 
-1. mt-admin backend option + libSQL env render + a libSQL quiesce verb.
-2. A libSQL writer module (driver, `?` placeholders, `F32_BLOB` blobs, the
-   libSQL conflict target, a rowid-based message tie-breaker) with its own
-   populate transaction.
-3. `libsql-remote-replica` builds for the rehearsal host, delegated writes and
-   an independent comparison of the primary and a fresh replica.
-4. Positive tests for deliberate provisioning, indexed vector writes and replica
-   visibility, keeping the seven existing refusal controls in
-   `loader_tests.py::BackendSelectionTest`.
+1. mt-admin backend option + libSQL env render + a libSQL quiesce verb, and a
+   `loader.py` branch that reaches `libsql_store` instead of refusing.
+2. `libsql-remote-replica` builds for the rehearsal host and delegated writes
+   through the primary, so a replica tenant stops being refused.
+3. Live acceptance 2 on a real managed tenant and replica: search, identical
+   re-import, rollback, tenant isolation, and a primary/replica comparison after
+   commit and after restart.
+
+Done so far: the writer (item 2 of the previous list) — `libsql_store.py` plus
+positive tests for indexed vector writes, full-text projection, identical
+re-import, rollback, the wrong-dimension case and replica divergence. The seven
+existing refusal controls in `loader_tests.py::BackendSelectionTest` still pass
+and are kept.
 
 ## Workspace files
 
@@ -702,6 +740,8 @@ hermes_kawarimi/
 ├── mapper.py       # snapshot -> MappedAgent (pure, deterministic)
 ├── tool_transcript.py  # source rows -> LunarWing tool_calls rows (WI#1263)
 ├── loader.py       # --apply: provision + populate live DB + secrets + skills
+├── libsql_path.py  # managed libSQL assessment + remaining prerequisites
+├── libsql_store.py # libSQL tenant populate through the vector-index driver
 ├── config.py       # ImportPlan (JSON save/resume)
 ├── cli.py          # `inspect` + `import` + `wizard`
 ├── model_tests.py / extract_tests.py / mapper_tests.py
@@ -712,6 +752,7 @@ hermes_kawarimi/
 ├── workspace_files_tests.py / wizard_tests.py
 ├── config_tests.py / loader_tests.py / loader_populate_tests.py
 ├── loader_skills_tests.py / cli_tests.py
+├── libsql_path_tests.py / libsql_store_tests.py
 └── requirements.txt
 ```
 
@@ -725,6 +766,13 @@ python3 -B -m unittest discover -s hermes_kawarimi -t . -p '*_tests.py'
 All adapter suites are registered in `.gitlab/scripts/python_tests.py`, so the
 CI `python-unit` job runs them — a suite missing from `ROOT_SUITES` runs nowhere
 even when it passes locally.
+
+`libsql_store_tests.py` needs the `libsql` driver and skips without it. It builds
+its databases from the daemon's own `SCHEMA` and `INCREMENTAL_MIGRATIONS`
+(`ic/src/db/libsql_migrations.rs`) and rebuilds the vector index the way
+`ensure_vector_index` does, so the writer is always exercised against the schema
+the runtime creates. Install it with
+`pip install -r hermes_kawarimi/requirements.txt`.
 
 `loader_tests` / `loader_populate_tests` cover preflight, plan->argv wiring,
 and the populate SQL with fakes; `loader_skills_tests` covers the skill-install
@@ -964,8 +1012,10 @@ a silent skip and never an executed payload.
 - **A Mem0 API read needs an operator-named endpoint.** Without
   `--mem0-api-base` a `platform` / self-hosted store is still reported as not
   carried; the home's own `MEM0_HOST` is deliberately not used.
-- **Managed imports are PostgreSQL-only.** The refusal is fail-closed and the
-  missing provisioning, writer and replica prerequisites are traced in
+- **Managed imports are PostgreSQL-only.** The refusal is fail-closed: mt-admin
+  cannot provision a libSQL tenant and a replica tenant cannot be written
+  through its primary. The writer itself exists and maintains the vector index
+  (`libsql_store.py`); the open prerequisites are traced in
   [libSQL tenants](#libsql-tenants).
 - **Imported jobs are inert.** A card is history: cancelling or restarting it
   through the job API will not find a scheduler runtime, because the work was
