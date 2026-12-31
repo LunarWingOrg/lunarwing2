@@ -1968,6 +1968,42 @@ mod tests {
     }
 
     #[test]
+    fn test_wasm_channel_owner_routing_targets_db_round_trip() {
+        let mut settings = Settings::default();
+        settings
+            .channels
+            .wasm_channel_owner_routing_targets
+            .insert("xmpp".to_string(), "room@conference.example".to_string());
+
+        let map = settings.to_db_map();
+        let restored = Settings::from_db_map(&map);
+        assert_eq!(
+            restored
+                .channels
+                .wasm_channel_owner_routing_targets
+                .get("xmpp")
+                .map(String::as_str),
+            Some("room@conference.example")
+        );
+    }
+
+    #[test]
+    fn test_wasm_channel_owner_routing_targets_via_set() {
+        let mut settings = Settings::default();
+        settings
+            .set("channels.wasm_channel_owner_routing_targets.xmpp", "424242")
+            .expect("owner routing target should be accepted");
+        assert_eq!(
+            settings
+                .channels
+                .wasm_channel_owner_routing_targets
+                .get("xmpp")
+                .map(String::as_str),
+            Some("424242")
+        );
+    }
+
+    #[test]
     fn test_wasm_channel_owner_ids_via_set() {
         let mut settings = Settings::default();
         settings

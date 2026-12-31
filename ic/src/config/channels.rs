@@ -588,6 +588,7 @@ mod tests {
                 "weechat".to_string(),
                 "id:alice!user@example".to_string(),
             )]),
+            wasm_channel_owner_routing_targets: HashMap::new(),
             tool_activity: false,
         };
 
@@ -595,6 +596,33 @@ mod tests {
             cfg.wasm_channel_owner_actor_id("weechat").as_deref(),
             Some("id:alice!user@example")
         );
+    }
+
+    #[test]
+    fn owner_routing_target_resolves_and_treats_blank_as_unset() {
+        let cfg = ChannelsConfig {
+            cli: CliConfig { enabled: false },
+            http: None,
+            gateway: None,
+            signal: None,
+            xmpp: None,
+            wasm_channels_dir: PathBuf::from("/opt/channels"),
+            wasm_channels_enabled: true,
+            wasm_channel_owner_ids: HashMap::new(),
+            wasm_channel_owner_actor_ids: HashMap::new(),
+            wasm_channel_owner_routing_targets: HashMap::from([
+                ("xmpp".to_string(), "  room@conference.example  ".to_string()),
+                ("weechat".to_string(), "   ".to_string()),
+            ]),
+            tool_activity: false,
+        };
+
+        assert_eq!(
+            cfg.wasm_channel_owner_routing_target("xmpp").as_deref(),
+            Some("room@conference.example")
+        );
+        assert_eq!(cfg.wasm_channel_owner_routing_target("weechat"), None);
+        assert_eq!(cfg.wasm_channel_owner_routing_target("darkirc"), None);
     }
 
     #[test]
