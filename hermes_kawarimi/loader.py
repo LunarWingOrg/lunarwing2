@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from hermes_kawarimi import extract, workspace_files
+from hermes_kawarimi import extract, libsql_path, workspace_files
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.embeddings import (
     EmbeddingError,
@@ -264,11 +264,15 @@ def _quiesce_for_populate(
 
 
 def _check_tenant_env(env: dict[str, str]) -> str | None:
-    """mt-admin provisions PostgreSQL. SQLite cannot maintain libSQL vector indexes."""
-    if env.get("LIBSQL_URL", "").strip():
-        return "libSQL remote replicas are unsupported; refusing to populate"
-    if env.get("DATABASE_BACKEND", "postgres").strip().lower() != "postgres":
-        return "managed imports require DATABASE_BACKEND=postgres; refusing to populate"
+    """mt-admin provisions PostgreSQL. SQLite cannot maintain libSQL vector indexes.
+
+    The reason comes from ``libsql_path`` so the refusal names the open
+    prerequisites instead of a bare backend string; the accepted PostgreSQL
+    behaviour is unchanged.
+    """
+    problem = libsql_path.refusal(env)
+    if problem:
+        return problem
     for key in ("SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID", "DATABASE_URL"):
         if not env.get(key):
             return f"tenant env missing {key} after provisioning"

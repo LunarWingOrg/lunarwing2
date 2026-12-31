@@ -42,7 +42,7 @@ RUNTIME_TRUE = ("true", "1")
 # The runtime's dimension fallback chain is EMBEDDING_DIMENSION (only when it
 # parses and is > 0), then default_dimension_for_model(EMBEDDING_MODEL).
 # ic/src/config/embeddings.rs::default_dimension_for_model is mirrored by
-# hermes_kawarimi.embeddings._KNOWN_DIMENSIONS / DEFAULT_DIMENSION.
+# hermes_kawarimi.embeddings.default_dimension_for_model.
 DEFAULT_MODEL = "text-embedding-3-small"
 
 POSTGRES = "postgres"
@@ -87,12 +87,16 @@ class Assessment:
 
     @property
     def supported(self) -> bool:
-        return self.backend == POSTGRES and not self.parity_errors
+        # Parity is a libSQL concern only: PostgreSQL's V9 migration left
+        # ``embedding`` as an unconstrained ``vector`` and dropped the HNSW
+        # index, so a PostgreSQL tenant accepts any dimension the importer
+        # writes and must keep importing exactly as it does today.
+        return self.backend == POSTGRES
 
     @property
     def refusal(self) -> str | None:
         """A single operator-facing reason, or None when the env is supported."""
-        if self.backend == POSTGRES and not self.parity_errors:
+        if self.supported:
             return None
         parts = [f"managed imports require DATABASE_BACKEND={POSTGRES}; refusing to populate"]
         if self.backend == LIBSQL_REMOTE:
@@ -135,7 +139,7 @@ def vector_index_dimension(env: dict[str, str]) -> int | None:
         if parsed > 0:
             return parsed
     model = env.get("EMBEDDING_MODEL", "").strip() or DEFAULT_MODEL
-    return embeddings_module._KNOWN_DIMENSIONS.get(model, embeddings_module.DEFAULT_DIMENSION)
+    return embeddings_module.default_dimension_for_model(model)
 
 
 def parity_errors(env: dict[str, str]) -> list[str]:
@@ -191,7 +195,9 @@ def assess(env: dict[str, str]) -> Assessment:
     """Classify *env* and collect every blocking condition."""
     backend = classify(env)
     if backend == POSTGRES:
-        return Assessment(backend=POSTGRES, parity_errors=parity_errors(env))
+        # A PostgreSQL tenant is supported; dimension parity is not a gate
+        # there, so it is not computed and cannot change acceptance.
+        return Assessment(backend=POSTGRES)
     gaps = [*PROVISION_GAPS, *WRITE_GAPS, *replica_gaps(env)]
     return Assessment(
         backend=backend,
