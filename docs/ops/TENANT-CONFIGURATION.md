@@ -70,7 +70,11 @@ mt-admin adds `/openai/v1` when absent. Alternatively, set `LLM_BASE_URL`
 directly at provisioning time with `add-tenant --llm-base-url <url>` (fleet-wide:
 `LUNARWING_MT_LLM_BASE_URL`). When `--enable-proxy` is selected and no explicit
 LLM base URL is supplied, mt-admin instead writes
-`http://127.0.0.1:<proxy_port>/v1`.
+`http://127.0.0.1:<proxy_port>/v1`. The daemon appends `/chat/completions` to
+that base, so a proxied tenant reaches
+`http://127.0.0.1:<proxy_port>/v1/chat/completions`; the proxy then forwards it
+to `<upstream>/openai/v1/chat/completions` (see TensorZero proxy configuration
+below for the exact join).
 
 To point directly at OpenAI (bypassing TensorZero):
 
@@ -162,6 +166,48 @@ TENSORZERO_URL=http://tensorzero.example.com:3000/openai/v1
 `TENSORZERO_URL` is the upstream instance that the per-tenant proxy forwards to.
 Change it through `--tensorzero-url` or `LUNARWING_MT_TENSORZERO_URL`, then
 re-render/restart the tenant as appropriate.
+
+Both the systemd unit (`--tensorzero <url>`) and the OpenRC unit
+(`--tensorzero-env`) launch the same `lunarwing-proxy.py`, so the request-path
+join below is identical for either init system. The proxy always forwards to
+`<upstream authority + mount>/openai/v1/<route>`, and the API version appears
+exactly once:
+
+| Client request to the proxy | Upstream `TENSORZERO_URL` | Upstream request |
+| --- | --- | --- |
+| `POST /v1/chat/completions` | `http://tz:3000` | `POST /openai/v1/chat/completions` |
+| `POST /v1/chat/completions` | `http://tz:3000/openai/v1` | `POST /openai/v1/chat/completions` |
+| `GET /v1/models` | `http://tz:3000` | `GET /openai/v1/models` |
+| `GET /v1/models` | `http://tz:3000/openai/v1` | `GET /openai/v1/models` |
+| `GET /v1/models` | `https://gw.example.com/tz` | `GET /tz/openai/v1/models` |
+| `GET /v1/models` | `https://gw.example.com/tz/openai/openai/v1` | `GET /tz/openai/openai/v1/models` |
+| `GET /models` (legacy) | `http://tz:3000` | `GET /openai/v1/models` |
+| `GET /openai/v1/models` (legacy) | `http://tz:3000/openai/v1` | `GET /openai/v1/models` |
+
+An upstream that already ends in `/openai/v1` (or `/openai`) keeps its own
+surface instead of gaining a second one, and a mount prefix that already
+contains the surface keeps every segment. The surface is recognised on the
+upstream's **path only**: a query value that merely looks like a surface
+(`http://tz:3000/openai?next=/openai/v1`) is never treated as one. Only a
+whole `/v1` segment is dropped from a client path — `/v1beta/...` is forwarded
+unchanged under the surface. Isolated path coverage lives in
+`tensorzero-proxy-configurations/tests/test_proxy_request_paths.py`.
+
+The proxy trims trailing slashes from the configured **path** before matching
+`/openai/v1` or `/openai`. It preserves slashes in query values, including a
+value of `/`. When both URLs have queries, the configured pairs come first.
+
+| Where the query lives | Example | Upstream request |
+| --- | --- | --- |
+| Incoming request only | `TENSORZERO_URL=http://tz:3000`, client `GET /v1/models?limit=2` | `GET /openai/v1/models?limit=2` |
+| Configured upstream only | `TENSORZERO_URL=http://tz:3000?tenant=a`, client `GET /v1/models` | `GET /openai/v1/models?tenant=a` |
+| Both | `TENSORZERO_URL=http://tz:3000?tenant=a`, client `GET /v1/models?limit=2` | `GET /openai/v1/models?tenant=a&limit=2` |
+| Both, trailing path slashes | `TENSORZERO_URL=http://tz:3000/tz/openai/v1//?tenant=a`, client `GET /v1/models?limit=2` | `GET /tz/openai/v1/models?tenant=a&limit=2` |
+| Both, trailing query slash | `TENSORZERO_URL=http://tz:3000/tz/openai?prefix=/docs/`, client `POST /v1/chat/completions?limit=2` | `POST /tz/openai/v1/chat/completions?prefix=/docs/&limit=2` |
+
+Keep per-tenant selectors out of `TENSORZERO_URL` if you can: mt-admin copies
+that URL verbatim into `env/proxy.env`, so a `?` in it has to survive an
+`EnvironmentFile=` line and the OpenRC `env-exec --env-file` boundary.
 
 ## LunarVision Configuration
 

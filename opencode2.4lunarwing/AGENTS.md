@@ -136,6 +136,18 @@ Base images, Debian package indexes, rustup, and Go archives are pinned;
 refresh their recorded digests/checksums rather than restoring tag-only or
 fallback installs.
 
+The builder stage builds the CLI headless:
+`bun run build -- --single --skip-web-ui` (WI#1331). At v2.7.0
+`packages/cli/script/app-assets.ts` requires a built Rune Web bundle
+(`packages/desktop/target/web`) unless `build.ts` is told to skip it, so a
+`--single`-only build dies with `Rune Web bundle not found` before a binary
+exists — that is what broke the first protected master build after !3617.
+The worker only ever talks to the headless server over the SDK, so the empty
+app archive is correct; keep `--single` for the native target and never drop
+`--skip-web-ui` to "restore" the UI. `.gitlab/go/dockerfile-parse` pins the
+exact command and refuses any other `bun run build -- --…` RUN; re-check this
+on every `OPENCODE_REF` bump, because upstream may rename the flag.
+
 The CI publication gate requires the whole image to be byte-reproducible
 (candidate vs uncached clean rebuild; both must report the same digest).
 The candidate also exports `opencode2-rootfs.tar`; promotion requires the

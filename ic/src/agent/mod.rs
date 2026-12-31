@@ -59,7 +59,10 @@ pub use reflex::{
 pub use router::{MessageIntent, Router};
 pub use routine::{Routine, RoutineAction, RoutineRun, Trigger};
 pub use routine_engine::{RoutineEngine, SandboxReadiness, SandboxReadinessProbe};
-pub use scheduler::{Scheduler, SchedulerDeps};
+pub(crate) use scheduler::dispatch_fingerprint;
+pub use scheduler::{
+    DISPATCH_FINGERPRINT_METADATA, DISPATCH_KEY_METADATA, DispatchOutcome, Scheduler, SchedulerDeps,
+};
 #[cfg(test)]
 pub(crate) use self_repair::DefaultSelfRepair;
 pub use self_repair::{BrokenTool, RepairResult, RepairTask, SelfRepair, StuckJob};

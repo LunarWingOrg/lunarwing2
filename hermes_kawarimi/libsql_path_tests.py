@@ -381,21 +381,36 @@ class PrerequisiteTest(unittest.TestCase):
         self.assertIn("06-env-generation.sh", joined)
         self.assertIn("start-pg", joined)
 
-    def test_write_gaps_name_the_vector_index_and_the_driver(self) -> None:
-        joined = " ".join(libsql_path.WRITE_GAPS)
-        self.assertIn("libsql_vector_idx", joined)
-        self.assertIn("requirements.txt", joined)
+    def test_provisioning_gaps_remain_open(self) -> None:
+        """mt-admin still renders PostgreSQL, so a managed libSQL tenant cannot exist."""
+        from hermes_kawarimi import libsql_store
 
-    def test_write_gaps_name_the_confirmed_conflict_target_mismatch(self) -> None:
+        self.assertGreaterEqual(len(libsql_path.PROVISION_GAPS), 3)
+        env = _libsql_env()
+        self.assertIn("mt-admin", " ".join(libsql_path.assess(env).gaps))
+        self.assertTrue(callable(libsql_store.populate))
+
+    def test_write_gaps_no_longer_claim_the_driver_or_the_index_are_missing(self) -> None:
+        """libsql_store writes through the driver that maintains libsql_vector_idx."""
         joined = " ".join(libsql_path.WRITE_GAPS)
-        self.assertIn("idx_memory_documents_unique_path", joined)
-        self.assertIn("COALESCE(agent_id, '')", joined)
-        self.assertNotIn("ON CONFLICT DO UPDATE", joined)
-        self.assertNotIn("IS DISTINCT FROM", joined)
+        self.assertNotIn("no libSQL driver is declared", joined)
+        self.assertNotIn("cannot maintain libsql_vector_idx", joined)
+        self.assertNotIn("requirements.txt", joined)
+
+    def test_write_gaps_no_longer_claim_the_conflict_target_is_unmatched(self) -> None:
+        """libsql_store inserts documents with INSERT OR IGNORE for the NULL-agent row."""
+        joined = " ".join(libsql_path.WRITE_GAPS)
+        self.assertNotIn("idx_memory_documents_unique_path", joined)
+        self.assertNotIn("COALESCE(agent_id, '')", joined)
 
     def test_write_gaps_name_the_missing_write_order_column(self) -> None:
         joined = " ".join(libsql_path.WRITE_GAPS)
         self.assertIn("write_order", joined)
+
+    def test_write_gaps_still_name_the_managed_path_and_the_primary(self) -> None:
+        joined = " ".join(libsql_path.WRITE_GAPS)
+        self.assertIn("psycopg2", joined)
+        self.assertIn("primary", joined)
 
     def test_local_assessment_carries_dimension_and_parity(self) -> None:
         env = _libsql_env(EMBEDDING_ENABLED="true", EMBEDDING_MODEL="all-minilm")
