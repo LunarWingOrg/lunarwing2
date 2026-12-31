@@ -704,6 +704,9 @@ impl Scheduler {
     /// is driven terminal here — otherwise a Pending context would keep holding
     /// a `max_jobs` slot with no way for the owner to see or cancel it.
     async fn fail_recorded_dispatch(&self, job_id: Uuid, reason: String) -> JobError {
+        // The prefix is what `is_released_dispatch` reads, so a replay of this
+        // key dispatches afresh instead of handing back a job that never ran.
+        let reason = format!("{DISPATCH_RELEASED_REASON_PREFIX} {reason}");
         self.release_recorded_dispatch(job_id, reason.clone()).await;
         JobError::Failed { id: job_id, reason }
     }
