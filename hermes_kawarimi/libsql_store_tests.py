@@ -757,6 +757,30 @@ class ReplicaTest(_LibSqlTestCase):
         self.assertNotIn("hello world", details)
         self.assertNotIn("replacement text", details)
 
+    def test_message_text_only_change_is_a_difference(self) -> None:
+        """A message body change under an unchanged id must not compare equal."""
+        conn = self.connect()
+        message_id = conn.execute("SELECT id FROM conversation_messages").fetchone()[0]
+        conn.execute(
+            "UPDATE conversation_messages SET content = 'replacement text' WHERE id = ?",
+            (message_id,),
+        )
+        conn.commit()
+        report = libsql_store.compare_replica(self.primary, self.replica)
+        self.assertFalse(report.matches)
+        details = " ".join(report.differences)
+        self.assertIn("conversation_messages", details)
+        self.assertIn(message_id, details)
+        self.assertNotIn("replacement text", details)
+
+    def test_settings_value_change_is_a_difference(self) -> None:
+        conn = self.connect()
+        conn.execute("UPDATE settings SET value = '{\"v\": 2}'")
+        conn.commit()
+        report = libsql_store.compare_replica(self.primary, self.replica)
+        self.assertFalse(report.matches)
+        self.assertIn("settings", " ".join(report.differences))
+
     def test_equal_counts_do_not_hide_scope_body_vector_or_index_changes(self) -> None:
         for sql, label in (
             ("UPDATE memory_documents SET user_id = 'other'", "memory_documents"),
