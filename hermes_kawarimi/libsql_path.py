@@ -112,13 +112,16 @@ class Assessment:
         elif self.backend == LIBSQL_LOCAL:
             parts.append("libSQL tenants are unsupported")
         elif self.backend == UNKNOWN:
+            aliases = ", ".join((*_RUNTIME_POSTGRES, *_RUNTIME_LIBSQL))
             parts.append(
                 "DATABASE_BACKEND is not the canonical 'postgres' the importer "
-                "populates (the runtime also accepts postgresql/pg, libsql, turso "
-                "and sqlite)"
+                f"populates (the runtime parses: {aliases})"
             )
         parts.extend(self.parity_errors)
-        parts.append(f"{len(self.gaps)} prerequisite(s) still open (see hermes_kawarimi/README.md)")
+        if self.gaps:
+            parts.append(
+                f"{len(self.gaps)} prerequisite(s) still open (see hermes_kawarimi/README.md)"
+            )
         return "; ".join(parts)
 
 
