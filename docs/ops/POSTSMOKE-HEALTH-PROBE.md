@@ -29,7 +29,26 @@ Run it **after** both smokes. Gate the run's status on its exit code.
 |------|---------|----------------|
 | `0`  | every probed surface healthy **and every worker lane's selection was confirmed** | report a clean pass |
 | `1`  | at least one surface degraded/unreachable | **fail the run**: "passed readiness then degraded" |
-| `2`  | the probe could not run (bad usage, unknown tenant, no container runtime, no `jq`) **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+| `2`  | a **valid invocation** could not be measured: unknown tenant, no container runtime, no `jq`, **or worker coverage was inconclusive** | report an inconclusive run — do not claim a clean pass |
+
+### Dispatch exception: bad usage exits `1`, not `2` (WI#1323)
+
+The table's `2` covers everything that happens **inside** `postsmoke_probe`
+(`ic/scripts/mt-admin-lib/19-postsmoke-probe.sh`). A *missing or empty* tenant
+argument never reaches it: the composition root's `postsmoke-probe` arm
+(`ic/scripts/lunarwing-mt-admin.sh`) checks `[[ -n "${1:-}" ]]` and calls `die`,
+and `die` (`mt-admin-lib/00-common.sh`) always exits `1`. So:
+
+```
+$ sudo ic/scripts/lunarwing-mt-admin.sh postsmoke-probe
+error: usage: postsmoke-probe <name>      # exit 1
+```
+
+`1` from a **usage error** therefore means "you invoked the command wrong",
+not "the tenant degraded" — no surface was probed at all. Guard the argument
+before calling (the wiring below does), and never read that `1` as a measured
+regression. Changing `die` would alter every mt-admin command's exit code, so
+the distinction is documented rather than fixed.
 
 **Precedence when both apply:** a measured regression wins. A run with a
 degraded surface *and* an unconfirmable lane exits `1`, and the verdict line
