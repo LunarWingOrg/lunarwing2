@@ -1206,6 +1206,8 @@ add_tenant() {
   fi
   say ""
 
+  # WI#1318: the daemon creates the libSQL file and its schema on first boot,
+  # so there is nothing to start here; start_tenant_postgres itself says so.
   say "--- Starting PostgreSQL ---"
   start_tenant_postgres "$name"
   say ""
@@ -1241,6 +1243,7 @@ add_tenant() {
   say "=== Tenant '$name' added ==="
   say ""
   say "Port block: $base_port-$((base_port + PORT_BLOCK_SIZE - 1))"
+  say "  database backend: $(tenant_database_backend "$name")"
   say "  gateway:          $(ports_get "$name" gateway)"
   say "  http:             $(ports_get "$name" http)"
   say "  bridge:           $(ports_get "$name" bridge)"
@@ -3170,12 +3173,24 @@ status_tenant() {
   say "  weechat_adapter:  $(ports_get "$name" weechat_adapter)"
   say ""
 
-  ensure_container_runtime
+  # WI#1318: a libSQL tenant has no PostgreSQL container to report, and status
+  # must keep printing what it can rather than requiring a container runtime.
   local container_name="lunarwing-pg-$name"
-  if _ctr_inspect "$name" -f '{{.State.Running}}' "$container_name" 2>/dev/null | grep -q true; then
-    say "PostgreSQL: running ($container_name)"
+  if tenant_uses_libsql "$name"; then
+    local libsql_db
+    libsql_db="$(tenant_state_dir "$name")/lunarwing.db"
+    if [[ -f "$libsql_db" ]]; then
+      say "PostgreSQL: n/a (database_backend=libsql-local; $libsql_db present)"
+    else
+      say "PostgreSQL: n/a (database_backend=libsql-local; $libsql_db not created yet)"
+    fi
   else
-    say "PostgreSQL: stopped ($container_name)"
+    ensure_container_runtime
+    if _ctr_inspect "$name" -f '{{.State.Running}}' "$container_name" 2>/dev/null | grep -q true; then
+      say "PostgreSQL: running ($container_name)"
+    else
+      say "PostgreSQL: stopped ($container_name)"
+    fi
   fi
 
   local nanocode_container="lunarwing-nanocode-$name"
