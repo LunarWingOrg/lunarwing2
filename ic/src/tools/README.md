@@ -41,6 +41,25 @@ exposes the caller's learned models; registry-wide counts are available only
 to the owner at `GET /api/estimates/counters`. Details and staged scope:
 [runtime estimation](../estimation/README.md).
 
+### Local `create_job` dispatch and retries (WI#1330)
+
+Without a Docker sandbox, omit `mode` to request local execution, including
+when named external workers are available. The local tool ceiling is 660
+seconds, extended if a configured external worker requires a longer tool
+timeout. Admission, saving the job, checking an uncertain write and starting
+the worker share that budget, leaving one second for the acknowledgement.
+The worker has its own execution deadline and can be stopped with `cancel_job`.
+
+To retry a lost acknowledgement, supply a nonblank `dispatch_key` (up to 128
+characters) on the first call and reuse it with the same title, description
+and iteration budget. Replay is scoped to the owner and the current daemon
+process. An interrupt while queued withdraws the request. Once a slot is
+reserved, the scheduler finishes dispatch or releases it on failure or expiry.
+If the scheduler was unavailable, the tool returns a `pending` record. For
+a keyed submission, retry with the same key when the scheduler is available
+to start that ID using its existing slot. Concurrent retries start at most
+one worker.
+
 ### Sandbox cancellation and deferred results (WI#1262, WI#1268)
 
 `cancel_job`, `/cancel`, and the web cancel route share `JobCanceller` for

@@ -477,6 +477,7 @@ pub struct FaultingJobStoreDb {
     inner: Arc<dyn Database>,
     /// `save_job` calls that reached this decorator.
     save_attempts: AtomicU32,
+    save_entered: tokio::sync::Notify,
     /// Reject the next `save_job` outright.
     fail_next_save: AtomicBool,
     /// Commit the next `save_job` but report it as failed.
@@ -487,6 +488,10 @@ pub struct FaultingJobStoreDb {
     gate_open: AtomicBool,
     /// Milliseconds to spend inside every `save_job` before it writes.
     save_delay_ms: AtomicU64,
+    /// One-shot delays for the two recovery paths after a failed save.
+    read_delay_ms: AtomicU64,
+    cancellation_delay_ms: AtomicU64,
+    cancellation_attempts: AtomicU32,
 }
 
 impl FaultingJobStoreDb {
@@ -495,11 +500,15 @@ impl FaultingJobStoreDb {
         Self {
             inner,
             save_attempts: AtomicU32::new(0),
+            save_entered: tokio::sync::Notify::new(),
             fail_next_save: AtomicBool::new(false),
             lose_next_save_ack: AtomicBool::new(false),
             gate: Arc::new(tokio::sync::Notify::new()),
             gate_open: AtomicBool::new(true),
             save_delay_ms: AtomicU64::new(0),
+            read_delay_ms: AtomicU64::new(0),
+            cancellation_delay_ms: AtomicU64::new(0),
+            cancellation_attempts: AtomicU32::new(0),
         }
     }
 
@@ -520,6 +529,24 @@ impl FaultingJobStoreDb {
     pub fn delay_saves(&self, delay: std::time::Duration) {
         self.save_delay_ms
             .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub async fn wait_for_save(&self) {
+        self.save_entered.notified().await;
+    }
+
+    pub fn delay_next_get_job(&self, delay: std::time::Duration) {
+        self.read_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn delay_next_cancellation(&self, delay: std::time::Duration) {
+        self.cancellation_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn cancellation_attempts(&self) -> u32 {
+        self.cancellation_attempts.load(Ordering::Relaxed)
     }
 
     /// Hold every later `save_job` until [`Self::open_gate`] is called.
@@ -555,6 +582,7 @@ impl Database for FaultingJobStoreDb {
 impl JobStore for FaultingJobStoreDb {
     async fn save_job(&self, ctx: &JobContext) -> Result<(), DatabaseError> {
         self.save_attempts.fetch_add(1, Ordering::Relaxed);
+        self.save_entered.notify_one();
         while !self.gate_open.load(Ordering::Relaxed) {
             // Register before re-checking so an `open_gate` between the check
             // and the wait cannot be missed.
@@ -583,6 +611,10 @@ impl JobStore for FaultingJobStoreDb {
     }
 
     async fn get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError> {
+        let delay = self.read_delay_ms.swap(0, Ordering::Relaxed);
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         self.inner.get_job(id).await
     }
 
@@ -592,6 +624,13 @@ impl JobStore for FaultingJobStoreDb {
         status: JobState,
         failure_reason: Option<&str>,
     ) -> Result<(), DatabaseError> {
+        if status == JobState::Cancelled {
+            self.cancellation_attempts.fetch_add(1, Ordering::Relaxed);
+            let delay = self.cancellation_delay_ms.swap(0, Ordering::Relaxed);
+            if delay != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+        }
         self.inner
             .update_job_status(id, status, failure_reason)
             .await

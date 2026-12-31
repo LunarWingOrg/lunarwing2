@@ -1,13 +1,16 @@
 //! Context manager for handling multiple job contexts.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
 
 use crate::context::{JobContext, JobState, Memory};
 use crate::error::JobError;
+
+type DispatchLocks = HashMap<(String, String), Weak<Mutex<()>>>;
 
 /// Manages contexts for multiple concurrent jobs.
 pub struct ContextManager {
@@ -15,6 +18,9 @@ pub struct ContextManager {
     contexts: RwLock<HashMap<Uuid, JobContext>>,
     /// Memory for each job.
     memories: RwLock<HashMap<Uuid, Memory>>,
+    /// Serialize retries of one submission through activation, including
+    /// calls that overlap scheduler initialization.
+    dispatch_locks: Mutex<DispatchLocks>,
     /// Maximum concurrent jobs.
     max_jobs: usize,
 }
@@ -25,6 +31,7 @@ impl ContextManager {
         Self {
             contexts: RwLock::new(HashMap::new()),
             memories: RwLock::new(HashMap::new()),
+            dispatch_locks: Mutex::new(HashMap::new()),
             max_jobs,
         }
     }
@@ -47,9 +54,25 @@ impl ContextManager {
         description: impl Into<String>,
     ) -> Result<Uuid, JobError> {
         let context = JobContext::with_user(user_id, title, description);
-        let job_id = context.job_id;
-        self.insert_context(context).await?;
-        Ok(job_id)
+        self.insert_context(context, None).await.map(|(id, _)| id)
+    }
+
+    /// Only callers with the same owner and key wait for each other. Drop
+    /// unused entries on the next lookup, including cancelled waiters' keys.
+    pub(crate) async fn lock_dispatch(&self, user_id: &str, key: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.dispatch_locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            let entry = locks
+                .entry((user_id.to_owned(), key.to_owned()))
+                .or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
     }
 
     /// Create a job whose metadata already carries the WI#1330 replay key,
@@ -71,28 +94,9 @@ impl ContextManager {
         metadata: serde_json::Value,
         dispatch_key: &str,
     ) -> Result<(Uuid, bool), JobError> {
-        let mut contexts = self.contexts.write().await;
-
-        if let Some(existing) = Self::find_by_metadata(
-            &contexts,
-            user_id,
-            crate::agent::DISPATCH_KEY_METADATA,
-            dispatch_key,
-        ) {
-            return Ok((existing, true));
-        }
-
         let mut context = JobContext::with_user(user_id, title, description);
         context.metadata = metadata;
-        let job_id = context.job_id;
-        Self::admit(&mut contexts, context, self.max_jobs)?;
-
-        drop(contexts);
-        self.memories
-            .write()
-            .await
-            .insert(job_id, Memory::new(job_id));
-        Ok((job_id, false))
+        self.insert_context(context, Some(dispatch_key)).await
     }
 
     /// Insert a context if a parallel slot is free.
@@ -150,25 +154,34 @@ impl ContextManager {
         context.job_id = job_id;
         context.state = JobState::InProgress;
         context.started_at = Some(chrono::Utc::now());
-        self.insert_context(context).await
+        self.insert_context(context, None).await.map(|_| ())
     }
 
     /// Check max_jobs limit, insert context, and allocate memory.
     ///
-    /// Holds the write lock for the entire check-insert to prevent TOCTOU
-    /// races where two concurrent calls both pass the parallel_count check.
-    async fn insert_context(&self, context: JobContext) -> Result<(), JobError> {
+    /// Take both locks before publishing anything. A cancelled admission
+    /// cannot leave a pending job between the context and memory inserts.
+    pub(crate) async fn insert_context(
+        &self,
+        context: JobContext,
+        dispatch_key: Option<&str>,
+    ) -> Result<(Uuid, bool), JobError> {
+        let mut memories = self.memories.write().await;
         let mut contexts = self.contexts.write().await;
+        if let Some(key) = dispatch_key
+            && let Some(existing) = Self::find_by_metadata(
+                &contexts,
+                &context.user_id,
+                crate::agent::DISPATCH_KEY_METADATA,
+                key,
+            )
+        {
+            return Ok((existing, true));
+        }
         let job_id = context.job_id;
         Self::admit(&mut contexts, context, self.max_jobs)?;
-        drop(contexts);
-
-        self.memories
-            .write()
-            .await
-            .insert(job_id, Memory::new(job_id));
-
-        Ok(())
+        memories.insert(job_id, Memory::new(job_id));
+        Ok((job_id, false))
     }
 
     /// Get a job context by ID.
@@ -311,6 +324,7 @@ impl ContextManager {
 
     /// Remove a completed job (cleanup).
     pub async fn remove_job(&self, job_id: Uuid) -> Result<(JobContext, Memory), JobError> {
+        let mut memories = self.memories.write().await;
         let context = self
             .contexts
             .write()
@@ -318,10 +332,7 @@ impl ContextManager {
             .remove(&job_id)
             .ok_or(JobError::NotFound { id: job_id })?;
 
-        let memory = self
-            .memories
-            .write()
-            .await
+        let memory = memories
             .remove(&job_id)
             .ok_or(JobError::NotFound { id: job_id })?;
 
@@ -487,6 +498,23 @@ mod tests {
 
         let context = manager.get_context(job_id).await.unwrap();
         assert_eq!(context.title, "Test");
+    }
+
+    #[tokio::test]
+    async fn interrupted_reservation_cannot_publish_a_context_without_memory() {
+        let manager = ContextManager::new(1);
+        let memories = manager.memories.write().await;
+        for key in [None, Some("submit")] {
+            let mut ctx = JobContext::with_user("alice", "build", "work");
+            ctx.metadata = serde_json::json!({"dispatch_key": key});
+            let mut create = Box::pin(manager.insert_context(ctx, key));
+            assert!(futures::poll!(&mut create).is_pending());
+            drop(create);
+            assert!(manager.all_jobs().await.is_empty());
+        }
+        drop(memories);
+        let id = manager.create_job("retry", "work").await.unwrap();
+        assert!(manager.get_memory(id).await.is_ok());
     }
 
     #[tokio::test]
