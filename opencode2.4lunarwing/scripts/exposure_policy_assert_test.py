@@ -26,8 +26,8 @@ LANE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ASSERT = LANE_ROOT / "scripts" / "exposure_policy_assert.py"
 WRAPPER = LANE_ROOT / "scripts" / "opencode-exposure-guard.sh"
 _PINNED_OFF_FLAGS = (
-    "console_watches", "artifacts", "mcp_skills", "machines", "home_memory", "project_overlay",
-    "browser_stream_tunnel", "codemode_agents", "env_secrets", "identities", "litellm",
+    "console_watches", "artifacts", "machines", "home_memory", "project_overlay",
+    "browser_stream_tunnel", "codemode_agents", "portkey", "bifrost",
     "mcp_apps", "codemode_repl",
 )
 # WI#785 AGN-2: the wrapper pins every flag named here off, so the fixtures
@@ -726,7 +726,8 @@ class ExposurePolicyAssertTests(unittest.TestCase):
             {"todo": False, "console_watches": True},
             {"artifacts": True},
             {"artifacts": "true"},
-            {"mcp_skills": True},
+            {"portkey": True},
+            {"bifrost": True},
             {"machines": True},
             {"home_memory": True},
             {"project_overlay": True},
@@ -1104,7 +1105,7 @@ class ExposureGuardWrapperTests(unittest.TestCase):
     def test_console_watches_flag_is_forced_off_for_the_real_binary(self) -> None:
         # WI#609 AAV-1, WI#785 AGN-2, WI#947: whatever OPENCODE_FLAGS the
         # caller holds, the real binary starts with exactly the reviewed
-        # v2.5.1 registry pin and its argv intact.
+        # v2.7.0 registry pin and its argv intact.
         # The fake binary is executed, and /tmp is noexec on some dev hosts,
         # so it lives on the repo tree like the other executable fixtures.
         with tempfile.TemporaryDirectory(dir=LANE_ROOT) as temporary:
