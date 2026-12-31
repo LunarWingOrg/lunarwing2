@@ -1829,17 +1829,23 @@ mod tests {
             .await;
         assert!(rejected.is_err(), "a rejected save must not acknowledge"); // safety: test-only assertion
         assert_eq!(store.save_attempts(), 1); // safety: test-only assertion
-        for job_id in sched.context_manager.all_jobs().await {
-            let ctx = sched
-                .context_manager
-                .get_context(job_id)
-                .await
-                .expect("ctx"); // safety: test-only setup
-            assert!(
-                !ctx.state.is_parallel_blocking(),
-                "a failed save must not keep holding a slot"
-            ); // safety: test-only assertion
-        }
+
+        // The record is terminal, so it no longer holds the only slot.
+        let released = sched
+            .context_manager
+            .find_job_by_metadata("user1", DISPATCH_KEY_METADATA, "submit-1")
+            .await
+            .expect("the attempt leaves an audit record"); // safety: test-only setup
+        let ctx = sched
+            .context_manager
+            .get_context(released)
+            .await
+            .expect("ctx"); // safety: test-only setup
+        assert!(
+            !ctx.state.is_parallel_blocking(),
+            "a failed save must not keep holding a slot"
+        ); // safety: test-only assertion
+        assert!(Scheduler::is_released_dispatch(&ctx)); // safety: test-only assertion
 
         // The one slot is free again, so a different submission is admitted.
         let other = sched
@@ -1848,14 +1854,17 @@ mod tests {
             .expect("the released slot must be usable"); // safety: test-only setup
         sched.stop(other).await.expect("stop"); // safety: test-only setup
 
-        // And the replayed key dispatches afresh rather than reporting the
-        // dead job.
+        // And the replayed key dispatches a NEW job rather than handing back
+        // the dead one.
         let replay = sched
             .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
             .await
             .expect("a fresh attempt after a definite failure"); // safety: test-only setup
-        assert!(!replay.replayed); // safety: test-only assertion
-        assert_eq!(store.save_attempts(), 2); // safety: test-only assertion
+        assert_ne!(
+            replay.job_id, released,
+            "a released record must not be reported as the job"
+        ); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 2, "the fresh attempt persists again"); // safety: test-only assertion
     }
 
     /// WI#1330 BNT-1: a `save_job` that committed but lost its acknowledgement
