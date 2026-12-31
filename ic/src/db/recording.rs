@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -280,10 +280,12 @@ macro_rules! delegate_database {
     };
 }
 
-// SandboxStore and SettingsStore stay out of the shared list: RecordingDb
-// overrides `save_job_event` (hand-written above) and FaultingSettingsDb
-// overrides the prefixed `get_setting`/`set_setting` (hand-written below).
-delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
+// SandboxStore, SettingsStore and JobStore stay out of the shared list:
+// RecordingDb overrides `save_job_event` (hand-written above),
+// FaultingSettingsDb overrides the prefixed `get_setting`/`set_setting`
+// (hand-written below), and FaultingJobStoreDb overrides `save_job`
+// (hand-written below).
+delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb, FaultingJobStoreDb]
     ConversationStore {
         create_conversation( &self, channel: &str, user_id: &str, thread_id: Option<&str>, ) -> Result<Uuid, DatabaseError>;
         touch_conversation(&self, id: Uuid) -> Result<(), DatabaseError>;
@@ -307,23 +309,6 @@ delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
         get_or_create_scoped_conversation( &self, channel: &str, user_id: &str, scope: &str, ) -> Result<Uuid, DatabaseError>;
     }
 
-    JobStore {
-        save_job(&self, ctx: &JobContext) -> Result<(), DatabaseError>;
-        get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError>;
-        update_job_status( &self, id: Uuid, status: JobState, failure_reason: Option<&str>, ) -> Result<(), DatabaseError>;
-        mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError>;
-        get_stuck_jobs(&self) -> Result<Vec<Uuid>, DatabaseError>;
-        list_agent_jobs(&self) -> Result<Vec<AgentJobRecord>, DatabaseError>;
-        list_agent_jobs_for_user( &self, user_id: &str, ) -> Result<Vec<AgentJobRecord>, DatabaseError>;
-        agent_job_summary(&self) -> Result<AgentJobSummary, DatabaseError>;
-        agent_job_summary_for_user( &self, user_id: &str, ) -> Result<AgentJobSummary, DatabaseError>;
-        get_agent_job_failure_reason(&self, id: Uuid) -> Result<Option<String>, DatabaseError>;
-        save_action(&self, job_id: Uuid, action: &ActionRecord) -> Result<(), DatabaseError>;
-        get_job_actions(&self, job_id: Uuid) -> Result<Vec<ActionRecord>, DatabaseError>;
-        record_llm_call(&self, record: &LlmCallRecord<'_>) -> Result<Uuid, DatabaseError>;
-        save_estimation_snapshot( &self, job_id: Uuid, category: &str, tool_names: &[String], estimated_cost: Decimal, estimated_time_secs: i32, estimated_value: Decimal, ) -> Result<Uuid, DatabaseError>;
-        update_estimation_actuals( &self, id: Uuid, actual_cost: Decimal, actual_time_secs: i32, actual_value: Option<Decimal>, ) -> Result<(), DatabaseError>;
-    }
 
     RoutineStore {
         create_routine(&self, routine: &Routine) -> Result<(), DatabaseError>;
@@ -440,9 +425,33 @@ delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
     }
 }
 
-// RecordingDb delegates the settings surface outright; FaultingSettingsDb's
-// hand-written SettingsStore below injects the prefixed faults instead.
-delegate_database! {[RecordingDb]
+// JobStore is delegated for every decorator except FaultingJobStoreDb, whose
+// hand-written impl below injects save and recovery faults.
+delegate_database! {[RecordingDb, FaultingSettingsDb, RecordingSettingsDb]
+    JobStore {
+        save_job(&self, ctx: &JobContext) -> Result<(), DatabaseError>;
+        get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError>;
+        update_job_status( &self, id: Uuid, status: JobState, failure_reason: Option<&str>, ) -> Result<(), DatabaseError>;
+        cancel_pending_dispatch(&self, id: Uuid, reason: &str, completed_at: DateTime<Utc>) -> Result<bool, DatabaseError>;
+        mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError>;
+        get_stuck_jobs(&self) -> Result<Vec<Uuid>, DatabaseError>;
+        list_agent_jobs(&self) -> Result<Vec<AgentJobRecord>, DatabaseError>;
+        list_agent_jobs_for_user( &self, user_id: &str, ) -> Result<Vec<AgentJobRecord>, DatabaseError>;
+        agent_job_summary(&self) -> Result<AgentJobSummary, DatabaseError>;
+        agent_job_summary_for_user( &self, user_id: &str, ) -> Result<AgentJobSummary, DatabaseError>;
+        get_agent_job_failure_reason(&self, id: Uuid) -> Result<Option<String>, DatabaseError>;
+        save_action(&self, job_id: Uuid, action: &ActionRecord) -> Result<(), DatabaseError>;
+        get_job_actions(&self, job_id: Uuid) -> Result<Vec<ActionRecord>, DatabaseError>;
+        record_llm_call(&self, record: &LlmCallRecord<'_>) -> Result<Uuid, DatabaseError>;
+        save_estimation_snapshot( &self, job_id: Uuid, category: &str, tool_names: &[String], estimated_cost: Decimal, estimated_time_secs: i32, estimated_value: Decimal, ) -> Result<Uuid, DatabaseError>;
+        update_estimation_actuals( &self, id: Uuid, actual_cost: Decimal, actual_time_secs: i32, actual_value: Option<Decimal>, ) -> Result<(), DatabaseError>;
+    }
+}
+
+// RecordingDb and FaultingJobStoreDb delegate the settings surface outright;
+// FaultingSettingsDb's hand-written SettingsStore below injects the prefixed
+// faults instead.
+delegate_database! {[RecordingDb, FaultingJobStoreDb]
     SettingsStore {
         get_setting( &self, user_id: &str, key: &str, ) -> Result<Option<serde_json::Value>, DatabaseError>;
         get_setting_full( &self, user_id: &str, key: &str, ) -> Result<Option<SettingRow>, DatabaseError>;
@@ -453,6 +462,270 @@ delegate_database! {[RecordingDb]
         get_all_settings( &self, user_id: &str, ) -> Result<HashMap<String, serde_json::Value>, DatabaseError>;
         set_all_settings( &self, user_id: &str, settings: &HashMap<String, serde_json::Value>, ) -> Result<(), DatabaseError>;
         has_settings(&self, user_id: &str) -> Result<bool, DatabaseError>;
+    }
+}
+
+/// Job-store fault-injecting `Database` decorator for tests (WI#1330).
+///
+/// Local job dispatch persists the job before it hands the job to a worker, so
+/// the interesting failures are in `save_job`: a definite rejection, and a write
+/// whose acknowledgement is lost. This decorator makes both reproducible over
+/// any backend behind the shared trait — `save_job` can be failed outright,
+/// delayed inside the write, or committed while reporting an error (the caller
+/// then cannot tell whether the row landed). Every attempt is counted, so a test
+/// asserts on attempts rather than on surviving rows.
+pub struct FaultingJobStoreDb {
+    inner: Arc<dyn Database>,
+    /// `save_job` calls that reached this decorator.
+    save_attempts: AtomicU32,
+    save_entered: tokio::sync::Notify,
+    /// Reject the next `save_job` outright.
+    fail_next_save: AtomicBool,
+    /// Commit the next `save_job` but report it as failed.
+    lose_next_save_ack: AtomicBool,
+    /// Hold every `save_job` until the gate is opened.
+    gate: Arc<tokio::sync::Notify>,
+    /// Whether saves may proceed. Open by default; `close_gate` holds them.
+    gate_open: AtomicBool,
+    /// Milliseconds to spend inside every `save_job` before it writes.
+    save_delay_ms: AtomicU64,
+    /// One-shot delays for the two recovery paths after a failed save.
+    read_delay_ms: AtomicU64,
+    cancellation_delay_ms: AtomicU64,
+    cancellation_attempts: AtomicU32,
+}
+
+impl FaultingJobStoreDb {
+    /// Wrap `inner`; no fault is armed until one is requested.
+    pub fn new(inner: Arc<dyn Database>) -> Self {
+        Self {
+            inner,
+            save_attempts: AtomicU32::new(0),
+            save_entered: tokio::sync::Notify::new(),
+            fail_next_save: AtomicBool::new(false),
+            lose_next_save_ack: AtomicBool::new(false),
+            gate: Arc::new(tokio::sync::Notify::new()),
+            gate_open: AtomicBool::new(true),
+            save_delay_ms: AtomicU64::new(0),
+            read_delay_ms: AtomicU64::new(0),
+            cancellation_delay_ms: AtomicU64::new(0),
+            cancellation_attempts: AtomicU32::new(0),
+        }
+    }
+
+    /// Reject the next `save_job` without touching the store.
+    pub fn fail_next_save(&self) {
+        self.fail_next_save.store(true, Ordering::Relaxed);
+    }
+
+    /// Let the next `save_job` commit, but report it as failed.
+    pub fn lose_next_save_ack(&self) {
+        self.lose_next_save_ack.store(true, Ordering::Relaxed);
+    }
+
+    /// Spend `delay` inside every later `save_job`, before it touches the store.
+    ///
+    /// The delay is a timer, so a test with paused Tokio time advances it
+    /// without spending real seconds.
+    pub fn delay_saves(&self, delay: std::time::Duration) {
+        self.save_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub async fn wait_for_save(&self) {
+        self.save_entered.notified().await;
+    }
+
+    pub fn delay_next_get_job(&self, delay: std::time::Duration) {
+        self.read_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn delay_next_cancellation(&self, delay: std::time::Duration) {
+        self.cancellation_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn cancellation_attempts(&self) -> u32 {
+        self.cancellation_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Hold every later `save_job` until [`Self::open_gate`] is called.
+    pub fn close_gate(&self) {
+        self.gate_open.store(false, Ordering::Relaxed);
+    }
+
+    /// Release the held `save_job` calls.
+    pub fn open_gate(&self) {
+        self.gate_open.store(true, Ordering::Relaxed);
+        self.gate.notify_waiters();
+    }
+
+    /// A handle that opens the gate from another task.
+    pub fn gate_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.gate)
+    }
+
+    /// `save_job` calls that reached this decorator.
+    pub fn save_attempts(&self) -> u32 {
+        self.save_attempts.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl Database for FaultingJobStoreDb {
+    async fn run_migrations(&self) -> Result<(), DatabaseError> {
+        self.inner.run_migrations().await
+    }
+}
+
+#[async_trait]
+impl JobStore for FaultingJobStoreDb {
+    async fn save_job(&self, ctx: &JobContext) -> Result<(), DatabaseError> {
+        self.save_attempts.fetch_add(1, Ordering::Relaxed);
+        self.save_entered.notify_one();
+        while !self.gate_open.load(Ordering::Relaxed) {
+            // Register before re-checking so an `open_gate` between the check
+            // and the wait cannot be missed.
+            let notified = self.gate.notified();
+            if self.gate_open.load(Ordering::Relaxed) {
+                break;
+            }
+            notified.await;
+        }
+        let delay_ms = self.save_delay_ms.load(Ordering::Relaxed);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        if self.fail_next_save.swap(false, Ordering::Relaxed) {
+            return Err(DatabaseError::Query(
+                "injected save_job failure".to_string(),
+            ));
+        }
+        self.inner.save_job(ctx).await?;
+        if self.lose_next_save_ack.swap(false, Ordering::Relaxed) {
+            return Err(DatabaseError::Query(
+                "injected lost save_job acknowledgement".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError> {
+        let delay = self.read_delay_ms.swap(0, Ordering::Relaxed);
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        self.inner.get_job(id).await
+    }
+
+    async fn update_job_status(
+        &self,
+        id: Uuid,
+        status: JobState,
+        failure_reason: Option<&str>,
+    ) -> Result<(), DatabaseError> {
+        self.inner
+            .update_job_status(id, status, failure_reason)
+            .await
+    }
+
+    async fn cancel_pending_dispatch(
+        &self,
+        id: Uuid,
+        reason: &str,
+        completed_at: DateTime<Utc>,
+    ) -> Result<bool, DatabaseError> {
+        self.cancellation_attempts.fetch_add(1, Ordering::Relaxed);
+        let delay = self.cancellation_delay_ms.swap(0, Ordering::Relaxed);
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        self.inner
+            .cancel_pending_dispatch(id, reason, completed_at)
+            .await
+    }
+
+    async fn mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError> {
+        self.inner.mark_job_stuck(id).await
+    }
+
+    async fn get_stuck_jobs(&self) -> Result<Vec<Uuid>, DatabaseError> {
+        self.inner.get_stuck_jobs().await
+    }
+
+    async fn list_agent_jobs(&self) -> Result<Vec<AgentJobRecord>, DatabaseError> {
+        self.inner.list_agent_jobs().await
+    }
+
+    async fn list_agent_jobs_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<AgentJobRecord>, DatabaseError> {
+        self.inner.list_agent_jobs_for_user(user_id).await
+    }
+
+    async fn agent_job_summary(&self) -> Result<AgentJobSummary, DatabaseError> {
+        self.inner.agent_job_summary().await
+    }
+
+    async fn agent_job_summary_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<AgentJobSummary, DatabaseError> {
+        self.inner.agent_job_summary_for_user(user_id).await
+    }
+
+    async fn get_agent_job_failure_reason(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<String>, DatabaseError> {
+        self.inner.get_agent_job_failure_reason(id).await
+    }
+
+    async fn save_action(&self, job_id: Uuid, action: &ActionRecord) -> Result<(), DatabaseError> {
+        self.inner.save_action(job_id, action).await
+    }
+
+    async fn get_job_actions(&self, job_id: Uuid) -> Result<Vec<ActionRecord>, DatabaseError> {
+        self.inner.get_job_actions(job_id).await
+    }
+
+    async fn record_llm_call(&self, record: &LlmCallRecord<'_>) -> Result<Uuid, DatabaseError> {
+        self.inner.record_llm_call(record).await
+    }
+
+    async fn save_estimation_snapshot(
+        &self,
+        job_id: Uuid,
+        category: &str,
+        tool_names: &[String],
+        estimated_cost: Decimal,
+        estimated_time_secs: i32,
+        estimated_value: Decimal,
+    ) -> Result<Uuid, DatabaseError> {
+        self.inner
+            .save_estimation_snapshot(
+                job_id,
+                category,
+                tool_names,
+                estimated_cost,
+                estimated_time_secs,
+                estimated_value,
+            )
+            .await
+    }
+
+    async fn update_estimation_actuals(
+        &self,
+        id: Uuid,
+        actual_cost: Decimal,
+        actual_time_secs: i32,
+        actual_value: Option<Decimal>,
+    ) -> Result<(), DatabaseError> {
+        self.inner
+            .update_estimation_actuals(id, actual_cost, actual_time_secs, actual_value)
+            .await
     }
 }
 
@@ -688,8 +961,9 @@ impl SettingsStore for RecordingSettingsDb {
     }
 }
 
-// Pure delegation — RecordingSettingsDb only records settings reads.
-delegate_database! {[RecordingSettingsDb]
+// Pure delegation — RecordingSettingsDb only records settings reads, and
+// FaultingJobStoreDb only faults the job surface.
+delegate_database! {[RecordingSettingsDb, FaultingJobStoreDb]
     SandboxStore {
         save_sandbox_job(&self, job: &SandboxJobRecord) -> Result<(), DatabaseError>;
         get_sandbox_job(&self, id: Uuid) -> Result<Option<SandboxJobRecord>, DatabaseError>;

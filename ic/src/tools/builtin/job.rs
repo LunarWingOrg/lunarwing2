@@ -48,6 +48,8 @@ const EXTERNAL_WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(60);
 const MAX_LISTED_JOBS: usize = 100;
 /// Container runtime plus grace for the completion report.
 const SANDBOX_MONITOR_TIMEOUT: Duration = Duration::from_secs(630);
+/// Upper bound on a caller-supplied local `dispatch_key` (WI#1330).
+const MAX_DISPATCH_KEY_LEN: usize = 128;
 
 /// Lazy scheduler reference, filled after Agent::new creates the Scheduler.
 ///
@@ -434,6 +436,63 @@ fn worker_max_iterations(params: &serde_json::Value) -> Result<u32, ToolError> {
         )));
     }
     Ok(value as u32)
+}
+
+fn local_dispatch_key_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "string",
+        "maxLength": MAX_DISPATCH_KEY_LEN,
+        "description": "Local jobs only (omit mode). Supply a nonblank key on the first attempt \
+                        and reuse it with the same title, description and max_iterations if the \
+                        acknowledgement is lost. Within this process, the same owner gets the \
+                        existing job ID and current status. A different request with that key \
+                        is rejected. Omit it for a one-off job."
+    })
+}
+
+fn local_replay_message(title: &str, state: JobState) -> String {
+    if state == JobState::Pending {
+        format!(
+            "Job '{title}' has not been scheduled. Retry with the same dispatch_key \
+             when the scheduler is available to start this job."
+        )
+    } else {
+        format!("Job '{title}' was already created; returning its existing ID")
+    }
+}
+
+/// Parse the optional local `dispatch_key` replay token (WI#1330).
+///
+/// Absent, null or blank means "no replay protection": the call behaves like an
+/// ordinary one-off submission. A supplied key is bounded so it cannot be used
+/// to grow job metadata without limit.
+///
+/// A key resolves inside this process only: job metadata is in-memory state, and
+/// both stores reload a job with `metadata: null`. A replay therefore has to
+/// reuse the key from the first attempt in the same daemon, and a caller that
+/// retries must reuse a non-blank key rather than generating a fresh one.
+fn local_dispatch_key(params: &serde_json::Value) -> Result<Option<String>, ToolError> {
+    let Some(value) = params.get("dispatch_key") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let key = value
+        .as_str()
+        .ok_or_else(|| ToolError::InvalidParameters("dispatch_key must be a string".to_string()))?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    // Count characters, not bytes: the schema and the error both say
+    // characters, and a multi-byte key must not be rejected below the limit.
+    if key.chars().count() > MAX_DISPATCH_KEY_LEN {
+        return Err(ToolError::InvalidParameters(format!(
+            "dispatch_key must be at most {MAX_DISPATCH_KEY_LEN} characters"
+        )));
+    }
+    Ok(Some(key.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1068,80 +1127,163 @@ impl CreateJobTool {
 
     /// Execute via Scheduler (persists to DB + spawns worker), or fall back to
     /// ContextManager-only if the scheduler isn't available yet.
+    ///
+    /// WI#1330: a `dispatch_key` makes the call replay-safe. A repeat of the
+    /// same key and request returns the job the first call created instead of a
+    /// second job, so a lost acknowledgement cannot duplicate work.
     async fn execute_local(
         &self,
         title: &str,
         description: &str,
         max_iterations: u32,
+        dispatch_key: Option<&str>,
+        ctx: &JobContext,
+    ) -> Result<ToolOutput, ToolError> {
+        // Include the scheduler-slot wait in the budget. Leave a second for
+        // release and acknowledgement before execute_timed_tool times out.
+        let deadline = tokio::time::Instant::now()
+            + self
+                .execution_timeout()
+                .saturating_sub(Duration::from_secs(1));
+        let scheduler = match self.scheduler_slot.as_ref() {
+            Some(slot) => slot.read().await.clone(),
+            None => None,
+        };
+        let Some(scheduler) = scheduler else {
+            return self
+                .execute_local_unscheduled(title, description, max_iterations, dispatch_key, ctx)
+                .await;
+        };
+        let start = std::time::Instant::now();
+        // Keep admission attached to the timed tool, so an interrupt drops
+        // any wait for a replay lock, approval lookup or context capacity.
+        let dispatch = scheduler
+            .dispatch_local(
+                &ctx.user_id,
+                title,
+                description,
+                Some(serde_json::json!({ "max_iterations": max_iterations })),
+                dispatch_key,
+                Some(deadline),
+            )
+            .await;
+        let result = match dispatch {
+            Ok(outcome) => serde_json::json!({
+                "job_id": outcome.job_id.to_string(),
+                "title": title,
+                "status": outcome.state.to_string(),
+                "max_iterations": max_iterations,
+                "replayed": outcome.replayed,
+                "message": if outcome.replayed {
+                    local_replay_message(title, outcome.state)
+                } else {
+                    format!("Created and scheduled job '{title}'")
+                }
+            }),
+            // MaxJobsExceeded and friends are returned as error JSON so the
+            // LLM can report them to the user.
+            Err(error) => serde_json::json!({ "error": error.to_string() }),
+        };
+        Ok(ToolOutput::success(result, start.elapsed()))
+    }
+
+    /// Local dispatch without a scheduler: record the job in the context
+    /// manager and report it as `pending`.
+    ///
+    /// WI#1330: honours the same replay contract as the scheduler path so an
+    /// unwired deployment cannot double-create a job on retry either. A keyed
+    /// call reserves the key in the same locked step that creates the job, so
+    /// two overlapping calls with one key resolve to one job.
+    async fn execute_local_unscheduled(
+        &self,
+        title: &str,
+        description: &str,
+        max_iterations: u32,
+        dispatch_key: Option<&str>,
         ctx: &JobContext,
     ) -> Result<ToolOutput, ToolError> {
         let start = std::time::Instant::now();
+        let mut metadata = serde_json::json!({ "max_iterations": max_iterations });
+        let fingerprint = crate::agent::dispatch_fingerprint(title, description, Some(&metadata));
 
-        // Use the scheduler if available — creates in ContextManager, persists
-        // to DB, transitions to InProgress, and spawns a worker. The new job
-        // runs independently with its own Worker and LLM context (not inheriting
-        // the parent conversation). MaxJobsExceeded is returned as error JSON
-        // so the LLM can report it to the user.
-        if let Some(ref slot) = self.scheduler_slot
-            && let Some(ref scheduler) = *slot.read().await
-        {
-            return match scheduler
-                .dispatch_job(
-                    &ctx.user_id,
-                    title,
-                    description,
-                    Some(serde_json::json!({ "max_iterations": max_iterations })),
-                )
-                .await
-            {
-                Ok(job_id) => {
-                    let result = serde_json::json!({
-                        "job_id": job_id.to_string(),
-                        "title": title,
-                        "status": "in_progress",
-                        "max_iterations": max_iterations,
-                        "message": format!("Created and scheduled job '{}'", title)
-                    });
-                    Ok(ToolOutput::success(result, start.elapsed()))
-                }
-                Err(e) => {
-                    let result = serde_json::json!({
-                        "error": e.to_string()
-                    });
-                    Ok(ToolOutput::success(result, start.elapsed()))
-                }
-            };
-        }
+        let _guard = if let Some(key) = dispatch_key {
+            metadata[crate::agent::DISPATCH_KEY_METADATA] = key.into();
+            metadata[crate::agent::DISPATCH_FINGERPRINT_METADATA] = fingerprint.clone().into();
+            metadata[crate::agent::scheduler::UNSCHEDULED_DISPATCH] = true.into();
+            Some(self.context_manager.lock_dispatch(&ctx.user_id, key).await)
+        } else {
+            None
+        };
+        let mut job = JobContext::with_user(&ctx.user_id, title, description);
+        job.metadata = metadata;
+        let created = self.context_manager.insert_context(job, dispatch_key).await;
 
-        // Fallback: ContextManager-only (scheduler not yet initialized).
-        match self
-            .context_manager
-            .create_job_for_user(&ctx.user_id, title, description)
-            .await
-        {
-            Ok(job_id) => {
-                self.context_manager
-                    .update_context(job_id, |job| {
-                        job.metadata = serde_json::json!({ "max_iterations": max_iterations });
-                    })
-                    .await
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        match created {
+            Ok((job_id, false)) => {
                 let result = serde_json::json!({
                     "job_id": job_id.to_string(),
                     "title": title,
-                    "status": "pending",
+                    "status": JobState::Pending.to_string(),
                     "max_iterations": max_iterations,
-                    "message": format!("Created job '{}' (not scheduled — scheduler unavailable)", title)
+                    "replayed": false,
+                    "message": if dispatch_key.is_some() {
+                        local_replay_message(title, JobState::Pending)
+                    } else {
+                        format!("Created job '{title}' (not scheduled — scheduler unavailable)")
+                    }
                 });
                 Ok(ToolOutput::success(result, start.elapsed()))
             }
-            Err(e) => {
+            Ok((job_id, true)) => {
+                self.replayed_local_output(job_id, title, max_iterations, &fingerprint, start)
+                    .await
+            }
+            Err(error) => {
                 let result = serde_json::json!({
-                    "error": e.to_string()
+                    "error": error.to_string()
                 });
                 Ok(ToolOutput::success(result, start.elapsed()))
             }
         }
+    }
+
+    /// Answer a replayed unscheduled dispatch with the job it already created.
+    ///
+    /// The state is read back from the record rather than assumed, so a job
+    /// that has since been cancelled, failed or completed is not reported as
+    /// still waiting (WI#1330 BNT-2).
+    async fn replayed_local_output(
+        &self,
+        job_id: Uuid,
+        title: &str,
+        max_iterations: u32,
+        fingerprint: &str,
+        start: std::time::Instant,
+    ) -> Result<ToolOutput, ToolError> {
+        let existing = self
+            .context_manager
+            .get_context(job_id)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        let stored = existing
+            .metadata
+            .get(crate::agent::DISPATCH_FINGERPRINT_METADATA)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if stored != fingerprint {
+            return Err(ToolError::InvalidParameters(format!(
+                "dispatch_key was already used for a different job request (job {job_id})"
+            )));
+        }
+        let result = serde_json::json!({
+            "job_id": job_id.to_string(),
+            "title": title,
+            "status": existing.state.to_string(),
+            "max_iterations": max_iterations,
+            "replayed": true,
+            "message": local_replay_message(title, existing.state)
+        });
+        Ok(ToolOutput::success(result, start.elapsed()))
     }
 
     /// Prepare harness inputs for one job (WI#326): resolve worker-scoped
@@ -2121,8 +2263,8 @@ impl Tool for CreateJobTool {
              and send a bounded final reply here. Without a reply route or capacity it waits inline. \
              Local and Docker workers default to 200 iterations; use max_iterations=300 \
              or higher for large multi-fix write tasks. External worker deadlines come from worker \
-             configuration and are returned as timeout_ms; the 30-second local-job default does \
-             not apply."
+             configuration and are returned as timeout_ms; the local-job tool ceiling does not \
+             apply."
         } else if self.sandbox_enabled() {
             "Create and execute a job. The job runs in a sandboxed Docker container with its own \
              sub-agent that has shell, file read/write, list_dir, and apply_patch tools. Use this \
@@ -2138,7 +2280,11 @@ impl Tool for CreateJobTool {
         } else {
             "Create a new job or task for the agent to work on. Use this when the user wants \
              you to do something substantial that should be tracked as a separate job. Jobs default \
-             to 200 iterations; use max_iterations=300 or higher for large multi-fix write tasks."
+             to 200 iterations; use max_iterations=300 or higher for large multi-fix write tasks. \
+             Dispatch returns the job ID and status as soon as the job is recorded; execution runs \
+             in the background under the job manager's own deadline and can be cancelled with \
+             cancel_job. Pass dispatch_key to make a retry of the same submission return the \
+             existing job instead of starting a second one."
         }
     }
 
@@ -2185,6 +2331,10 @@ impl Tool for CreateJobTool {
                     "default": DEFAULT_WORKER_ITERATIONS,
                     "description": "Iteration budget for local or Docker worker jobs. Use 300+ for large multi-fix write tasks. Named external workers do not support this option."
                 });
+            }
+
+            if !self.sandbox_enabled() {
+                props["dispatch_key"] = local_dispatch_key_schema();
             }
 
             if self.sandbox_enabled() {
@@ -2321,13 +2471,22 @@ impl Tool for CreateJobTool {
                         "maximum": MAX_WORKER_ITERATIONS,
                         "default": DEFAULT_WORKER_ITERATIONS,
                         "description": "Iteration budget for autonomous job execution. Use 300+ for large multi-fix write tasks."
-                    }
+                    },
+                    "dispatch_key": local_dispatch_key_schema()
                 },
                 "required": ["title", "description"]
             })
         }
     }
 
+    /// Tool-call ceiling for one `create_job` invocation.
+    ///
+    /// WI#1330: this is a dispatch bound, not an execution deadline. The old
+    /// local branch capped it at a fixed 30 seconds, which failed legitimate
+    /// dispatch before the caller ever received a job ID; local dispatch now
+    /// shares the long-job ceiling. Execution itself stays bounded by the job
+    /// manager/monitor (`AgentConfig::job_timeout`, worker timeout) and remains
+    /// cancellable through `cancel_job`.
     fn execution_timeout(&self) -> Duration {
         if self.sandbox_enabled() || self.has_external_workers() {
             let external_timeout = self
@@ -2338,7 +2497,7 @@ impl Tool for CreateJobTool {
                 .unwrap_or_default();
             LONG_JOB_TOOL_TIMEOUT.max(external_timeout)
         } else {
-            Duration::from_secs(30)
+            LONG_JOB_TOOL_TIMEOUT
         }
     }
 
@@ -2564,8 +2723,15 @@ impl Tool for CreateJobTool {
                 ));
             }
             let max_iterations = worker_max_iterations(&params)?;
-            self.execute_local(title, description, max_iterations, ctx)
-                .await
+            let dispatch_key = local_dispatch_key(&params)?;
+            self.execute_local(
+                title,
+                description,
+                max_iterations,
+                dispatch_key.as_deref(),
+                ctx,
+            )
+            .await
         }
     }
 
@@ -3700,8 +3866,381 @@ mod tests {
         assert!(props.contains_key("title")); // safety: test
         assert!(props.contains_key("description")); // safety: test
         assert!(props.contains_key("max_iterations")); // safety: test
+        assert!(props.contains_key("dispatch_key")); // safety: test
         assert!(!props.contains_key("wait")); // safety: test
         assert!(!props.contains_key("mode")); // safety: test
+    }
+
+    /// WI#1330: the local description must describe the asynchronous dispatch
+    /// contract and the replay key, not the removed 30-second ceiling.
+    #[test]
+    fn local_description_documents_async_dispatch_and_replay_key() {
+        let manager = Arc::new(ContextManager::new(5));
+        let tool = CreateJobTool::new(manager);
+
+        let description = tool.description();
+        assert!(!description.contains("30-second")); // safety: test
+        assert!(description.contains("dispatch_key")); // safety: test
+        assert!(description.contains("cancel_job")); // safety: test
+    }
+
+    /// WI#1330: `dispatch_key` is optional, trimmed, and bounded.
+    #[test]
+    fn local_dispatch_key_parsing() {
+        assert_eq!(local_dispatch_key(&serde_json::json!({})).unwrap(), None); // safety: test
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({"dispatch_key": null})).unwrap(), // safety: test
+            None
+        );
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({"dispatch_key": "   "})).unwrap(), // safety: test
+            None
+        );
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({"dispatch_key": " k1 "})).unwrap(), // safety: test
+            Some("k1".to_string())
+        );
+        assert!(local_dispatch_key(&serde_json::json!({"dispatch_key": 7})).is_err()); // safety: test
+        assert!(
+            local_dispatch_key(&serde_json::json!({
+                "dispatch_key": "x".repeat(MAX_DISPATCH_KEY_LEN + 1)
+            }))
+            .is_err()
+        ); // safety: test
+    }
+
+    /// WI#1330: a replay of the same logical submission returns the job the
+    /// first call created; a distinct submission still gets its own ID; a key
+    /// reused for a different request is rejected.
+    #[tokio::test]
+    async fn unscheduled_dispatch_key_replay_returns_original_job() {
+        let manager = Arc::new(ContextManager::new(5));
+        let tool = CreateJobTool::new(Arc::clone(&manager));
+        let ctx = JobContext::default();
+
+        let first = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Replay job",
+                    "description": "do the work",
+                    "dispatch_key": "submit-1",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(); // safety: test
+        let first_id = first.result["job_id"].as_str().unwrap().to_string(); // safety: test
+        assert_eq!(first.result["replayed"], serde_json::json!(false)); // safety: test
+
+        let replay = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Replay job",
+                    "description": "do the work",
+                    "dispatch_key": "submit-1",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(); // safety: test
+        assert_eq!(replay.result["job_id"].as_str().unwrap(), first_id); // safety: test
+        assert_eq!(replay.result["replayed"], serde_json::json!(true)); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 1); // safety: test
+
+        // A separate intentional submission with identical text gets its own ID.
+        let separate = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Replay job",
+                    "description": "do the work",
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(); // safety: test
+        assert_ne!(separate.result["job_id"].as_str().unwrap(), first_id); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 2); // safety: test
+
+        // Reusing the key for a different request is an error, not a silent reuse.
+        let conflict = tool
+            .execute(
+                serde_json::json!({
+                    "title": "Different job",
+                    "description": "different work",
+                    "dispatch_key": "submit-1",
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(conflict.is_err()); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 2); // safety: test
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_queued_timed_tool_leaves_no_work_to_start_later() {
+        let (scheduler, store, _dir) =
+            crate::agent::scheduler::test_support::make_faulting_scheduler(1, 1).await;
+        let manager = scheduler.context_manager().clone();
+        let slot = Arc::new(RwLock::new(Some(scheduler)));
+        let tool = CreateJobTool::new(manager.clone()).with_scheduler_slot(slot);
+        let registry = crate::tools::ToolRegistry::new();
+        let ctx = JobContext::default();
+        let guard = manager.lock_dispatch(&ctx.user_id, "queued").await;
+        let params = serde_json::json!({
+            "title": "queued", "description": "do not start", "dispatch_key": "queued"
+        });
+
+        // Interrupt the same future that the chat batch drops, well before
+        // the 660-second timeout. No scheduler task should outlive this wait.
+        let call = crate::tools::execute::execute_timed_tool(
+            &registry,
+            &tool,
+            params,
+            &ctx,
+            tool.execution_timeout(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .is_err()
+        );
+        assert!(manager.all_jobs().await.is_empty());
+        drop(guard);
+        tokio::time::advance(Duration::from_secs(45)).await;
+        let _drained = manager.lock_dispatch(&ctx.user_id, "queued").await;
+        assert_eq!(store.save_attempts(), 0);
+        assert!(manager.all_jobs().await.is_empty());
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn dropped_timed_tool_during_save_recovers_the_same_job_once() {
+        let (scheduler, store, _dir) =
+            crate::agent::scheduler::test_support::make_faulting_scheduler(1, 1).await;
+        let manager = scheduler.context_manager().clone();
+        let slot = Arc::new(RwLock::new(Some(scheduler)));
+        let tool = CreateJobTool::new(manager.clone()).with_scheduler_slot(slot);
+        let registry = crate::tools::ToolRegistry::new();
+        let ctx = JobContext::default();
+        let params = serde_json::json!({
+            "title": "accepted", "description": "build", "dispatch_key": "accepted"
+        });
+        store.close_gate();
+        store.lose_next_save_ack();
+        let call = crate::tools::execute::execute_timed_tool(
+            &registry,
+            &tool,
+            params.clone(),
+            &ctx,
+            tool.execution_timeout(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.save_attempts(), 1);
+        let id = manager.all_jobs().await[0];
+        assert_eq!(
+            manager.get_context(id).await.unwrap().state,
+            JobState::Pending
+        );
+        store.open_gate();
+        let replay = tool.execute(params, &ctx).await.unwrap();
+        assert_eq!(replay.result["job_id"], id.to_string());
+        assert_eq!(replay.result["replayed"], true);
+        assert_eq!(store.save_attempts(), 1);
+        let job = manager.get_context(id).await.unwrap();
+        assert_eq!(
+            job.transitions
+                .iter()
+                .filter(|t| t.to == JobState::InProgress)
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn concurrent_replays_hand_off_the_pending_fallback_id_once_at_capacity() {
+        let (scheduler, store, _dir) =
+            crate::agent::scheduler::test_support::make_faulting_scheduler(1, 1).await;
+        let manager = scheduler.context_manager().clone();
+        let slot: SchedulerSlot = Arc::new(RwLock::new(None));
+        let tool = CreateJobTool::new(manager.clone()).with_scheduler_slot(slot.clone());
+        let ctx = JobContext::default();
+        let params = serde_json::json!({
+            "title": "pending", "description": "build", "dispatch_key": "first"
+        });
+        let first = tool.execute(params.clone(), &ctx).await.unwrap();
+        assert_eq!(first.result["status"], "pending");
+        assert!(
+            first.result["message"]
+                .as_str()
+                .unwrap()
+                .contains("same dispatch_key")
+        );
+        let id = Uuid::parse_str(first.result["job_id"].as_str().unwrap()).unwrap();
+        *slot.write().await = Some(scheduler);
+        let other_owner = JobContext::with_user("other", "caller", "caller");
+        let unrelated = tool.execute(params.clone(), &other_owner).await.unwrap();
+        assert!(unrelated.result["error"].is_string());
+        let mut conflict = params.clone();
+        conflict["description"] = "different".into();
+        let rejected = tool.execute(conflict, &ctx).await.unwrap();
+        assert!(rejected.result["error"].is_string());
+        assert_eq!(store.save_attempts(), 0);
+
+        let (a, b) = tokio::join!(
+            tool.execute(params.clone(), &ctx),
+            tool.execute(params, &ctx)
+        );
+        for replay in [a.unwrap(), b.unwrap()] {
+            assert_eq!(replay.result["job_id"], first.result["job_id"]);
+            assert_ne!(replay.result["status"], "pending");
+            assert_eq!(replay.result["replayed"], true);
+        }
+        assert_eq!(store.save_attempts(), 1);
+        assert_eq!(manager.all_jobs().await, vec![id]);
+        let job = manager.get_context(id).await.unwrap();
+        assert_eq!(
+            job.transitions
+                .iter()
+                .filter(|t| t.to == JobState::InProgress)
+                .count(),
+            1
+        );
+        assert_eq!(job.metadata["max_iterations"], DEFAULT_WORKER_ITERATIONS);
+    }
+
+    /// WI#1330 BNT-5: the tool-call ceiling must not cut off a local dispatch
+    /// that spends 45 seconds inside `save_job`. The delay is a paused Tokio
+    /// timer, so the regression costs no real seconds, and the assertion goes
+    /// through the same timed boundary the agent loop uses — restoring the old
+    /// 30-second local ceiling makes this test fail.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn timed_local_dispatch_survives_a_save_job_slower_than_thirty_seconds() {
+        let (scheduler, store, _dir) =
+            crate::agent::scheduler::test_support::make_faulting_scheduler(5, 5).await;
+        store.delay_saves(Duration::from_secs(45));
+        let manager = scheduler.context_manager().clone();
+        let slot: SchedulerSlot = Arc::new(RwLock::new(Some(scheduler)));
+        let tool = CreateJobTool::new(manager).with_scheduler_slot(slot);
+        let registry = crate::tools::ToolRegistry::new();
+        let ctx = JobContext::default();
+
+        let call = tokio::spawn(async move {
+            let (result, _elapsed) = crate::tools::execute::execute_timed_tool(
+                &registry,
+                &tool,
+                serde_json::json!({
+                    "title": "slow build",
+                    "description": "dispatch that outlives the old ceiling",
+                    "dispatch_key": "submit-slow",
+                }),
+                &ctx,
+                tool.execution_timeout(),
+            )
+            .await;
+            result
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), store.wait_for_save())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(46)).await;
+        let result = call
+            .await
+            .expect("join")
+            .expect("the tool call must not time out"); // safety: test
+        let output = result.expect("dispatch must succeed"); // safety: test
+        let job_id = output.result["job_id"].as_str().expect("a job ID"); // safety: test
+        assert!(!job_id.is_empty()); // safety: test
+        assert_eq!(output.result["status"], serde_json::json!("in_progress")); // safety: test
+        assert_eq!(output.result["replayed"], serde_json::json!(false)); // safety: test
+        assert_eq!(store.save_attempts(), 1, "one save for one job"); // safety: test
+    }
+
+    /// WI#1330 BNT-4: two overlapping unscheduled calls with one key resolve to
+    /// one job, because the key is reserved in the same locked step that
+    /// creates the job.
+    #[tokio::test]
+    async fn concurrent_unscheduled_keyed_calls_create_one_job() {
+        let manager = Arc::new(ContextManager::new(5));
+        let ctx = JobContext::default();
+
+        let mut calls = Vec::new();
+        for _ in 0..4 {
+            let tool = CreateJobTool::new(Arc::clone(&manager));
+            let ctx = ctx.clone();
+            calls.push(tokio::spawn(async move {
+                tool.execute(
+                    serde_json::json!({
+                        "title": "Replay job",
+                        "description": "do the work",
+                        "dispatch_key": "submit-1",
+                    }),
+                    &ctx,
+                )
+                .await
+            }));
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        for call in calls {
+            let output = call.await.expect("join").expect("execute"); // safety: test
+            ids.insert(
+                output.result["job_id"]
+                    .as_str()
+                    .expect("job id")
+                    .to_string(),
+            ); // safety: test
+        }
+        assert_eq!(ids.len(), 1, "one key must resolve to one job"); // safety: test
+        assert_eq!(manager.all_jobs().await.len(), 1); // safety: test
+    }
+
+    /// WI#1330 BNT-2: a replayed unscheduled job reports the state its record
+    /// actually holds, not an assumed `pending`.
+    #[tokio::test]
+    async fn unscheduled_replay_reports_the_observed_state() {
+        let manager = Arc::new(ContextManager::new(5));
+        let tool = CreateJobTool::new(Arc::clone(&manager));
+        let ctx = JobContext::default();
+        let params = serde_json::json!({
+            "title": "Replay job",
+            "description": "do the work",
+            "dispatch_key": "submit-1",
+        });
+
+        let first = tool.execute(params.clone(), &ctx).await.expect("first"); // safety: test
+        let job_id = first.result["job_id"].as_str().expect("job id").to_string(); // safety: test
+        let job_id = Uuid::parse_str(&job_id).expect("uuid"); // safety: test
+        manager
+            .update_context(job_id, |job| {
+                let _ = job.transition_to(JobState::Cancelled, Some("test".to_string()));
+            })
+            .await
+            .expect("update"); // safety: test
+
+        let replay = tool.execute(params, &ctx).await.expect("replay"); // safety: test
+        assert_eq!(replay.result["replayed"], serde_json::json!(true)); // safety: test
+        assert_eq!(replay.result["status"], serde_json::json!("cancelled")); // safety: test
+    }
+
+    /// WI#1330 BNT-6: the key limit is counted in characters, as the schema and
+    /// the error message both say.
+    #[test]
+    fn local_dispatch_key_limit_counts_characters() {
+        let key = "é".repeat(MAX_DISPATCH_KEY_LEN);
+        assert_eq!(
+            local_dispatch_key(&serde_json::json!({ "dispatch_key": key })).expect("at the limit"), // safety: test
+            Some(key)
+        ); // safety: test
+        let too_long = "é".repeat(MAX_DISPATCH_KEY_LEN + 1);
+        assert!(local_dispatch_key(&serde_json::json!({ "dispatch_key": too_long })).is_err()); // safety: test
     }
 
     /// WI#325: the cron_mission tool surfaces the supervisor/owner gate errors
@@ -3768,7 +4307,11 @@ mod tests {
                 .contains("call this create_job tool directly")
         );
         assert!(tool.description().contains("not extensions, MCP servers"));
-        assert!(tool.description().contains("30-second local-job default"));
+        assert!(
+            tool.description()
+                .contains("the local-job tool ceiling does not apply")
+        );
+        assert!(!tool.description().contains("30-second"));
         assert!(
             tool.description()
                 .contains("default to asynchronous dispatch")
@@ -3781,6 +4324,16 @@ mod tests {
 
         let schema = tool.parameters_schema();
         let mode = &schema["properties"]["mode"];
+        assert_eq!(
+            schema["properties"]["dispatch_key"],
+            local_dispatch_key_schema()
+        );
+        assert!(
+            schema["properties"]["dispatch_key"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Local jobs only")
+        );
         assert_eq!(mode["enum"], serde_json::json!(["worker", "opencode"]));
         let description = mode["description"].as_str().expect("mode description");
         assert!(description.contains("create_job directly"));
@@ -5309,13 +5862,39 @@ mod tests {
         );
     }
 
+    /// WI#1330: the local branch shares the long-job ceiling. A dispatch that
+    /// legitimately runs past 30 seconds must not fail the tool call.
     #[test]
-    fn test_execution_timeout_sandbox() {
+    fn test_execution_timeout_local_uses_long_job_ceiling() {
         let manager = Arc::new(ContextManager::new(5));
 
-        // Without sandbox: default timeout
+        // Without sandbox and without external workers.
         let tool = CreateJobTool::new(Arc::clone(&manager));
-        assert_eq!(tool.execution_timeout(), Duration::from_secs(30)); // safety: test
+        assert_eq!(tool.execution_timeout(), LONG_JOB_TOOL_TIMEOUT); // safety: test
+        assert!(tool.execution_timeout() > Duration::from_secs(30)); // safety: test
+    }
+
+    /// WI#1330: sandbox and external-worker deadlines are untouched.
+    #[test]
+    fn test_execution_timeout_sandbox_and_external_workers_unchanged() {
+        use crate::config::ExternalWorkerConfig;
+
+        let manager = Arc::new(ContextManager::new(5));
+
+        let workers = Arc::new(ExternalWorkerManager::new(vec![ExternalWorkerConfig {
+            timeout_ms: 900_000,
+            ..ExternalWorkerConfig::test_config("opencode", "ws://127.0.0.1:20007/ws/agent")
+        }]));
+        let external =
+            CreateJobTool::new(Arc::clone(&manager)).with_external_workers(workers, None);
+        assert_eq!(external.execution_timeout(), Duration::from_secs(960)); // safety: test
+
+        let short = Arc::new(ExternalWorkerManager::new(vec![ExternalWorkerConfig {
+            timeout_ms: 60_000,
+            ..ExternalWorkerConfig::test_config("opencode", "ws://127.0.0.1:20007/ws/agent")
+        }]));
+        let bounded = CreateJobTool::new(manager).with_external_workers(short, None);
+        assert_eq!(bounded.execution_timeout(), LONG_JOB_TOOL_TIMEOUT); // safety: test
     }
 
     #[tokio::test]

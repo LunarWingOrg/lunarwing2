@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{OwnedMutexGuard, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 const CLEANUP_MAX_POLLS: u32 = 1800; // 30 minutes at 1s intervals
@@ -56,6 +57,203 @@ pub struct SchedulerDeps {
     pub extension_manager: Option<Arc<ExtensionManager>>,
     pub store: Option<Arc<dyn Database>>,
     pub hooks: Arc<HookRegistry>,
+}
+
+/// Job metadata key holding the caller-supplied replay key (WI#1330).
+pub const DISPATCH_KEY_METADATA: &str = "dispatch_key";
+/// Job metadata key holding the request fingerprint a replay must match.
+pub const DISPATCH_FINGERPRINT_METADATA: &str = "dispatch_fingerprint";
+/// Set only on a keyed record created before the scheduler was available.
+pub(crate) const UNSCHEDULED_DISPATCH: &str = "dispatch_unscheduled";
+/// Prefix of the cancellation reason written when activation definitely failed,
+/// so a replay can tell a released dispatch from an accepted one.
+const DISPATCH_RELEASED_REASON_PREFIX: &str = "job dispatch failed:";
+/// (Backoff, write timeout) in seconds. Bound recovery to three attempts
+/// while giving a consistently slow store longer than the initial five seconds.
+const DISPATCH_CANCELLATION_ATTEMPTS: [(u64, u64); 3] = [(0, 5), (1, 10), (2, 20)];
+
+/// Result of a keyed dispatch: the job it created, or the one an earlier call
+/// with the same key already created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchOutcome {
+    /// The job this logical submission resolves to.
+    pub job_id: Uuid,
+    /// True when an earlier call with the same key already created the job.
+    pub replayed: bool,
+    /// The job's state as observed when the acknowledgement was produced.
+    pub state: JobState,
+}
+
+/// Only a new reservation needs to survive the caller dropping its future.
+enum DispatchAdmission {
+    Replay(DispatchOutcome),
+    Reserved {
+        job_id: Uuid,
+        replayed: bool,
+        approval: ApprovalContext,
+        guard: Option<OwnedMutexGuard<()>>,
+    },
+}
+
+fn dispatch_expired(id: Uuid) -> JobError {
+    JobError::Failed {
+        id,
+        reason: "dispatch deadline expired before activation".into(),
+    }
+}
+
+/// Use one absolute deadline across admission, persistence and activation.
+/// Tokio polls a ready future even at expiry, so also check before starting
+/// each phase and at the state transition under the scheduler lock.
+async fn within_dispatch_deadline<T>(
+    deadline: Option<Instant>,
+    id: Uuid,
+    operation: impl Future<Output = Result<T, JobError>>,
+) -> Result<T, JobError> {
+    let Some(deadline) = deadline else {
+        return operation.await;
+    };
+    if Instant::now() >= deadline {
+        return Err(dispatch_expired(id));
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err(dispatch_expired(id)),
+        result = operation => result,
+    }
+}
+
+fn is_unscheduled_dispatch(ctx: &JobContext) -> bool {
+    ctx.state == JobState::Pending && ctx.metadata[UNSCHEDULED_DISPATCH] == true
+}
+
+/// Fingerprint one dispatch request so a replay can be told apart from a new
+/// submission that happens to reuse the same key.
+///
+/// Only the fields that identify the request are hashed; `dispatch_key` and the
+/// fingerprint itself are excluded so the value is stable across replays.
+pub(crate) fn dispatch_fingerprint(
+    title: &str,
+    description: &str,
+    metadata: Option<&serde_json::Value>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(description.as_bytes());
+    hasher.update([0u8]);
+    if let Some(metadata) = metadata
+        && let Some(object) = metadata.as_object()
+    {
+        let mut keys: Vec<&String> = object
+            .keys()
+            .filter(|key| {
+                key.as_str() != DISPATCH_KEY_METADATA
+                    && key.as_str() != DISPATCH_FINGERPRINT_METADATA
+            })
+            .collect();
+        keys.sort();
+        for key in keys {
+            hasher.update(key.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(object[key].to_string().as_bytes());
+            hasher.update([0u8]);
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Unit-test helpers shared with sibling modules (WI#1330).
+#[cfg(all(test, feature = "libsql"))]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::config::SafetyConfig;
+    use crate::llm::{
+        CompletionRequest, CompletionResponse, LlmError, LlmProvider, ToolCompletionRequest,
+        ToolCompletionResponse,
+    };
+    use crate::safety::SafetyLayer;
+    use crate::tools::ToolRegistry;
+
+    /// Minimal LLM provider stub; a dispatched worker fails instantly.
+    struct StubLlm;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for StubLlm {
+        fn model_name(&self) -> &str {
+            "stub"
+        }
+        fn cost_per_token(&self) -> (rust_decimal::Decimal, rust_decimal::Decimal) {
+            (rust_decimal::Decimal::ZERO, rust_decimal::Decimal::ZERO)
+        }
+        async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            Err(LlmError::RequestFailed {
+                provider: "stub".into(),
+                reason: "not implemented".into(),
+            })
+        }
+        async fn complete_with_tools(
+            &self,
+            _req: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, LlmError> {
+            Err(LlmError::RequestFailed {
+                provider: "stub".into(),
+                reason: "not implemented".into(),
+            })
+        }
+    }
+
+    /// Scheduler over a supplied store, for the WI#1330 persistence tests.
+    ///
+    /// The context manager allows `context_max_jobs` and the scheduler
+    /// `max_parallel_jobs`: the two caps are independent, so a test can fill one
+    /// while the other still has room.
+    fn scheduler_with_store(
+        store: Arc<dyn Database>,
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+    ) -> Scheduler {
+        let mut config = AgentConfig::for_testing();
+        config.max_parallel_jobs = max_parallel_jobs;
+        let safety = Arc::new(SafetyLayer::new(&SafetyConfig {
+            max_output_length: 100_000,
+            injection_check_enabled: false,
+        }));
+        Scheduler::new(
+            config,
+            Arc::new(ContextManager::new(context_max_jobs.max(1))),
+            Arc::new(StubLlm) as Arc<dyn LlmProvider>,
+            safety,
+            SchedulerDeps {
+                tools: Arc::new(ToolRegistry::new()),
+                extension_manager: None,
+                store: Some(store),
+                hooks: Arc::new(HookRegistry::default()),
+            },
+        )
+    }
+
+    /// A scheduler over a libSQL store behind the WI#1330 job-store fault
+    /// injector, plus the injector handle and the temp dir guard.
+    pub(crate) async fn make_faulting_scheduler(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+    ) -> (
+        Arc<Scheduler>,
+        Arc<crate::db::recording::FaultingJobStoreDb>,
+        tempfile::TempDir,
+    ) {
+        let (inner, dir) = crate::testing::test_db().await;
+        let faulting = Arc::new(crate::db::recording::FaultingJobStoreDb::new(inner));
+        let sched = scheduler_with_store(
+            faulting.clone() as Arc<dyn Database>,
+            context_max_jobs,
+            max_parallel_jobs,
+        );
+        (Arc::new(sched), faulting, dir)
+    }
 }
 
 /// Schedules and manages parallel job execution.
@@ -133,15 +331,26 @@ impl Scheduler {
         description: &str,
         metadata: Option<serde_json::Value>,
     ) -> Result<Uuid, JobError> {
-        let approval_context = self.autonomous_approval_context(user_id).await;
-        self.dispatch_job_inner(
-            user_id,
-            title,
-            description,
-            metadata,
-            Some(approval_context),
-        )
-        .await
+        let approval = self.autonomous_approval_context(user_id).await;
+        self.dispatch_job_with_context(user_id, title, description, metadata, approval)
+            .await
+    }
+
+    /// Dispatch a job whose admission must finish before `deadline`.
+    ///
+    /// A dropped caller withdraws a queued request. A reserved job may finish
+    /// dispatch until the deadline, after which the scheduler releases it.
+    pub async fn dispatch_job_until(
+        self: &Arc<Self>,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: Option<serde_json::Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Uuid, JobError> {
+        self.dispatch_local(user_id, title, description, metadata, None, deadline)
+            .await
+            .map(|outcome| outcome.job_id)
     }
 
     /// Dispatch a job with an explicit approval context for autonomous execution.
@@ -156,32 +365,212 @@ impl Scheduler {
         metadata: Option<serde_json::Value>,
         approval_context: ApprovalContext,
     ) -> Result<Uuid, JobError> {
-        self.dispatch_job_inner(
+        let job_id = self
+            .reserve_dispatch(user_id, title, description, metadata, None, None)
+            .await?;
+        self.finish_dispatch(job_id, approval_context, None).await?;
+        Ok(job_id)
+    }
+
+    /// WI#1330: dispatch a job that a caller may replay after losing the
+    /// acknowledgement.
+    ///
+    /// `dispatch_key` identifies one logical submission. The first call records
+    /// the job and returns its ID; every later call with the same key and the
+    /// same request returns that ID again without creating a second job. A key
+    /// that was already used for a different request is rejected rather than
+    /// silently reusing the wrong job. Callers that cannot supply a key get the
+    /// plain `dispatch_job` behaviour.
+    ///
+    /// The lookup and the record are serialized so two concurrent calls with
+    /// one key cannot both create a job. `deadline` bounds admission: a request
+    /// that is still queued when the caller stops waiting is refused instead of
+    /// starting work nobody is waiting for.
+    pub async fn dispatch_job_keyed(
+        self: &Arc<Self>,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: Option<serde_json::Value>,
+        dispatch_key: &str,
+        deadline: Option<Instant>,
+    ) -> Result<DispatchOutcome, JobError> {
+        self.dispatch_local(
             user_id,
             title,
             description,
             metadata,
-            Some(approval_context),
+            Some(dispatch_key),
+            deadline,
         )
         .await
     }
 
-    /// Shared implementation for `dispatch_job` and `dispatch_job_with_context`.
-    async fn dispatch_job_inner(
+    /// Wait inline until the slot is reserved. Dropping a queued tool then
+    /// cancels its wait. Once reserved, the scheduler owns the slot and must
+    /// either start the worker or release it even if the caller goes away.
+    pub(crate) async fn dispatch_local(
+        self: &Arc<Self>,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: Option<serde_json::Value>,
+        key: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<DispatchOutcome, JobError> {
+        let admission = within_dispatch_deadline(
+            deadline,
+            Uuid::nil(),
+            self.admit_dispatch(user_id, title, description, metadata, key),
+        )
+        .await?;
+        let (job_id, replayed, approval, guard) = match admission {
+            DispatchAdmission::Replay(outcome) => return Ok(outcome),
+            DispatchAdmission::Reserved {
+                job_id,
+                replayed,
+                approval,
+                guard,
+            } => (job_id, replayed, approval, guard),
+        };
+
+        let scheduler = Arc::clone(self);
+        let finish = async move {
+            let _guard = guard;
+            scheduler
+                .finish_dispatch(job_id, approval, deadline)
+                .await?;
+            Ok(DispatchOutcome {
+                job_id,
+                replayed,
+                state: scheduler.observed_state(job_id).await,
+            })
+        };
+        if deadline.is_none() {
+            return finish.await;
+        }
+        tokio::spawn(finish)
+            .await
+            .map_err(|error| JobError::Failed {
+                id: job_id,
+                reason: format!("local job dispatch task failed: {error}"),
+            })?
+    }
+
+    async fn admit_dispatch(
+        &self,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        mut metadata: Option<serde_json::Value>,
+        key: Option<&str>,
+    ) -> Result<DispatchAdmission, JobError> {
+        let mut guard = None;
+        let mut fallback_id = None;
+        if let Some(key) = key {
+            guard = Some(self.context_manager.lock_dispatch(user_id, key).await);
+            let fingerprint = dispatch_fingerprint(title, description, metadata.as_ref());
+            if let Some(record) = self.replay_dispatch(user_id, key, &fingerprint).await? {
+                if !is_unscheduled_dispatch(&record) {
+                    return Ok(DispatchAdmission::Replay(DispatchOutcome {
+                        job_id: record.job_id,
+                        replayed: true,
+                        state: record.state,
+                    }));
+                }
+                // The fallback already holds a slot. Admit that exact ID
+                // once, with the same approval and limits as a fresh job.
+                fallback_id = Some(record.job_id);
+            }
+            let value = metadata.get_or_insert_with(|| serde_json::json!({}));
+            let object = value.as_object_mut().ok_or_else(|| JobError::Failed {
+                id: Uuid::nil(),
+                reason: "a keyed dispatch requires object metadata".into(),
+            })?;
+            object.insert(DISPATCH_KEY_METADATA.into(), key.into());
+            object.insert(DISPATCH_FINGERPRINT_METADATA.into(), fingerprint.into());
+        }
+
+        let approval = self.autonomous_approval_context(user_id).await;
+        let job_id = self
+            .reserve_dispatch(user_id, title, description, metadata, key, fallback_id)
+            .await?;
+        Ok(DispatchAdmission::Reserved {
+            job_id,
+            replayed: fallback_id.is_some(),
+            approval,
+            guard,
+        })
+    }
+
+    /// Check a replay of a key that already has a record against the request.
+    ///
+    /// Returns the record to reuse, or `None` when it was released before it
+    /// ever ran: the caller never received an acknowledgement for it, so the
+    /// key is cleared and the same call dispatches afresh. Handing back a job
+    /// that will never run would be a false success.
+    async fn replay_dispatch(
+        &self,
+        user_id: &str,
+        dispatch_key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<JobContext>, JobError> {
+        let Some(job_id) = self
+            .context_manager
+            .find_job_by_metadata(user_id, DISPATCH_KEY_METADATA, dispatch_key)
+            .await
+        else {
+            return Ok(None);
+        };
+        let existing = self.context_manager.get_context(job_id).await?;
+        if existing.metadata[DISPATCH_FINGERPRINT_METADATA] != fingerprint {
+            return Err(JobError::Failed {
+                id: existing.job_id,
+                reason: format!(
+                    "dispatch_key '{dispatch_key}' was already used for a different job request"
+                ),
+            });
+        }
+        if Self::is_released_dispatch(&existing) {
+            self.release_dispatch_record(existing.job_id).await;
+            return Ok(None);
+        }
+        Ok(Some(existing))
+    }
+
+    /// The job's state as the caller should see it in an acknowledgement.
+    async fn observed_state(&self, job_id: Uuid) -> JobState {
+        self.context_manager
+            .get_context(job_id)
+            .await
+            .map(|ctx| ctx.state)
+            .unwrap_or(JobState::Pending)
+    }
+
+    /// Forget a released dispatch so its key can be reused for a fresh attempt.
+    ///
+    /// The context is terminal and was never dispatched, so removing it only
+    /// clears the replay record; the persisted row stays as the audit trail.
+    async fn release_dispatch_record(&self, job_id: Uuid) {
+        if let Err(error) = self.context_manager.remove_job(job_id).await {
+            tracing::warn!(
+                job_id = %job_id,
+                "Failed to clear released dispatch record: {error}"
+            );
+        }
+    }
+
+    /// Set the budget and metadata before publishing the context. The insert
+    /// is the last await before the scheduler takes ownership of the slot.
+    async fn reserve_dispatch(
         &self,
         user_id: &str,
         title: &str,
         description: &str,
         metadata: Option<serde_json::Value>,
-        approval_context: Option<ApprovalContext>,
+        dispatch_key: Option<&str>,
+        fallback_id: Option<Uuid>,
     ) -> Result<Uuid, JobError> {
-        let job_id = self
-            .context_manager
-            .create_job_for_user(user_id, title, description)
-            .await?;
-
-        // Apply metadata and token budget in a single atomic update.
-        // This prevents concurrent workers from observing partial state.
         // Cap user-supplied max_tokens at the configured limit (Issue #815).
         let user_max_tokens = metadata
             .as_ref()
@@ -210,36 +599,182 @@ impl Scheduler {
         let job_kind = crate::estimation::LocalJobKind::from_metadata(metadata.as_ref());
         let job_estimate = self.tools.estimates().estimate_job(user_id, job_kind);
 
-        // Apply both metadata and token budget in one closure (Issue #813: atomic update).
-        // Use update_context_and_get to ensure atomicity: no gap where concurrent workers
-        // can modify the context between update and DB persist (Issue #807).
-        let ctx = self
-            .context_manager
-            .update_context_and_get(job_id, |ctx| {
-                if let Some(meta) = metadata {
-                    ctx.metadata = meta;
-                }
-                if max_tokens > 0 {
-                    ctx.max_tokens = max_tokens;
-                }
-                if let Some(estimate) = job_estimate {
-                    ctx.estimated_duration = Some(estimate.duration);
-                }
-            })
-            .await?;
-
-        // Persist to DB before scheduling so the worker's FK references are valid.
-        // The context was read under the same lock as the update (atomic), preventing
-        // concurrent worker interference (Issue #807: non-transactional context updates).
-        if let Some(ref store) = self.store {
-            store.save_job(&ctx).await.map_err(|e| JobError::Failed {
-                id: job_id,
-                reason: format!("failed to persist job: {e}"),
-            })?;
+        let configure = |ctx: &mut JobContext| {
+            if let Some(meta) = metadata {
+                ctx.metadata = meta;
+            }
+            if max_tokens > 0 {
+                ctx.max_tokens = max_tokens;
+            }
+            if let Some(estimate) = job_estimate {
+                ctx.estimated_duration = Some(estimate.duration);
+            }
+        };
+        if let Some(id) = fallback_id {
+            return self
+                .context_manager
+                .update_context(id, |ctx| {
+                    if !is_unscheduled_dispatch(ctx) {
+                        return Err(JobError::Failed {
+                            id,
+                            reason: "job is no longer waiting for the scheduler".into(),
+                        });
+                    }
+                    // Replacing fallback metadata consumes the handoff marker.
+                    configure(ctx);
+                    Ok(id)
+                })
+                .await?;
         }
-
-        self.schedule_with_context(job_id, approval_context).await?;
+        let mut ctx = JobContext::with_user(user_id, title, description);
+        configure(&mut ctx);
+        let (job_id, replayed) = self
+            .context_manager
+            .insert_context(ctx, dispatch_key)
+            .await?;
+        if replayed {
+            return Err(JobError::Failed {
+                id: job_id,
+                reason: "dispatch_key already has a record; refusing to dispatch twice".into(),
+            });
+        }
         Ok(job_id)
+    }
+
+    /// Bound both sides of an uncertain save (write and read-back), and all
+    /// waits up to the worker's InProgress transition, with the same deadline.
+    async fn finish_dispatch(
+        &self,
+        job_id: Uuid,
+        approval: ApprovalContext,
+        deadline: Option<Instant>,
+    ) -> Result<(), JobError> {
+        let result = within_dispatch_deadline(deadline, job_id, async {
+            if let Some(store) = &self.store {
+                let ctx = self.context_manager.get_context(job_id).await?;
+                if let Err(error) = store.save_job(&ctx).await {
+                    if !self.save_landed(job_id).await {
+                        return Err(JobError::Failed {
+                            id: job_id,
+                            reason: format!("failed to persist job: {error}"),
+                        });
+                    }
+                    tracing::warn!(%job_id, "Recovered a committed job after save_job failed: {error}");
+                }
+            }
+            self.schedule_with_context(job_id, Some(approval), deadline).await
+        })
+        .await;
+        if let Err(error) = &result {
+            self.release_recorded_dispatch(
+                job_id,
+                format!("{DISPATCH_RELEASED_REASON_PREFIX} {error}"),
+            )
+            .await;
+            tracing::warn!(%job_id, "Job dispatch failed: {error}");
+        }
+        result
+    }
+
+    /// Whether a `save_job` whose result was not acknowledged left a row.
+    ///
+    /// The write may or may not have landed, so a replay key alone cannot
+    /// establish acceptance. An unreadable store answers "no": no worker was
+    /// ever started for this ID, so releasing the record cannot duplicate work.
+    async fn save_landed(&self, job_id: Uuid) -> bool {
+        let Some(ref store) = self.store else {
+            return false;
+        };
+        match store.get_job(job_id).await {
+            Ok(landed) => landed.is_some(),
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    "Cannot tell whether save_job landed; releasing the record: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// True when a keyed dispatch recorded this job but never activated it
+    /// (persistence or activation failed, or admission expired), so a replay
+    /// must create a new job rather than hand back one that will never run.
+    fn is_released_dispatch(ctx: &JobContext) -> bool {
+        ContextManager::dispatch_key_of(ctx).is_some()
+            && ctx.state == JobState::Cancelled
+            && ctx.started_at.is_none()
+            && ctx.transitions.last().is_some_and(|transition| {
+                transition
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with(DISPATCH_RELEASED_REASON_PREFIX))
+            })
+    }
+
+    /// Drive a recorded-but-never-activated job to a terminal state so it stops
+    /// holding a `max_jobs` slot, and persist that for the audit trail.
+    ///
+    /// `Pending` only reaches `InProgress` or `Cancelled`, so an undispatched
+    /// job is cancelled — `Failed` is reachable only from a state the job never
+    /// entered. The reason prefix is what `is_released_dispatch` reads.
+    async fn release_recorded_dispatch(&self, job_id: Uuid, reason: String) {
+        let released = self
+            .context_manager
+            .update_context(job_id, |ctx| {
+                // An owner cancellation must retain its own reason and key.
+                if ctx.state != JobState::Pending {
+                    return None;
+                }
+                ctx.transition_to(JobState::Cancelled, Some(reason.clone()))
+                    .ok()?;
+                ctx.completed_at
+            })
+            .await;
+        let completed_at = match released {
+            Ok(Some(at)) => at,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%job_id, "Failed to release undispatched job: {error}");
+                return;
+            }
+        };
+
+        // Recovery owns only the original ID and its terminal details. The
+        // caller may immediately reuse the slot and key for a different ID.
+        if let Some(store) = self.store.clone() {
+            tokio::spawn(Self::persist_dispatch_cancellation(
+                store,
+                job_id,
+                reason,
+                completed_at,
+            ));
+        }
+    }
+
+    async fn persist_dispatch_cancellation(
+        store: Arc<dyn Database>,
+        job_id: Uuid,
+        reason: String,
+        completed_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        for (backoff, timeout) in DISPATCH_CANCELLATION_ATTEMPTS {
+            if backoff > 0 {
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
+            }
+            let write = store.cancel_pending_dispatch(job_id, &reason, completed_at);
+            match tokio::time::timeout(Duration::from_secs(timeout), write).await {
+                // A missing or already transitioned row needs no further writes.
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(%job_id, "Failed to persist dispatch cancellation: {error}");
+                }
+                Err(_) => {
+                    tracing::warn!(%job_id, timeout, "Timed out persisting dispatch cancellation")
+                }
+            }
+        }
+        tracing::warn!(%job_id, "Dispatch cancellation retries exhausted; history may still show pending");
     }
 
     async fn autonomous_approval_context(&self, user_id: &str) -> ApprovalContext {
@@ -251,7 +786,7 @@ impl Scheduler {
 
     /// Schedule a job for execution.
     pub async fn schedule(&self, job_id: Uuid) -> Result<(), JobError> {
-        self.schedule_with_context(job_id, None).await
+        self.schedule_with_context(job_id, None, None).await
     }
 
     /// Schedule a job with an optional approval context.
@@ -259,6 +794,7 @@ impl Scheduler {
         &self,
         job_id: Uuid,
         approval_context: Option<ApprovalContext>,
+        deadline: Option<Instant>,
     ) -> Result<(), JobError> {
         // Hold write lock for the entire check-insert sequence to prevent
         // TOCTOU races where two concurrent calls both pass the checks.
@@ -275,19 +811,20 @@ impl Scheduler {
                 });
             }
 
-            // Transition job to in_progress
+            // Both locks can delay admission. Check time while holding both,
+            // then commit the transition, spawn and register without yielding.
             self.context_manager
                 .update_context(job_id, |ctx| {
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        return Err(dispatch_expired(job_id));
+                    }
                     ctx.transition_to(
                         JobState::InProgress,
                         Some("Scheduled for execution".to_string()),
                     )
+                    .map_err(|reason| JobError::ContextError { id: job_id, reason })
                 })
-                .await?
-                .map_err(|s| JobError::ContextError {
-                    id: job_id,
-                    reason: s,
-                })?;
+                .await??;
 
             // Create worker channel
             let (tx, rx) = mpsc::channel(16);
@@ -315,8 +852,8 @@ impl Scheduler {
                 }
             });
 
-            // Start the worker
-            if tx.send(WorkerMessage::Start).await.is_err() {
+            // The new channel has capacity and no other senders.
+            if tx.try_send(WorkerMessage::Start).is_err() {
                 tracing::error!(job_id = %job_id, "Worker died before receiving Start message");
             }
 
@@ -750,6 +1287,8 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "libsql")]
+    use super::test_support::make_faulting_scheduler;
     use super::*;
     use crate::config::SafetyConfig;
     use crate::llm::{
@@ -792,10 +1331,42 @@ mod tests {
     /// worker actually tries to call it, but `dispatch_job` sets the token
     /// budget *before* spawning the worker so we can inspect the context
     /// immediately after dispatch.
-    fn make_test_scheduler(max_tokens_per_job: u64) -> Scheduler {
+    fn make_test_scheduler(max_tokens_per_job: u64) -> Arc<Scheduler> {
+        make_test_scheduler_with_limits(5, 5, max_tokens_per_job)
+    }
+
+    /// Scheduler with independent context-manager and scheduler capacity caps
+    /// (WI#1330 capacity tests).
+    fn make_test_scheduler_with_capacity(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+    ) -> Arc<Scheduler> {
+        make_test_scheduler_with_limits(context_max_jobs, max_parallel_jobs, 0)
+    }
+
+    fn make_test_scheduler_with_limits(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+        max_tokens_per_job: u64,
+    ) -> Arc<Scheduler> {
+        Arc::new(make_test_scheduler_with_store(
+            context_max_jobs,
+            max_parallel_jobs,
+            max_tokens_per_job,
+            None,
+        ))
+    }
+
+    /// Scheduler over a supplied store, so persistence faults can be injected.
+    fn make_test_scheduler_with_store(
+        context_max_jobs: usize,
+        max_parallel_jobs: usize,
+        max_tokens_per_job: u64,
+        store: Option<Arc<dyn Database>>,
+    ) -> Scheduler {
         let config = AgentConfig {
             name: "test".to_string(),
-            max_parallel_jobs: 5,
+            max_parallel_jobs,
             job_timeout: std::time::Duration::from_secs(30),
             stuck_threshold: std::time::Duration::from_secs(300),
             external_stuck_threshold: std::time::Duration::from_secs(1800),
@@ -825,7 +1396,7 @@ mod tests {
             },
             reflex: crate::config::ReflexConfig::default(),
         };
-        let cm = Arc::new(ContextManager::new(5));
+        let cm = Arc::new(ContextManager::new(context_max_jobs.max(1)));
         let llm: Arc<dyn LlmProvider> = Arc::new(StubLlm);
         let safety = Arc::new(SafetyLayer::new(&SafetyConfig {
             max_output_length: 100_000,
@@ -842,7 +1413,7 @@ mod tests {
             SchedulerDeps {
                 tools,
                 extension_manager: None,
-                store: None,
+                store,
                 hooks,
             },
         )
@@ -950,6 +1521,683 @@ mod tests {
     #[test]
     fn test_scheduler_creation() {
         // Would need to mock dependencies for proper testing
+    }
+
+    /// WI#1330: a replay of the same logical submission resolves to the job the
+    /// first call created, so a lost acknowledgement cannot create a duplicate.
+    #[tokio::test]
+    async fn keyed_dispatch_replay_returns_original_job() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let first = sched
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(!first.replayed); // safety: test-only assertion
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(replay.replayed); // safety: test-only assertion
+        assert_eq!(replay.job_id, first.job_id); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330: an intentional second submission with identical text but no key
+    /// still gets its own job — the replay guard must not collapse real work.
+    #[tokio::test]
+    async fn separate_submission_with_identical_text_gets_its_own_job() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let keyed = sched
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
+            .await
+            .unwrap(); // safety: test-only setup
+        let separate = sched
+            .dispatch_job("user1", "build", "run the build", meta)
+            .await
+            .unwrap(); // safety: test-only setup
+
+        assert_ne!(separate, keyed.job_id); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 2); // safety: test-only assertion
+    }
+
+    /// WI#1330: reusing a key for a different request is rejected rather than
+    /// silently returning the wrong job.
+    #[tokio::test]
+    async fn keyed_dispatch_rejects_key_reused_for_different_request() {
+        let sched = make_test_scheduler(0);
+
+        sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
+            .await
+            .unwrap(); // safety: test-only setup
+
+        let conflict = sched
+            .dispatch_job_keyed("user1", "deploy", "ship it", None, "submit-1", None)
+            .await;
+        assert!(conflict.is_err()); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330: two concurrent calls carrying one key create exactly one job.
+    #[tokio::test]
+    async fn concurrent_keyed_dispatch_creates_one_job() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sched = Arc::clone(&sched);
+            let meta = meta.clone();
+            handles.push(tokio::spawn(async move {
+                sched
+                    .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+                    .await
+            }));
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        for handle in handles {
+            let outcome = handle.await.unwrap().unwrap(); // safety: test-only setup
+            ids.insert(outcome.job_id);
+        }
+        assert_eq!(ids.len(), 1, "one key must resolve to one job"); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330: when the context manager refuses a record, nothing is created,
+    /// so the key stays free for a later attempt.
+    #[tokio::test]
+    async fn rejected_record_leaves_no_job_and_keeps_the_key_free() {
+        let sched = make_test_scheduler_with_capacity(1, 1);
+
+        let blocker = sched
+            .dispatch_job("user1", "blocker", "holds the slot", None)
+            .await
+            .unwrap(); // safety: test-only setup
+
+        let rejected = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
+            .await;
+        assert!(matches!(rejected, Err(JobError::MaxJobsExceeded { .. }))); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+
+        sched.stop(blocker).await.unwrap(); // safety: test-only setup
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(!replay.replayed); // safety: test-only assertion
+    }
+
+    /// WI#1330: an activation failure that happens after the job is recorded
+    /// (scheduler capacity, not context capacity) must drive the record to a
+    /// terminal state so it stops consuming a `max_jobs` slot, and a replay must
+    /// dispatch afresh instead of returning the dead job.
+    #[tokio::test]
+    async fn activation_failure_after_record_releases_the_slot_and_replays_fresh() {
+        // The context manager allows 5 jobs; the scheduler allows only 1.
+        let sched = make_test_scheduler_with_capacity(5, 1);
+
+        let blocker = sched
+            .dispatch_job("user1", "blocker", "holds the slot", None)
+            .await
+            .unwrap(); // safety: test-only setup
+
+        let rejected = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
+            .await;
+        assert!(matches!(rejected, Err(JobError::MaxJobsExceeded { .. }))); // safety: test-only assertion
+
+        let recorded = sched
+            .context_manager
+            .find_job_by_metadata("user1", DISPATCH_KEY_METADATA, "submit-1")
+            .await
+            .expect("rejected dispatch must leave a record"); // safety: test-only setup
+        let released = sched.context_manager.get_context(recorded).await.unwrap(); // safety: test-only setup
+        assert!(released.state.is_terminal()); // safety: test-only assertion
+        assert!(!released.state.is_parallel_blocking()); // safety: test-only assertion
+        assert!(Scheduler::is_released_dispatch(&released)); // safety: test-only assertion
+
+        sched.stop(blocker).await.unwrap(); // safety: test-only setup
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", None, "submit-1", None)
+            .await
+            .unwrap(); // safety: test-only setup
+        assert!(!replay.replayed, "a released record must re-dispatch"); // safety: test-only assertion
+        assert_ne!(replay.job_id, recorded); // safety: test-only assertion
+    }
+
+    /// WI#1330: a dispatch delayed past the removed 30-second tool ceiling still
+    /// resolves with a job ID and an observable status. Tokio time is paused, so
+    /// the delay costs no real seconds.
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_delayed_past_thirty_seconds_still_acknowledges() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let delayed = {
+            let sched = Arc::clone(&sched);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                sched
+                    .dispatch_job_keyed("user1", "slow", "slow dispatch", meta, "submit-slow", None)
+                    .await
+            })
+        };
+
+        tokio::time::advance(Duration::from_secs(46)).await;
+        // A dispatch that outlives the old 30-second mark still returns an
+        // acknowledgement instead of being cut off.
+        let outcome = delayed.await.unwrap().unwrap(); // safety: test-only setup
+        assert!(!outcome.replayed); // safety: test-only assertion
+
+        let ctx = sched
+            .context_manager
+            .get_context(outcome.job_id)
+            .await
+            .unwrap(); // safety: test-only setup
+        // The job left Pending, so activation ran; it was not released by a
+        // failed activation. The stub LLM fails instantly, so the worker may
+        // already have driven the job terminal by now.
+        assert_ne!(ctx.state, JobState::Pending, "activation must have run"); // safety: test-only assertion
+        assert!(!Scheduler::is_released_dispatch(&ctx)); // safety: test-only assertion
+    }
+
+    /// Expiry at the transition must win even when the lock is immediately
+    /// available and a timeout wrapper would poll its inner future first.
+    #[tokio::test(start_paused = true)]
+    async fn activation_checks_deadline_inside_the_lock() {
+        let sched = make_test_scheduler(0);
+        let id = sched
+            .context_manager
+            .create_job("build", "test")
+            .await
+            .unwrap();
+        let result = sched
+            .schedule_with_context(id, None, Some(Instant::now()))
+            .await;
+        assert!(matches!(result, Err(JobError::Failed { .. })));
+        assert_eq!(sched.running_count().await, 0);
+        assert!(
+            sched
+                .context_manager
+                .get_context(id)
+                .await
+                .unwrap()
+                .started_at
+                .is_none()
+        );
+    }
+
+    /// WI#1330 BNT-1: a `save_job` that definitely fails must release the
+    /// record, so it stops holding a `max_jobs` slot and a replay dispatches
+    /// afresh instead of reporting a job that never started.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn failed_save_releases_the_slot_and_replays_fresh() {
+        let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+        store.fail_next_save();
+
+        let rejected = sched
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
+            .await;
+        assert!(rejected.is_err(), "a rejected save must not acknowledge"); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 1); // safety: test-only assertion
+
+        // The record is terminal, so it no longer holds the only slot.
+        let released = sched
+            .context_manager
+            .find_job_by_metadata("user1", DISPATCH_KEY_METADATA, "submit-1")
+            .await
+            .expect("the attempt leaves an audit record"); // safety: test-only setup
+        let ctx = sched
+            .context_manager
+            .get_context(released)
+            .await
+            .expect("ctx"); // safety: test-only setup
+        assert!(
+            !ctx.state.is_parallel_blocking(),
+            "a failed save must not keep holding a slot"
+        ); // safety: test-only assertion
+        assert!(Scheduler::is_released_dispatch(&ctx)); // safety: test-only assertion
+
+        // The one slot is free again, so a different submission is admitted.
+        let other = sched
+            .dispatch_job("user1", "other", "different work", None)
+            .await
+            .expect("the released slot must be usable"); // safety: test-only setup
+        sched.stop(other).await.expect("stop"); // safety: test-only setup
+
+        // And the replayed key dispatches a NEW job rather than handing back
+        // the dead one.
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+            .await
+            .expect("a fresh attempt after a definite failure"); // safety: test-only setup
+        assert_ne!(
+            replay.job_id, released,
+            "a released record must not be reported as the job"
+        ); // safety: test-only assertion
+        // One save per admitted attempt: the rejected one, the intervening
+        // unkeyed job, and the fresh keyed one.
+        assert_eq!(store.save_attempts(), 3); // safety: test-only assertion
+    }
+
+    /// WI#1330 BNT-1: a `save_job` that committed but lost its acknowledgement
+    /// must be reconciled by job ID. The job really was recorded, so the replay
+    /// recovers the original ID and launches exactly one worker.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn lost_save_ack_recovers_the_original_id() {
+        let (sched, store, _dir) = make_faulting_scheduler(5, 5).await;
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+        store.lose_next_save_ack();
+
+        let first = sched
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
+            .await
+            .expect("a row that landed is a recorded job"); // safety: test-only setup
+        assert!(!first.replayed); // safety: test-only assertion
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+            .await
+            .expect("replay"); // safety: test-only setup
+        assert!(replay.replayed); // safety: test-only assertion
+        assert_eq!(replay.job_id, first.job_id, "recover by the original ID"); // safety: test-only assertion
+        assert_eq!(store.save_attempts(), 1, "one save, one launch"); // safety: test-only assertion
+        assert_eq!(sched.context_manager.all_jobs().await.len(), 1); // safety: test-only assertion
+    }
+
+    /// WI#1330 BNT-2: a replay reports the job's state as observed, so a job
+    /// that has since finished is not described as still running.
+    #[tokio::test]
+    async fn replay_reports_the_observed_state() {
+        let sched = make_test_scheduler(0);
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+
+        let first = sched
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                meta.clone(),
+                "submit-1",
+                None,
+            )
+            .await
+            .expect("first dispatch"); // safety: test-only setup
+
+        // The stub LLM fails instantly, so the worker may already have driven
+        // the job out of `InProgress`; drive it to a known state first.
+        sched
+            .context_manager
+            .update_context(first.job_id, |ctx| {
+                if ctx.state == JobState::Pending {
+                    let _ = ctx.transition_to(JobState::InProgress, None);
+                }
+                let _ = ctx.transition_to(JobState::Stuck, Some("pinned".to_string()));
+            })
+            .await
+            .expect("update"); // safety: test-only setup
+
+        let replay = sched
+            .dispatch_job_keyed("user1", "build", "run the build", meta, "submit-1", None)
+            .await
+            .expect("replay"); // safety: test-only setup
+        assert!(replay.replayed); // safety: test-only assertion
+        assert_eq!(replay.job_id, first.job_id); // safety: test-only assertion
+        assert_eq!(replay.state, JobState::Stuck); // safety: test-only assertion
+
+        // And a job cancelled by its owner is reported as cancelled, not as
+        // a dispatch that is still running.
+        sched
+            .context_manager
+            .update_context(first.job_id, |ctx| {
+                let _ = ctx.transition_to(JobState::Cancelled, Some("owner".to_string()));
+            })
+            .await
+            .expect("update"); // safety: test-only setup
+        let replay = sched
+            .dispatch_job_keyed(
+                "user1",
+                "build",
+                "run the build",
+                Some(serde_json::json!({ "max_iterations": 200 })),
+                "submit-1",
+                None,
+            )
+            .await
+            .expect("replay"); // safety: test-only setup
+        assert_eq!(replay.state, JobState::Cancelled); // safety: test-only assertion
+    }
+
+    /// A retry waiting for an in-flight save expires without a new record.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn queued_request_that_expired_never_launches() {
+        let (sched, store, _dir) = make_faulting_scheduler(5, 5).await;
+        store.close_gate();
+        let holder = {
+            let sched = Arc::clone(&sched);
+            tokio::spawn(async move {
+                sched
+                    .dispatch_job_keyed("user1", "slow", "slow dispatch", None, "key-a", None)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), store.wait_for_save())
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let refused = sched
+            .dispatch_job_keyed(
+                "user1",
+                "slow",
+                "slow dispatch",
+                None,
+                "key-a",
+                Some(deadline),
+            )
+            .await
+            .expect_err("expired request");
+        assert!(refused.to_string().contains("deadline expired"));
+        assert!(!holder.is_finished());
+        assert_eq!(store.save_attempts(), 1);
+
+        store.open_gate();
+        let first = holder.await.unwrap().unwrap();
+        assert_eq!(sched.context_manager.all_jobs().await, vec![first.job_id]);
+        assert_eq!(store.save_attempts(), 1);
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn slow_save_does_not_serialize_other_owners_or_keys() {
+        let (sched, store, _dir) = make_faulting_scheduler(3, 3).await;
+        store.delay_saves(Duration::from_secs(45));
+        let first = {
+            let sched = Arc::clone(&sched);
+            tokio::spawn(async move {
+                sched
+                    .dispatch_job_keyed("alice", "slow", "build", None, "key", None)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), store.wait_for_save())
+            .await
+            .unwrap();
+        store.delay_saves(Duration::ZERO);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (owner, key) in [("bob", "key"), ("alice", "other")] {
+            let result = sched
+                .dispatch_job_keyed(owner, "fast", "build", None, key, Some(deadline))
+                .await
+                .unwrap();
+            assert!(!result.replayed);
+        }
+        assert!(!first.is_finished());
+        first.await.unwrap().unwrap();
+        assert_eq!(store.save_attempts(), 3);
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_save_reconciliation_releases_capacity_at_the_deadline() {
+        let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        store.fail_next_save();
+        store.delay_next_get_job(Duration::from_secs(1400));
+        let start = Instant::now();
+        let end = start + Duration::from_secs(659);
+        let error = sched
+            .dispatch_job_keyed("alice", "slow", "build", None, "key", Some(end))
+            .await
+            .expect_err("read-back must expire");
+        assert!(error.to_string().contains("deadline expired"));
+        assert!(Instant::now() >= end && start.elapsed() < Duration::from_secs(660));
+        let id = sched.context_manager.all_jobs().await[0];
+        let released = sched.context_manager.get_context(id).await.unwrap();
+        assert!(Scheduler::is_released_dispatch(&released));
+        assert!(released.started_at.is_none());
+
+        let other = sched
+            .dispatch_job("bob", "other", "build", None)
+            .await
+            .unwrap();
+        assert_ne!(other, id);
+        assert_eq!(store.save_attempts(), 2);
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_cancellation_write_does_not_hold_admission_or_the_slot() {
+        let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        store.fail_next_save();
+        store.delay_next_cancellation(Duration::from_secs(1400));
+        let start = Instant::now();
+        let end = start + Duration::from_secs(659);
+        let error = sched
+            .dispatch_job_keyed("alice", "slow", "build", None, "key", Some(end))
+            .await
+            .expect_err("rejected insert");
+        assert!(error.to_string().contains("failed to persist"));
+        tokio::task::yield_now().await;
+        assert_eq!(store.cancellation_attempts(), 1);
+        let other = sched
+            .dispatch_job_keyed("bob", "other", "build", None, "key", Some(end))
+            .await
+            .unwrap();
+        assert!(!other.replayed);
+        assert_eq!(store.save_attempts(), 2);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A stop can hold the jobs write lock across a blocked channel send.
+    /// Both timed paths must release the saved job while that lock is held.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn blocked_activation_expires_without_starting_keyed_or_unkeyed_workers() {
+        use crate::db::JobStore;
+        use crate::tools::builtin::CreateJobTool;
+        use crate::tools::execute::execute_timed_tool;
+
+        for (key, delay, attempts) in [
+            (None, 0, 1),
+            (Some("submit"), 4, 1),
+            (Some("submit"), 6, 2),
+            (None, 1400, 2),
+        ] {
+            let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+            let slot = Arc::new(RwLock::new(Some(sched.clone())));
+            let tool = CreateJobTool::new(sched.context_manager.clone()).with_scheduler_slot(slot);
+            let owner = JobContext::with_user("alice", "caller", "caller");
+            let params = serde_json::json!({
+                "title": "work", "description": "build", "dispatch_key": key
+            });
+            store.delay_saves(Duration::from_secs(658));
+            store.delay_next_cancellation(Duration::from_secs(delay));
+            let lock = sched.jobs.write().await;
+            let (result, elapsed) = execute_timed_tool(
+                sched.tools(),
+                &tool,
+                params.clone(),
+                &owner,
+                tool.execution_timeout(),
+            )
+            .await;
+            let output = result.expect("release before the tool timeout").unwrap();
+            assert!(
+                output.result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("deadline expired")
+            );
+            assert!(elapsed >= Duration::from_secs(659) && elapsed < Duration::from_secs(660));
+            let id = sched.context_manager.all_jobs().await[0];
+            let ctx = sched.context_manager.get_context(id).await.unwrap();
+            assert_eq!(ctx.state, JobState::Cancelled);
+            assert!(ctx.started_at.is_none());
+            drop(lock);
+            tokio::task::yield_now().await;
+            assert_eq!(sched.running_count().await, 0);
+            if delay > 0 {
+                assert_eq!(
+                    store.get_job(id).await.unwrap().unwrap().state,
+                    JobState::Pending
+                );
+            }
+
+            // BOC-1: reuse the only slot and the same key while the old
+            // cancellation is outstanding. Recovery must target the old ID.
+            store.delay_saves(Duration::ZERO);
+            let retry = tokio::time::timeout(Duration::from_secs(1), tool.execute(params, &owner))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retry.result["replayed"], false);
+            assert_ne!(retry.result["job_id"], id.to_string());
+            assert_eq!(store.save_attempts(), 2);
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            assert_eq!(store.cancellation_attempts(), attempts);
+            let saved = store.get_job(id).await.unwrap().unwrap();
+            assert_eq!(saved.state, JobState::Cancelled);
+            assert!(saved.started_at.is_none());
+            assert_eq!(
+                saved.completed_at.unwrap().timestamp_millis(),
+                ctx.completed_at.unwrap().timestamp_millis()
+            );
+            assert_eq!(
+                store.get_agent_job_failure_reason(id).await.unwrap(),
+                ctx.transitions.last().unwrap().reason
+            );
+        }
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn delayed_dispatch_cancellation_preserves_a_newer_status_and_reason() {
+        use crate::db::JobStore;
+
+        let (_sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        for (state, delay, attempts) in [
+            (JobState::InProgress, 4, 1),
+            (JobState::Completed, 6, 2),
+            (JobState::Cancelled, 1400, 2),
+        ] {
+            let job = JobContext::with_user("alice", "work", "build");
+            store.save_job(&job).await.unwrap();
+            let before = store.cancellation_attempts();
+            store.delay_next_cancellation(Duration::from_secs(delay));
+            let cancel = Scheduler::persist_dispatch_cancellation(
+                store.clone(),
+                job.job_id,
+                "expired".into(),
+                chrono::Utc::now(),
+            );
+            let newer = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                store
+                    .update_job_status(job.job_id, state, Some("newer"))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(cancel, newer);
+            assert_eq!(store.cancellation_attempts() - before, attempts);
+            assert_eq!(
+                store.get_job(job.job_id).await.unwrap().unwrap().state,
+                state
+            );
+            assert_eq!(
+                store
+                    .get_agent_job_failure_reason(job.job_id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("newer")
+            );
+        }
+    }
+
+    /// WI#1330 BNT-3: admission past the deadline is refused, and the recorded
+    /// job is released so it stops holding a slot. Paused Tokio time means the
+    /// 45-second delay inside `save_job` costs no real seconds.
+    #[cfg(feature = "libsql")]
+    #[tokio::test(start_paused = true)]
+    async fn expired_dispatch_releases_the_record_and_never_launches() {
+        let (sched, store, _dir) = make_faulting_scheduler(1, 1).await;
+        store.delay_saves(Duration::from_secs(45));
+        let meta = Some(serde_json::json!({ "max_iterations": 200 }));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let refused = sched
+            .dispatch_job_keyed(
+                "user1",
+                "slow",
+                "slow dispatch",
+                meta,
+                "key-slow",
+                Some(deadline),
+            )
+            .await
+            .expect_err("expired dispatch");
+        assert!(matches!(refused, JobError::Failed { .. })); // safety: test-only assertion
+        assert_eq!(
+            store.save_attempts(),
+            1,
+            "the save was started, then abandoned"
+        ); // safety: test-only assertion
+
+        // The record is terminal, so it no longer holds the only slot, and no
+        // worker was ever started for it.
+        for job_id in sched.context_manager.all_jobs().await {
+            let ctx = sched
+                .context_manager
+                .get_context(job_id)
+                .await
+                .expect("ctx"); // safety: test-only setup
+            assert!(!ctx.state.is_parallel_blocking(), "slot must be released"); // safety: test-only assertion
+            assert_ne!(ctx.state, JobState::InProgress, "no worker may have run"); // safety: test-only assertion
+        }
+        let other = sched
+            .dispatch_job("user1", "other", "different work", None)
+            .await
+            .expect("the released slot must be usable"); // safety: test-only setup
+        sched.stop(other).await.expect("stop"); // safety: test-only setup
     }
 
     #[tokio::test]

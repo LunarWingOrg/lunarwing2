@@ -1,13 +1,16 @@
 //! Context manager for handling multiple job contexts.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
 
 use crate::context::{JobContext, JobState, Memory};
 use crate::error::JobError;
+
+type DispatchLocks = HashMap<(String, String), Weak<Mutex<()>>>;
 
 /// Manages contexts for multiple concurrent jobs.
 pub struct ContextManager {
@@ -15,6 +18,9 @@ pub struct ContextManager {
     contexts: RwLock<HashMap<Uuid, JobContext>>,
     /// Memory for each job.
     memories: RwLock<HashMap<Uuid, Memory>>,
+    /// Serialize retries of one submission through activation, including
+    /// calls that overlap scheduler initialization.
+    dispatch_locks: Mutex<DispatchLocks>,
     /// Maximum concurrent jobs.
     max_jobs: usize,
 }
@@ -25,6 +31,7 @@ impl ContextManager {
         Self {
             contexts: RwLock::new(HashMap::new()),
             memories: RwLock::new(HashMap::new()),
+            dispatch_locks: Mutex::new(HashMap::new()),
             max_jobs,
         }
     }
@@ -47,9 +54,84 @@ impl ContextManager {
         description: impl Into<String>,
     ) -> Result<Uuid, JobError> {
         let context = JobContext::with_user(user_id, title, description);
-        let job_id = context.job_id;
-        self.insert_context(context).await?;
-        Ok(job_id)
+        self.insert_context(context, None).await.map(|(id, _)| id)
+    }
+
+    /// Only callers with the same owner and key wait for each other. Drop
+    /// unused entries on the next lookup, including cancelled waiters' keys.
+    pub(crate) async fn lock_dispatch(&self, user_id: &str, key: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.dispatch_locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            let entry = locks
+                .entry((user_id.to_owned(), key.to_owned()))
+                .or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    /// Create a job whose metadata already carries the WI#1330 replay key,
+    /// reserving the key and the job in one locked step.
+    ///
+    /// A caller replays a lost acknowledgement by submitting the same
+    /// `dispatch_key` again. Reserving the key inside the same write lock that
+    /// inserts the context means two concurrent calls with one key cannot both
+    /// miss the replay lookup and each create a job: the second call observes
+    /// the first call's record and gets `replayed: true` with the original ID.
+    ///
+    /// `metadata` is applied to the context as supplied; the caller owns
+    /// inserting the key and fingerprint.
+    pub async fn create_job_for_user_keyed(
+        &self,
+        user_id: &str,
+        title: &str,
+        description: &str,
+        metadata: serde_json::Value,
+        dispatch_key: &str,
+    ) -> Result<(Uuid, bool), JobError> {
+        let mut context = JobContext::with_user(user_id, title, description);
+        context.metadata = metadata;
+        self.insert_context(context, Some(dispatch_key)).await
+    }
+
+    /// Insert a context if a parallel slot is free.
+    ///
+    /// Callers must hold the `contexts` write lock: the slot check and the
+    /// insert have to be one step or two concurrent creates both pass.
+    fn admit(
+        contexts: &mut HashMap<Uuid, JobContext>,
+        context: JobContext,
+        max_jobs: usize,
+    ) -> Result<(), JobError> {
+        let parallel_count = contexts
+            .values()
+            .filter(|c| c.state.is_parallel_blocking())
+            .count();
+        if parallel_count >= max_jobs {
+            return Err(JobError::MaxJobsExceeded { max: max_jobs });
+        }
+        contexts.insert(context.job_id, context);
+        Ok(())
+    }
+
+    /// Oldest context of `user_id` whose metadata holds `value` under `key`.
+    fn find_by_metadata(
+        contexts: &HashMap<Uuid, JobContext>,
+        user_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Option<Uuid> {
+        contexts
+            .values()
+            .filter(|ctx| ctx.user_id == user_id)
+            .filter(|ctx| ctx.metadata.get(key).and_then(serde_json::Value::as_str) == Some(value))
+            .min_by_key(|ctx| ctx.created_at)
+            .map(|ctx| ctx.job_id)
     }
 
     /// Register a sandbox job with a pre-determined ID.
@@ -72,34 +154,34 @@ impl ContextManager {
         context.job_id = job_id;
         context.state = JobState::InProgress;
         context.started_at = Some(chrono::Utc::now());
-        self.insert_context(context).await
+        self.insert_context(context, None).await.map(|_| ())
     }
 
     /// Check max_jobs limit, insert context, and allocate memory.
     ///
-    /// Holds the write lock for the entire check-insert to prevent TOCTOU
-    /// races where two concurrent calls both pass the parallel_count check.
-    async fn insert_context(&self, context: JobContext) -> Result<(), JobError> {
+    /// Take both locks before publishing anything. A cancelled admission
+    /// cannot leave a pending job between the context and memory inserts.
+    pub(crate) async fn insert_context(
+        &self,
+        context: JobContext,
+        dispatch_key: Option<&str>,
+    ) -> Result<(Uuid, bool), JobError> {
+        let mut memories = self.memories.write().await;
         let mut contexts = self.contexts.write().await;
-        let parallel_count = contexts
-            .values()
-            .filter(|c| c.state.is_parallel_blocking())
-            .count();
-
-        if parallel_count >= self.max_jobs {
-            return Err(JobError::MaxJobsExceeded { max: self.max_jobs });
+        if let Some(key) = dispatch_key
+            && let Some(existing) = Self::find_by_metadata(
+                &contexts,
+                &context.user_id,
+                crate::agent::DISPATCH_KEY_METADATA,
+                key,
+            )
+        {
+            return Ok((existing, true));
         }
-
         let job_id = context.job_id;
-        contexts.insert(job_id, context);
-        drop(contexts);
-
-        self.memories
-            .write()
-            .await
-            .insert(job_id, Memory::new(job_id));
-
-        Ok(())
+        Self::admit(&mut contexts, context, self.max_jobs)?;
+        memories.insert(job_id, Memory::new(job_id));
+        Ok((job_id, false))
     }
 
     /// Get a job context by ID.
@@ -206,6 +288,30 @@ impl ContextManager {
             .collect()
     }
 
+    /// Find one user's job whose metadata carries `key` with the given string
+    /// value (WI#1330 replay lookup).
+    ///
+    /// Returns the oldest match so a key that somehow recorded twice resolves
+    /// to the job the first call created. Job metadata is in-memory only —
+    /// `JobStore::get_job` reconstructs contexts with `metadata: null` — so a
+    /// replay resolves within the process that accepted the original call.
+    pub async fn find_job_by_metadata(
+        &self,
+        user_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Option<Uuid> {
+        let contexts = self.contexts.read().await;
+        Self::find_by_metadata(&contexts, user_id, key, value)
+    }
+
+    /// The replay key recorded on a context, if any.
+    pub fn dispatch_key_of(ctx: &JobContext) -> Option<&str> {
+        ctx.metadata
+            .get(crate::agent::DISPATCH_KEY_METADATA)
+            .and_then(serde_json::Value::as_str)
+    }
+
     /// Get count of active jobs.
     pub async fn active_count(&self) -> usize {
         self.contexts
@@ -218,6 +324,7 @@ impl ContextManager {
 
     /// Remove a completed job (cleanup).
     pub async fn remove_job(&self, job_id: Uuid) -> Result<(JobContext, Memory), JobError> {
+        let mut memories = self.memories.write().await;
         let context = self
             .contexts
             .write()
@@ -225,10 +332,7 @@ impl ContextManager {
             .remove(&job_id)
             .ok_or(JobError::NotFound { id: job_id })?;
 
-        let memory = self
-            .memories
-            .write()
-            .await
+        let memory = memories
             .remove(&job_id)
             .ok_or(JobError::NotFound { id: job_id })?;
 
@@ -397,6 +501,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_reservation_cannot_publish_a_context_without_memory() {
+        let manager = ContextManager::new(1);
+        let memories = manager.memories.write().await;
+        for key in [None, Some("submit")] {
+            let mut ctx = JobContext::with_user("alice", "build", "work");
+            ctx.metadata = serde_json::json!({"dispatch_key": key});
+            let mut create = Box::pin(manager.insert_context(ctx, key));
+            assert!(futures::poll!(&mut create).is_pending());
+            drop(create);
+            assert!(manager.all_jobs().await.is_empty());
+        }
+        drop(memories);
+        let id = manager.create_job("retry", "work").await.unwrap();
+        assert!(manager.get_memory(id).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn test_create_job_for_user_sets_user_id() {
         let manager = ContextManager::new(5);
         let job_id = manager
@@ -477,8 +598,9 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_creates_respect_max_jobs_limit() {
-        // max_jobs = 5, but create_job only counts *active* jobs (InProgress).
-        // Pending jobs don't count against the limit, so we need to transition them.
+        // max_jobs = 5, and a freshly created job is Pending, which already
+        // counts against the limit (`JobState::is_parallel_blocking`), so the
+        // slots must be filled before the concurrent creates run.
         let manager = std::sync::Arc::new(ContextManager::new(5));
 
         // First, create 5 jobs and make them active.

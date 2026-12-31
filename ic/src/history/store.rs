@@ -304,6 +304,26 @@ impl Store {
         Ok(())
     }
 
+    /// Persist an expired or rejected dispatch without overwriting a later outcome.
+    pub async fn cancel_pending_dispatch(
+        &self,
+        id: Uuid,
+        reason: &str,
+        completed_at: DateTime<Utc>,
+    ) -> Result<bool, DatabaseError> {
+        let conn = self.conn().await?;
+        let updated = conn
+            .execute(
+                "UPDATE agent_jobs SET status = 'cancelled', success = FALSE,
+                    failure_reason = $2, completed_at = $3
+                 WHERE id = $1 AND source = 'direct' AND status = 'pending'
+                   AND started_at IS NULL AND completed_at IS NULL",
+                &[&id, &reason, &completed_at],
+            )
+            .await?;
+        Ok(updated > 0)
+    }
+
     /// Mark job as stuck.
     pub async fn mark_job_stuck(&self, id: Uuid) -> Result<(), DatabaseError> {
         let conn = self.conn().await?;
