@@ -36,16 +36,19 @@ OPENAI_SURFACE = "/openai/v1"
 # already carry the version segment the upstream surface supplies, so the join
 # below must not add a second one (WI#1329).
 CLIENT_VERSION_PREFIX = "/v1"
+# Longest first: suffix handling must stop after the first complete match.
+UPSTREAM_SURFACES = (OPENAI_SURFACE, "/openai")
 
 
 def split_request_target(target: str) -> tuple[str, str]:
-    """Split an incoming request target into (path, query).
+    """Split an incoming request target into (path, query pairs).
 
     ``urllib`` keeps the query string inside ``self.path``, and query values
-    such as ``?path=/openai`` must never be mistaken for a path prefix.
+    such as ``?path=/openai`` must never be mistaken for a path prefix. The
+    query is returned without its ``?``.
     """
-    path, separator, query = target.partition("?")
-    return path, (separator + query)
+    path, _, query = target.partition("?")
+    return path, query
 
 
 def has_path_segment(path: str, segment: str) -> bool:
@@ -53,45 +56,72 @@ def has_path_segment(path: str, segment: str) -> bool:
     return path == segment or path.startswith(segment + "/")
 
 
-def strip_path_suffix(path: str, suffix: str) -> str:
-    """Drop one trailing ``suffix`` from ``path`` when present."""
-    if suffix and path.endswith(suffix):
-        return path[: -len(suffix)]
-    return path
+def upstream_surface_suffix(path: str) -> str:
+    """Return the surface suffix ``path`` already ends with, else ``""``.
+
+    Only the parsed path is inspected: a configured upstream such as
+    ``http://tz/openai?next=/openai/v1`` carries a query whose value must never
+    be read as a path suffix.
+    """
+    candidate = path.rstrip("/")
+    for surface in UPSTREAM_SURFACES:
+        if candidate.endswith(surface):
+            return surface
+    return ""
 
 
-def split_upstream(upstream: str) -> tuple[str, str]:
-    """Split the configured upstream into (root, surface).
+def parse_upstream(upstream: str) -> tuple[str, str, str]:
+    """Split the configured upstream into (origin, mount path, query pairs).
+
+    The origin (scheme, userinfo, host, port) is preserved verbatim, any
+    reverse-proxy mount prefix stays on the path, and trailing slashes never
+    create an empty segment. The query is returned without its ``?``.
+    """
+    scheme, separator, remainder = upstream.partition("://")
+    if not separator:
+        scheme, remainder = "", upstream
+
+    path_and_query, _, query = remainder.partition("?")
+    authority, _, path = path_and_query.partition("/")
+    return f"{scheme}{separator}{authority}", "/" + path, query
+
+
+def split_upstream(upstream: str) -> tuple[str, str, str]:
+    """Split the configured upstream into (authority + mount, surface, query).
 
     An upstream that already points at TensorZero's OpenAI-compatible surface
-    (``.../openai/v1`` or ``.../openai``) keeps that surface; anything else is a
-    root that still needs one. Trailing slashes never create an empty segment.
+    (``.../openai/v1`` or ``/openai``) keeps that surface; anything else is a
+    root that still needs one. Both suffix forms name the same surface, so an
+    upstream ending in the short form still gets the version segment (mt-admin's
+    tensorzero_openai_base normalises it the same way).
     """
-    base = upstream.rstrip("/")
-    for surface in (OPENAI_SURFACE, "/openai"):
-        base = strip_path_suffix(base, surface)
-    return base.rstrip("/"), OPENAI_SURFACE
+    authority, path, query = parse_upstream(upstream)
+    surface = upstream_surface_suffix(path)
+    if surface:
+        path = path[: -len(surface)]
+
+    return authority + path.rstrip("/"), (OPENAI_SURFACE if surface else ""), query
 
 
-def split_client_path(path: str) -> tuple[str, str]:
-    """Split an incoming path into (surface, route).
+def client_route(path: str) -> str:
+    """Reduce an incoming client path to the route below the OpenAI surface.
 
-    The surface is ``/openai/v1`` when the client already addressed the
-    upstream's versioned surface (legacy prefixed client), else ``""`` — a
-    daemon path such as ``/v1/chat/completions`` or a legacy ``/models`` only
-    carries the version segment (or none) and the surface supplies it.
+    A client that already addressed the upstream's versioned surface (legacy
+    prefixed client) loses that surface, as does a daemon path carrying only
+    the ``/v1`` segment: the surface supplies the version exactly once. A legacy
+    unversioned path (``/models``) is already a route.
     """
-    for surface in (OPENAI_SURFACE, "/openai"):
+    for surface in UPSTREAM_SURFACES:
         if has_path_segment(path, surface):
             rest = path[len(surface):]
             if surface == "/openai" and has_path_segment(rest, CLIENT_VERSION_PREFIX):
                 rest = rest[len(CLIENT_VERSION_PREFIX):]
-            return OPENAI_SURFACE, (rest or "/")
+            return rest or "/"
 
     if has_path_segment(path, CLIENT_VERSION_PREFIX):
-        return "", (path[len(CLIENT_VERSION_PREFIX):] or "/")
+        return path[len(CLIENT_VERSION_PREFIX):] or "/"
 
-    return "", path
+    return path
 
 
 def upstream_path(upstream: str, target: str) -> str:
@@ -107,19 +137,29 @@ def upstream_path(upstream: str, target: str) -> str:
       because the surface supplies the version exactly once;
     * a legacy unversioned path (``/models``) is completed to the surface.
 
-    Query strings and any reverse-proxy mount prefix are preserved.
+    Query strings and any reverse-proxy mount prefix are preserved. The
+    configured query comes first, then the incoming one.
     """
-    root, upstream_surface = split_upstream(upstream)
+    root, surface, upstream_query = split_upstream(upstream)
     path, query = split_request_target(target)
 
     if not path.startswith("/"):
         path = "/" + path
 
-    client_surface, route = split_client_path(path)
+    route = client_route(path)
     if not route.startswith("/"):
         route = "/" + route
 
-    return root + (client_surface or upstream_surface) + route + query
+    # A configured surface is the one this request uses; a client route that
+    # repeats it must not add a second copy.
+    if surface and has_path_segment(route, surface):
+        route = route[len(surface):] or "/"
+
+    # Configured query pairs come first, then the incoming ones.
+    pairs = [pair for pair in (upstream_query, query) if pair]
+    suffix = "?" + "&".join(pairs) if pairs else ""
+
+    return root + (surface or OPENAI_SURFACE) + route + suffix
 
 
 def clean_response(data: dict) -> dict:
