@@ -76,7 +76,8 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(libsql_path.classify(env), libsql_path.LIBSQL_REMOTE)
 
     def test_blank_replica_url_is_not_a_replica(self) -> None:
-        self.assertEqual(libsql_path.classify(_libsql_env(LIBSQL_URL="   ")), libsql_path.LIBSQL_LOCAL)
+        env = _libsql_env(LIBSQL_URL="   ")
+        self.assertEqual(libsql_path.classify(env), libsql_path.LIBSQL_LOCAL)
 
 
 class PostgresAcceptanceTest(unittest.TestCase):
@@ -111,7 +112,8 @@ class RefusalTest(unittest.TestCase):
         self.assertIn("libSQL tenants are unsupported", reason)
 
     def test_remote_replica_is_refused(self) -> None:
-        reason = libsql_path.refusal(_libsql_env(LIBSQL_URL="libsql://example.turso.io")) or ""
+        env = _libsql_env(LIBSQL_URL="libsql://example.turso.io")
+        reason = libsql_path.refusal(env) or ""
         self.assertIn("remote replicas", reason)
 
     def test_remote_replica_on_a_postgres_env_is_still_refused(self) -> None:
@@ -121,7 +123,8 @@ class RefusalTest(unittest.TestCase):
     def test_refusal_counts_the_open_prerequisites(self) -> None:
         assessment = libsql_path.assess(_libsql_env())
         self.assertFalse(assessment.supported)
-        self.assertIn(f"{len(assessment.gaps)} prerequisite(s) still open", assessment.refusal or "")
+        reason = assessment.refusal or ""
+        self.assertIn(f"{len(assessment.gaps)} prerequisite(s) still open", reason)
 
     def test_force_does_not_change_the_classification(self) -> None:
         # The env decides, not the flag: preflight passes --force and reuses
@@ -147,7 +150,11 @@ class VectorIndexDimensionTest(unittest.TestCase):
                 self.assertIsNone(libsql_path.vector_index_dimension({"EMBEDDING_ENABLED": raw}))
 
     def test_explicit_positive_dimension_wins(self) -> None:
-        env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "384", "EMBEDDING_MODEL": "nomic-embed-text"}
+        env = {
+            "EMBEDDING_ENABLED": "true",
+            "EMBEDDING_DIMENSION": "384",
+            "EMBEDDING_MODEL": "nomic-embed-text",
+        }
         self.assertEqual(libsql_path.vector_index_dimension(env), 384)
 
     def test_known_model_default(self) -> None:
@@ -183,17 +190,23 @@ class ParityTest(unittest.TestCase):
         self.assertIn("not a runtime truthy value", errors[0])
 
     def test_non_positive_dimension_is_flagged(self) -> None:
-        errors = libsql_path.parity_errors({"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"})
+        env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"}
+        errors = libsql_path.parity_errors(env)
         self.assertTrue(any("not positive" in err for err in errors))
 
     def test_dimension_mismatch_is_flagged(self) -> None:
         # The importer refuses to embed at dimension 0 while the runtime would
         # build an F32_BLOB(1536) column.
-        errors = libsql_path.parity_errors({"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"})
+        env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"}
+        errors = libsql_path.parity_errors(env)
         self.assertTrue(any("does not match" in err for err in errors))
 
     def test_matching_explicit_dimension_is_not_flagged(self) -> None:
-        env = {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "384", "EMBEDDING_MODEL": "all-minilm"}
+        env = {
+            "EMBEDDING_ENABLED": "true",
+            "EMBEDDING_DIMENSION": "384",
+            "EMBEDDING_MODEL": "all-minilm",
+        }
         self.assertEqual(libsql_path.parity_errors(env), [])
 
 
@@ -211,6 +224,59 @@ class ReplicaGapTest(unittest.TestCase):
         gaps = libsql_path.replica_gaps(_libsql_env(LIBSQL_URL="libsql://x"))
         self.assertEqual(len(gaps), 3)
         self.assertTrue(any("LIBSQL_AUTH_TOKEN" in gap for gap in gaps))
+
+
+class LoaderIntegrationTest(unittest.TestCase):
+    """The loader must refuse through libsql_path, before it provisions."""
+
+    def _libsql_env(self) -> dict[str, str]:
+        return {
+            "DATABASE_BACKEND": "libsql",
+            "LIBSQL_PATH": "/srv/t/lunarwing.db",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+
+    def test_check_tenant_env_refuses_local_libsql(self) -> None:
+        from hermes_kawarimi import loader
+
+        reason = loader._check_tenant_env(self._libsql_env()) or ""
+        self.assertIn("require DATABASE_BACKEND=postgres", reason)
+        self.assertIn("libSQL tenants are unsupported", reason)
+
+    def test_check_tenant_env_still_requires_the_postgres_keys(self) -> None:
+        from hermes_kawarimi import loader
+
+        env = {
+            "DATABASE_BACKEND": "postgres",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+        self.assertIn("DATABASE_URL", loader._check_tenant_env(env) or "")
+
+    def test_check_tenant_env_accepts_a_complete_postgres_env(self) -> None:
+        from hermes_kawarimi import loader
+
+        env = _postgres_env()
+        self.assertIsNone(loader._check_tenant_env(env))
+
+    def test_preflight_refuses_before_provisioning_on_reuse(self) -> None:
+        import os
+        from unittest import mock
+
+        from hermes_kawarimi import loader
+        from hermes_kawarimi.config import ImportPlan
+
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(loader.secrets_ops, "ensure_dependencies", return_value=True),
+            mock.patch.object(loader.secrets_ops, "list_tenants", return_value=["kageho"]),
+            mock.patch.object(
+                loader.secrets_ops, "parse_tenant_env", return_value=self._libsql_env()
+            ),
+            self.assertRaisesRegex(loader.ImportError_, "DATABASE_BACKEND=postgres"),
+        ):
+            loader.preflight(ImportPlan(tenant="kageho", force=True, apply=True))
 
 
 class PrerequisiteTest(unittest.TestCase):
