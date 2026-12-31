@@ -2669,6 +2669,248 @@ mod tests {
         );
     }
 
+    // -- WI#1320: stop sequences must reach the rig request --
+
+    fn stops(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    fn plain_request_with_stops(stop_sequences: Option<Vec<String>>) -> CompletionRequest {
+        let mut request = CompletionRequest::new(vec![ChatMessage::user("hi")]);
+        request.stop_sequences = stop_sequences;
+        request
+    }
+
+    fn tool_request_with_stops(stop_sequences: Option<Vec<String>>) -> ToolCompletionRequest {
+        let mut request = tool_stream_request();
+        request.stop_sequences = stop_sequences;
+        request
+    }
+
+    fn captured_stop(request: &RigRequest) -> Option<JsonValue> {
+        request
+            .additional_params
+            .as_ref()
+            .and_then(|params| params.get("stop").cloned())
+    }
+
+    fn streamed_script() -> Vec<ScriptedStreamItem> {
+        vec![Ok(RawStreamingChoice::FinalResponse(
+            TestStreamingResponse::new(7, 3, 0),
+        ))]
+    }
+
+    #[test]
+    fn test_build_rig_request_forwards_ordered_stop_sequences() {
+        let ordered = stops(&["END", "STOP"]);
+        let req = build_rig_request(
+            None,
+            vec![RigMessage::user("Hello")],
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(ordered.as_slice()),
+            CacheRetention::None,
+        )
+        .unwrap();
+
+        let params = req
+            .additional_params
+            .expect("stop sequences should produce additional_params");
+        assert_eq!(params["stop"], serde_json::json!(["END", "STOP"]));
+        assert!(
+            params.get("cache_control").is_none(),
+            "stop sequences must not conjure cache control"
+        );
+    }
+
+    #[test]
+    fn test_build_rig_request_keeps_stop_and_cache_control_together() {
+        let ordered = stops(&["END"]);
+        let req = build_rig_request(
+            None,
+            vec![RigMessage::user("Hello")],
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(ordered.as_slice()),
+            CacheRetention::Long,
+        )
+        .unwrap();
+
+        let params = req
+            .additional_params
+            .expect("cache control and stops should both survive");
+        assert_eq!(params["stop"], serde_json::json!(["END"]));
+        assert_eq!(params["cache_control"]["type"], "ephemeral");
+        assert_eq!(params["cache_control"]["ttl"], "1h");
+    }
+
+    #[test]
+    fn test_build_rig_request_omits_stop_when_absent() {
+        let req = build_rig_request(
+            None,
+            vec![RigMessage::user("Hello")],
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            CacheRetention::None,
+        )
+        .unwrap();
+
+        assert!(
+            req.additional_params.is_none(),
+            "omitted stops must stay absent, not an empty carrier"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_completion_forwards_stop_sequences() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete(plain_request_with_stops(Some(stops(&["END", "STOP"]))))
+            .await
+            .expect("blocking completion should succeed");
+
+        assert_eq!(
+            captured_stop(&model.captured_request()),
+            Some(serde_json::json!(["END", "STOP"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_completion_omits_stop_sequences_when_absent() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete(plain_request_with_stops(None))
+            .await
+            .expect("blocking completion should succeed");
+
+        assert_eq!(captured_stop(&model.captured_request()), None);
+    }
+
+    #[tokio::test]
+    async fn plain_stream_forwards_single_stop_sequence() {
+        let model = ScriptedCompletionModel::new(streamed_script());
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete_stream(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(
+            captured_stop(&model.captured_request()),
+            Some(serde_json::json!(["END"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_completion_forwards_stop_sequences_with_tool_choice() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+        let mut request = tool_request_with_stops(Some(stops(&["END", "STOP"])));
+        request.tool_choice = Some("required".to_string());
+
+        adapter
+            .complete_with_tools(request)
+            .await
+            .expect("tool completion should succeed");
+
+        let captured = model.captured_request();
+        assert_eq!(
+            captured_stop(&captured),
+            Some(serde_json::json!(["END", "STOP"]))
+        );
+        assert_eq!(captured.tool_choice, Some(RigToolChoice::Required));
+        assert_eq!(captured.tools.len(), 1);
+        assert_eq!(captured.tools[0].name, "search");
+    }
+
+    #[tokio::test]
+    async fn tool_stream_forwards_stop_sequences() {
+        let model = ScriptedCompletionModel::new(streamed_script());
+        let adapter = RigAdapter::new(model.clone(), "test-model");
+
+        adapter
+            .complete_with_tools_stream(tool_request_with_stops(Some(stops(&["STOP"]))))
+            .await
+            .expect("tool stream should open")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(
+            captured_stop(&model.captured_request()),
+            Some(serde_json::json!(["STOP"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_stop_sequences_are_dropped_on_both_request_shapes() {
+        let plain_model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let plain_adapter = RigAdapter::new(plain_model.clone(), "test-model")
+            .with_unsupported_params(vec!["stop_sequences".to_string()]);
+
+        plain_adapter
+            .complete(plain_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("blocking completion should succeed");
+
+        let tool_model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let tool_adapter = RigAdapter::new(tool_model.clone(), "test-model")
+            .with_unsupported_params(vec!["stop_sequences".to_string()]);
+
+        tool_adapter
+            .complete_with_tools(tool_request_with_stops(Some(stops(&["END"]))))
+            .await
+            .expect("tool completion should succeed");
+
+        assert_eq!(captured_stop(&plain_model.captured_request()), None);
+        assert_eq!(captured_stop(&tool_model.captured_request()), None);
+    }
+
+    #[tokio::test]
+    async fn unsupported_temperature_keeps_stop_sequences() {
+        let model = ScriptedCompletionModel::with_blocking_response(
+            blocking_response_with_wire_finish(Some("stop")),
+        );
+        let adapter = RigAdapter::new(model.clone(), "test-model")
+            .with_unsupported_params(vec!["temperature".to_string()]);
+        let mut request = plain_request_with_stops(Some(stops(&["END"])));
+        request.temperature = Some(0.7);
+        request.max_tokens = Some(64);
+
+        adapter
+            .complete(request)
+            .await
+            .expect("blocking completion should succeed");
+
+        let captured = model.captured_request();
+        assert_eq!(captured_stop(&captured), Some(serde_json::json!(["END"])));
+        assert_eq!(captured.temperature, None);
+        assert_eq!(captured.max_tokens, Some(64));
+    }
+
     /// Verify that the multiplier match arms in `RigAdapter::cache_write_multiplier`
     /// produce the expected values. We use a standalone helper because constructing
     /// a real `RigAdapter` requires a rig `Model` (which needs network/provider setup).
