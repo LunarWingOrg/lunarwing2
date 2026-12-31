@@ -1122,6 +1122,9 @@ impl CreateJobTool {
                     max_iterations,
                     dispatch_key,
                     &ctx.user_id,
+                    self.execution_timeout()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .map(|budget| tokio::time::Instant::now() + budget),
                 )
                 .await
             }
@@ -1155,6 +1158,7 @@ impl CreateJobTool {
         max_iterations: u32,
         dispatch_key: Option<&str>,
         user_id: &str,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<ToolOutput, ToolError> {
         let start = std::time::Instant::now();
         let user_id = user_id.to_string();
@@ -1167,22 +1171,29 @@ impl CreateJobTool {
             let metadata = serde_json::json!({ "max_iterations": max_iterations });
             match dispatch_key.as_deref() {
                 Some(key) => scheduler
-                    .dispatch_job_keyed(&user_id, &title, &description, Some(metadata), key)
+                    .dispatch_job_keyed(
+                        &user_id,
+                        &title,
+                        &description,
+                        Some(metadata),
+                        key,
+                        deadline,
+                    )
                     .await
-                    .map(|outcome| (outcome.job_id, outcome.replayed)),
+                    .map(|outcome| (outcome.job_id, outcome.replayed, outcome.state)),
                 None => scheduler
                     .dispatch_job(&user_id, &title, &description, Some(metadata))
                     .await
-                    .map(|job_id| (job_id, false)),
+                    .map(|job_id| (job_id, false, JobState::InProgress)),
             }
         });
 
         match handle.await {
-            Ok(Ok((job_id, replayed))) => {
+            Ok(Ok((job_id, replayed, state))) => {
                 let result = serde_json::json!({
                     "job_id": job_id.to_string(),
                     "title": ack_title,
-                    "status": "in_progress",
+                    "status": state.to_string(),
                     "max_iterations": max_iterations,
                     "replayed": replayed,
                     "message": if replayed {
@@ -1209,7 +1220,9 @@ impl CreateJobTool {
     /// manager and report it as `pending`.
     ///
     /// WI#1330: honours the same replay contract as the scheduler path so an
-    /// unwired deployment cannot double-create a job on retry either.
+    /// unwired deployment cannot double-create a job on retry either. A keyed
+    /// call reserves the key in the same locked step that creates the job, so
+    /// two overlapping calls with one key resolve to one job.
     async fn execute_local_unscheduled(
         &self,
         title: &str,
@@ -1220,52 +1233,53 @@ impl CreateJobTool {
     ) -> Result<ToolOutput, ToolError> {
         let start = std::time::Instant::now();
         let mut metadata = serde_json::json!({ "max_iterations": max_iterations });
+        let fingerprint =
+            crate::agent::dispatch_fingerprint(title, description, Some(&metadata));
 
-        if let Some(key) = dispatch_key {
-            let fingerprint =
-                crate::agent::dispatch_fingerprint(title, description, Some(&metadata));
-            if let Some(existing) = self
-                .context_manager
-                .find_job_by_metadata(&ctx.user_id, crate::agent::DISPATCH_KEY_METADATA, key)
-                .await
-            {
-                return self
-                    .replayed_local_output(existing, title, max_iterations, &fingerprint, start)
-                    .await;
-            }
-            if let Some(object) = metadata.as_object_mut() {
-                object.insert(
-                    crate::agent::DISPATCH_KEY_METADATA.to_string(),
-                    serde_json::json!(key),
-                );
-                object.insert(
-                    crate::agent::DISPATCH_FINGERPRINT_METADATA.to_string(),
-                    serde_json::json!(fingerprint),
-                );
-            }
-        }
-
-        match self
-            .context_manager
-            .create_job_for_user(&ctx.user_id, title, description)
-            .await
-        {
-            Ok(job_id) => {
+        let created = match dispatch_key {
+            Some(key) => {
+                if let Some(object) = metadata.as_object_mut() {
+                    object.insert(
+                        crate::agent::DISPATCH_KEY_METADATA.to_string(),
+                        serde_json::json!(key),
+                    );
+                    object.insert(
+                        crate::agent::DISPATCH_FINGERPRINT_METADATA.to_string(),
+                        serde_json::json!(fingerprint),
+                    );
+                }
                 self.context_manager
-                    .update_context(job_id, |job| {
-                        job.metadata = metadata;
-                    })
+                    .create_job_for_user_keyed(
+                        &ctx.user_id,
+                        title,
+                        description,
+                        metadata,
+                        key,
+                    )
                     .await
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            }
+            None => self
+                .context_manager
+                .create_job_for_user(&ctx.user_id, title, description)
+                .await
+                .map(|job_id| (job_id, false)),
+        };
+
+        match created {
+            Ok((job_id, false)) => {
                 let result = serde_json::json!({
                     "job_id": job_id.to_string(),
                     "title": title,
-                    "status": "pending",
+                    "status": JobState::Pending.to_string(),
                     "max_iterations": max_iterations,
                     "replayed": false,
-                    "message": format!("Created job '{}' (not scheduled — scheduler unavailable)", title)
+                    "message": format!("Created job '{title}' (not scheduled — scheduler unavailable)")
                 });
                 Ok(ToolOutput::success(result, start.elapsed()))
+            }
+            Ok((job_id, true)) => {
+                self.replayed_local_output(job_id, title, max_iterations, &fingerprint, start)
+                    .await
             }
             Err(e) => {
                 let result = serde_json::json!({
@@ -1277,6 +1291,10 @@ impl CreateJobTool {
     }
 
     /// Answer a replayed unscheduled dispatch with the job it already created.
+    ///
+    /// The state is read back from the record rather than assumed, so a job
+    /// that has since been cancelled, failed or completed is not reported as
+    /// still waiting (WI#1330 BNT-2).
     async fn replayed_local_output(
         &self,
         job_id: Uuid,
@@ -1303,7 +1321,7 @@ impl CreateJobTool {
         let result = serde_json::json!({
             "job_id": job_id.to_string(),
             "title": title,
-            "status": "pending",
+            "status": existing.state.to_string(),
             "max_iterations": max_iterations,
             "replayed": true,
             "message": format!("Job '{title}' was already created; returning its existing ID")

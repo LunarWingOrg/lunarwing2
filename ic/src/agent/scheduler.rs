@@ -65,15 +65,32 @@ pub const DISPATCH_FINGERPRINT_METADATA: &str = "dispatch_fingerprint";
 /// Prefix of the cancellation reason written when activation definitely failed,
 /// so a replay can tell a released dispatch from an accepted one.
 const DISPATCH_RELEASED_REASON_PREFIX: &str = "job dispatch failed:";
+/// Prefix of the cancellation reason written when a caller abandoned its
+/// dispatch request before the job was ever admitted (WI#1330 BNT-3).
+const DISPATCH_EXPIRED_REASON_PREFIX: &str = "job dispatch expired:";
 
 /// Result of a keyed dispatch: the job it created, or the one an earlier call
 /// with the same key already created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchOutcome {
     /// The job this logical submission resolves to.
     pub job_id: Uuid,
     /// True when an earlier call with the same key already created the job.
     pub replayed: bool,
+    /// The job's state as observed when the acknowledgement was produced.
+    pub state: JobState,
+}
+
+/// One admitted dispatch: its job and the deadline admission was bounded by.
+///
+/// A keyed dispatch holds the replay lock while it waits for approval,
+/// storage and activation, so a request that outlives its deadline must be
+/// refused at the admission gate rather than start a worker long after the
+/// caller stopped waiting (WI#1330 BNT-3).
+#[derive(Debug, Clone, Copy)]
+struct AdmittedDispatch {
+    job_id: Uuid,
+    deadline: tokio::time::Instant,
 }
 
 /// A previously recorded dispatch located by its replay key.
@@ -82,6 +99,8 @@ struct DispatchRecord {
     fingerprint: String,
     /// Recorded but never activated, so a replay must dispatch afresh.
     released: bool,
+    /// The recorded job's state, reported verbatim to a replaying caller.
+    state: JobState,
 }
 
 /// Fingerprint one dispatch request so a replay can be told apart from a new
@@ -243,11 +262,12 @@ impl Scheduler {
         metadata: Option<serde_json::Value>,
         approval_context: Option<ApprovalContext>,
     ) -> Result<Uuid, JobError> {
-        let job_id = self
-            .record_dispatch(user_id, title, description, metadata)
+        let admitted = self
+            .record_dispatch(user_id, title, description, metadata, None)
             .await?;
-        self.activate_dispatch(job_id, approval_context).await?;
-        Ok(job_id)
+        self.activate_dispatch(admitted.job_id, approval_context)
+            .await?;
+        Ok(admitted.job_id)
     }
 
     /// WI#1330: dispatch a job that a caller may replay after losing the
@@ -261,7 +281,9 @@ impl Scheduler {
     /// plain `dispatch_job` behaviour.
     ///
     /// The lookup and the record are serialized so two concurrent calls with
-    /// one key cannot both create a job.
+    /// one key cannot both create a job. `deadline` bounds admission: a request
+    /// that is still queued when the caller stops waiting is refused instead of
+    /// starting work nobody is waiting for.
     pub async fn dispatch_job_keyed(
         &self,
         user_id: &str,
@@ -269,29 +291,13 @@ impl Scheduler {
         description: &str,
         metadata: Option<serde_json::Value>,
         dispatch_key: &str,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<DispatchOutcome, JobError> {
         let fingerprint = dispatch_fingerprint(title, description, metadata.as_ref());
         let _guard = self.keyed_dispatch.lock().await;
 
         if let Some(existing) = self.find_dispatch_by_key(user_id, dispatch_key).await? {
-            if existing.fingerprint != fingerprint {
-                return Err(JobError::Failed {
-                    id: existing.job_id,
-                    reason: format!(
-                        "dispatch_key '{dispatch_key}' was already used for a different job request"
-                    ),
-                });
-            }
-            if !existing.released {
-                return Ok(DispatchOutcome {
-                    job_id: existing.job_id,
-                    replayed: true,
-                });
-            }
-            // The recorded job was released before it ever ran, so the caller
-            // never received an acknowledgement for it. Drop the dead record
-            // and dispatch again rather than replaying a job that will not run.
-            self.release_dispatch_record(existing.job_id).await;
+            return self.replay_dispatch(existing, dispatch_key, &fingerprint).await;
         }
 
         // The replay key must land in the recorded metadata, so a keyed dispatch
@@ -319,15 +325,64 @@ impl Scheduler {
         }
 
         let approval_context = self.autonomous_approval_context(user_id).await;
-        let job_id = self
-            .record_dispatch(user_id, title, description, Some(metadata))
+        let admitted = self
+            .record_dispatch(user_id, title, description, Some(metadata), deadline)
             .await?;
-        self.activate_dispatch(job_id, Some(approval_context))
+        if let Some(expired) = self.refuse_expired_dispatch(admitted).await {
+            return Err(expired);
+        }
+        self.activate_dispatch(admitted.job_id, Some(approval_context))
             .await?;
         Ok(DispatchOutcome {
-            job_id,
+            job_id: admitted.job_id,
             replayed: false,
+            state: self.observed_state(admitted.job_id).await,
         })
+    }
+
+    /// Answer a replay of a key that already has a record.
+    ///
+    /// A record that was released before it ever ran is dropped and dispatched
+    /// afresh — the caller never received an acknowledgement for it, so handing
+    /// back a job that will never run would be a false success.
+    async fn replay_dispatch(
+        &self,
+        existing: DispatchRecord,
+        dispatch_key: &str,
+        fingerprint: &str,
+    ) -> Result<DispatchOutcome, JobError> {
+        if existing.fingerprint != fingerprint {
+            return Err(JobError::Failed {
+                id: existing.job_id,
+                reason: format!(
+                    "dispatch_key '{dispatch_key}' was already used for a different job request"
+                ),
+            });
+        }
+        if existing.released {
+            self.release_dispatch_record(existing.job_id).await;
+            return Err(JobError::Failed {
+                id: existing.job_id,
+                reason: format!(
+                    "dispatch_key '{dispatch_key}' was released before it ran; submit it again \
+                     to dispatch afresh"
+                ),
+            });
+        }
+        Ok(DispatchOutcome {
+            job_id: existing.job_id,
+            replayed: true,
+            state: existing.state,
+        })
+    }
+
+    /// The job's state as the caller should see it in an acknowledgement.
+    async fn observed_state(&self, job_id: Uuid) -> JobState {
+        self.context_manager
+            .get_context(job_id)
+            .await
+            .map(|ctx| ctx.state)
+            .unwrap_or(JobState::Pending)
     }
 
     /// Look up a recorded dispatch by its replay key, scoped to the owner.
@@ -354,6 +409,7 @@ impl Scheduler {
             job_id,
             fingerprint,
             released: Self::is_released_dispatch(&ctx),
+            state: ctx.state,
         }))
     }
 
@@ -380,7 +436,8 @@ impl Scheduler {
         title: &str,
         description: &str,
         metadata: Option<serde_json::Value>,
-    ) -> Result<Uuid, JobError> {
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<AdmittedDispatch, JobError> {
         let job_id = self
             .context_manager
             .create_job_for_user(user_id, title, description)
@@ -438,13 +495,101 @@ impl Scheduler {
         // The context was read under the same lock as the update (atomic), preventing
         // concurrent worker interference (Issue #807: non-transactional context updates).
         if let Some(ref store) = self.store {
-            store.save_job(&ctx).await.map_err(|e| JobError::Failed {
-                id: job_id,
-                reason: format!("failed to persist job: {e}"),
-            })?;
+            let saved = match deadline {
+                // An admitted request that outlives its deadline is dropped
+                // rather than persisted-and-launched: the caller already gave
+                // up, so starting the work later would be a surprise.
+                Some(deadline) => {
+                    tokio::time::timeout_at(deadline, store.save_job(&ctx)).await
+                }
+                None => Ok(store.save_job(&ctx).await),
+            };
+            match saved {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(self
+                        .fail_recorded_dispatch(job_id, format!("failed to persist job: {e}"))
+                        .await);
+                }
+                Err(_) => {
+                    // The write outcome is unknown: it may or may not land.
+                    // Reconcile it by ID before anyone re-dispatches this key.
+                    self.reconcile_uncertain_save(job_id).await;
+                    return Err(JobError::Failed {
+                        id: job_id,
+                        reason: "dispatch deadline expired while persisting the job".to_string(),
+                    });
+                }
+            }
         }
 
-        Ok(job_id)
+        Ok(AdmittedDispatch {
+            job_id,
+            deadline: deadline.unwrap_or_else(tokio::time::Instant::now),
+        })
+    }
+
+    /// Release a recorded job whose dispatch failed for a definite reason.
+    ///
+    /// The caller already knows the job never reached a worker, so the record
+    /// is driven terminal here — otherwise a Pending context would keep holding
+    /// a `max_jobs` slot with no way for the owner to see or cancel it.
+    async fn fail_recorded_dispatch(&self, job_id: Uuid, reason: String) -> JobError {
+        self.release_recorded_dispatch(job_id, reason.clone())
+            .await;
+        JobError::Failed { id: job_id, reason }
+    }
+
+    /// Settle a `save_job` whose result was lost.
+    ///
+    /// The write may or may not have landed, so neither "retry it" nor "assume
+    /// it worked" is safe on its own. Ask the store whether a row exists for
+    /// this ID: a row means the job was accepted, and activation is the retry
+    /// that the caller is entitled to. An unreadable store leaves the record
+    /// held rather than guessing.
+    async fn reconcile_uncertain_save(&self, job_id: Uuid) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        match store.get_job(job_id).await {
+            Ok(Some(_)) => tracing::info!(
+                job_id = %job_id,
+                "Unacknowledged save_job did land; the record stands for a replay"
+            ),
+            Ok(None) => {
+                self.release_recorded_dispatch(
+                    job_id,
+                    format!("{DISPATCH_EXPIRED_REASON_PREFIX} save_job never landed"),
+                )
+                .await;
+            }
+            Err(error) => tracing::warn!(
+                job_id = %job_id,
+                "Cannot reconcile an unacknowledged save_job; holding the record: {error}"
+            ),
+        }
+    }
+
+    /// Refuse a dispatch whose caller already stopped waiting.
+    ///
+    /// Returns the expiry error and releases the recorded job when the deadline
+    /// has passed; returns `None` when admission may still proceed.
+    async fn refuse_expired_dispatch(
+        &self,
+        admitted: AdmittedDispatch,
+    ) -> Option<JobError> {
+        if tokio::time::Instant::now() < admitted.deadline {
+            return None;
+        }
+        self.release_recorded_dispatch(
+            admitted.job_id,
+            format!("{DISPATCH_EXPIRED_REASON_PREFIX} caller stopped waiting before admission"),
+        )
+        .await;
+        Some(JobError::Failed {
+            id: admitted.job_id,
+            reason: "dispatch deadline expired before the job was admitted".to_string(),
+        })
     }
 
     /// Hand a recorded job to a worker, releasing its capacity slot when
@@ -465,14 +610,40 @@ impl Scheduler {
             return Ok(());
         };
 
-        let reason = format!("job dispatch failed: {error}");
-        if let Err(transition_error) = self
+        self.release_recorded_dispatch(job_id, format!("job dispatch failed: {error}"))
+            .await;
+        tracing::warn!(job_id = %job_id, "Job dispatch failed: {error}");
+        Err(error)
+    }
+
+    /// True when a keyed dispatch recorded this job but never activated it
+    /// (`activate_dispatch` released it, or admission expired), so a replay
+    /// must create a new job rather than hand back one that will never run.
+    fn is_released_dispatch(ctx: &JobContext) -> bool {
+        ContextManager::dispatch_key_of(ctx).is_some()
+            && ctx.state.is_terminal()
+            && ctx.transitions.last().is_some_and(|transition| {
+                transition.reason.as_deref().is_some_and(|reason| {
+                    reason.starts_with(DISPATCH_RELEASED_REASON_PREFIX)
+                        || reason.starts_with(DISPATCH_EXPIRED_REASON_PREFIX)
+                })
+            })
+    }
+
+    /// Drive a recorded-but-never-activated job to a terminal state so it stops
+    /// holding a `max_jobs` slot, and persist that for the audit trail.
+    ///
+    /// `Pending` only reaches `InProgress` or `Cancelled`, so an undispatched
+    /// job is cancelled — `Failed` is reachable only from a state the job never
+    /// entered. The reason prefix is what `is_released_dispatch` reads.
+    async fn release_recorded_dispatch(&self, job_id: Uuid, reason: String) {
+        let persisted = self
             .context_manager
             .update_context(job_id, |ctx| {
                 ctx.transition_to(JobState::Cancelled, Some(reason.clone()))
             })
-            .await
-        {
+            .await;
+        if let Err(transition_error) = persisted {
             tracing::warn!(
                 job_id = %job_id,
                 "Failed to release undispatched job: {transition_error}"
@@ -488,24 +659,6 @@ impl Scheduler {
                 "Failed to persist undispatched job cancellation: {persist_error}"
             );
         }
-        tracing::warn!(job_id = %job_id, "Job dispatch failed: {error}");
-        Err(error)
-    }
-
-    /// True when a keyed dispatch recorded this job but never activated it
-    /// (`activate_dispatch` released it), so a replay must create a new job
-    /// rather than hand back one that will never run.
-    fn is_released_dispatch(ctx: &JobContext) -> bool {
-        ctx.metadata
-            .get(DISPATCH_KEY_METADATA)
-            .is_some_and(|key| !key.is_null())
-            && ctx.state.is_terminal()
-            && ctx.transitions.last().is_some_and(|transition| {
-                transition
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.starts_with(DISPATCH_RELEASED_REASON_PREFIX))
-            })
     }
 
     async fn autonomous_approval_context(&self, user_id: &str) -> ApprovalContext {
