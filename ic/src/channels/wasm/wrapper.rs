@@ -8193,13 +8193,13 @@ mod tests {
     #[tokio::test]
     async fn invalid_explicit_owner_routing_target_is_rejected_not_silently_replaced() {
         let channel = create_test_channel_with_owner_scope("owner-scope")
-            .with_owner_routing_target(Some("irc.libera.#chan".to_string()));
+            .with_owner_routing_target(Some("weechat.irc.libera.#chan".to_string()));
         *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
 
         let error = channel
             .resolve_owner_push_target()
             .await
-            .expect_err("ambiguous darkirc target must be rejected"); // safety: test-only assertion
+            .expect_err("a channel-named target must not pass weechat validation"); // safety: test-only assertion
 
         assert!(matches!(error, ChannelError::MissingRoutingTarget { .. })); // safety: test-only assertion
     }
@@ -8341,8 +8341,10 @@ mod tests {
 
         assert!(result.is_err()); // safety: test-only assertion
         let err = result.unwrap_err().to_string();
+        // With an owner actor configured but never seen, the advice stays
+        // "learn by contact" (WI#1333 keeps this arm reachable).
         let mentions_missing_owner_route =
-            err.contains("Send a message from the owner on this channel first");
+            err.contains("Send a message from the configured owner on this channel first");
         assert!(mentions_missing_owner_route); // safety: test-only assertion
     }
 

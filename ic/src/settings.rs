@@ -1991,7 +1991,10 @@ mod tests {
     fn test_wasm_channel_owner_routing_targets_via_set() {
         let mut settings = Settings::default();
         settings
-            .set("channels.wasm_channel_owner_routing_targets.xmpp", "424242")
+            .set(
+                "channels.wasm_channel_owner_routing_targets.xmpp",
+                "room@conference.example",
+            )
             .expect("owner routing target should be accepted");
         assert_eq!(
             settings
@@ -1999,7 +2002,7 @@ mod tests {
                 .wasm_channel_owner_routing_targets
                 .get("xmpp")
                 .map(String::as_str),
-            Some("424242")
+            Some("room@conference.example")
         );
     }
 
