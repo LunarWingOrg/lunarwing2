@@ -308,12 +308,29 @@ any turn that issued two tools at once.
 
 The worker image applies `pebble4lunarwing/patches/wi1327-merge-tool-results.patch`
 (after the WI#477 patch) to merge adjacent tool-result-only user messages in
-`convert_messages`, and carries a unit test for the parallel case. The fix is
-built into `lunarwing-worker-pebble:latest`; a tenant running an older image
-keeps hitting the 400 until the image is rebuilt and the worker recreated. This
-is separate from the worker egress allowlist: the kernel layer admits
-`nano-gpt.com:443` (WI#506) and the provider is reachable from the task
-container, as `worker-egress <tenant>` and a direct in-container request show.
+`convert_messages`, and carries a unit test for the parallel case. The image
+build runs those `convert_messages_` tests after the release build and fails if
+the filter matches nothing, so a build cannot ship without the regression test.
+A tenant running an image built before the patch keeps hitting the 400 until
+the image is rebuilt and the worker recreated.
+
+The first verified protected Pebble candidate carrying the patch is pipeline
+10908 at `509b70d5d` (tree equal to release `6004737d2`, job 294574): its
+uncached rebuild matches digest
+`sha256:de129800545cd6a446d0619e0510d07de21025c7dbcdb182498aea97c6387ebb`,
+the patch hash is one of the 23 `worker-inputs.sha256` entries, and the SSH
+probe, negative control and scan jobs passed. `PEBBLE_IMAGE_REF` and the
+`org.lunarwing.pebble.revision` label stay at the upstream pin `2d0f3786…`
+across this change, so identify a deployed image by its digest together with
+`org.opencontainers.image.revision` (the LunarWing revision; `509b70d5d` for
+that candidate). Image selection, tenant worker recreation and recording three
+consecutive successful daemon dispatches (including a confirmed parallel tool
+call) remain operator steps.
+
+This is separate from the worker egress allowlist: for the tested `antelope`
+tenant (2026-12-31) the kernel layer admits `nano-gpt.com:443` (WI#506) and the
+provider was reachable from the task container, as `worker-egress antelope` and
+a direct in-container request showed.
 
 ### Split bridge/task containers (WI#454)
 
