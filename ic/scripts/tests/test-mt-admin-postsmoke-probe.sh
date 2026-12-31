@@ -45,6 +45,15 @@ tenant_exists_in_registry() { return 0; }
 ensure_container_runtime() { return 0; }
 require_cmd() { return 0; }
 
+# Rows 1-12 stub the whole setup surface, so they must not depend on the host's
+# container runtime: the gate now resolves a runtime and checks that its
+# executable exists before probing (WI#1328). Without these two stubs a dev box
+# with neither docker nor podman would read as a setup failure and turn every
+# control row red. Section 13 runs the real helpers in a child shell with its
+# own PATH, so the gate itself is still exercised end to end.
+postsmoke_resolve_runtime() { printf 'podman'; }
+postsmoke_runtime_available() { return 0; }
+
 GATEWAY_PORT=20000
 ports_get() {  # <tenant> <slot>
   [[ "$2" == "gateway" ]] || return 1
