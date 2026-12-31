@@ -1109,55 +1109,100 @@ impl CreateJobTool {
         dispatch_key: Option<&str>,
         ctx: &JobContext,
     ) -> Result<ToolOutput, ToolError> {
-        let start = std::time::Instant::now();
+        let scheduler = match self.scheduler_slot.as_ref() {
+            Some(slot) => slot.read().await.clone(),
+            None => None,
+        };
+        match scheduler {
+            Some(scheduler) => {
+                self.execute_local_scheduled(
+                    scheduler,
+                    title,
+                    description,
+                    max_iterations,
+                    dispatch_key,
+                    &ctx.user_id,
+                )
+                .await
+            }
+            // Fallback: ContextManager-only (scheduler not yet initialized).
+            None => {
+                self.execute_local_unscheduled(
+                    title,
+                    description,
+                    max_iterations,
+                    dispatch_key,
+                    ctx,
+                )
+                .await
+            }
+        }
+    }
 
-        // Use the scheduler if available — creates in ContextManager, persists
-        // to DB, transitions to InProgress, and spawns a worker. The new job
-        // runs independently with its own Worker and LLM context (not inheriting
-        // the parent conversation). MaxJobsExceeded is returned as error JSON
-        // so the LLM can report it to the user.
-        if let Some(ref slot) = self.scheduler_slot
-            && let Some(ref scheduler) = *slot.read().await
-        {
+    /// Local dispatch through the scheduler, run in a detached task.
+    ///
+    /// WI#1330: `execute_timed_tool` drops the tool future when the tool-call
+    /// deadline elapses. Awaiting dispatch inline left the job recorded but
+    /// never activated — a `Pending` context holding a `max_jobs` slot with no
+    /// worker — and a retry of the same request then created a second job.
+    /// Dropping a `JoinHandle` detaches rather than aborts, so activation
+    /// finishes or fails terminally whether or not the caller is still waiting.
+    async fn execute_local_scheduled(
+        &self,
+        scheduler: Arc<crate::agent::Scheduler>,
+        title: &str,
+        description: &str,
+        max_iterations: u32,
+        dispatch_key: Option<&str>,
+        user_id: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let start = std::time::Instant::now();
+        let user_id = user_id.to_string();
+        let title = title.to_string();
+        let description = description.to_string();
+        let dispatch_key = dispatch_key.map(str::to_string);
+        let ack_title = title.clone();
+
+        let handle = tokio::spawn(async move {
             let metadata = serde_json::json!({ "max_iterations": max_iterations });
-            let outcome = match dispatch_key {
+            match dispatch_key.as_deref() {
                 Some(key) => scheduler
-                    .dispatch_job_keyed(&ctx.user_id, title, description, Some(metadata), key)
+                    .dispatch_job_keyed(&user_id, &title, &description, Some(metadata), key)
                     .await
                     .map(|outcome| (outcome.job_id, outcome.replayed)),
                 None => scheduler
-                    .dispatch_job(&ctx.user_id, title, description, Some(metadata))
+                    .dispatch_job(&user_id, &title, &description, Some(metadata))
                     .await
                     .map(|job_id| (job_id, false)),
-            };
-            return match outcome {
-                Ok((job_id, replayed)) => {
-                    let result = serde_json::json!({
-                        "job_id": job_id.to_string(),
-                        "title": title,
-                        "status": "in_progress",
-                        "max_iterations": max_iterations,
-                        "replayed": replayed,
-                        "message": if replayed {
-                            format!("Job '{}' was already dispatched; returning its existing ID", title)
-                        } else {
-                            format!("Created and scheduled job '{}'", title)
-                        }
-                    });
-                    Ok(ToolOutput::success(result, start.elapsed()))
-                }
-                Err(e) => {
-                    let result = serde_json::json!({
-                        "error": e.to_string()
-                    });
-                    Ok(ToolOutput::success(result, start.elapsed()))
-                }
-            };
-        }
+            }
+        });
 
-        // Fallback: ContextManager-only (scheduler not yet initialized).
-        self.execute_local_unscheduled(title, description, max_iterations, dispatch_key, ctx)
-            .await
+        match handle.await {
+            Ok(Ok((job_id, replayed))) => {
+                let result = serde_json::json!({
+                    "job_id": job_id.to_string(),
+                    "title": ack_title,
+                    "status": "in_progress",
+                    "max_iterations": max_iterations,
+                    "replayed": replayed,
+                    "message": if replayed {
+                        format!("Job '{ack_title}' was already dispatched; returning its existing ID")
+                    } else {
+                        format!("Created and scheduled job '{ack_title}'")
+                    }
+                });
+                Ok(ToolOutput::success(result, start.elapsed()))
+            }
+            // MaxJobsExceeded and friends are returned as error JSON so the LLM
+            // can report them to the user.
+            Ok(Err(error)) => {
+                let result = serde_json::json!({ "error": error.to_string() });
+                Ok(ToolOutput::success(result, start.elapsed()))
+            }
+            Err(join_error) => Err(ToolError::ExecutionFailed(format!(
+                "local job dispatch task failed: {join_error}"
+            ))),
+        }
     }
 
     /// Local dispatch without a scheduler: record the job in the context
