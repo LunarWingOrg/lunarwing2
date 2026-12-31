@@ -55,7 +55,7 @@ impl JobStore for LibSqlBackend {
                     ctx.description.as_str(),
                     opt_text(ctx.category.as_deref()),
                     status,
-                    "direct",
+                    ctx.source.as_str(),
                     ctx.user_id.as_str(),
                     opt_text_owned(ctx.budget.map(|d| d.to_string())),
                     opt_text(ctx.budget_token.as_deref()),

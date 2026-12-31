@@ -190,7 +190,7 @@ impl Store {
                 &ctx.description,
                 &ctx.category,
                 &status,
-                &"direct", // source
+                &ctx.source,
                 &ctx.user_id,
                 &ctx.budget,
                 &ctx.budget_token,
