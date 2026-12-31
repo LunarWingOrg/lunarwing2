@@ -2073,9 +2073,14 @@ mod tests {
         // Ingestion alone: schema keeps KNOW valid for mixed fleets, but the
         // prompt must not advertise emission.
         config.knowledge_share_enabled = true;
+        // TASK is schema-valid for the same mixed-fleet reason as KNOW.
         assert_eq!(
             config.effective_allowed_tags(),
-            vec!["STATUS".to_string(), "KNOW".to_string()]
+            vec![
+                "STATUS".to_string(),
+                "KNOW".to_string(),
+                crate::hooks::coordination_task::TASK_TAG.to_string()
+            ]
         );
         let policy = CoordinationPromptPolicy::from_config(&config).expect("actionable config");
         let instruction = policy
@@ -2810,11 +2815,12 @@ mod tests {
         let roster = normalized_responder_roster(vec!["Rarity".into(), "Applejack".into()]);
         let id = correlation_id("coord@conference.example", "sun", "QUERY: status");
         let ranked = ranked_roster(&id, &roster);
-        // v2 with an empty participant set (nobody but self unavailable) must
-        // still walk the same ranking v1 elects the maximum of.
+        // The ranking v2 walks is the order v1 elects the maximum of, so a full
+        // room elects the same agent under both versions.
         assert_eq!(ranked.first().copied(), elected_responder(&id, &roster));
-        let via_v2 = elected_responder_v2(&id, &roster, &[], "nobody");
-        assert_eq!(via_v2, ranked.first().copied());
+        // With every roster member unavailable and a non-member local agent,
+        // v2 elects nobody instead of an agent that cannot answer.
+        assert_eq!(elected_responder_v2(&id, &roster, &[], "nobody"), None);
     }
 
     #[test]
@@ -2903,13 +2909,24 @@ mod tests {
 
     #[tokio::test]
     async fn presence_election_standby_tail_answers_and_others_reject() {
-        let roster = vec!["Rarity".to_string(), "Applejack".to_string()];
+        let roster = vec![
+            "Rarity".to_string(),
+            "Applejack".to_string(),
+            "Fluttershy".to_string(),
+        ];
         let state = test_state();
-        let id = correlation_id("coord@conference.example", "sun", "QUERY: status");
+        let id = correlation_id("coord@conference.example", "operator", "QUERY: status");
         let ranked = ranked_roster(&id, &roster);
-        let (first, second) = (ranked[0].to_string(), ranked[1].to_string());
+        let (top, standby, tail) = (
+            ranked[0].to_string(),
+            ranked[1].to_string(),
+            ranked[2].to_string(),
+        );
+        // The v1 elected agent is not in the room; the standby tail is, along
+        // with a lower-ranked member that must defer to it.
         let presence = CoordinationPresence::new();
-        presence.join("coord@conference.example", &second);
+        presence.join("coord@conference.example", &standby);
+        presence.join("coord@conference.example", &tail);
 
         let hook_for = |agent: &str| {
             EngagementPolicyHook::new_with_roster(
@@ -2924,16 +2941,20 @@ mod tests {
                 false,
             )
         };
-        let event = inbound("sun", "coord@conference.example", "QUERY: status");
-        // The elected agent is absent: only the standby-tail member accepts.
+        let event = inbound("operator", "coord@conference.example", "QUERY: status");
+        // Under v1 `top` would have been elected; with it absent, the highest
+        // ranked available member answers and the lower-ranked one defers.
         assert!(matches!(
-            hook_for(&first).execute(&event, &ctx()).await,
-            Ok(HookOutcome::Reject { .. })
-        ));
-        assert!(matches!(
-            hook_for(&second).execute(&event, &ctx()).await,
+            hook_for(&standby).execute(&event, &ctx()).await,
             Ok(HookOutcome::Continue { .. })
         ));
+        assert!(matches!(
+            hook_for(&tail).execute(&event, &ctx()).await,
+            Ok(HookOutcome::Reject { .. })
+        ));
+        // The absent elected agent never runs this hook at all: a MUC room only
+        // delivers to occupants, so its absence is what walks the tail down.
+        assert_ne!(top, standby);
     }
 
     #[tokio::test]
@@ -2941,10 +2962,13 @@ mod tests {
         let roster = vec!["Rarity".to_string(), "Applejack".to_string()];
         let presence = CoordinationPresence::new();
         presence.join("coord@conference.example", "someone-else");
+        // A non-roster local agent sees the whole roster dark. A roster member
+        // would always count itself available, which is what keeps a live
+        // daemon answering its own election.
         let hook = EngagementPolicyHook::new_with_roster(
             test_state(),
-            "Rarity".to_string(),
-            vec!["rarity".to_string()],
+            "observer".to_string(),
+            vec!["observer".to_string()],
             roster,
         )
         .with_presence_election(
@@ -2952,7 +2976,7 @@ mod tests {
             Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
             false,
         );
-        let event = inbound("sun", "coord@conference.example", "QUERY: status");
+        let event = inbound("operator", "coord@conference.example", "QUERY: status");
         assert!(matches!(
             hook.execute(&event, &ctx()).await,
             Ok(HookOutcome::Reject { .. })

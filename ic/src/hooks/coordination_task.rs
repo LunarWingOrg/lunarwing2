@@ -1101,13 +1101,10 @@ mod tests {
             ledger.apply(CHANNEL, "fluttershy", &done, false),
             TaskApply::Ignored(TaskDropReason::NotOwner)
         );
-        // DONE on a non-existent task never mutates.
-        assert_eq!(
-            ledger.apply(CHANNEL, "applejack", &done, false),
-            TaskApply::Ignored(TaskDropReason::NotOwner)
-        );
         let record = ledger.get("rarity-a2c3d4").expect("task is ledgered");
         assert_eq!(record.state, TaskState::Accepted);
+        assert_eq!(record.accepter.as_deref(), Some("applejack"));
+        assert_eq!(record.outcome, None);
     }
 
     #[test]
