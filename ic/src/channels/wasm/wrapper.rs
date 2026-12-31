@@ -1119,6 +1119,14 @@ pub struct WasmChannel {
     /// Channel-specific actor ID that maps to the instance owner on this channel.
     owner_actor_id: Option<String>,
 
+    /// Operator-configured delivery target for owner-scoped autonomous push.
+    ///
+    /// Set from `channels.wasm_channel_owner_routing_targets.<channel>`. This is
+    /// the escape hatch for channels whose `owner_actor_id` is unconfigured:
+    /// without it, no inbound message can ever qualify as the owner, so the
+    /// routing target is never stamped and push stays dark (WI#1333).
+    owner_routing_target: Option<String>,
+
     /// Secrets store for host-based credential injection.
     /// Used to pre-resolve credentials before each WASM callback.
     secrets_store: Option<Arc<dyn SecretsStore + Send + Sync>>,
@@ -1166,6 +1174,13 @@ async fn do_update_broadcast_metadata(
     }
 }
 
+/// Decide the execution scope for an inbound message and whether the sender is
+/// the configured channel owner.
+///
+/// The `None` arm deliberately reports `is_owner_sender = false`: without an
+/// `owner_actor_id` no sender can be *identified* as the owner, so the owner
+/// routing target is never stamped from inbound traffic. Owner-scoped push on
+/// such a channel needs an explicit `owner_routing_target` (WI#1333).
 fn resolve_message_scope(
     owner_scope_id: &str,
     owner_actor_id: Option<&str>,
@@ -1183,6 +1198,93 @@ fn resolve_message_scope(
 
 fn uses_owner_broadcast_target(user_id: &str, owner_scope_id: &str) -> bool {
     user_id == owner_scope_id
+}
+
+/// Why an owner-scoped autonomous push has no deliverable target.
+///
+/// The two arms need different operator advice: an unidentified owner can still
+/// be learned from an inbound message, while an unconfigured owner can never be
+/// identified at all (WI#1333).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerPushBlocker {
+    /// `owner_actor_id` is configured, but no message from it has been seen yet.
+    OwnerNotYetIdentified,
+    /// Neither `owner_actor_id` nor `owner_routing_target` is configured, so no
+    /// inbound message can ever qualify as the owner.
+    OwnerIdentificationUnconfigured,
+}
+
+impl OwnerPushBlocker {
+    /// Classify the channel's current owner-identification configuration.
+    fn classify(
+        owner_actor_id: Option<&str>,
+        owner_routing_target: Option<&str>,
+    ) -> Option<Self> {
+        if owner_routing_target.is_some() {
+            // An explicit target makes owner identification irrelevant for push.
+            return None;
+        }
+        if owner_actor_id.is_some() {
+            Some(Self::OwnerNotYetIdentified)
+        } else {
+            Some(Self::OwnerIdentificationUnconfigured)
+        }
+    }
+
+    /// Actionable operator guidance for a blocked owner-scoped push.
+    fn advice(self, channel_name: &str) -> String {
+        match self {
+            Self::OwnerNotYetIdentified => format!(
+                "No stored owner routing target for channel '{channel_name}'. Send a message from the configured owner on this channel first."
+            ),
+            Self::OwnerIdentificationUnconfigured => format!(
+                "Owner identification is unconfigured for channel '{channel_name}', so no inbound message can ever be recognized as the owner and autonomous push stays dark. Set channels.wasm_channel_owner_actor_ids.{channel_name} to the owner's actor ID on this channel, or set channels.wasm_channel_owner_routing_targets.{channel_name} to a delivery target (e.g. a chat id, JID or buffer) to enable push without inbound detection."
+            ),
+        }
+    }
+}
+
+/// Warn once at startup when owner-scoped push can never be delivered.
+///
+/// This is the "fail loudly" half of WI#1333: an unconfigured channel must not
+/// sit silently dark until a routine broadcast fails weeks later.
+fn warn_if_owner_push_unconfigured(
+    channel_name: &str,
+    owner_actor_id: Option<&str>,
+    owner_routing_target: Option<&str>,
+) {
+    if let Some(blocker) =
+        OwnerPushBlocker::classify(owner_actor_id, owner_routing_target)
+    {
+        tracing::warn!(
+            channel = %channel_name,
+            blocker = ?blocker,
+            "{}",
+            blocker.advice(channel_name)
+        );
+    }
+}
+
+/// Best-effort owner-scoped broadcast target, preferring the explicit operator
+/// config over the metadata learned from an inbound owner message.
+///
+/// `Err` means the configured value is unusable, so falling back to learned
+/// metadata would silently push to the wrong place; `Ok(None)` means no
+/// explicit target is configured and the caller should use learned metadata.
+fn configured_owner_routing_target(
+    channel_name: &str,
+    owner_routing_target: Option<&str>,
+) -> Result<Option<String>, ChannelError> {
+    let Some(target) = owner_routing_target else {
+        return Ok(None);
+    };
+    let target = target.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    validate_owner_routing_target(channel_name, target)
+        .map(Some)
+        .map_err(|reason| missing_routing_target_error(channel_name, reason))
 }
 
 fn missing_routing_target_error(name: &str, reason: String) -> ChannelError {
@@ -1349,6 +1451,7 @@ impl WasmChannel {
             settings_store,
             owner_scope_id: owner_scope_id.into(),
             owner_actor_id: None,
+            owner_routing_target: None,
             secrets_store: None,
             tool_activity: false,
         }
@@ -1367,6 +1470,17 @@ impl WasmChannel {
     /// Bind this channel to the external actor that maps to the configured owner.
     pub fn with_owner_actor_id(mut self, owner_actor_id: Option<String>) -> Self {
         self.owner_actor_id = owner_actor_id;
+        self
+    }
+
+    /// Pin an explicit delivery target for owner-scoped autonomous push.
+    ///
+    /// Escape hatch for channels with no `owner_actor_id`: the target is used
+    /// as-is, without waiting for (or requiring) an inbound owner message.
+    pub fn with_owner_routing_target(mut self, owner_routing_target: Option<String>) -> Self {
+        self.owner_routing_target = owner_routing_target
+            .map(|target| target.trim().to_string())
+            .filter(|target| !target.is_empty());
         self
     }
 
@@ -1633,6 +1747,37 @@ impl WasmChannel {
                 }
             }
         }
+    }
+
+    /// Resolve the delivery target for an owner-scoped autonomous push.
+    ///
+    /// Preference order: an explicit operator-configured target, then the
+    /// routing metadata stamped by the last inbound owner message. When neither
+    /// exists, the error names the actual blocker instead of advising an action
+    /// the code cannot recognize (WI#1333).
+    async fn resolve_owner_push_target(&self) -> Result<String, ChannelError> {
+        if let Some(target) = configured_owner_routing_target(
+            &self.name,
+            self.owner_routing_target.as_deref(),
+        )? {
+            return Ok(target);
+        }
+
+        let metadata = self
+            .last_broadcast_metadata
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| {
+                let blocker = OwnerPushBlocker::classify(
+                    self.owner_actor_id.as_deref(),
+                    self.owner_routing_target.as_deref(),
+                )
+                .unwrap_or(OwnerPushBlocker::OwnerNotYetIdentified);
+                missing_routing_target_error(&self.name, blocker.advice(&self.name))
+            })?;
+
+        resolve_owner_broadcast_target(&self.name, &metadata)
     }
 
     /// Get the channel capabilities.
@@ -3592,6 +3737,12 @@ impl Channel for WasmChannel {
     }
 
     async fn start(&self) -> Result<MessageStream, ChannelError> {
+        warn_if_owner_push_unconfigured(
+            &self.name,
+            self.owner_actor_id.as_deref(),
+            self.owner_routing_target.as_deref(),
+        );
+
         // Restore broadcast metadata from settings (survives restarts)
         self.load_broadcast_metadata().await;
 
@@ -3725,17 +3876,7 @@ impl Channel for WasmChannel {
     ) -> Result<(), ChannelError> {
         self.cancel_typing_task().await;
         let resolved_target = if uses_owner_broadcast_target(user_id, &self.owner_scope_id) {
-            let metadata = self.last_broadcast_metadata.read().await.clone().ok_or_else(|| {
-                missing_routing_target_error(
-                    &self.name,
-                    format!(
-                        "No stored owner routing target for channel '{}'. Send a message from the owner on this channel first.",
-                        self.name
-                    ),
-                )
-            })?;
-
-            resolve_owner_broadcast_target(&self.name, &metadata)?
+            self.resolve_owner_push_target().await?
         } else {
             user_id.to_string()
         };
