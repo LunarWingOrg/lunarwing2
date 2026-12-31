@@ -183,9 +183,8 @@ def _fact_slug(source_id: str) -> str:
 # --------------------------------------------------------------------------- #
 
 # Hermes board status -> LunarWing JobState. LunarWing's own state machine has
-# no triage/review/blocked, so those collapse onto the nearest state that
-# cannot be mistaken for work the scheduler should pick up: Pending for a card
-# that has not started, and a terminal state for one that has.
+# no triage/review/blocked, so those collapse onto the nearest state: Pending
+# for a card that has not started, and a terminal state for one that has.
 _KANBAN_STATUS = {
     "triage": "pending",
     "todo": "pending",
@@ -198,7 +197,16 @@ _KANBAN_STATUS = {
     "archived": "cancelled",
 }
 
-# Which statuses the runtime treats as finished work.
+# State for a card whose Hermes status this adapter does not recognise (an
+# empty status, a newer board schema, a hand-edited or tampered card). It must
+# never fall back to an active state: Pending, InProgress and Stuck are live
+# jobs in the daemon, and an unknown card would become a promptable job with
+# no scheduler runtime behind it and no way to cancel it (WI#1326). Failed is
+# terminal and inert, so the card stays as read-only history and the report
+# carries a warning naming it.
+_UNKNOWN_KANBAN_STATUS = "failed"
+
+# Statuses that record an outcome for the stored ``success`` column.
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "stuck"})
 
 
@@ -219,11 +227,17 @@ def _map_jobs(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
         if not task.id:
             out.warnings.append("kanban: skipped a task with no id")
             continue
-        out.jobs.append(_map_job(task))
+        status = _KANBAN_STATUS.get(task.status)
+        if status is None:
+            out.warnings.append(
+                f"kanban: task {task.id}: unknown status {task.status!r} — "
+                f"imported as {_UNKNOWN_KANBAN_STATUS!r} (read-only history)"
+            )
+            status = _UNKNOWN_KANBAN_STATUS
+        out.jobs.append(_map_job(task, status))
 
 
-def _map_job(task: HermesKanbanTask) -> MappedJob:
-    status = _KANBAN_STATUS.get(task.status, "pending")
+def _map_job(task: HermesKanbanTask, status: str) -> MappedJob:
     created = _epoch(task.created_at) or _EPOCH0
     job = MappedJob(
         id=_uuid5(f"kanban-task:{task.id}"),

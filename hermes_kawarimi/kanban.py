@@ -246,7 +246,10 @@ def _task(data: dict[str, object]) -> HermesKanbanTask:
         id=str(data.get("id") or ""),
         title=str(data.get("title") or ""),
         body=str(data.get("body") or ""),
-        status=str(data.get("status") or "todo"),
+        # Keep an absent or empty status empty: the mapper treats it as
+        # unknown and imports the card as inert history, never as `todo`
+        # (which would make it a live pending job, WI#1326).
+        status=str(data.get("status") or ""),
         assignee=_opt_str(data.get("assignee")),
         priority=_as_int(data.get("priority")),
         created_by=_opt_str(data.get("created_by")),

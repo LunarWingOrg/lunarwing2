@@ -248,11 +248,34 @@ class MappingTest(unittest.TestCase):
             got = sorted(job.status for job in out.jobs)
             self.assertEqual(sorted(statuses.values()), got)
 
-    def test_unknown_status_becomes_pending(self) -> None:
+    def test_unknown_status_imports_as_non_active_history_with_a_warning(self) -> None:
+        active = {"pending", "in_progress", "stuck"}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _board(root, tasks=[("t-1", "T", "", "something-new", 1)])
-            self.assertEqual(self._mapped(read_kanban(root)).jobs[0].status, "pending")
+
+            out = self._mapped(read_kanban(root))
+
+            self.assertNotIn(out.jobs[0].status, active)
+            self.assertEqual(out.jobs[0].status, "failed")
+            self.assertTrue(
+                any("unknown status" in w and "t-1" in w for w in out.warnings),
+                out.warnings,
+            )
+
+    def test_empty_status_imports_as_non_active_history_with_a_warning(self) -> None:
+        active = {"pending", "in_progress", "stuck"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _board(root, tasks=[("t-1", "T", "", "", 1)])
+
+            out = self._mapped(read_kanban(root))
+
+            self.assertNotIn(out.jobs[0].status, active)
+            self.assertTrue(
+                any("unknown status" in w and "t-1" in w for w in out.warnings),
+                out.warnings,
+            )
 
     def test_jobs_are_never_live_agent_work(self) -> None:
         """source must not be 'direct': the runtime would treat it as schedulable."""

@@ -190,7 +190,7 @@ impl Store {
                 &ctx.description,
                 &ctx.category,
                 &status,
-                &"direct", // source
+                &ctx.source,
                 &ctx.user_id,
                 &ctx.budget,
                 &ctx.budget_token,
@@ -221,7 +221,7 @@ impl Store {
                 SELECT id, conversation_id, title, description, category, status, user_id,
                        budget_amount, budget_token, bid_amount, estimated_cost, estimated_time_secs,
                        actual_cost, repair_attempts, max_tokens, total_tokens_used,
-                       created_at, started_at, completed_at
+                       created_at, started_at, completed_at, source
                 FROM agent_jobs WHERE id = $1
                 "#,
                 &[&id],
@@ -238,6 +238,7 @@ impl Store {
                     job_id: row.get("id"),
                     state,
                     user_id: row.get::<_, String>("user_id"),
+                    source: row.get("source"),
                     vision_service_url: crate::context::VISION_SERVICE_URL.clone(),
                     requester_id: None,
                     conversation_id: row.get("conversation_id"),
@@ -2336,7 +2337,13 @@ fn parse_job_state(s: &str) -> JobState {
         "failed" => JobState::Failed,
         "stuck" => JobState::Stuck,
         "cancelled" => JobState::Cancelled,
-        _ => JobState::Pending,
+        // Quarantine an unrecognised status as terminal instead of falling
+        // back to `Pending`: Pending is active, so a corrupt or rewritten row
+        // would surface as a live, promptable job (WI#1326).
+        unknown => {
+            tracing::warn!(status = %unknown, "unknown agent job status; quarantined as failed");
+            JobState::Failed
+        }
     }
 }
 
@@ -3190,6 +3197,32 @@ fn row_to_api_token(row: &tokio_postgres::Row) -> ApiTokenRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WI#1326 negative control: an unrecognised persisted status (e.g. the
+    /// hand-planted "banana" row) must not read back as an active job.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn test_parse_job_state_unknown_status_is_terminal() {
+        let known = [
+            ("pending", JobState::Pending),
+            ("in_progress", JobState::InProgress),
+            ("completed", JobState::Completed),
+            ("submitted", JobState::Submitted),
+            ("accepted", JobState::Accepted),
+            ("failed", JobState::Failed),
+            ("stuck", JobState::Stuck),
+            ("cancelled", JobState::Cancelled),
+        ];
+        for (raw, expected) in known {
+            assert_eq!(parse_job_state(raw), expected); // safety: test-only assertion
+        }
+        for raw in ["banana", "", "PENDING", "shipped"] {
+            let state = parse_job_state(raw);
+            assert_eq!(state, JobState::Failed); // safety: test-only assertion
+            assert!(state.is_terminal()); // safety: test-only assertion
+            assert!(!state.is_active()); // safety: test-only assertion
+        }
+    }
 
     #[test]
     fn test_conversation_summary_has_channel_field() {

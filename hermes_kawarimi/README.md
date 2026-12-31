@@ -235,16 +235,24 @@ cancelling it fails with "no active scheduler runtime", restarting it tries to
 dispatch a worker for work that was never LunarWing's, and a `pending` or
 `in_progress` card would look schedulable forever. Imported cards are history —
 visible to `get_job` (the job detail view) and to job analytics, inert to the
-scheduler.
+scheduler. The gateway enforces that rule independently of the stored status:
+for a `source='hermes'` row the detail view offers no prompt or restart
+controls and prompt/cancel/restart are rejected with 409, even if the card was
+imported as `pending` or `in_progress` (WI#1326).
 
 **Statuses collapse onto LunarWing's state machine**, which has no
 triage/review/blocked: `triage`/`todo`/`scheduled`/`ready` → `pending`,
 `running` → `in_progress`, `blocked` → `stuck`, `review`/`done` →
-`completed`, `archived` → `cancelled`, and an unknown status → `pending`.
-`success` is set only for a card that has finished (true for `completed`,
-false for `failed`/`cancelled`/`stuck`) and stays NULL while a card is open —
-a NULL reads as "not yet decided", which is what the source means. The
-original status is always in the job's `hermes_task` event.
+`completed`, `archived` → `cancelled`. An unknown status — or an empty one —
+is never mapped to an active state: it imports as terminal `failed` history
+and the report carries a warning naming the card (`kanban: task <id>:
+unknown status ...`). Pending, InProgress and Stuck are live states in the
+daemon, so a fallback to `pending` would turn a newer-schema or tampered card
+into a promptable, un-cancellable job with no scheduler runtime behind it
+(WI#1326). `success` is set only for a card that has finished (true for
+`completed`, false for `failed`/`cancelled`/`stuck`) and stays NULL while a
+card is open — a NULL reads as "not yet decided", which is what the source
+means. The original status is always in the job's `hermes_task` event.
 
 **The event trail is replaced, not appended.** A re-import deletes the job's
 `job_events` rows and rewrites them, so repeating an import cannot duplicate a
