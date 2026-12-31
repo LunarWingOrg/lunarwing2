@@ -607,7 +607,7 @@ fn build_additional_params(
     if let Some(stops) = stop_sequences {
         params.insert("stop".to_string(), serde_json::json!(stops));
     }
-    (!params.is_empty()).then(|| serde_json::Value::Object(params))
+    (!params.is_empty()).then_some(serde_json::Value::Object(params))
 }
 
 /// Build a rig-core CompletionRequest from our internal types.
