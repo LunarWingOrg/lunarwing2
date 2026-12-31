@@ -193,6 +193,29 @@ until the operator supplies the prerequisites above. The case 6 configuration
 refusal and cases 1 and 4's unenrolled local observations remain the only
 evidence recorded so far.
 
+## Prerequisite recheck — 2026-12-31T18:10Z
+
+Read-only recheck by SweetieBot before the next live attempt. Nothing was
+changed: no tenant configuration, service, container or image was modified, and
+this recheck grants no test, rollback or rollout authorization. The state is
+unchanged from the 03:10Z check; only the registry tenant set and the host
+peer's restart differ.
+
+| Prerequisite | State at recheck | Evidence |
+|---|---|---|
+| Authorized disposable tenant opted into NetBird | missing | `/etc/lunarwing/ports.json` now lists three tenants (`kawarimi-rehearsal`, `kawarimi-rehearsal2`, `scootaloo`); `antelope` is no longer present. Their `SANDBOX_NETWORK` is `none` (one) or `proxy-enforced` (two), and none sets any `SANDBOX_TUNNEL_*` value. No tenant is authorized as a disposable NetBird test tenant. |
+| Isolated NetBird management service | missing | No management, signal or relay listener on 443, 33073, 33080 or 3478 (TCP or UDP; no process on 10000 either), no `netbird-server` image in the rootless, root or tenant stores, and no management container. The host's one enrolled peer (client 0.83.1, state refreshed 14:24Z) stays outside the test. |
+| Enrollment access (reusable setup key) | missing | No reusable setup-key file is present and no `LUNARWING_E2E_*` or `SANDBOX_TUNNEL_NETBIRD_SETUP_KEY` value is set. No admin token is available to mint one. |
+| Compatible 0.85.0 peer | missing | Only the local unenrolled 0.85.0 image exists; no enrolled compatible peer is available. |
+| Mixed-version 0.82.0 peer | missing | Only the unenrolled 0.82.0 upstream image exists; no enrolled 0.82.0 peer or `nft`-capable derivative is available. |
+| Digest-pinned image with `nft` and provider tools | missing | The only NetBird images remain the upstream 0.85.0 (`sha256:a67bb1e4…`, image ID `960b9411…`) and 0.82.0 (`sha256:eca5b274…`, image ID `2c52110e…`). A read-only `podman run --rm --network none` check confirmed `nft` is absent from both; `iptables` and `apk` remain present. No derivative image exists in any store. |
+| Approval for the rollback opt-out | not granted | No tenant-owner approval is recorded for the case 6 rollback exercise. |
+
+The per-case blocking table above is unchanged: cases 1–5 and the live rollback
+portion of case 6 remain blocked on the same operator prerequisites, and
+rollout stays on hold. The two short-lived inspection containers exited with
+`--rm`; nothing was left running.
+
 ## Rollout recommendation (separate from any deployment decision)
 
 **Do not roll out yet.** The unenrolled 0.85.0 client reported the requested
