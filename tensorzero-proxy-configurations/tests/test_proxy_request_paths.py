@@ -22,6 +22,7 @@ from pathlib import Path
 import threading
 import unittest
 from unittest import mock
+import urllib.parse
 import urllib.request
 
 
@@ -59,6 +60,11 @@ UPSTREAM_SHAPES = (
     ("mount", "/tz", ""),
     ("mount-suffixed", "/tz", "/openai/v1"),
 )
+
+# The upstream endpoint a mounted gateway publishes when its mount already
+# contains the surface: the full prefix must survive in front of every route.
+FULL_PREFIX_MOUNT = "/tz/openai"
+FULL_PREFIX_UPSTREAM = FULL_PREFIX_MOUNT + "/openai/v1"
 
 
 def daemon_chat_url(base_url: str) -> str:
@@ -246,6 +252,57 @@ class UpstreamPathJoinTests(unittest.TestCase):
             "https://tz.example.test/openai/v1/models?path=/openai",
         )
 
+    def test_configured_query_value_never_reads_as_a_path_suffix(self):
+        """Suffix handling applies to the parsed path only."""
+        for mode in ("cli", "env"):
+            with self.subTest(mode=mode):
+                with configured_upstream(mode, "http://openai?next=/openai/v1"):
+                    self.assertEqual(
+                        proxy.upstream_path(proxy.TENSORZERO_URL, "/v1/models"),
+                        "http://openai/openai/v1/models?next=/openai/v1",
+                    )
+
+    def test_host_survives_the_join_without_dns(self):
+        """A single-label host needs no DNS: assert it before sending."""
+        for mode in ("cli", "env"):
+            with self.subTest(mode=mode):
+                with configured_upstream(mode, "http://openai"):
+                    joined = proxy.upstream_path(proxy.TENSORZERO_URL, "/models?x=1")
+                parsed = urllib.parse.urlsplit(joined)
+                self.assertEqual(parsed.netloc, "openai")
+                self.assertEqual(parsed.path, "/openai/v1/models")
+                self.assertEqual(parsed.query, "x=1")
+
+    def test_full_prefix_upstream_keeps_every_segment(self):
+        """A mount that already contains the surface keeps its full prefix."""
+        upstream = f"https://tz.example.test{FULL_PREFIX_UPSTREAM}"
+        for target, route in (
+            ("/v1" + MODELS_ROUTE, MODELS_ROUTE),
+            (MODELS_ROUTE, MODELS_ROUTE),
+            ("/openai/v1" + MODELS_ROUTE, MODELS_ROUTE),
+            ("/v1" + CHAT_ROUTE, CHAT_ROUTE),
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    proxy.upstream_path(upstream, target), upstream + route
+                )
+
+    def test_short_openai_upstream_still_gets_the_version_segment(self):
+        self.assertEqual(
+            proxy.upstream_path("https://tz.example.test/openai", "/models"),
+            "https://tz.example.test/openai/v1/models",
+        )
+
+    def test_configured_and_incoming_queries_join_once(self):
+        self.assertEqual(
+            proxy.upstream_path("https://tz.example.test?a=1", "/v1/models?b=2"),
+            "https://tz.example.test/openai/v1/models?a=1&b=2",
+        )
+        self.assertEqual(
+            proxy.upstream_path("https://tz.example.test/openai/v1?a=1", "/models"),
+            "https://tz.example.test/openai/v1/models?a=1",
+        )
+
     def test_only_a_whole_version_segment_is_stripped(self):
         self.assertEqual(
             proxy.upstream_path("https://tz.example.test", "/v1beta/models"),
@@ -309,6 +366,23 @@ class ProxiedRequestPathTests(unittest.TestCase):
                     post(f"{listener}/v1beta{CHAT_ROUTE}")
             self.assertEqual(raised.exception.code, 404)
             self.assertEqual(upstream.paths, [f"/openai/v1/v1beta{CHAT_ROUTE}"])
+
+    def test_full_prefix_upstream_receives_the_full_prefix(self):
+        """The recording fixture mounts /tz/openai and is configured with it."""
+        for mode in ("cli", "env"):
+            for target, route in (
+                ("/v1" + MODELS_ROUTE, MODELS_ROUTE),
+                ("/v1" + CHAT_ROUTE, CHAT_ROUTE),
+            ):
+                with self.subTest(mode=mode, target=target):
+                    with RecordingUpstream(FULL_PREFIX_MOUNT) as upstream:
+                        configured = upstream.root + FULL_PREFIX_UPSTREAM
+                        with running_proxy() as listener, configured_upstream(
+                            mode, configured
+                        ):
+                            request = fetch if target.endswith(MODELS_ROUTE) else post
+                            self.assertEqual(request(listener + target), 200)
+                        self.assertEqual(upstream.paths, [upstream.canonical(route)])
 
 
 class ProxyDisabledControlTests(unittest.TestCase):
