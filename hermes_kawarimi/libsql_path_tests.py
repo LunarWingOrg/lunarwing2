@@ -25,7 +25,24 @@ def _postgres_env(**overrides: str) -> dict[str, str]:
 
 
 def _libsql_env(**overrides: str) -> dict[str, str]:
-    env = _postgres_env(DATABASE_BACKEND="libsql", LIBSQL_PATH="/srv/t/lunarwing.db")
+    """A libSQL env as mt-admin renders one: backend, path and the marker.
+
+    ``LUNARWING_MT_DATABASE_BACKEND`` is what makes it deliberately provisioned
+    (ic/scripts/mt-admin-lib/06-env-generation.sh); drop it to get the
+    unprovisioned shape that must stay refused.
+    """
+    env = _postgres_env(
+        DATABASE_BACKEND="libsql",
+        LIBSQL_PATH="/srv/t/lunarwing.db",
+        LUNARWING_MT_DATABASE_BACKEND="libsql-local",
+    )
+    env.update(overrides)
+    return env
+
+
+def _unprovisioned_libsql_env(**overrides: str) -> dict[str, str]:
+    env = _libsql_env()
+    del env[libsql_path.PROVISIONED_MARKER]
     env.update(overrides)
     return env
 
@@ -58,12 +75,34 @@ class ClassifyTest(unittest.TestCase):
         self.assertIn("require DATABASE_BACKEND=postgres", reason)
         self.assertIn("not the canonical", reason)
 
-    def test_runtime_libsql_aliases_are_local(self) -> None:
+    def test_provisioned_libsql_is_local(self) -> None:
+        self.assertEqual(
+            libsql_path.classify(_libsql_env()), libsql_path.LIBSQL_LOCAL
+        )
+
+    def test_provisioned_marker_is_required_for_local(self) -> None:
+        """Only mt-admin's deliberate choice makes a libSQL env importable."""
+        self.assertEqual(
+            libsql_path.classify(_unprovisioned_libsql_env()), libsql_path.UNKNOWN
+        )
+        for raw in ("postgres", "", "libsql", "LIBSQL-LOCAL"):
+            with self.subTest(marker=raw):
+                env = _libsql_env()
+                env[libsql_path.PROVISIONED_MARKER] = raw
+                self.assertEqual(libsql_path.classify(env), libsql_path.UNKNOWN)
+
+    def test_runtime_libsql_aliases_are_local_only_when_provisioned(self) -> None:
         for raw in ("libsql", "turso", "sqlite"):
             with self.subTest(raw=raw):
                 self.assertEqual(
                     libsql_path.classify(_libsql_env(DATABASE_BACKEND=raw)),
                     libsql_path.LIBSQL_LOCAL,
+                )
+                self.assertEqual(
+                    libsql_path.classify(
+                        _unprovisioned_libsql_env(DATABASE_BACKEND=raw)
+                    ),
+                    libsql_path.UNKNOWN,
                 )
 
     def test_replica_url_wins_over_the_backend_field(self) -> None:
@@ -107,22 +146,35 @@ class PostgresAcceptanceTest(unittest.TestCase):
 
 
 class RefusalTest(unittest.TestCase):
-    def test_local_libsql_is_refused_with_the_legacy_reason(self) -> None:
-        reason = libsql_path.refusal(_libsql_env()) or ""
+    def test_provisioned_libsql_is_accepted(self) -> None:
+        self.assertIsNone(libsql_path.refusal(_libsql_env()))
+        self.assertTrue(libsql_path.assess(_libsql_env()).supported)
+
+    def test_unprovisioned_libsql_is_refused(self) -> None:
+        reason = libsql_path.refusal(_unprovisioned_libsql_env()) or ""
         self.assertIn("require DATABASE_BACKEND=postgres", reason)
-        self.assertIn("libSQL tenants are unsupported", reason)
+        self.assertIn("not the canonical", reason)
 
     def test_remote_replica_is_refused(self) -> None:
         env = _libsql_env(LIBSQL_URL="libsql://example.turso.io")
         reason = libsql_path.refusal(env) or ""
         self.assertIn("remote replicas", reason)
 
+    def test_remote_replica_is_refused_even_when_provisioned(self) -> None:
+        """mt-admin provisions no replica, so a marked replica env is refused."""
+        env = _libsql_env(LIBSQL_URL="libsql://example.turso.io")
+        reason = libsql_path.refusal(env) or ""
+        self.assertIn("remote replicas", reason)
+        self.assertFalse(libsql_path.assess(env).supported)
+
     def test_remote_replica_on_a_postgres_env_is_still_refused(self) -> None:
         reason = libsql_path.refusal(_postgres_env(LIBSQL_URL="libsql://x")) or ""
         self.assertIn("remote replicas", reason)
 
     def test_refusal_counts_the_open_prerequisites(self) -> None:
-        assessment = libsql_path.assess(_libsql_env())
+        assessment = libsql_path.assess(
+            _libsql_env(LIBSQL_URL="libsql://x", LIBSQL_AUTH_TOKEN="t")
+        )
         self.assertFalse(assessment.supported)
         reason = assessment.refusal or ""
         self.assertIn(f"{len(assessment.gaps)} prerequisite(s) still open", reason)
@@ -130,7 +182,7 @@ class RefusalTest(unittest.TestCase):
     def test_force_does_not_change_the_classification(self) -> None:
         # The env decides, not the flag: preflight passes --force and reuses
         # the tenant's existing env, which is what this assessment reads.
-        self.assertFalse(libsql_path.assess(_libsql_env()).supported)
+        self.assertFalse(libsql_path.assess(_unprovisioned_libsql_env()).supported)
 
 
 class VectorIndexDimensionTest(unittest.TestCase):
@@ -206,10 +258,8 @@ class ParityTest(unittest.TestCase):
                         EMBEDDING_ENABLED=enabled, EMBEDDING_DIMENSION=dim
                     )
                     assessment = libsql_path.assess(env)
-                    self.assertFalse(assessment.supported)
                     self.assertIsNone(assessment.vector_dimension)
                     self.assertEqual(assessment.parity_errors, [])
-                    self.assertNotIn("EMBEDDING_", assessment.refusal)
 
     def test_importer_only_opt_in_is_flagged(self) -> None:
         for raw in ("yes", "ON", " true ", "1 "):
@@ -239,14 +289,30 @@ class ParityTest(unittest.TestCase):
                 assessment = libsql_path.assess(env)
                 self.assertEqual(assessment.vector_dimension, 1024)
                 self.assertEqual(len(assessment.parity_errors), 1)
-                self.assertIn("libsql_vector_idx", assessment.refusal)
-                self.assertIn("1024", assessment.refusal)
-                self.assertIn("384", assessment.refusal)
+                self.assertIn("libsql_vector_idx", assessment.parity_errors[0])
+                self.assertIn("1024", assessment.parity_errors[0])
+                self.assertIn("384", assessment.parity_errors[0])
 
     def test_migration_uses_model_name_verbatim(self) -> None:
         env = _libsql_env(EMBEDDING_ENABLED="true", EMBEDDING_MODEL=" all-minilm ")
         self.assertEqual(libsql_path.vector_index_dimension(env), 1536)
-        self.assertIn("384", libsql_path.refusal(env))
+
+    def test_parity_never_refuses_a_provisioned_tenant(self) -> None:
+        """A mismatch is a reported warning: the writer leaves vectors NULL."""
+        for overrides in (
+            {"EMBEDDING_ENABLED": "yes"},
+            {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"},
+            {
+                "EMBEDDING_ENABLED": "true",
+                "EMBEDDING_MODEL": "mxbai-embed-large",
+                "EMBEDDING_DIMENSION": "3_84",
+            },
+        ):
+            with self.subTest(overrides=overrides):
+                assessment = libsql_path.assess(_libsql_env(**overrides))
+                self.assertTrue(assessment.supported)
+                self.assertIsNone(assessment.refusal)
+                self.assertEqual(len(assessment.parity_errors), 1)
 
     def test_matching_fallback_is_not_a_mismatch(self) -> None:
         for raw in ("3_84", "abc"):
@@ -264,17 +330,18 @@ class ParityTest(unittest.TestCase):
             with self.subTest(value=value):
                 env = _libsql_env(EMBEDDING_ENABLED="1", EMBEDDING_DIMENSION=str(value))
                 assessment = libsql_path.assess(env)
+                errors = " ".join(assessment.parity_errors)
                 if value <= 65536:
                     self.assertEqual(assessment.vector_dimension, value)
                     self.assertEqual(assessment.parity_errors, [])
                 elif value <= maximum:
                     self.assertEqual(assessment.vector_dimension, value)
-                    self.assertIn("ensure_vector_index", assessment.refusal)
-                    self.assertIn("1..=65536", assessment.refusal)
+                    self.assertIn("ensure_vector_index", errors)
+                    self.assertIn("1..=65536", errors)
                 else:
                     self.assertEqual(assessment.vector_dimension, 1536)
-                    self.assertIn("does not match", assessment.refusal)
-                    self.assertNotIn("1..=65536", assessment.refusal)
+                    self.assertIn("does not match", errors)
+                    self.assertNotIn("1..=65536", errors)
 
     def test_matching_explicit_dimension_is_not_flagged(self) -> None:
         env = {
@@ -317,6 +384,7 @@ class LoaderIntegrationTest(unittest.TestCase):
     """The loader must refuse through libsql_path, before it provisions."""
 
     def _libsql_env(self) -> dict[str, str]:
+        """A libSQL env mt-admin never provisioned (no marker)."""
         return {
             "DATABASE_BACKEND": "libsql",
             "LIBSQL_PATH": "/srv/t/lunarwing.db",
@@ -324,12 +392,22 @@ class LoaderIntegrationTest(unittest.TestCase):
             "LUNARWING_OWNER_ID": "owner",
         }
 
-    def test_check_tenant_env_refuses_local_libsql(self) -> None:
+    def _provisioned_libsql_env(self) -> dict[str, str]:
+        env = self._libsql_env()
+        env[libsql_path.PROVISIONED_MARKER] = "libsql-local"
+        return env
+
+    def test_check_tenant_env_refuses_unprovisioned_libsql(self) -> None:
         from hermes_kawarimi import loader
 
         reason = loader._check_tenant_env(self._libsql_env()) or ""
         self.assertIn("require DATABASE_BACKEND=postgres", reason)
-        self.assertIn("libSQL tenants are unsupported", reason)
+        self.assertIn("not the canonical", reason)
+
+    def test_check_tenant_env_accepts_a_provisioned_libsql_tenant(self) -> None:
+        from hermes_kawarimi import loader
+
+        self.assertIsNone(loader._check_tenant_env(self._provisioned_libsql_env()))
 
     def test_check_tenant_env_still_requires_the_postgres_keys(self) -> None:
         from hermes_kawarimi import loader
@@ -372,6 +450,29 @@ class LoaderIntegrationTest(unittest.TestCase):
             loader.preflight(ImportPlan(tenant="kageho", force=True, apply=True))
         self.assertNotIn("EMBEDDING_", str(refusal.exception))
 
+    def test_preflight_refuses_a_provisioned_replica_on_reuse(self) -> None:
+        """A remote replica is refused before anything is provisioned."""
+        import os
+        from unittest import mock
+
+        from hermes_kawarimi import loader
+        from hermes_kawarimi.config import ImportPlan
+
+        env = self._provisioned_libsql_env()
+        env["LIBSQL_URL"] = "libsql://example.turso.io"
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(
+                loader.secrets_ops, "ensure_dependencies", return_value=True
+            ),
+            mock.patch.object(
+                loader.secrets_ops, "list_tenants", return_value=["kageho"]
+            ),
+            mock.patch.object(loader.secrets_ops, "parse_tenant_env", return_value=env),
+            self.assertRaisesRegex(loader.ImportError_, "remote replicas"),
+        ):
+            loader.preflight(ImportPlan(tenant="kageho", force=True, apply=True))
+
 
 class PrerequisiteTest(unittest.TestCase):
     """Every gap must name what has to change, not just that it is unsupported."""
@@ -381,14 +482,15 @@ class PrerequisiteTest(unittest.TestCase):
         self.assertIn("06-env-generation.sh", joined)
         self.assertIn("start-pg", joined)
 
-    def test_provisioning_gaps_remain_open(self) -> None:
-        """mt-admin still renders PostgreSQL, so a managed libSQL tenant cannot exist."""
+    def test_provisioning_gaps_are_closed_for_a_local_tenant(self) -> None:
+        """mt-admin provisions libsql-local, so a local tenant has no gaps."""
         from hermes_kawarimi import libsql_store
 
-        self.assertGreaterEqual(len(libsql_path.PROVISION_GAPS), 3)
-        env = _libsql_env()
-        self.assertIn("mt-admin", " ".join(libsql_path.assess(env).gaps))
+        self.assertEqual(libsql_path.assess(_libsql_env()).gaps, [])
         self.assertTrue(callable(libsql_store.populate))
+
+    def test_a_local_tenant_is_not_asked_for_replica_prerequisites(self) -> None:
+        self.assertEqual(libsql_path.replica_gaps(_libsql_env()), [])
 
     def test_write_gaps_no_longer_claim_the_driver_or_the_index_are_missing(self) -> None:
         """libsql_store writes through the driver that maintains libsql_vector_idx."""
@@ -417,7 +519,7 @@ class PrerequisiteTest(unittest.TestCase):
         assessment = libsql_path.assess(env)
         self.assertEqual(assessment.vector_dimension, 384)
         self.assertEqual(assessment.parity_errors, [])
-        self.assertGreaterEqual(len(assessment.gaps), len(libsql_path.PROVISION_GAPS))
+        self.assertEqual(assessment.gaps, [])
 
 
 if __name__ == "__main__":

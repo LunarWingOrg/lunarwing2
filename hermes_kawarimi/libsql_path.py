@@ -1,30 +1,32 @@
-"""The managed libSQL import path: what it needs, and why it is still refused.
+"""The managed libSQL import path: what it needs, and what is still refused.
 
-The importer supports PostgreSQL only. This module reports the outstanding
-prerequisites and any differences between the importer's embedding settings
-and the libSQL migration.
+The importer populates PostgreSQL and **deliberately provisioned** libSQL-local
+tenants. It refuses everything else, and this module is the single place that
+classifies a tenant env and lists what is still missing.
 
-Three independent prerequisites gate a managed libSQL import:
+Three independent prerequisites gated a managed libSQL import:
 
-1. **Provisioning.** ``mt-admin`` has no backend choice. ``06-env-generation.sh``
-   renders ``DATABASE_BACKEND=postgres`` and a PostgreSQL ``DATABASE_URL``
-   unconditionally, and the only database lifecycle verbs (``start-pg`` /
-   ``stop-pg``) are PostgreSQL-only, so no managed tenant can be created with a
-   libSQL backend.
-2. **Vector-index-compatible writes — closed.** With embeddings enabled, the
+1. **Provisioning — closed.** ``mt-admin`` now takes
+   ``add-tenant --database-backend {postgres,libsql-local}`` (WI#1318). The
+   choice is recorded in the port registry, ``06-env-generation.sh`` renders
+   ``DATABASE_BACKEND=libsql`` with a ``LIBSQL_PATH`` inside the tenant's own
+   state directory and no PostgreSQL credentials, and every PostgreSQL
+   lifecycle verb short-circuits for such a tenant. Because the daemon owns the
+   database file there is no ``start-pg`` equivalent: the populate window is
+   ``stop-writers`` + ``stop-tenant`` and nothing else.
+2. **Vector-index-compatible writes — closed.** With embeddings enabled the
    runtime sets up ``idx_memory_chunks_embedding`` over
    ``libsql_vector_idx(embedding)`` with an ``F32_BLOB(N)`` column during
    ``run_migrations()``, and the index checks vector dimensions on insert.
-   ``hermes_kawarimi.libsql_store`` now writes through the ``libsql`` driver
+   ``hermes_kawarimi.libsql_store`` writes through the ``libsql`` driver
    (declared and pinned for CI), which maintains that index, and binds exactly
    ``N * 4`` little-endian f32 bytes; a vector of the wrong dimension is left
    NULL for the runtime backfill instead of aborting the import.
-3. **Replica verification.** With the non-default ``libsql-remote-replica``
-   feature (WI#331), the driver delegates writes to the primary. The database
-   handle returned by ``LibSqlBackend::shared_db()`` can pull frames from it.
-   ``libsql_store.compare_replica`` compares selected fields in local files.
-   Delegated writes, independent synchronization and scoped search checks
-   after commit and restart remain open.
+3. **Replica verification — open.** A remote replica needs the non-default
+   ``libsql-remote-replica`` feature (WI#331) and writes delegated to the
+   primary; mt-admin provisions no such tenant and the importer refuses one it
+   finds. ``libsql_store.compare_replica`` compares selected fields in local
+   files only.
 
 Nothing here writes to a database. It classifies a tenant env and reports the
 blocking conditions, which keeps unsupported imports fail-closed.
@@ -54,12 +56,16 @@ LIBSQL_LOCAL = "libsql-local"
 LIBSQL_REMOTE = "libsql-remote"
 UNKNOWN = "unknown"
 
-# ic/src/config/database.rs::DatabaseBackend::from_str. The importer accepts
-# only the canonical "postgres" spelling: widening it to the runtime's other
-# aliases would populate a tenant whose dialect handling has never been
-# exercised, so anything else stays refused.
+# ic/src/config/database.rs::DatabaseBackend::from_str.
 _RUNTIME_POSTGRES = ("postgres", "postgresql", "pg")
 _RUNTIME_LIBSQL = ("libsql", "turso", "sqlite")
+
+# What mt-admin writes into lunarwing.env to record a deliberate choice
+# (ic/scripts/mt-admin-lib/06-env-generation.sh). Only a tenant carrying this
+# marker may be populated as libSQL; a libSQL env without it was never
+# provisioned for it and stays refused.
+PROVISIONED_MARKER = "LUNARWING_MT_DATABASE_BACKEND"
+PROVISIONED_LIBSQL = "libsql-local"
 
 # Prerequisites shared by local and replicated libSQL tenants.
 PROVISION_GAPS = (
@@ -101,8 +107,11 @@ class Assessment:
         # Parity is a libSQL concern only: PostgreSQL's V9 migration left
         # ``embedding`` as an unconstrained ``vector`` and dropped the HNSW
         # index, so a PostgreSQL tenant accepts any dimension the importer
-        # writes and must keep importing exactly as it does today.
-        return self.backend == POSTGRES
+        # writes and must keep importing exactly as it does today. The same
+        # holds for a deliberately provisioned libSQL-local tenant: a parity
+        # error is reported, but a mismatch is handled by leaving the affected
+        # vectors NULL for the runtime backfill rather than by refusing.
+        return self.backend in (POSTGRES, LIBSQL_LOCAL)
 
     @property
     def refusal(self) -> str | None:
@@ -110,7 +119,8 @@ class Assessment:
         if self.supported:
             return None
         parts = [
-            f"managed imports require DATABASE_BACKEND={POSTGRES}; refusing to populate"
+            f"managed imports require DATABASE_BACKEND={POSTGRES} or a tenant "
+            f"provisioned with {PROVISIONED_MARKER}={PROVISIONED_LIBSQL}; refusing to populate"
         ]
         if self.backend == LIBSQL_REMOTE:
             parts.append("libSQL remote replicas are unsupported")
@@ -130,21 +140,30 @@ class Assessment:
         return "; ".join(parts)
 
 
+def provisioned_backend(env: dict[str, str]) -> str:
+    """The backend mt-admin deliberately provisioned, or "" when it recorded none."""
+    return env.get(PROVISIONED_MARKER, "").strip()
+
+
 def classify(env: dict[str, str]) -> str:
     """Which backend the tenant env selects.
 
-    Deliberately stricter than the runtime's parser: only the canonical
-    ``postgres`` spelling is accepted, so an alias or an unparseable value is
-    reported as unsupported rather than silently populated.
+    ``LIBSQL_URL`` wins over the backend field: a replica is never guessed away.
+    A libSQL env is only ``LIBSQL_LOCAL`` when mt-admin recorded the deliberate
+    choice; any other libSQL env (an alias, a hand-written env, a tenant from
+    before WI#1318) is ``UNKNOWN`` and stays refused, because populating a
+    backend nobody provisioned is exactly the silent-wrong-target hazard this
+    module exists to prevent.
     """
     if env.get("LIBSQL_URL", "").strip():
-        # A replica URL is refused even on a PostgreSQL env: it is never guessed.
         return LIBSQL_REMOTE
     backend = env.get("DATABASE_BACKEND", POSTGRES).strip().lower()
     if backend == POSTGRES:
         return POSTGRES
     if backend in _RUNTIME_LIBSQL:
-        return LIBSQL_LOCAL
+        if provisioned_backend(env) == PROVISIONED_LIBSQL:
+            return LIBSQL_LOCAL
+        return UNKNOWN
     return UNKNOWN
 
 
@@ -238,7 +257,21 @@ def assess(env: dict[str, str]) -> Assessment:
         # A PostgreSQL tenant is supported; dimension parity is not a gate
         # there, so it is not computed and cannot change acceptance.
         return Assessment(backend=POSTGRES)
-    gaps = [] if backend == UNKNOWN else [*PROVISION_GAPS, *WRITE_GAPS]
+    if backend == LIBSQL_LOCAL:
+        # mt-admin provisioned it and libsql_store writes it through the driver
+        # that maintains the vector index, so a local tenant has no open
+        # prerequisite. Parity is still reported: the writer answers a mismatch
+        # by leaving the affected vectors NULL for the runtime backfill.
+        return Assessment(
+            backend=backend,
+            vector_dimension=vector_index_dimension(env),
+            gaps=[],
+            parity_errors=parity_errors(env),
+        )
+    # A remote replica keeps the provisioning and write prerequisites open
+    # (they are only closed for a local file); an unrecognised backend is
+    # refused on its own, without inventing prerequisites for it.
+    gaps = [*PROVISION_GAPS, *WRITE_GAPS] if backend == LIBSQL_REMOTE else []
     gaps.extend(replica_gaps(env))
     return Assessment(
         backend=backend,
