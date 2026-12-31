@@ -127,11 +127,13 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   `--start` and saving a plan are separate choices.
   The live path (psycopg2/root) is imported lazily so dry-run needs neither.
 - **Owner-scope continuity is inherent** (all rows minted under the tenant owner).
-- **PostgreSQL only.** mt-admin provisions PostgreSQL. Local libSQL,
-  non-canonical `DATABASE_BACKEND` values and `LIBSQL_URL` replicas are refused
-  before population, including on reuse. `hermes_kawarimi/libsql_path.py` owns
-  the classification and the list of open prerequisites, so the refusal stays
-  fail-closed and its reason shrinks as prerequisites land.
+- **Managed imports are PostgreSQL only.** mt-admin provisions PostgreSQL.
+  Local libSQL, non-canonical `DATABASE_BACKEND` values and `LIBSQL_URL`
+  replicas are refused before population, including on reuse.
+  `hermes_kawarimi/libsql_path.py` owns the classification and the list of open
+  prerequisites, so the refusal stays fail-closed and its reason shrinks as
+  prerequisites land — the writer prerequisite has landed, provisioning and
+  live verification have not.
 - **Secrets never on argv**; reuse the runtime-matching crypto; secret names
   validated (`^[a-zA-Z0-9_/-]+$`).
 - **Idempotent** re-import: deterministic `uuid5` + `ON CONFLICT DO UPDATE`
@@ -202,15 +204,21 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   tenants default to NULL vectors for runtime backfill once embeddings are
   enabled. Explicit tenant env settings can enable import-time embeddings.
   Invalid vectors and provider failures leave NULL vectors with a warning.
-- **Phase 2 — libSQL (open, #1318):** requires managed provisioning, a writer
-  compatible with the runtime vector index and verified replica sync. Traced in
-  `hermes_kawarimi/README.md` ("libSQL tenants"): mt-admin renders
-  `DATABASE_BACKEND=postgres` unconditionally and has no libSQL quiesce verb.
-  A libSQL writer must use the migration's dimension (`1..=65536`) and bind
-  `N * 4` little-endian f32 bytes for each non-NULL embedding. The vector
-  index checks dimensions on insert; standard `sqlite3` cannot maintain it.
-  NULL-agent upserts must match `idx_memory_documents_unique_path` using
-  `COALESCE(agent_id, '')`. Message timestamp ties use `rowid`.
+- **Phase 2 — libSQL (partly landed, #1318):** the writer now exists.
+  `hermes_kawarimi/libsql_store.py` populates a libSQL tenant through the
+  `libsql` driver, which maintains the runtime's `libsql_vector_idx()` index;
+  it binds `N * 4` little-endian f32 bytes per non-NULL embedding, leaves a
+  wrong-dimension vector NULL instead of letting the index abort the import,
+  inserts documents with `INSERT OR IGNORE` (the NULL-agent uniqueness is the
+  expression index `idx_memory_documents_unique_path`, which no column-list
+  `ON CONFLICT` can name), breaks message timestamp ties with `rowid`, and
+  reports row counts through `changes()` rather than the driver's accumulating
+  `rowcount`. `libsql_store.compare_replica` compares a fresh replica with the
+  committed primary by counts and per-document chunk ids and content.
+  Still open, and the reason managed imports stay refused: mt-admin renders
+  `DATABASE_BACKEND=postgres` unconditionally and has no libSQL quiesce verb,
+  and a replica tenant cannot be written through its primary. Traced in
+  `hermes_kawarimi/README.md` ("libSQL tenants").
 - **Remote replicas (open, #1318):** gate on `libsql-remote-replica` and use
   the configured replica connection to delegate writes to the primary.
   `LibSqlBackend::shared_db()` exposes `sync()` and `sync_until()` to pull
