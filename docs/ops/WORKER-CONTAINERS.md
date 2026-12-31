@@ -8231,5 +8231,18 @@ are separate records; no image is promoted and no tenant is changed by this
 branch. Rebuild and digest-based rollback instructions for the v2 image go to
 WI#1307 with the verified digests.
 
+**Local candidate-binary attempt (2026-12-31, not a substitute for the above).**
+A local build of the patched v2.7.0 tree was started to exercise the candidate
+binary end to end and did not finish: this host has bun 1.4.2 while upstream
+requires `bun@^1.4.4`, and after installing bun 1.4.4 the build's own
+`bun add` step hit the host's `/tmp` disk quota. The behaviour checks above were
+therefore run against the real v2.7.0 modules and the pinned generated client
+instead: the patched `packages/core` typechecks, the compiled-out helpers return
+no identity, no placeholder and no folded identity, both plugin stubs complete
+without touching their context, no `skills: true` remains, and the lane's
+TypeScript suites, the WI#369 `tsc --noEmit` gate and `sdk_surface_assert.ts`
+pass against that client. The image build itself must still be exercised by the
+protected pipeline.
+
 OpenCode v1 was re-checked: `v1.19.6` at `f4e363c82` is still the newest stable
 v1 tag, so that pin is retained unchanged.
