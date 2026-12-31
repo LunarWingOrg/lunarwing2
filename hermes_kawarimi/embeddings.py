@@ -56,6 +56,7 @@ def default_dimension_for_model(model: str) -> int:
     """
     return _KNOWN_DIMENSIONS.get(model, DEFAULT_DIMENSION)
 
+
 # Paths the runtime refuses to index (ic/src/workspace/document.rs). Imported
 # documents never use them, but a re-import of an agent that already had
 # engine state must not give those paths a chunk projection either.
