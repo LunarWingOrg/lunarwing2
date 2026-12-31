@@ -5,7 +5,13 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from hermes_kawarimi.cli import _dry_run_unreachable, _plan_from_args, _render_skills, build_parser
+from hermes_kawarimi.cli import (
+    _dry_run_unreachable,
+    _plan_from_args,
+    _planned_steps,
+    _render_skills,
+    build_parser,
+)
 from hermes_kawarimi.model import MappedSkill
 
 
@@ -23,6 +29,28 @@ def _skill_md(budget: int) -> str:
 
 
 class PlanFromArgsTest(unittest.TestCase):
+    def test_database_backend_wires_through(self) -> None:
+        plan = _plan(["import", "--tenant", "kageho", "--database-backend", "libsql-local"])
+        self.assertEqual(plan.database_backend, "libsql-local")
+
+    def test_database_backend_defaults_to_empty(self) -> None:
+        self.assertEqual(_plan(["import", "--tenant", "kageho"]).database_backend, "")
+
+    def test_planned_steps_name_the_postgres_window_by_default(self) -> None:
+        steps = _planned_steps(_plan(["import", "--tenant", "kageho"]))
+        joined = " ".join(steps)
+        self.assertIn("start-pg", joined)
+        self.assertIn("--database-backend postgres", joined)
+
+    def test_planned_steps_drop_start_pg_for_libsql(self) -> None:
+        steps = _planned_steps(
+            _plan(["import", "--tenant", "kageho", "--database-backend", "libsql-local"])
+        )
+        joined = " ".join(steps)
+        self.assertNotIn("start-pg", joined)
+        self.assertIn("libsql_vector_idx", joined)
+        self.assertIn("--database-backend libsql-local", joined)
+
     def test_worker_flags_wire_through(self) -> None:
         plan = _plan(
             [
