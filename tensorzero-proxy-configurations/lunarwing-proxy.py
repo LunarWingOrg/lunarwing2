@@ -57,15 +57,14 @@ def has_path_segment(path: str, segment: str) -> bool:
 
 
 def upstream_surface_suffix(path: str) -> str:
-    """Return the surface suffix ``path`` already ends with, else ``""``.
+    """Return the surface suffix of a slash-trimmed path, else ``""``.
 
     Only the parsed path is inspected: a configured upstream such as
     ``http://tz/openai?next=/openai/v1`` carries a query whose value must never
     be read as a path suffix.
     """
-    candidate = path.rstrip("/")
     for surface in UPSTREAM_SURFACES:
-        if candidate.endswith(surface):
+        if path.endswith(surface):
             return surface
     return ""
 
@@ -73,9 +72,9 @@ def upstream_surface_suffix(path: str) -> str:
 def parse_upstream(upstream: str) -> tuple[str, str, str]:
     """Split the configured upstream into (origin, mount path, query pairs).
 
-    The origin (scheme, userinfo, host, port) is preserved verbatim, any
-    reverse-proxy mount prefix stays on the path, and trailing slashes never
-    create an empty segment. The query is returned without its ``?``.
+    The origin (scheme, userinfo, host, port) is preserved verbatim and any
+    reverse-proxy mount prefix stays on the path. The query is returned
+    without its ``?``.
     """
     scheme, separator, remainder = upstream.partition("://")
     if not separator:
@@ -96,11 +95,14 @@ def split_upstream(upstream: str) -> tuple[str, str, str]:
     tensorzero_openai_base normalises it the same way).
     """
     authority, path, query = parse_upstream(upstream)
+    # Match and remove the suffix on the same path. A final slash in the
+    # configured query (e.g. ?prefix=/docs/) belongs to the selector.
+    path = path.rstrip("/")
     surface = upstream_surface_suffix(path)
     if surface:
-        path = path[: -len(surface)]
+        path = path[: -len(surface)].rstrip("/")
 
-    return authority + path.rstrip("/"), (OPENAI_SURFACE if surface else ""), query
+    return authority + path, (OPENAI_SURFACE if surface else ""), query
 
 
 def client_route(path: str) -> str:
@@ -247,6 +249,8 @@ class LunarWingProxyHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
         except Exception as e:
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
             self.send_response(500)
             self.end_headers()
             self.wfile.write(json.dumps({"error": str(e)}).encode())
@@ -300,7 +304,8 @@ class LunarWingProxyHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(out)
 
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", errors="replace")
+            with e:
+                error_body = e.read().decode("utf-8", errors="replace")
             self.log_message("❌ HTTP %d: %s", e.code, error_body[:200])
             self.send_response(e.code)
             self.send_header("Content-Type", "application/json")
@@ -351,7 +356,7 @@ def apply_configuration(args) -> None:
     """
     global TENSORZERO_URL, PROXY_PORT
 
-    TENSORZERO_URL = args.tensorzero.rstrip("/")
+    TENSORZERO_URL = args.tensorzero
     PROXY_PORT = args.port
 
 

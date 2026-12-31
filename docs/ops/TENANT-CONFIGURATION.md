@@ -193,17 +193,18 @@ whole `/v1` segment is dropped from a client path — `/v1beta/...` is forwarded
 unchanged under the surface. Isolated path coverage lives in
 `tensorzero-proxy-configurations/tests/test_proxy_request_paths.py`.
 
-Query strings are handled separately for the two sides, and a query in the
-configured `TENSORZERO_URL` is not the same thing as a query on an incoming
-request:
+The proxy trims trailing slashes from the configured **path** before matching
+`/openai/v1` or `/openai`. It preserves slashes in query values, including a
+value of `/`. When both URLs have queries, the configured pairs come first.
 
 | Where the query lives | Example | Upstream request |
 | --- | --- | --- |
-| Incoming request only (the supported case) | `TENSORZERO_URL=http://tz:3000`, client `GET /v1/models?limit=2` | `GET /openai/v1/models?limit=2` |
+| Incoming request only | `TENSORZERO_URL=http://tz:3000`, client `GET /v1/models?limit=2` | `GET /openai/v1/models?limit=2` |
 | Configured upstream only | `TENSORZERO_URL=http://tz:3000?tenant=a`, client `GET /v1/models` | `GET /openai/v1/models?tenant=a` |
 | Both | `TENSORZERO_URL=http://tz:3000?tenant=a`, client `GET /v1/models?limit=2` | `GET /openai/v1/models?tenant=a&limit=2` |
+| Both, trailing path slashes | `TENSORZERO_URL=http://tz:3000/tz/openai/v1//?tenant=a`, client `GET /v1/models?limit=2` | `GET /tz/openai/v1/models?tenant=a&limit=2` |
+| Both, trailing query slash | `TENSORZERO_URL=http://tz:3000/tz/openai?prefix=/docs/`, client `POST /v1/chat/completions?limit=2` | `POST /tz/openai/v1/chat/completions?prefix=/docs/&limit=2` |
 
-Configured pairs come first, then the incoming ones, joined with a single `?`.
 Keep per-tenant selectors out of `TENSORZERO_URL` if you can: mt-admin copies
 that URL verbatim into `env/proxy.env`, so a `?` in it has to survive an
 `EnvironmentFile=` line and the OpenRC `env-exec --env-file` boundary.

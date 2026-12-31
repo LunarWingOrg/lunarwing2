@@ -16,12 +16,15 @@ No tenant, init service or provider is involved.
 import contextlib
 import http.server
 import importlib.util
+from itertools import product
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import unittest
 from unittest import mock
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -65,6 +68,20 @@ UPSTREAM_SHAPES = (
 # contains the surface: the full prefix must survive in front of every route.
 FULL_PREFIX_MOUNT = "/tz/openai"
 FULL_PREFIX_UPSTREAM = FULL_PREFIX_MOUNT + "/openai/v1"
+
+
+def direct_daemon_base(upstream: str) -> str:
+    """Use mt-admin's proxy-disabled default, passing the URL as data."""
+    root = Path(__file__).resolve().parents[2]
+    return subprocess.check_output(
+        [
+            "bash", "-euc", 'source "$1"\ntensorzero_openai_base "$2"',
+            "proxy-test", root / "ic/scripts/mt-admin-lib/06-env-generation.sh", upstream,
+        ],
+        env={"PATH": os.defpath},
+        text=True,
+        timeout=5,
+    ).rstrip("\n")
 
 
 def daemon_chat_url(base_url: str) -> str:
@@ -238,7 +255,9 @@ class UpstreamPathJoinTests(unittest.TestCase):
             "https://tz.example.test/",
             "https://tz.example.test//",
             "https://tz.example.test/openai/v1/",
+            "https://tz.example.test/openai/v1//",
             "https://tz.example.test/openai",
+            "https://tz.example.test/openai//",
         ):
             with self.subTest(upstream=upstream):
                 self.assertEqual(
@@ -357,15 +376,52 @@ class ProxiedRequestPathTests(unittest.TestCase):
                 upstream.paths, [f"{upstream.canonical(MODELS_ROUTE)}?limit=2"]
             )
 
+    def test_trailing_slashes_are_trimmed_only_from_the_upstream_path(self):
+        cases = (
+            ("//", "tenant=a"),
+            ("", "prefix=/docs/"),
+            ("", "prefix=/"),
+            ("//", "prefix=/docs/"),
+        )
+        with RecordingUpstream("/tz") as upstream, running_proxy() as listener:
+            base = f"{listener}/v1"
+            for mode, surface, (slashes, query) in product(
+                ("cli", "env"), ("/openai/v1", "/openai"), cases
+            ):
+                configured = f"{upstream.root}/tz{surface}{slashes}?{query}"
+                with self.subTest(mode=mode, upstream=configured), configured_upstream(
+                    mode, configured
+                ):
+                    upstream.paths.clear()
+                    self.assertEqual(fetch(daemon_models_url(base) + "?limit=2"), 200)
+                    self.assertEqual(post(daemon_chat_url(base) + "?limit=2"), 200)
+                    # The fixture accepts any query, so a 200 alone can hide a
+                    # changed selector such as prefix=/ becoming prefix=.
+                    self.assertEqual(
+                        upstream.paths,
+                        [
+                            f"{upstream.canonical(MODELS_ROUTE)}?{query}&limit=2",
+                            f"{upstream.canonical(CHAT_ROUTE)}?{query}&limit=2",
+                        ],
+                    )
+
     def test_unexpected_path_is_not_silently_accepted(self):
         with RecordingUpstream("") as upstream:
             with running_proxy() as listener, configured_upstream(
                 "cli", upstream.root
             ):
-                with self.assertRaises(urllib.error.HTTPError) as raised:
-                    post(f"{listener}/v1beta{CHAT_ROUTE}")
-            self.assertEqual(raised.exception.code, 404)
-            self.assertEqual(upstream.paths, [f"/openai/v1/v1beta{CHAT_ROUTE}"])
+                # POST passes through the upstream 404; GET maps it to 500.
+                for request, route, status in (
+                    (post, CHAT_ROUTE, 404),
+                    (fetch, MODELS_ROUTE, 500),
+                ):
+                    with self.subTest(route=route):
+                        upstream.paths.clear()
+                        with self.assertRaises(urllib.error.HTTPError) as raised:
+                            request(f"{listener}/v1beta{route}")
+                        with raised.exception as error:
+                            self.assertEqual(error.code, status)
+                        self.assertEqual(upstream.paths, [f"/openai/v1/v1beta{route}"])
 
     def test_full_prefix_upstream_receives_the_full_prefix(self):
         """The recording fixture mounts /tz/openai and is configured with it."""
@@ -386,15 +442,14 @@ class ProxiedRequestPathTests(unittest.TestCase):
 
 
 class ProxyDisabledControlTests(unittest.TestCase):
-    """Proxy-disabled and explicit-override bases keep working unchanged."""
+    """Direct requests use mt-admin's base. test-add-tenant-env-flags.sh covers overrides."""
 
     def test_direct_upstream_base_reaches_canonical_upstream(self):
         for label, mount, suffix in UPSTREAM_SHAPES:
             with self.subTest(shape=label):
                 with RecordingUpstream(mount) as upstream:
-                    # mt-admin's tensorzero_openai_base derivation for a
-                    # proxy-disabled tenant, and an explicit --llm-base-url.
-                    base = upstream.root + mount + "/openai/v1"
+                    base = direct_daemon_base(upstream.root + mount + suffix)
+                    self.assertEqual(base, upstream.root + mount + "/openai/v1")
                     self.assertEqual(post(daemon_chat_url(base)), 200)
                     self.assertEqual(fetch(daemon_models_url(base)), 200)
                     self.assertEqual(
