@@ -184,12 +184,44 @@ class LockDeltaTests(unittest.TestCase):
         )
         build_script = (ROOT / ".gitlab/scripts/build-worker-image.sh").read_text(encoding="utf-8")
         self.assertIn(f"{patch}\n", build_script)
-        # The patch is applied after the WI#477 patch it builds on; it must
-        # still be ordered after it in the Dockerfile.
-        self.assertLess(
-            dockerfile.index("wi477-request-events.patch"),
-            dockerfile.index("wi1327-merge-tool-results.patch"),
+        # The patch is applied after the WI#477 patch it builds on. Compare
+        # the apply commands themselves (BNQ-2), not the first filename
+        # mention, so swapping the two RUN steps fails even when the COPY
+        # lines stay in order.
+        self._assert_patch_apply_order(dockerfile)
+
+    def _assert_patch_apply_order(self, dockerfile: str) -> None:
+        commands = (
+            "git -C /build/pebble apply --check /tmp/wi477-request-events.patch",
+            "git -C /build/pebble apply /tmp/wi477-request-events.patch",
+            "git -C /build/pebble apply --check /tmp/wi1327-merge-tool-results.patch",
+            "git -C /build/pebble apply /tmp/wi1327-merge-tool-results.patch",
         )
+        positions = []
+        for command in commands:
+            self.assertIn(command, dockerfile)
+            positions.append(dockerfile.index(command))
+        self.assertEqual(positions, sorted(positions))
+
+    def test_wi1327_patch_order_guard_rejects_swapped_apply_steps(self):
+        # BNQ-2 control: swapping only the two apply commands (COPY order
+        # unchanged) slipped past the old first-filename check; the
+        # command-order guard must reject that swap.
+        dockerfile = (ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8")
+        self._assert_patch_apply_order(dockerfile)
+        swapped = dockerfile.replace(
+            "git -C /build/pebble apply /tmp/wi477-request-events.patch",
+            "@@wi477-apply@@",
+        ).replace(
+            "git -C /build/pebble apply /tmp/wi1327-merge-tool-results.patch",
+            "git -C /build/pebble apply /tmp/wi477-request-events.patch",
+        ).replace(
+            "@@wi477-apply@@",
+            "git -C /build/pebble apply /tmp/wi1327-merge-tool-results.patch",
+        )
+        self.assertNotEqual(swapped, dockerfile)
+        with self.assertRaises(AssertionError):
+            self._assert_patch_apply_order(swapped)
 
     def test_matching_digest_does_not_authorize_package_addition(self):
         with tempfile.TemporaryDirectory() as temporary:
