@@ -1106,6 +1106,7 @@ mod tests {
     struct ScriptedCompletionModel {
         stream_items: Arc<Mutex<Option<Vec<ScriptedStreamItem>>>>,
         blocking_response: Arc<Mutex<Option<BlockingFixture>>>,
+        requests: Arc<Mutex<Vec<RigRequest>>>,
     }
 
     impl ScriptedCompletionModel {
@@ -1113,6 +1114,7 @@ mod tests {
             Self {
                 stream_items: Arc::new(Mutex::new(Some(items))),
                 blocking_response: Arc::new(Mutex::new(None)),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -1120,7 +1122,24 @@ mod tests {
             Self {
                 stream_items: Arc::new(Mutex::new(None)),
                 blocking_response: Arc::new(Mutex::new(Some(response))),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        fn record(&self, request: RigRequest) {
+            self.requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(request);
+        }
+
+        fn captured_request(&self) -> RigRequest {
+            self.requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .last()
+                .cloned()
+                .expect("scripted model should have captured a request")
         }
     }
 
@@ -1135,9 +1154,10 @@ mod tests {
 
         async fn completion(
             &self,
-            _request: RigRequest,
+            request: RigRequest,
         ) -> Result<rig_core::completion::CompletionResponse<Self::Response>, CompletionError>
         {
+            self.record(request);
             let response = self
                 .blocking_response
                 .lock()
@@ -1153,13 +1173,14 @@ mod tests {
 
         fn stream(
             &self,
-            _request: RigRequest,
+            request: RigRequest,
         ) -> impl std::future::Future<
             Output = Result<
                 RigStreamingCompletionResponse<Self::StreamingResponse>,
                 CompletionError,
             >,
         > + Send {
+            self.record(request);
             let items = self
                 .stream_items
                 .lock()
