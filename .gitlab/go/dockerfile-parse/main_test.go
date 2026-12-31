@@ -9,7 +9,7 @@ import (
 const validDockerfile = `FROM example.invalid/bun AS builder
 COPY scripts/compile_out_remote_tunnel.py /build/compile_out_remote_tunnel.py
 RUN python3 /build/compile_out_remote_tunnel.py /build/opencode
-RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single
+RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single --skip-web-ui
 FROM example.invalid/bun AS runtime
 COPY --from=builder /out/bin/opencode /usr/local/lib/opencode2/opencode
 RUN install -D -m 0755 /app/scripts/opencode-exposure-guard.sh /usr/local/bin/opencode \
@@ -71,6 +71,15 @@ func TestMetadataAfterAssertionPasses(t *testing.T) {
 		"cmd [\"--mode\", \"websocket\"]\nLABEL policy=\"WI357\"\nstopsignal SIGTERM\n"
 	if err := check([]byte(src)); err != nil {
 		t.Fatalf("metadata tail failed: %v", err)
+	}
+}
+
+func TestClientPackageBuildStaysAllowed(t *testing.T) {
+	// WI#1331: the headless rule matches the CLI build's argument prefix only,
+	// so the client package's own `bun run build` keeps passing.
+	src := strings.Replace(validDockerfile, compileRun+"\n", compileRun+"\nRUN bun run build || echo \"client build\"\n", 1)
+	if err := check([]byte(src)); err != nil {
+		t.Fatalf("unrelated package build was rejected: %v", err)
 	}
 }
 
@@ -152,6 +161,12 @@ func TestStructuralPolicyFixtures(t *testing.T) {
 		{"missing boot COPY", strings.Replace(validDockerfile, bootCopy+"\n", "", 1), "root-owned boot COPY"},
 		{"missing wrapper scan", strings.Replace(validDockerfile, "RUN install -D -m 0755", "RUN true # RUN install -D -m 0755", 1), "no longer installs the exposure-guard wrapper"},
 		{"compile-out after build", strings.Replace(validDockerfile, compileRun+"\n"+guardedBuild, guardedBuild+"\n"+compileRun, 1), "compile-out"},
+		// WI#1331: the --single-only invocation the protected candidate build
+		// failed with, and the flag reorder that keeps --single but drops the
+		// headless profile.
+		{"web-ui build without skip flag", strings.Replace(validDockerfile, guardedBuild, `RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single`, 1), "must build the OpenCode CLI headless"},
+		{"skip flag before single", strings.Replace(validDockerfile, guardedBuild, `RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --skip-web-ui --single`, 1), "must build the OpenCode CLI headless"},
+		{"extra flag after skip", strings.Replace(validDockerfile, guardedBuild, guardedBuild+" --baseline", 1), "must build the OpenCode CLI headless"},
 		{"missing read-only step", strings.Replace(validDockerfile, "RUN chmod -R a-w", "RUN true # chmod -R a-w", 1), "read-only chmod"},
 		{"missing dependency mode normalization", strings.Replace(validDockerfile, dependencyModes+"\n", "", 1), "strip dependency privilege and write bits"},
 		{"dependency mode normalization after anchor", strings.Replace(strings.Replace(validDockerfile, dependencyModes+"\n", "", 1), anchorArg, anchorArg+"\n"+dependencyModes, 1), "before the wrapper anchor"},

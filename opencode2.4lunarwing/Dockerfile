@@ -96,13 +96,20 @@ RUN python3 /build/prepare_reproducible_build.py script/build.ts
 RUN python3 /build/compile_out_remote_tunnel.py /build/opencode
 # Build only the native platform target (mirrors the v1 worker's --single
 # rationale; the image is distributed same-host via podman save|load).
+# WI#1331: --skip-web-ui selects upstream's headless profile. At the v2.7.0 pin
+# build.ts always calls buildAppArchive(), and app-assets.ts requires a built
+# Rune Web bundle (packages/desktop/target/web) unless it is told to skip it,
+# so the previous --single-only invocation aborted at builder step 18/19 with
+# "Rune Web bundle not found". The worker talks to the headless server over
+# the SDK and never serves that browser interface, so the empty app archive is
+# correct here; no desktop artifact is built and no UI is fetched.
 # Inject the pinned release version (sans leading v) into the build env:
 # upstream's build script takes OPENCODE_VERSION/CHANNEL from the environment,
 # and without it derives a preview version from `git branch --show-current` —
 # EMPTY on this detached-HEAD checkout — producing a bogus preview version
 # (0.0.0--<timestamp>) baked into the binary, which then fails the
 # runtime-stage version check below.
-RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single
+RUN OPENCODE_VERSION="${OPENCODE_VERSION#v}" bun run build -- --single --skip-web-ui
 
 # Keep cross-stage artifacts small. The compiled binary is standalone; the
 # bridge only needs the client package source (its exports map points at
