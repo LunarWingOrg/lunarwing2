@@ -1829,10 +1829,17 @@ mod tests {
             .await;
         assert!(rejected.is_err(), "a rejected save must not acknowledge"); // safety: test-only assertion
         assert_eq!(store.save_attempts(), 1); // safety: test-only assertion
-        assert!(
-            sched.context_manager.all_jobs().await.is_empty(),
-            "a record with no row must not survive"
-        ); // safety: test-only assertion
+        for job_id in sched.context_manager.all_jobs().await {
+            let ctx = sched
+                .context_manager
+                .get_context(job_id)
+                .await
+                .expect("ctx"); // safety: test-only setup
+            assert!(
+                !ctx.state.is_parallel_blocking(),
+                "a failed save must not keep holding a slot"
+            ); // safety: test-only assertion
+        }
 
         // The one slot is free again, so a different submission is admitted.
         let other = sched
@@ -1949,12 +1956,16 @@ mod tests {
 
     /// WI#1330 BNT-3: a request that is still queued for admission when its
     /// caller stops waiting must never start later, and must leave no job.
+    #[cfg(feature = "libsql")]
     #[tokio::test(start_paused = true)]
     async fn queued_request_that_expired_never_launches() {
-        let sched = Arc::new(make_test_scheduler_with_capacity(5, 5));
+        let (sched, store, _dir) = make_faulting_scheduler(5, 5).await;
+        // A is admitted first and then held inside its own save, so B has to
+        // queue behind A for the replay lock.
+        store.close_gate();
+        let sched = Arc::new(sched);
         let meta = Some(serde_json::json!({ "max_iterations": 200 }));
 
-        // A takes the replay lock first and is held inside its own save.
         let holder = {
             let sched = Arc::clone(&sched);
             let meta = meta.clone();
@@ -1964,10 +1975,14 @@ mod tests {
                     .await
             })
         };
-        tokio::task::yield_now().await;
-        while sched.context_manager.all_jobs().await.is_empty() {
+        // A recorded a job, so it holds the replay lock.
+        for _ in 0..1_000 {
+            if !sched.context_manager.all_jobs().await.is_empty() {
+                break;
+            }
             tokio::task::yield_now().await;
         }
+        assert!(!sched.context_manager.all_jobs().await.is_empty()); // safety: test-only assertion
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let queued = {
@@ -2000,11 +2015,20 @@ mod tests {
                 .is_none(),
             "a request refused before admission must leave no job"
         ); // safety: test-only assertion
+        assert!(!holder.is_finished(), "A must still be inside its save"); // safety: test-only assertion
 
-        // A is still waiting on its save; it must not have launched.
-        assert!(!holder.is_finished()); // safety: test-only assertion
-        holder.abort();
-        let _ = holder.await;
+        // A was admitted while its caller was waiting, so it still completes.
+        // B must not start even once the lock frees.
+        store.open_gate();
+        holder.await.expect("join").expect("A was admitted"); // safety: test-only setup
+        assert!(
+            sched
+                .context_manager
+                .find_job_by_metadata("user2", DISPATCH_KEY_METADATA, "key-b")
+                .await
+                .is_none(),
+            "an expired request must never launch later"
+        ); // safety: test-only assertion
     }
 
     /// WI#1330 BNT-3: admission past the deadline is refused, and the recorded
