@@ -301,13 +301,24 @@ def parse_args(argv=None):
     return args
 
 
-def main():
-    global TENSORZERO_URL, PROXY_PORT
+def apply_configuration(args) -> None:
+    """Install the parsed configuration as the module-level handler state.
 
-    args = parse_args()
+    Both init systems launch this script through the same parser: systemd
+    passes ``--tensorzero <url>``, OpenRC passes ``--tensorzero-env`` and reads
+    ``TENSORZERO_URL`` after dropping to the tenant. Applying the parsed
+    upstream in one place keeps the request-path join identical for both.
+    """
+    global TENSORZERO_URL, PROXY_PORT
 
     TENSORZERO_URL = args.tensorzero.rstrip("/")
     PROXY_PORT = args.port
+
+
+def main():
+    args = parse_args()
+
+    apply_configuration(args)
 
     print(f"🔧 LunarWing Proxy")
     print(f"   Listen:     {args.bind}:{PROXY_PORT}")
