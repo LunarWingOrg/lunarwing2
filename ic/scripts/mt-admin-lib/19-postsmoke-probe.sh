@@ -241,6 +241,12 @@ postsmoke_setup_gate() {  # <tenant>
     say "post-smoke probe could not run: container runtime '$rt' has no executable on PATH" >&2
     return 2
   fi
+  # The runtime just proven is the one the probe uses: re-detecting inside
+  # `ensure_container_runtime` could pick up a different saved choice if another
+  # mt-admin run persisted one in between, and the executable check has to apply
+  # to the runtime that actually runs. Nothing else changes — rootless
+  # resolution stays where it was.
+  CONTAINER_RT="$rt"
   if ! tenant_exists_in_registry "$name"; then
     say "post-smoke probe could not run: tenant '$name' not found in registry" >&2
     return 2
