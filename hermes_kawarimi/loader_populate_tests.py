@@ -697,6 +697,39 @@ class RetireFoldedRowsTest(unittest.TestCase):
             _populate("dsn", "owner-1", MappedAgent(conversations=[conv]))
         self.assertFalse(any("write_order" in sql for sql, _ in fake._cursor.executed))
 
+    def test_reimported_kanban_card_never_lands_in_an_active_state(self) -> None:
+        from hermes_kawarimi.kanban import HermesKanbanBoard, HermesKanbanTask
+        from hermes_kawarimi.mapper import map_agent
+        from hermes_kawarimi.model import HermesAgentSnapshot
+
+        board = HermesKanbanBoard(source_path="/x/kanban.db")
+        card = HermesKanbanTask(id="t-1", title="Ship it", status="done")
+        board.tasks.append(card)
+        snap = HermesAgentSnapshot(source_path="/x", kanban=board)
+
+        def job_rows(mapped: MappedAgent) -> list[tuple]:
+            fake = _FakeConn()
+            with mock.patch("psycopg2.connect", return_value=fake):
+                _populate("dsn", "owner-1", mapped)
+            return [
+                params
+                for sql, params in fake._cursor.executed
+                if sql.startswith("INSERT INTO agent_jobs")
+            ]
+
+        first = job_rows(map_agent(snap))
+        self.assertEqual(first[0][4], "completed")
+        self.assertEqual(first[0][5], "hermes")
+
+        # A repeat import of the same card in an unknown status updates the
+        # existing row to a terminal state instead of leaving a live job.
+        card.status = "shipped"
+        mapped = map_agent(snap)
+        second = job_rows(mapped)
+        self.assertEqual(second[0][0], first[0][0], "deterministic id is reused")
+        self.assertEqual(second[0][4], "failed")
+        self.assertTrue(any("unknown status" in w for w in mapped.warnings), mapped.warnings)
+
 
 class InsertSecretsTest(unittest.TestCase):
     def test_inserts_each_secret_and_counts(self) -> None:
