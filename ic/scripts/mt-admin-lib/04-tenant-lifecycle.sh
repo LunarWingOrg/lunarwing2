@@ -1020,6 +1020,10 @@ add_tenant() {
   local lunardepth_api_key="${32:-}"
   local lunardepth_allow_insecure="${33:-false}"
   local lunardepth_allow_placeholder="${34:-false}"
+  # WI#1318: the deliberate database backend ("" means PostgreSQL). An empty
+  # value keeps every existing caller on the default, and a resume that names a
+  # different backend than the registry recorded is refused by ports_allocate.
+  local database_backend="${35:-}"
 
   name="$(sanitize_name "$name")"
   [[ -n "$name" ]] || die "invalid tenant name"
@@ -1061,7 +1065,7 @@ add_tenant() {
   local base_port workers_json
   workers_json="$(printf '{"nanocode":false,"pebble":%s,"opencode":%s,"kimi":%s,"opencode2":%s,"lunardepth":%s}' \
     "$with_pebble" "$with_opencode" "$with_kimi" "$with_opencode2" "$with_lunardepth")"
-  base_port="$(ports_allocate "$name" "$enable_darkirc" "$enable_proxy" "$workers_json" "$darkirc_scope_override")"
+  base_port="$(ports_allocate "$name" "$enable_darkirc" "$enable_proxy" "$workers_json" "$darkirc_scope_override" "$database_backend")"
   say ""
 
   create_tenant_user "$name" "$docker_group"
