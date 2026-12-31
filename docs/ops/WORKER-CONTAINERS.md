@@ -2444,8 +2444,8 @@ stack settles. Do not configure both lanes on the same
 tenant during the transition (agent routing confusion — plan §5).
 
 **Dockerfile:** `opencode2.4lunarwing/Dockerfile` — pinned to
-**v2.5.1** at reviewed full commit
-`d98c6c183c72d0f9aa66108721b2a27c04936df2` (WI#1159 moved v2.4.4→v2.5.1; WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
+**v2.7.0** at reviewed full commit
+`0bca64a044e2313bc4120aabb9b7eef995dcee1c` (WI#1312 moved v2.5.1→v2.7.0; WI#1159 moved v2.4.4→v2.5.1; WI#1031 moved v2.4.3→v2.4.4; WI#984 moved v2.4.2→v2.4.3; WI#947 moved v2.4.1→v2.4.2; WI#609 moved v2.2.6→v2.2.7; WI#427 boundary crossing
 first crossed at v2.0.32/`843a6c514e606b436a7fe713422ace0a93ad3d61`); the v2 bridge uses
 `@opencode/client` (promise API) instead of `@opencode-ai/sdk`, and the
 v2 config file is `config/opencode2.json` (`providers` map,
