@@ -235,6 +235,17 @@ portion of case 6 remain blocked on the same operator prerequisites, and
 rollout stays on hold. The two short-lived inspection containers exited with
 `--rm`; nothing was left running.
 
+## Cadence: do not re-probe without an operator change
+
+The 03:10Z check and the 18:08Z recheck found the same seven prerequisites
+missing, and neither could proceed. Another read-only sweep of this host would
+add nothing. **Recheck only when an operator confirms a change** — a named
+authorized tenant, an isolated management deployment, a reusable setup key, a
+controlled compatible or mixed-version peer, an `nft`-capable digest-pinned
+derivative (base and derivative digests recorded separately), or the written
+case 6 opt-out approval. Until then, the per-case blocking table above is the
+current answer and all six cases stay open.
+
 ## Rollout recommendation (separate from any deployment decision)
 
 **Do not roll out yet.** The unenrolled 0.85.0 client reported the requested
