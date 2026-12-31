@@ -427,8 +427,14 @@ Commands:
     --with-kimi                    Also build the kimi worker Docker image
     --with-opencode2               Also build the OpenCode 2 worker Docker image
     --with-lunardepth              Also build and verify the LunarDepth worker image
-    --with-toolchains              Include toolchains in selected pebble, opencode,
-                                   and kimi worker images (default: slim)
+    --with-toolchains              Include toolchains in every worker image this
+                                   command builds, selected with --with-pebble,
+                                   --with-opencode, --with-kimi, --with-opencode2
+                                   and --with-lunardepth (all five; default: slim).
+                                   pebble/opencode/opencode2/kimi get the full
+                                   Rust/Go/C++ profile; lunardepth gets only its
+                                   optional python3-dev and build-essential
+                                   packages (no Rust/Go toolchain)
 
   build-all                        Build each tenant sequentially
     --with-wasm                    Also build WASM extensions
@@ -437,8 +443,14 @@ Commands:
     --with-kimi                    Also build the kimi worker Docker image
     --with-opencode2               Also build the OpenCode 2 worker Docker image
     --with-lunardepth              Also build and verify the LunarDepth worker image
-    --with-toolchains              Include toolchains in selected pebble, opencode,
-                                   and kimi worker images (default: slim)
+    --with-toolchains              Include toolchains in every worker image this
+                                   command builds, selected with --with-pebble,
+                                   --with-opencode, --with-kimi, --with-opencode2
+                                   and --with-lunardepth (all five; default: slim).
+                                   pebble/opencode/opencode2/kimi get the full
+                                   Rust/Go/C++ profile; lunardepth gets only its
+                                   optional python3-dev and build-essential
+                                   packages (no Rust/Go toolchain)
 
   build-pebble-worker             Build the pebble worker Docker image
     --no-cache                     Force a full rebuild without Docker cache
