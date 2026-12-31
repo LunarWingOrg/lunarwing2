@@ -477,8 +477,9 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_creates_respect_max_jobs_limit() {
-        // max_jobs = 5, but create_job only counts *active* jobs (InProgress).
-        // Pending jobs don't count against the limit, so we need to transition them.
+        // max_jobs = 5, and a freshly created job is Pending, which already
+        // counts against the limit (`JobState::is_parallel_blocking`), so the
+        // slots must be filled before the concurrent creates run.
         let manager = std::sync::Arc::new(ContextManager::new(5));
 
         // First, create 5 jobs and make them active.
