@@ -20,7 +20,6 @@
 
 use std::sync::Arc;
 
-use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Mutex;
 
@@ -38,7 +37,9 @@ use crate::runtime::messaging::{SignalReceiver, ThreadFailureKind, ThreadOutcome
 use crate::traits::effect::{
     EffectExecutor, ThreadExecutionContext, prompt_context_from_thread_messages,
 };
-use crate::traits::llm::{LlmBackend, LlmCallConfig, LlmOutput, ProviderStreamObservation};
+use crate::traits::llm::{
+    LlmBackend, LlmCallConfig, LlmOutput, ProviderStreamObservation, thread_attribution_metadata,
+};
 use crate::traits::store::Store;
 use crate::types::error::{EngineError, ModelFailureKind};
 use crate::types::event::{EventKind, ThreadEvent, summarize_params};
@@ -891,6 +892,9 @@ async fn handle_llm_complete(
             .unwrap_or_default()
     };
 
+    let thread_id = thread.id;
+    let room_turn = thread.is_room_turn();
+    let mission_id = thread_mission_id(thread);
     let config = LlmCallConfig {
         max_tokens: explicit_config
             .as_ref()
@@ -904,11 +908,11 @@ async fn handle_llm_complete(
             .map(|v| v as f32),
         force_text,
         depth: thread.config.depth,
-        metadata: HashMap::new(),
+        // WI#1343: attribute the call to this thread (and its mission, when
+        // the record carries one) so host-side LLM failure logs name the
+        // thread instead of leaving operators to guess by timestamp.
+        metadata: thread_attribution_metadata(thread_id, mission_id.as_deref()),
     };
-
-    let thread_id = thread.id;
-    let room_turn = thread.is_room_turn();
 
     // Acquire and collect the stream as one cancellable unit. Returning `None`
     // drops this future, which owns and drops the acquisition future or the
@@ -981,11 +985,30 @@ async fn handle_llm_complete(
         Some((Ok(output), observations, _)) => {
             LlmHostCallOutcome::Finished(llm_output_result(output, total_tokens, &observations))
         }
-        Some((Err(error), observations, emitted_text)) => {
-            LlmHostCallOutcome::Finished(llm_error_result(error, !emitted_text, &observations))
-        }
+        Some((Err(error), observations, emitted_text)) => LlmHostCallOutcome::Finished(
+            llm_error_result(
+                error,
+                !emitted_text,
+                &observations,
+                thread_id,
+                mission_id.as_deref(),
+            ),
+        ),
         None => LlmHostCallOutcome::Cancelled,
     }
+}
+
+/// The mission that owns `thread`, read from the record's own metadata.
+///
+/// Mission threads carry the id from spawn (WI#1343); every other thread
+/// flavor has none, and a thread whose metadata is not an object or holds a
+/// non-string value simply reports no mission.
+fn thread_mission_id(thread: &Thread) -> Option<String> {
+    thread
+        .metadata
+        .get(crate::runtime::mission::MISSION_ID_THREAD_METADATA_KEY)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 fn llm_output_result(
@@ -1045,6 +1068,8 @@ fn llm_error_result(
     error: EngineError,
     retry_safe: bool,
     observations: &[ProviderStreamObservation],
+    thread_id: ThreadId,
+    mission_id: Option<&str>,
 ) -> ExtFunctionResult {
     let kind = match error {
         EngineError::Llm { kind, .. } => kind,
@@ -1057,7 +1082,15 @@ fn llm_error_result(
     } else {
         observation_context(observations)
     };
-    tracing::warn!(failure_kind = %kind, "model request failed after provider recovery");
+    // WI#1343: name the thread (and its mission, when it has one) so an
+    // operator can attribute the failure instead of reconstructing it by
+    // timestamp adjacency.
+    tracing::warn!(
+        failure_kind = %kind,
+        thread_id = %thread_id,
+        mission_id = mission_id.unwrap_or("none"),
+        "model request failed after provider recovery"
+    );
     ExtFunctionResult::Return(json_to_monty(&serde_json::json!({
         "type": "model_error",
         "kind": kind.as_str(),
