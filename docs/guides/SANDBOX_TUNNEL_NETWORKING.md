@@ -591,9 +591,14 @@ version; the DNS boundary rests on them:
 > Enrolled startup, adoption and join, tenant regeneration, saved profile and
 > identity continuity, peer traffic, live DNS and routing, and authorized
 > rollback still need verification before rollout. A 2026-12-31 prerequisite
-> check (rechecked at 18:10Z, unchanged) found the authorized tenant, isolated
+> check (rechecked at 18:08Z, unchanged) found the authorized tenant, isolated
 > management service, setup key, controlled peers and `nft`-capable image
 > digests still missing; see the record's per-case blocking table.
+>
+> The gated lane reports `ok` when its gates are closed: `tunnel_sidecar_netbird_live`
+> returns before any setup and the harness counts that as a pass. A green
+> integration job is therefore not evidence that the lane ran; see
+> [NetBird live validation](#netbird-live-validation-wi592).
 
 - **Verify the intended mode on the enrolled sidecar.** Record the image digest,
   local flags and identified peer results for a compatible pair. Check fallback
@@ -933,6 +938,15 @@ closed; each gate accepts `1` or `true` in any case. With all three open it
 fails rather than skipping when `LUNARWING_E2E_NETBIRD_IMAGE`,
 `LUNARWING_E2E_NETBIRD_MANAGEMENT_URL`, or the setup-key file is missing or
 unusable. A skip is not a live-validation pass.
+
+**Read the result accordingly.** With a gate closed the test prints a
+`skipping:` line on stderr and returns, and the harness still reports
+`tunnel_sidecar_netbird_live ... ok`. An ordinary `cargo test` or CI integration
+job that shows `ok` proves nothing about this lane. Run the command in step 3
+with `--nocapture` and require the lane's own stderr markers —
+`LUNARWING-NETBIRD-FRESH-START-SECONDS` and
+`LUNARWING-NETBIRD-RUN-RECOVERY-SECONDS` — before treating a run as live
+validation.
 
 1. Use the dedicated account and serial execution described above. Prepare an
    isolated, throwaway NetBird management deployment and one
