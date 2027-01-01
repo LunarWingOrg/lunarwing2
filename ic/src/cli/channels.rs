@@ -543,6 +543,7 @@ mod tests {
             wasm_channels_enabled: true,
             wasm_channel_owner_ids: HashMap::new(),
             wasm_channel_owner_actor_ids: HashMap::new(),
+            wasm_channel_owner_routing_targets: HashMap::new(),
             tool_activity: false,
         };
 
@@ -616,6 +617,7 @@ mod tests {
             wasm_channels_enabled: true,
             wasm_channel_owner_ids: HashMap::new(),
             wasm_channel_owner_actor_ids: HashMap::new(),
+            wasm_channel_owner_routing_targets: HashMap::new(),
             tool_activity: false,
         };
 

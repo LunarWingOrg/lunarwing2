@@ -132,6 +132,9 @@ async fn register_channel(
     let owner_actor_id = config
         .channels
         .wasm_channel_owner_actor_id(channel_name.as_str());
+    let owner_routing_target = config
+        .channels
+        .wasm_channel_owner_routing_target(channel_name.as_str());
     let setup_field_overrides = load_channel_setup_field_overrides(
         settings_store,
         &config.owner_id,
@@ -169,7 +172,12 @@ async fn register_channel(
         require_secret: webhook_secret.is_some(),
     }];
 
-    let channel_arc = Arc::new(loaded.channel.with_owner_actor_id(owner_actor_id.clone()));
+    let channel_arc = Arc::new(
+        loaded
+            .channel
+            .with_owner_actor_id(owner_actor_id.clone())
+            .with_owner_routing_target(owner_routing_target),
+    );
 
     // Inject runtime config (tunnel URL, webhook secret, owner_id).
     {
