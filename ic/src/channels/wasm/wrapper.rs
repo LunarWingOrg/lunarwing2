@@ -1241,15 +1241,21 @@ impl OwnerPushBlocker {
     }
 }
 
-/// Warn once at startup when owner-scoped push can never be delivered.
+/// Warn once at startup when owner-scoped push has no deliverable target.
 ///
-/// This is the "fail loudly" half of WI#1333: an unconfigured channel must not
-/// sit silently dark until a routine broadcast fails weeks later.
-fn warn_if_owner_push_unconfigured(
+/// This is the "fail loudly" half of WI#1333: a channel that cannot deliver
+/// must not sit silently dark until a routine broadcast fails weeks later.
+/// Stored metadata is restored before this runs, so a route that survived the
+/// restart never prompts another direct message.
+fn warn_if_owner_push_blocked(
     channel_name: &str,
     owner_actor_id: Option<&str>,
     owner_routing_target: Option<&str>,
+    has_learned_target: bool,
 ) {
+    if has_learned_target {
+        return;
+    }
     if let Some(blocker) = OwnerPushBlocker::classify(owner_actor_id, owner_routing_target) {
         tracing::warn!(
             channel = %channel_name,
@@ -3731,14 +3737,23 @@ impl Channel for WasmChannel {
     }
 
     async fn start(&self) -> Result<MessageStream, ChannelError> {
-        warn_if_owner_push_unconfigured(
+        // Restore broadcast metadata from settings (survives restarts)
+        self.load_broadcast_metadata().await;
+
+        // Stored metadata can keep an older route working after a restart, so
+        // only advise a direct message when the target is actually unavailable.
+        let has_learned_target = {
+            let metadata = self.last_broadcast_metadata.read().await;
+            metadata.as_deref().is_some_and(|metadata| {
+                resolve_owner_broadcast_target(&self.name, metadata).is_ok()
+            })
+        };
+        warn_if_owner_push_blocked(
             &self.name,
             self.owner_actor_id.as_deref(),
             self.owner_routing_target.as_deref(),
+            has_learned_target,
         );
-
-        // Restore broadcast metadata from settings (survives restarts)
-        self.load_broadcast_metadata().await;
 
         // Create message channel
         let (tx, rx) = mpsc::channel(256);
@@ -8327,6 +8342,82 @@ mod tests {
                 .expect("restored WeeChat route should remain valid"),
             "irc.libera.alice"
         );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn restart_with_a_usable_route_does_not_advise_another_direct_message() {
+        use crate::db::{Database, SettingsStore};
+
+        for (index, owner_actor_id) in [Some("account:libera:alice"), None].into_iter().enumerate()
+        {
+            let dir = tempfile::tempdir().expect("owner route tempdir should be created"); // safety: test-only assertion
+            let backend = Arc::new(
+                crate::db::libsql::LibSqlBackend::new_local(
+                    &dir.path().join(format!("owner-route-start-{index}.db")),
+                )
+                .await
+                .expect("owner route database should initialize"), // safety: test-only assertion
+            );
+            backend
+                .run_migrations()
+                .await
+                .expect("owner route migrations should run"); // safety: test-only assertion
+            let settings_store: Arc<dyn SettingsStore> = backend;
+
+            let mut first = create_test_channel_with_owner_scope("owner-scope");
+            first.name = "weechat".to_string();
+            first.settings_store = Some(Arc::clone(&settings_store));
+            first
+                .update_broadcast_metadata(
+                    r#"{"buffer":"irc.libera.alice","network":"libera","target":"alice"}"#,
+                )
+                .await;
+
+            // Whether or not the actor is still configured, the stored route
+            // works: starting must not tell the operator to send a message.
+            let mut restarted = create_test_channel_with_owner_scope("owner-scope")
+                .with_owner_actor_id(owner_actor_id.map(|actor| actor.to_string()));
+            restarted.name = "weechat".to_string();
+            restarted.settings_store = Some(settings_store);
+            let _stream = restarted.start().await.expect("channel should start"); // safety: test-only assertion
+
+            let target = restarted
+                .resolve_owner_push_target()
+                .await
+                .expect("the restored route still resolves"); // safety: test-only assertion
+            assert_eq!(target, "irc.libera.alice"); // safety: test-only assertion
+        }
+
+        assert!(!logs_contain("Send a message from the configured owner")); // safety: test-only assertion
+        assert!(!logs_contain("Owner identification is unconfigured")); // safety: test-only assertion
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn restart_without_a_usable_route_keeps_the_startup_advice() {
+        use crate::db::{Database, SettingsStore};
+
+        let dir = tempfile::tempdir().expect("owner route tempdir should be created"); // safety: test-only assertion
+        let backend = Arc::new(
+            crate::db::libsql::LibSqlBackend::new_local(&dir.path().join("owner-route-empty.db"))
+                .await
+                .expect("owner route database should initialize"), // safety: test-only assertion
+        );
+        backend
+            .run_migrations()
+            .await
+            .expect("owner route migrations should run"); // safety: test-only assertion
+        let settings_store: Arc<dyn SettingsStore> = backend;
+
+        let mut channel = create_test_channel_with_owner_scope("owner-scope");
+        channel.name = "weechat".to_string();
+        channel.settings_store = Some(settings_store);
+        let _stream = channel.start().await.expect("channel should start"); // safety: test-only assertion
+
+        assert!(logs_contain("Owner identification is unconfigured")); // safety: test-only assertion
     }
 
     #[test]

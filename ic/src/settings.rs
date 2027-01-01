@@ -1286,6 +1286,9 @@ pub struct TranscriptionSettings {
 }
 
 impl Settings {
+    /// Settings path prefix of the per-channel owner routing target map.
+    const OWNER_ROUTING_TARGET_PREFIX: &str = "channels.wasm_channel_owner_routing_targets.";
+
     /// Reconstruct Settings from a flat key-value map (as stored in the DB).
     ///
     /// Each key is a dotted path (e.g., "agent.name"), value is a JSONB value.
@@ -1311,6 +1314,21 @@ impl Settings {
 
         for (key, value) in map {
             if key == "owner_id" || key == "tunnel" {
+                continue;
+            }
+
+            // The owner routing target map is typed as text. A stored number
+            // is converted to its text form below; a boolean, array or object
+            // is malformed and must not become a delivery target.
+            if key.starts_with(Self::OWNER_ROUTING_TARGET_PREFIX)
+                && matches!(
+                    value,
+                    serde_json::Value::Bool(_)
+                        | serde_json::Value::Array(_)
+                        | serde_json::Value::Object(_)
+                )
+            {
+                tracing::warn!("Ignoring non-text DB setting '{}'", key);
                 continue;
             }
 
@@ -1652,7 +1670,11 @@ impl Settings {
             .ok_or_else(|| format!("Parent is not an object: {}", path))?;
 
         // Try to infer the type from the existing value
-        let new_value = if let Some(existing) = obj.get(*final_key) {
+        let new_value = if path.starts_with(Self::OWNER_ROUTING_TARGET_PREFIX) {
+            // The map is typed as text: a chat ID that looks like a number
+            // must stay a string instead of being inferred as a JSON number.
+            serde_json::Value::String(value.to_string())
+        } else if let Some(existing) = obj.get(*final_key) {
             match existing {
                 serde_json::Value::Bool(_) => {
                     let b = value
@@ -2003,6 +2025,70 @@ mod tests {
                 .get("xmpp")
                 .map(String::as_str),
             Some("room@conference.example")
+        );
+    }
+
+    #[test]
+    fn test_wasm_channel_owner_routing_targets_preserve_numeric_ids() {
+        let mut settings = Settings::default();
+        settings
+            .set("channels.wasm_channel_owner_routing_targets.xmpp", "12345")
+            .expect("a numeric-looking chat ID should be accepted");
+        settings
+            .set(
+                "channels.wasm_channel_owner_routing_targets.weechat",
+                "irc.libera.alice",
+            )
+            .expect("a buffer name should be accepted");
+
+        let map = settings.to_db_map();
+        assert_eq!(
+            map.get("channels.wasm_channel_owner_routing_targets.xmpp"),
+            Some(&serde_json::json!("12345"))
+        );
+
+        let restored = Settings::from_db_map(&map);
+        assert_eq!(
+            restored
+                .channels
+                .wasm_channel_owner_routing_targets
+                .get("xmpp")
+                .map(String::as_str),
+            Some("12345")
+        );
+        assert_eq!(
+            restored
+                .channels
+                .wasm_channel_owner_routing_targets
+                .get("weechat")
+                .map(String::as_str),
+            Some("irc.libera.alice")
+        );
+
+        // A row stored as a JSON number is read back as the text the map needs.
+        let numeric = std::collections::HashMap::from([(
+            "channels.wasm_channel_owner_routing_targets.xmpp".to_string(),
+            serde_json::json!(12345),
+        )]);
+        assert_eq!(
+            Settings::from_db_map(&numeric)
+                .channels
+                .wasm_channel_owner_routing_targets
+                .get("xmpp")
+                .map(String::as_str),
+            Some("12345")
+        );
+
+        // A malformed row is skipped instead of becoming a delivery target.
+        let malformed = std::collections::HashMap::from([(
+            "channels.wasm_channel_owner_routing_targets.xmpp".to_string(),
+            serde_json::json!(true),
+        )]);
+        assert!(
+            Settings::from_db_map(&malformed)
+                .channels
+                .wasm_channel_owner_routing_targets
+                .is_empty()
         );
     }
 

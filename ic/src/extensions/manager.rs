@@ -907,30 +907,38 @@ impl ExtensionManager {
 
     /// Resolve the explicit owner push target for a channel (WI#1333).
     ///
-    /// Runtime map first, then the persisted setting. Blank values are treated
-    /// as unset so an operator can clear the escape hatch without deleting it.
+    /// The runtime map is the effective configuration: startup already merged
+    /// the TOML overlay over the persisted settings. A key that is present
+    /// therefore decides on its own — a trimmed value, or `None` when blank, so
+    /// a cleared destination stays cleared instead of falling back to the
+    /// database. Only an absent key consults the persisted setting.
     async fn current_channel_owner_routing_target(&self, name: &str) -> Option<String> {
         {
             let rt_guard = self.channel_runtime.read().await;
-            if let Some(target) = rt_guard
+            if let Some(configured) = rt_guard
                 .as_ref()
                 .and_then(|rt| rt.wasm_channel_owner_routing_targets.get(name))
             {
-                let target = target.trim();
-                if !target.is_empty() {
-                    return Some(target.to_string());
-                }
+                let target = configured.trim();
+                return (!target.is_empty()).then(|| target.to_string());
             }
         }
 
         let store = self.store.as_ref()?;
         let key = format!("channels.wasm_channel_owner_routing_targets.{name}");
         match store.get_setting(&self.user_id, &key).await {
-            Ok(Some(serde_json::Value::String(target))) => {
-                let target = target.trim();
+            Ok(Some(value)) => {
+                // `config set` can store a numeric-looking chat ID as a JSON
+                // number; startup reads the same row as text.
+                let text = match value {
+                    serde_json::Value::String(target) => target,
+                    serde_json::Value::Number(number) => number.to_string(),
+                    _ => return None,
+                };
+                let target = text.trim();
                 (!target.is_empty()).then(|| target.to_string())
             }
-            Ok(Some(_)) | Ok(None) => None,
+            Ok(None) => None,
             Err(error) => {
                 tracing::debug!(
                     channel = %name,
@@ -11431,6 +11439,110 @@ done
             != Some("account:libera:alice")
         {
             return Err("expected persisted string owner actor ID".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn test_owner_routing_target_key_presence_decides_over_store() -> Result<(), String> {
+        use crate::db::{Database, SettingsStore};
+
+        let dir = tempfile::tempdir().map_err(|error| format!("tempdir failed: {error}"))?;
+        let db = Arc::new(
+            crate::db::libsql::LibSqlBackend::new_local(&dir.path().join("owner-target.db"))
+                .await
+                .map_err(|error| format!("create backend failed: {error}"))?,
+        );
+        db.run_migrations()
+            .await
+            .map_err(|error| format!("migration failed: {error}"))?;
+        let manager = make_manager_custom_dirs_and_db(
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(db.clone()),
+        );
+
+        db.set_setting(
+            "test",
+            "channels.wasm_channel_owner_routing_targets.xmpp",
+            &serde_json::json!("prior@example.test"),
+        )
+        .await
+        .map_err(|error| format!("persist owner routing target failed: {error}"))?;
+        db.set_setting(
+            "test",
+            "channels.wasm_channel_owner_routing_targets.weechat",
+            &serde_json::json!(12345),
+        )
+        .await
+        .map_err(|error| format!("persist numeric owner routing target failed: {error}"))?;
+
+        let channels = Arc::new(crate::channels::ChannelManager::new());
+        let runtime = Arc::new(
+            crate::channels::wasm::WasmChannelRuntime::new(
+                crate::channels::wasm::WasmChannelRuntimeConfig::default(),
+            )
+            .map_err(|error| format!("runtime init failed: {error}"))?,
+        );
+        manager
+            .set_channel_runtime(
+                channels,
+                runtime,
+                Arc::new(crate::pairing::PairingStore::new()),
+                Arc::new(crate::channels::wasm::WasmChannelRouter::new()),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .await;
+
+        // Absent key: the persisted setting is the only source.
+        if manager
+            .current_channel_owner_routing_target("xmpp")
+            .await
+            .as_deref()
+            != Some("prior@example.test")
+        {
+            return Err("an absent key should fall back to the persisted target".to_string());
+        }
+        if manager
+            .current_channel_owner_routing_target("weechat")
+            .await
+            .as_deref()
+            != Some("12345")
+        {
+            return Err("a numeric persisted target should read back as text".to_string());
+        }
+
+        // Blank override: a cleared destination stays cleared.
+        manager
+            .set_channel_owner_routing_targets(HashMap::from([(
+                "xmpp".to_string(),
+                "  ".to_string(),
+            )]))
+            .await;
+        if manager
+            .current_channel_owner_routing_target("xmpp")
+            .await
+            .is_some()
+        {
+            return Err("a blank override must not fall back to the persisted target".to_string());
+        }
+
+        // Nonblank override wins and is trimmed.
+        manager
+            .set_channel_owner_routing_targets(HashMap::from([(
+                "xmpp".to_string(),
+                "  new@example.test  ".to_string(),
+            )]))
+            .await;
+        if manager
+            .current_channel_owner_routing_target("xmpp")
+            .await
+            .as_deref()
+            != Some("new@example.test")
+        {
+            return Err("a nonblank override should win over the persisted target".to_string());
         }
         Ok(())
     }

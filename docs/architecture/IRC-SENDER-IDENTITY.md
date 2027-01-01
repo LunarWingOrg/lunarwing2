@@ -114,10 +114,15 @@ translates the owner scope through the stored protocol metadata.
 
 A channel with **no** owner actor configured can never stamp a learned owner
 routing target: `resolve_message_scope` classifies every inbound message as
-`is_owner_sender = false` in that state, so routine broadcasts, deferred worker
-replies, and every other owner-scoped push fail with `MissingRoutingTarget`. No
-amount of direct messages from the actual owner changes this — the
-identification gate is disabled by configuration, not by behavior.
+`is_owner_sender = false` in that state, so autonomous owner-scoped broadcasts
+(routine notifications, heartbeat alerts, mission notices) fail with
+`MissingRoutingTarget`. No amount of direct messages from the actual owner
+changes this — the identification gate is disabled by configuration, not by
+behavior.
+
+A chat turn's deferred worker reply is a separate path: it is delivered with
+`respond` and the original message's adapter metadata, so it reaches the thread
+it came from without resolving an owner broadcast target.
 
 Two settings make owner-scoped push deliverable:
 
@@ -129,10 +134,12 @@ Two settings make owner-scoped push deliverable:
 An explicit target takes precedence over learned metadata and is validated with
 the same per-channel rules (an ambiguous DarkIRC target or a malformed WeeChat
 buffer is rejected rather than silently replaced by learned metadata). Blank
-values are treated as unset. The channel logs a `warn` at `start()` when neither
-setting is present, and the broadcast error names the actual blocker —
-"owner identification is unconfigured" instead of advising an inbound message
-the code cannot recognize.
+values are treated as unset, and a blank value in `config.toml` clears a target
+saved in the database for both startup and hot activation. The channel logs a
+`warn` at `start()` when no target is available — a stored route that survives
+the restart counts as available — and the broadcast error names the actual
+blocker: "owner identification is unconfigured" instead of advising an inbound
+message the code cannot recognize.
 
 ## Migration And Retention
 
