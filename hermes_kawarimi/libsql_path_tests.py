@@ -56,16 +56,36 @@ class ClassifyTest(unittest.TestCase):
     def test_postgres_is_postgres(self) -> None:
         self.assertEqual(libsql_path.classify(_postgres_env()), libsql_path.POSTGRES)
 
-    def test_case_and_padding_do_not_widen_acceptance(self) -> None:
-        # PostgreSQL stays strict: only the canonical spelling is populated,
-        # because the importer's PostgreSQL dialect was never exercised
-        # against the runtime's aliases. The libSQL side is deliberately
-        # different — see test_runtime_libsql_aliases_are_local_only_when_provisioned.
+    def test_case_is_normalized_but_padding_is_not_accepted(self) -> None:
+        # ``DatabaseBackend::from_str`` lowercases and never trims, so a padded
+        # value is a spelling the daemon rejects at startup: classifying it as
+        # importable would populate a tenant that cannot boot. PostgreSQL also
+        # stays strict in the other direction — only the canonical spelling is
+        # populated, because the importer's PostgreSQL dialect was never
+        # exercised against the runtime's aliases. The libSQL alias set is
+        # deliberately different; see
+        # test_runtime_libsql_aliases_are_local_only_when_provisioned.
         self.assertEqual(
-            libsql_path.classify(_postgres_env(DATABASE_BACKEND="  POSTGRES  ")),
+            libsql_path.classify(_postgres_env(DATABASE_BACKEND="POSTGRES")),
             libsql_path.POSTGRES,
         )
-        for raw in ("postgresql", "pg"):
+        for raw in ("  POSTGRES  ", " postgres", "postgres ", "postgresql", "pg"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    libsql_path.classify(_postgres_env(DATABASE_BACKEND=raw)),
+                    libsql_path.UNKNOWN,
+                )
+
+    def test_empty_backend_is_the_runtimes_own_default(self) -> None:
+        """``optional_env`` skips an *empty* value, so the daemon stays on PG."""
+        self.assertEqual(
+            libsql_path.classify(_postgres_env(DATABASE_BACKEND="")),
+            libsql_path.POSTGRES,
+        )
+
+    def test_whitespace_only_backend_is_a_daemon_startup_error(self) -> None:
+        """Not empty, so ``from_str`` parses it and fails — never populate."""
+        for raw in ("   ", "\t", "\n"):
             with self.subTest(raw=raw):
                 self.assertEqual(
                     libsql_path.classify(_postgres_env(DATABASE_BACKEND=raw)),
@@ -73,8 +93,8 @@ class ClassifyTest(unittest.TestCase):
                 )
 
     def test_libsql_spelling_is_normalized_but_the_marker_still_decides(self) -> None:
-        """The marker decides, not the spelling; padding and case still apply."""
-        for raw in ("  LIBSQL  ", "Turso", "SQLite"):
+        """The marker decides, not the spelling; case applies, padding does not."""
+        for raw in ("LIBSQL", "Turso", "SQLite"):
             with self.subTest(raw=raw):
                 self.assertEqual(
                     libsql_path.classify(_libsql_env(DATABASE_BACKEND=raw)),
@@ -82,6 +102,15 @@ class ClassifyTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     libsql_path.classify(_unprovisioned_libsql_env(DATABASE_BACKEND=raw)),
+                    libsql_path.UNKNOWN,
+                )
+
+    def test_padded_libsql_spelling_is_refused_like_the_runtime_refuses_it(self) -> None:
+        """A padded alias is not a spelling ``from_str`` parses."""
+        for raw in ("  LIBSQL  ", " libsql", "turso ", " SQLite"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    libsql_path.classify(_libsql_env(DATABASE_BACKEND=raw)),
                     libsql_path.UNKNOWN,
                 )
 
@@ -130,9 +159,18 @@ class ClassifyTest(unittest.TestCase):
         env = _postgres_env(LIBSQL_URL="libsql://example.turso.io")
         self.assertEqual(libsql_path.classify(env), libsql_path.LIBSQL_REMOTE)
 
-    def test_blank_replica_url_is_not_a_replica(self) -> None:
-        env = _libsql_env(LIBSQL_URL="   ")
+    def test_empty_replica_url_is_not_a_replica(self) -> None:
+        env = _libsql_env(LIBSQL_URL="")
         self.assertEqual(libsql_path.classify(env), libsql_path.LIBSQL_LOCAL)
+
+    def test_whitespace_replica_url_is_still_a_replica(self) -> None:
+        """``optional_env`` only skips an *empty* value, so the daemon asks for one."""
+        env = _libsql_env(LIBSQL_URL="   ")
+        self.assertEqual(libsql_path.classify(env), libsql_path.LIBSQL_REMOTE)
+        self.assertIsNotNone(libsql_path.refusal(env))
+        self.assertTrue(
+            any("LIBSQL_AUTH_TOKEN" in gap for gap in libsql_path.replica_gaps(env))
+        )
 
 
 class PostgresAcceptanceTest(unittest.TestCase):
@@ -400,6 +438,17 @@ class ReplicaGapTest(unittest.TestCase):
         gaps = libsql_path.replica_gaps(_libsql_env(LIBSQL_URL="libsql://x"))
         self.assertEqual(len(gaps), 3)
         self.assertTrue(any("LIBSQL_AUTH_TOKEN" in gap for gap in gaps))
+
+    def test_whitespace_token_does_not_satisfy_the_runtime(self) -> None:
+        """A whitespace token is non-empty, so the runtime takes the replica path."""
+        gaps = libsql_path.replica_gaps(
+            _libsql_env(LIBSQL_URL="libsql://x", LIBSQL_AUTH_TOKEN="  ")
+        )
+        self.assertEqual(len(gaps), 2)
+        self.assertFalse(any("LIBSQL_AUTH_TOKEN" in gap for gap in gaps))
+
+    def test_empty_url_asks_for_nothing(self) -> None:
+        self.assertEqual(libsql_path.replica_gaps(_libsql_env(LIBSQL_URL="")), [])
 
 
 class LoaderIntegrationTest(unittest.TestCase):

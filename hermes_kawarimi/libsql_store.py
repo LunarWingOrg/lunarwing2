@@ -105,11 +105,17 @@ def _changes(cur) -> int:
 
 
 def resolve_path(env: dict[str, str]) -> Path:
-    """The tenant's database file, resolved the way ``DatabaseConfig`` does."""
-    explicit = (env.get("LIBSQL_PATH") or "").strip()
+    """The tenant's database file, resolved the way ``DatabaseConfig`` does.
+
+    Both values are read **raw**, like the daemon's: ``optional_env`` skips an
+    empty string but never trims, so ``LIBSQL_PATH=" /srv/t/db "`` opens a
+    differently-named file than the importer would write to if it trimmed.
+    A padded value is used verbatim so the importer and the daemon agree.
+    """
+    explicit = env.get("LIBSQL_PATH") or ""
     if explicit:
         return Path(explicit)
-    base = (env.get("LUNARWING_BASE_DIR") or "").strip()
+    base = env.get("LUNARWING_BASE_DIR") or ""
     if not base:
         raise LibSqlStoreError(
             "libSQL tenant env has neither LIBSQL_PATH nor LUNARWING_BASE_DIR"
@@ -118,7 +124,12 @@ def resolve_path(env: dict[str, str]) -> Path:
 
 
 def remote_replica_requested(env: dict[str, str]) -> bool:
-    return bool((env.get("LIBSQL_URL") or "").strip())
+    """True when the daemon would ask for a replica (``libsql_url.is_some()``).
+
+    Any non-empty string counts, whitespace included: the runtime only skips an
+    *empty* value, then rejects the pair without ``LIBSQL_AUTH_TOKEN``.
+    """
+    return bool(env.get("LIBSQL_URL") or "")
 
 
 def wait_for_schema(path: Path, wait_seconds: int) -> None:

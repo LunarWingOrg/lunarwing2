@@ -171,14 +171,30 @@ class Assessment:
 
 
 def provisioned_backend(env: dict[str, str]) -> str:
-    """The backend mt-admin deliberately provisioned, or "" when it recorded none."""
+    """The backend mt-admin deliberately provisioned, or "" when it recorded none.
+
+    Padding is tolerated here on purpose: no runtime code reads
+    ``LUNARWING_MT_DATABASE_BACKEND``, so a padded marker cannot make the
+    importer and the daemon disagree about which database is in use.
+    """
     return env.get(PROVISIONED_MARKER, "").strip()
 
 
 def classify(env: dict[str, str]) -> str:
     """Which backend the tenant env selects.
 
-    ``LIBSQL_URL`` wins over the backend field: a replica is never guessed away.
+    Every value is read **raw**, exactly as the daemon reads it
+    (``ic/src/config/helpers.rs::optional_env`` returns the environment string
+    untrimmed, and ``DatabaseBackend::from_str`` only lowercases it). Case is
+    therefore normalized and padding is **not**: a padded ``" libsql "`` is a
+    spelling the runtime rejects at startup, so classifying it as importable
+    would populate a tenant whose daemon cannot boot.
+
+    ``LIBSQL_URL`` wins over the backend field: a replica is never guessed
+    away, and any non-empty value counts — including whitespace, which the
+    runtime still treats as a replica request (``libsql_url.is_some()``) and
+    refuses without ``LIBSQL_AUTH_TOKEN``.
+
     A libSQL env is only ``LIBSQL_LOCAL`` when mt-admin recorded the deliberate
     choice. The marker is what decides, not the spelling: the runtime's own
     libSQL aliases (``turso``, ``sqlite``) are accepted on a marked env,
@@ -187,12 +203,18 @@ def classify(env: dict[str, str]) -> str:
     — hand-written, or a tenant from before WI#1318 — is ``UNKNOWN`` and stays
     refused whatever its spelling, because populating a backend nobody
     provisioned is exactly the silent-wrong-target hazard this module exists to
-    prevent. The PostgreSQL side stays strict: only the canonical ``postgres``
-    is populated, since its aliases were never exercised against the importer.
+    prevent. The PostgreSQL side stays strict in the other direction: only the
+    canonical ``postgres`` is populated, since its aliases were never exercised
+    against the importer. An absent or empty ``DATABASE_BACKEND`` is the
+    runtime's own default (PostgreSQL), not an unknown backend.
     """
-    if env.get("LIBSQL_URL", "").strip():
+    if env.get("LIBSQL_URL", ""):
         return LIBSQL_REMOTE
-    backend = env.get("DATABASE_BACKEND", POSTGRES).strip().lower()
+    backend = (env.get("DATABASE_BACKEND") or "").lower()
+    if not backend:
+        # optional_env skips an empty value, so the daemon falls back to
+        # DatabaseBackend::default() — PostgreSQL.
+        return POSTGRES
     if backend == POSTGRES:
         return POSTGRES
     if backend in _RUNTIME_LIBSQL:
@@ -263,8 +285,14 @@ def parity_errors(env: dict[str, str]) -> list[str]:
 
 
 def replica_gaps(env: dict[str, str]) -> list[str]:
-    """Extra prerequisites a remote replica needs beyond the local ones."""
-    if not env.get("LIBSQL_URL", "").strip():
+    """Extra prerequisites a remote replica needs beyond the local ones.
+
+    Both values are read raw, like the daemon's: ``LIBSQL_URL`` counts as set
+    for any non-empty string (whitespace included — ``optional_env`` only skips
+    an *empty* value, and ``libsql_url.is_some()`` then demands a token), and
+    ``LIBSQL_AUTH_TOKEN`` must be a non-empty string to satisfy that demand.
+    """
+    if not env.get("LIBSQL_URL", ""):
         return []
     gaps = [
         (
@@ -278,7 +306,7 @@ def replica_gaps(env: dict[str, str]) -> list[str]:
             "on LibSqlBackend::shared_db() pull frames and cannot publish local file edits"
         ),
     ]
-    if not env.get("LIBSQL_AUTH_TOKEN", "").strip():
+    if not env.get("LIBSQL_AUTH_TOKEN", ""):
         gaps.append(
             "LIBSQL_URL is set without LIBSQL_AUTH_TOKEN, which the runtime rejects"
         )

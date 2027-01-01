@@ -295,9 +295,35 @@ class DriverTest(unittest.TestCase):
         with self.assertRaises(libsql_store.LibSqlStoreError):
             libsql_store.resolve_path({})
 
+    def test_resolve_path_reads_padding_the_way_the_daemon_does(self) -> None:
+        """``optional_env`` never trims, so the importer must not trim either.
+
+        Trimming here would open a different file than the daemon's, and the
+        import would land in a database nothing reads.
+        """
+        self.assertEqual(
+            libsql_store.resolve_path({"LIBSQL_PATH": " /srv/t/db "}),
+            pathlib.Path(" /srv/t/db "),
+        )
+        self.assertEqual(
+            libsql_store.resolve_path({"LUNARWING_BASE_DIR": " /srv/t "}),
+            pathlib.Path(" /srv/t /lunarwing.db"),
+        )
+
+    def test_empty_path_falls_through_like_optional_env(self) -> None:
+        self.assertEqual(
+            libsql_store.resolve_path({"LIBSQL_PATH": "", "LUNARWING_BASE_DIR": "/srv/t"}),
+            pathlib.Path("/srv/t/lunarwing.db"),
+        )
+
     def test_remote_replica_is_detected_from_the_url(self) -> None:
         self.assertTrue(libsql_store.remote_replica_requested({"LIBSQL_URL": "libsql://x"}))
-        self.assertFalse(libsql_store.remote_replica_requested({"LIBSQL_URL": "  "}))
+        self.assertFalse(libsql_store.remote_replica_requested({"LIBSQL_URL": ""}))
+        self.assertFalse(libsql_store.remote_replica_requested({}))
+
+    def test_whitespace_url_is_still_a_replica_request(self) -> None:
+        """The runtime only skips an empty value; ``is_some()`` then demands a token."""
+        self.assertTrue(libsql_store.remote_replica_requested({"LIBSQL_URL": "  "}))
 
     def test_timestamps_match_the_runtime_format(self) -> None:
         moment = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)

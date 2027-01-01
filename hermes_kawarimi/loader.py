@@ -295,9 +295,9 @@ def _check_tenant_env(env: dict[str, str]) -> str | None:
     required = ["SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"]
     if libsql_path.classify(env) == libsql_path.POSTGRES:
         required.append("DATABASE_URL")
-    elif not (env.get("LIBSQL_PATH") or "").strip() and not (
-        env.get("LUNARWING_BASE_DIR") or ""
-    ).strip():
+    elif not env.get("LIBSQL_PATH") and not env.get("LUNARWING_BASE_DIR"):
+        # Raw, like ``optional_env``: a whitespace-only value is not empty, so
+        # the daemon would open a path that cannot exist.
         return "tenant env missing LIBSQL_PATH and LUNARWING_BASE_DIR after provisioning"
     for key in required:
         if not env.get(key):
@@ -407,12 +407,14 @@ def _skills_dir(env: dict[str, str], plan: ImportPlan) -> Path:
 
     ``ic/src/config/skills.rs`` reads ``SKILLS_DIR`` first and otherwise uses
     ``<LUNARWING_BASE_DIR>/skills``; mt-admin sets ``LUNARWING_BASE_DIR`` to the
-    tenant state dir.
+    tenant state dir. Both values are read raw, like ``optional_env``: it skips
+    an empty string and never trims, so a padded value names a directory the
+    daemon does not read and the import would install skills nothing discovers.
     """
-    explicit = (env.get("SKILLS_DIR") or "").strip()
+    explicit = env.get("SKILLS_DIR") or ""
     if explicit:
         return Path(explicit)
-    base = (env.get("LUNARWING_BASE_DIR") or "").strip()
+    base = env.get("LUNARWING_BASE_DIR") or ""
     if base:
         return Path(base) / "skills"
     return Path(f"/home/{plan.tenant}/lunarwing/state/skills")
