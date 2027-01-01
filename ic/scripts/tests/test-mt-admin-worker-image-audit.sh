@@ -69,7 +69,6 @@ tenant_exists_in_registry() { return 0; }
 ensure_container_runtime() { :; }
 sanitize_display_value() { printf '%s' "$1"; }
 tenant_env_dir() { printf '%s/env\n' "$fixture"; }
-_worker_effective_model() { printf 'set: fixture/model'; }
 
 _ctr() {
   local name="$1"; shift
@@ -175,10 +174,71 @@ SELECTION_RC=0
 # ── 7. the model is reported separately and never changes the verdict ───────
 rc=0; out="$(run_audit pebble)" || rc=$?
 assert_eq "$rc" 0 "the reported model does not affect a clean image verdict"
-assert_contains "$out" "effective model: set: fixture/model" \
+# No pebble.env exists yet at this point, so the real read reports that a
+# configured model cannot be ruled out — never a confirmed unset.
+assert_contains "$out" "effective model: not readable" \
   "the effective model is printed next to the image identity"
 assert_contains "$out" "reported separately from the image" \
   "the report states the model is not part of the image verdict"
+
+# ── 7b. the model read must not decide presence as the invoking user ────────
+# The audit used to read the override through _snapshot_tenant_env, whose
+# root-side `[[ -e ]]` presence test an unprivileged operator cannot satisfy
+# against a tenant home: a CONFIGURED model was reported as unset, a false
+# statement about the field a before/after image comparison must hold fixed.
+#
+# The fixture therefore models a tenant-side read faithfully: the reader decides
+# presence and reads as the TENANT (here: via a file only the reader's own
+# account-independent path knows about), and the caller's own view of the path
+# is made to disagree. Concretely, tenant_env_dir reports a path the harness
+# process cannot stat at all (`[[ -e ]]` is false for it), while the stubbed
+# tenant-side reader still finds the file. A read that gates on the caller's
+# view reports unset for a configured model and fails the first assertion.
+command mkdir -p "$fixture/tenant-home/env" "$fixture/tenant-view/env"
+tenant_env_dir() { printf '%s/tenant-view/env\n' "$fixture"; }
+# The path the audit computes: not stat-able by the harness process.
+pebble_env="$fixture/tenant-view/env/pebble.env"
+# The content the tenant-side reader actually returns.
+tenant_pebble_env="$fixture/tenant-home/env/pebble.env"
+
+tenant_read_regular_file_bounded() {  # <tenant> <path> [max] [secs]
+  # A real tenant-side read resolves the file as the tenant, so it succeeds even
+  # though the invoking user cannot stat the computed path.
+  [[ -f "$tenant_pebble_env" ]] || return 1
+  command cat -- "$tenant_pebble_env"
+}
+
+# Precondition for the whole block: the caller cannot see the path.
+if [[ -e "$pebble_env" ]]; then
+  fail "fixture precondition: the computed override path must not be stat-able by the caller"
+else
+  pass "fixture precondition: the caller cannot stat the computed override path"
+fi
+
+printf 'NANOGPT_API_KEY=fixture-key\nPEBBLE_MODEL=deepseek/deepseek-v3.2\n' >"$tenant_pebble_env"
+assert_eq "$(_worker_effective_model alice pebble)" "set: deepseek/deepseek-v3.2" \
+  "a configured PEBBLE_MODEL is reported as set, not unset"
+
+printf 'NANOGPT_API_KEY=fixture-key\n' >"$tenant_pebble_env"
+assert_eq "$(_worker_effective_model alice pebble)" "unset (no PEBBLE_MODEL in pebble.env)" \
+  "an override file without PEBBLE_MODEL reports unset"
+
+# A failed read must never print an absent value as a confirmed default. The
+# bounded reader cannot separate a missing file from an unreadable one, so the
+# audit claims only that a configured model cannot be ruled out.
+command rm -f -- "$tenant_pebble_env"
+assert_eq "$(_worker_effective_model alice pebble)" \
+  "not readable (pebble.env absent or unreadable — a configured model cannot be ruled out)" \
+  "a missing override file never reports a confirmed unset model"
+
+tenant_read_regular_file_bounded() { return 2; }
+assert_eq "$(_worker_effective_model alice pebble)" \
+  "not readable (pebble.env absent or unreadable — a configured model cannot be ruled out)" \
+  "a failed tenant-side read reports not-readable, never a false unset"
+
+assert_eq "$(_worker_effective_model alice opencode)" \
+  "not read (lane opencode has no override model file)" \
+  "a lane without an override model file says so rather than implying a default"
 
 # ── 8. the audit is read-only ───────────────────────────────────────────────
 TASK_ID="sha256:prepatch444"

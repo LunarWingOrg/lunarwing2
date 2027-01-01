@@ -4467,11 +4467,26 @@ _worker_effective_model() {  # <tenant> <lane>
   [[ "$lane" == pebble ]] \
     || { printf 'not read (lane %s has no override model file)' "$lane"; return 0; }
   override_env="$(tenant_env_dir "$name")/pebble.env"
+  # Read through tenant_read_regular_file_bounded, NOT _snapshot_tenant_env: the
+  # latter decides presence with a root-side `[[ -e ]]` on the tenant-writable
+  # path, and an unprivileged operator cannot stat a tenant's home at all. That
+  # test reports a CONFIGURED model as unset, which is a false statement about
+  # the very field a before/after image comparison has to hold fixed.
+  #
+  # The bounded reader runs its type check and read under the tenant account
+  # (WI#390) and returns non-zero for a missing, linked, non-regular or
+  # unreadable file alike, so those cases are NOT separable here. A failed read
+  # therefore says only that a configured model cannot be ruled out — it never
+  # prints an absent value as a confirmed default.
   raw="$(set +e
-    env_snapshot=""
-    _snapshot_tenant_env "$name" "$override_env" env_snapshot 2>/dev/null || exit 0
-    model="$(_read_env_value "$env_snapshot" PEBBLE_MODEL)"
-    rm -f -- "$env_snapshot"
+    snapshot="$(mktemp)" || exit 0
+    if ! tenant_read_regular_file_bounded "$name" "$override_env" 65536 5 >"$snapshot" 2>/dev/null; then
+      rm -f -- "$snapshot"
+      printf 'unreadable'
+      exit 0
+    fi
+    model="$(_read_env_value "$snapshot" PEBBLE_MODEL)"
+    rm -f -- "$snapshot"
     if [[ -n "$model" ]]; then
       printf 'v=%s' "$(sanitize_display_value "$model" 64)"
     else
@@ -4481,7 +4496,7 @@ _worker_effective_model() {  # <tenant> <lane>
   case "$raw" in
     v=*) printf 'set: %s' "${raw#v=}" ;;
     unset) printf 'unset (no PEBBLE_MODEL in pebble.env)' ;;
-    *) printf 'unreadable (tenant-side read of pebble.env failed)' ;;
+    *) printf 'not readable (pebble.env absent or unreadable — a configured model cannot be ruled out)' ;;
   esac
 }
 
