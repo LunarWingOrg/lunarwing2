@@ -100,11 +100,11 @@ requires the tunnel and NetBird gates, one runtime gate, a suitable image, an
 isolated management URL and a reusable test setup-key file. The test
 `tunnel_sidecar_netbird_live` **starts its own plain second peer** with the
 same image and key (`ic/tests/podman_sandbox_tunnel_integration.rs`,
-lines 2483–2497 and 2541–2544). Case 3 still needs a separate mixed-version
+lines 2514–2528 and 2572–2574). Case 3 still needs a separate mixed-version
 pair. No setup key was available, so the lane did not run.
 
 **A closed gate is counted as a pass, so `ok` is not evidence.**
-`tunnel_sidecar_netbird_live` returns at line 2489 — before any setup — when
+`tunnel_sidecar_netbird_live` returns at line 2520 — before any setup — when
 the lane gates are closed, and the test harness records that as `ok`. In
 [job 294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
 (pipeline 10917, `d2c630de1`) the whole `podman_sandbox_tunnel_integration`
@@ -113,6 +113,15 @@ suite printed `tunnel_sidecar_netbird_live ... ok` and `14 passed; 0 failed;
 That run exercised no sidecar, resolver or uplink. Case 5 stays open until an
 authorized run records the actual resolver, public-lookup and uplink DNS
 results.
+
+**A run that reports `kill_ok=false` is not a recovery demonstration.** The
+lane prints `LUNARWING-NETBIRD-RUN-RECOVERY-SECONDS=… ok=… kill_ok=…`. A
+failed kill leaves the original sidecar running, so the healthy lookup that
+follows proves nothing about replacement. Earlier revisions returned success
+in that case; the lane now fails when the kill fails, and an authorized run
+must show `kill_ok=true`, `ok=true` and a successful final result including
+cleanup before replacement is credited. Case 5's separate resolver,
+public-lookup and zero-uplink observations are unaffected.
 
 **Source comparison:** the first three rows compare `netbirdio/netbird`
 at `v0.85.0` with the locally held `v0.82.0` tree.
