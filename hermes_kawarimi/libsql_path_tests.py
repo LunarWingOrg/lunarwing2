@@ -502,7 +502,16 @@ class PrerequisiteTest(unittest.TestCase):
     def test_provisioning_gaps_name_mt_admin(self) -> None:
         joined = " ".join(libsql_path.PROVISION_GAPS)
         self.assertIn("06-env-generation.sh", joined)
-        self.assertIn("start-pg", joined)
+        self.assertIn("add-tenant --database-backend", joined)
+        self.assertIn("LIBSQL_URL", joined)
+
+    def test_provisioning_gaps_no_longer_claim_the_local_path_is_missing(self) -> None:
+        """Local provisioning landed; a remote replica's gaps must say so."""
+        joined = " ".join(libsql_path.PROVISION_GAPS)
+        self.assertNotIn("mt-admin has no backend option", joined)
+        self.assertNotIn("renders DATABASE_BACKEND=postgres", joined)
+        self.assertNotIn("equivalent of the start-pg", joined)
+        self.assertNotIn("needs to render LIBSQL_PATH", joined)
 
     def test_provisioning_gaps_are_closed_for_a_local_tenant(self) -> None:
         """mt-admin provisions libsql-local, so a local tenant has no gaps."""
@@ -533,8 +542,15 @@ class PrerequisiteTest(unittest.TestCase):
 
     def test_write_gaps_still_name_the_managed_path_and_the_primary(self) -> None:
         joined = " ".join(libsql_path.WRITE_GAPS)
-        self.assertIn("psycopg2", joined)
+        self.assertIn("_populate_libsql", joined)
+        self.assertIn("LIBSQL_PATH", joined)
         self.assertIn("primary", joined)
+
+    def test_write_gaps_no_longer_claim_the_managed_path_is_postgres_only(self) -> None:
+        """The managed path reaches libsql_store now, so the old claim is gone."""
+        joined = " ".join(libsql_path.WRITE_GAPS)
+        self.assertNotIn("through psycopg2", joined)
+        self.assertNotIn("libsql_store is a separate local writer", joined)
 
     def test_local_assessment_carries_dimension_and_parity(self) -> None:
         env = _libsql_env(EMBEDDING_ENABLED="true", EMBEDDING_MODEL="all-minilm")

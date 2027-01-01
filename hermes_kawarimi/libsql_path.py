@@ -70,24 +70,35 @@ _RUNTIME_LIBSQL = ("libsql", "turso", "sqlite")
 PROVISIONED_MARKER = "LUNARWING_MT_DATABASE_BACKEND"
 PROVISIONED_LIBSQL = "libsql-local"
 
-# Prerequisites shared by local and replicated libSQL tenants.
+# Prerequisites a remote replica still needs. Local provisioning and the local
+# writer have landed (mt-admin renders LIBSQL_PATH and the marker, and
+# libsql_store writes through the index-maintaining driver), so what remains
+# is specific to a replica: mt-admin provisions no replica at all, and a
+# replica has no local file whose populate window the importer could own.
 PROVISION_GAPS = (
     (
-        "mt-admin has no backend option: ic/scripts/mt-admin-lib/06-env-generation.sh "
-        "renders DATABASE_BACKEND=postgres and a PostgreSQL DATABASE_URL for every tenant"
+        "mt-admin provisions no replica: add-tenant --database-backend accepts only "
+        "{postgres,libsql-local} and renders neither LIBSQL_URL nor LIBSQL_AUTH_TOKEN "
+        "(ic/scripts/mt-admin-lib/06-env-generation.sh)"
     ),
-    "mt-admin needs a libSQL equivalent of the start-pg / stop-pg populate window",
-    "mt-admin needs to render LIBSQL_PATH / LIBSQL_URL and deliver LIBSQL_AUTH_TOKEN securely",
+    (
+        "a replica has no local populate window: the daemon writes through the "
+        "primary, so stop-writers / stop-tenant cannot quiesce the writer"
+    ),
+    (
+        "mt-admin would have to deliver LIBSQL_AUTH_TOKEN to the tenant env as a "
+        "secret, and refuse to start a tenant whose replica cannot be reached"
+    ),
 )
 
 WRITE_GAPS = (
     (
-        "the managed --apply path uses loader._populate and loader._insert_secrets "
-        "through psycopg2; libsql_store is a separate local writer"
+        "the managed --apply path still writes the local file: loader._populate_libsql "
+        "opens LIBSQL_PATH, which on a replica never reaches the primary"
     ),
     (
-        "managed imports must use libsql_store's rowid tie repair for libSQL "
-        "because it has no conversation_messages.write_order column"
+        "a replica import must delegate writes to the primary and use libsql_store's "
+        "rowid tie repair, because libSQL has no conversation_messages.write_order column"
     ),
     (
         "a remote replica must be written through its primary: the importer writes "
