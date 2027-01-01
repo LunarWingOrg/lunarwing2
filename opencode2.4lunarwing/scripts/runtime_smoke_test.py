@@ -418,6 +418,208 @@ class RoleScopedIdentityTests(unittest.TestCase):
         self.assertNotEqual(bridge.verdict, smoke.FAIL)
 
 
+class TransportDenialTests(unittest.TestCase):
+    """WI#1339: neither transport may report a permission denial as absence."""
+
+    def test_local_transport_raises_on_an_unsearchable_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            closed = Path(directory) / "closed"
+            closed.mkdir()
+            (closed / "child").mkdir()
+            closed.chmod(0o000)
+            try:
+                transport = smoke.LocalTransport(directory)
+                with self.assertRaises(PermissionError):
+                    transport.exists("/closed/child")
+                # A searchable parent still reads as a genuine absence.
+                self.assertFalse(transport.exists("/absent"))
+                self.assertTrue(transport.exists("/closed"))
+            finally:
+                closed.chmod(0o755)
+
+    def test_container_transport_classifies_present_absent_and_denied(self) -> None:
+        class _Exec(smoke.ContainerTransport):
+            def __init__(self) -> None:
+                pass
+
+            def _exec(self, argv: Sequence[str]) -> tuple[int, str]:
+                import subprocess
+
+                proc = subprocess.run(
+                    list(argv), capture_output=True, text=True, check=False
+                )
+                return (proc.returncode, (proc.stdout or "") + (proc.stderr or ""))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "open").mkdir()
+            (root / "open" / "child").mkdir()
+            (root / "closed").mkdir()
+            (root / "closed" / "child").mkdir()
+            (root / "closed").chmod(0o000)
+            try:
+                transport = _Exec()
+                self.assertTrue(transport.exists(f"{root}/open/child"))
+                self.assertFalse(transport.exists(f"{root}/open/missing"))
+                with self.assertRaises(PermissionError):
+                    transport.exists(f"{root}/closed/missing")
+                with self.assertRaises(PermissionError):
+                    transport.exists(f"{root}/closed/child")
+            finally:
+                (root / "closed").chmod(0o755)
+
+
+class PerRoleReportTests(unittest.TestCase):
+    """WI#1339: the report names the role and never lets a pass read as the
+    other role's result."""
+
+    def _clean_files(self) -> dict[str, str]:
+        return {
+            "/app/config/opencode2.json": '{"share": "disabled", "providers": {"tz": {"settings": {"baseURL": "http://gateway.test/v1/"}}}}',
+            "/root/.config/opencode/service.json": '{"disabled": true}',
+            "/workspace/.opencode/expected-base-url": "http://gateway.test/v1/\n",
+        }
+
+    def test_status_label_distinguishes_the_three_verdicts(self) -> None:
+        self.assertEqual(smoke.status_label(smoke.CheckResult("a", True, "d")), "ok")
+        self.assertEqual(
+            smoke.status_label(smoke.CheckResult("a", False, "d", smoke.FAIL)), "FAIL"
+        )
+        self.assertEqual(
+            smoke.status_label(
+                smoke.CheckResult("a", False, "d", smoke.INCONCLUSIVE)
+            ),
+            "INCONCLUSIVE",
+        )
+
+    def test_summary_line_names_the_inconclusive_check(self) -> None:
+        results = [
+            smoke.CheckResult("a", True, "d"),
+            smoke.CheckResult("b", False, "d", smoke.INCONCLUSIVE),
+        ]
+        summary = smoke.summary_line(results)
+        self.assertIn("1/2 checks passed", summary)
+        self.assertIn("INCONCLUSIVE", summary)
+        self.assertIn("b", summary)
+
+    def test_role_label_follows_the_uid(self) -> None:
+        cases = (
+            (smoke.DEFAULT_BRIDGE_UID, "bridge"),
+            (smoke.DEFAULT_TASK_UID, "task"),
+            (0, "root"),
+            (4242, "uid-4242"),
+            (None, "unknown"),
+        )
+        for uid, expected in cases:
+            with self.subTest(uid=uid):
+                transport = FixtureTransport(uid=uid)
+                self.assertEqual(smoke.role_label(transport, _env()), expected)
+
+    def test_json_report_carries_the_role_and_inconclusive_checks(self) -> None:
+        import contextlib
+        import io
+
+        transport = FixtureTransport(
+            files=self._clean_files(),
+            runner=_refusal,
+            homes=smoke._role_homes(smoke.DEFAULT_BRIDGE_UID),
+            uid=smoke.DEFAULT_BRIDGE_UID,
+            env=_env(HOME=smoke.BRIDGE_HOME, XDG_DATA_HOME="", XDG_STATE_HOME=""),
+            denied={"/home/opencode2-bridge/.local/share/opentunnel"},
+        )
+        buffer = io.StringIO()
+        with (
+            mock.patch("runtime_smoke.ContainerTransport", return_value=transport),
+            mock.patch("runtime_smoke.shutil.which", return_value="/usr/bin/podman"),
+            contextlib.redirect_stdout(buffer),
+        ):
+            rc = smoke.main(
+                ["--profile", "remote", "--container", "worker", "--json"]
+            )
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(rc, 1, "an inconclusive required check must not exit 0")
+        self.assertEqual(payload["role"], "bridge")
+        self.assertEqual(payload["failed"], 1)
+        self.assertEqual(payload["inconclusive"], ["opentunnel_identity"])
+        identity = next(
+            result
+            for result in payload["results"]
+            if result["name"] == "opentunnel_identity"
+        )
+        self.assertFalse(identity["ok"])
+        self.assertEqual(identity["verdict"], smoke.INCONCLUSIVE)
+
+    def test_explicit_role_label_overrides_the_uid(self) -> None:
+        import contextlib
+        import io
+
+        transport = FixtureTransport(
+            files=self._clean_files(), runner=_refusal, env=_env()
+        )
+        buffer = io.StringIO()
+        with (
+            mock.patch("runtime_smoke.ContainerTransport", return_value=transport),
+            mock.patch("runtime_smoke.shutil.which", return_value="/usr/bin/podman"),
+            contextlib.redirect_stdout(buffer),
+        ):
+            rc = smoke.main(
+                [
+                    "--profile",
+                    "remote",
+                    "--container",
+                    "worker",
+                    "--role",
+                    "task",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("runtime-smoke[task]: 6/6 checks passed", buffer.getvalue())
+
+    def test_task_pass_and_bridge_inconclusive_stay_distinct(self) -> None:
+        import contextlib
+        import io
+
+        reports = {}
+        for role, uid, denied in (
+            ("task", smoke.DEFAULT_TASK_UID, ()),
+            (
+                "bridge",
+                smoke.DEFAULT_BRIDGE_UID,
+                ("/home/opencode2-bridge/.local/share/opentunnel",),
+            ),
+        ):
+            transport = FixtureTransport(
+                files=self._clean_files(),
+                runner=_refusal,
+                homes=smoke._role_homes(uid),
+                uid=uid,
+                env=_env(XDG_DATA_HOME="", XDG_STATE_HOME=""),
+                denied=denied,
+            )
+            buffer = io.StringIO()
+            with (
+                mock.patch(
+                    "runtime_smoke.ContainerTransport", return_value=transport
+                ),
+                mock.patch(
+                    "runtime_smoke.shutil.which", return_value="/usr/bin/podman"
+                ),
+                contextlib.redirect_stdout(buffer),
+            ):
+                rc = smoke.main(
+                    ["--profile", "remote", "--container", "worker", "--role", role]
+                )
+            reports[role] = (rc, buffer.getvalue())
+
+        task_rc, task_out = reports["task"]
+        bridge_rc, bridge_out = reports["bridge"]
+        self.assertEqual(task_rc, 0)
+        self.assertIn("runtime-smoke[task]: 6/6 checks passed", task_out)
+        self.assertEqual(bridge_rc, 1)
+        self.assertIn("runtime-smoke[bridge]: 5/6 checks passed", bridge_out)
+        self.assertIn("INCONCLUSIVE", bridge_out)
+
+
 class ListenerCheckTests(unittest.TestCase):
     def test_loopback_and_health_pass(self) -> None:
         table = "\n".join([_row("127.0.0.1", 4096), _row("0.0.0.0", 8443)])
