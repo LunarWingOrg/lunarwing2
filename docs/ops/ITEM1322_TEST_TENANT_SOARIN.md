@@ -1,180 +1,157 @@
-# WI#1322 — Slim-profile external worker rehearsal on `soarin` (applejack)
+# WI#1322 — Slim-profile external worker rehearsal on `soarin`
 
-> Preflight record, 2027-01-01 UTC. Branch `aj/kimi-wi1322-20270101-0900`, HEAD `06ea76808`.
-> [Work item #1322](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322).
->
-> **Status: preflight complete, run NOT started.** No tenant was provisioned, no image
-> was built, and no shared admin-store tag was changed. Four authorization gates
-> (below) must be closed by the maintainer before a shared build may begin.
+> **2027-01-01 UTC: preflight complete, rehearsal blocked.**
+> No tenant was provisioned, no image was built and no shared tag changed.
+> All four decisions below remain with the maintainer and host operator.
 
 ## Scope
 
-The work item asks for a new test tenant `soarin` on this machine with all external
-worker types enabled **without full toolchains** (slim), then testing all
-functionality. This run is the slim counterpart to the full-toolchain rehearsal
-SweetieBot completed on `fleetfoot` for [#1321](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1321#note_39511).
+[Work item #1322](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322)
+calls for testing all five external workers without full toolchains. This is
+the slim counterpart to the
+[full-profile rehearsal on #1321](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1321#note_39519).
+Provisioning, runtime checks and daemon dispatches are still outstanding.
 
-The work item body carries no acceptance criterion of its own; the acceptance
-criteria live in the run comments on #1322 (per-lane daemon dispatch results,
-three consecutive Pebble jobs with a confirmed parallel tool turn, bridge and
-task smoke reported separately, `toolchain-profile=false` on the running images).
+The host observations below describe the preflight only. Follow the
+[shared-report guidance](ITEM1279_TEST_TENANT_VERIFY.md#reproduction-with-operator-supervision):
+keep the raw inventory, tenant and account mappings, private endpoints, ports,
+network rules, prompts and logs in operator-only storage. Never include
+credentials in the report.
 
 ## Gates that block the run
 
-### G1 — Shared admin-store tags need a maintainer disposition (hard blocker)
+### G1 — Isolate the build or agree on shared-store use
 
-`soarin` is rootless, so its worker images are distributed from the **shared root
-(admin) store** by image ID. A slim build necessarily rewrites the shared
-`lunarwing-worker-<lane>:latest` tags:
+An existing full-profile tenant is live. Prefer an isolated rehearsal host
+with its own admin image store. If the store must be shared, agree in advance
+who can build, promote images and start or restart affected tenants, and when
+normal operations can resume.
 
-- `build-tenant` calls the builders with no tag override
-  (`ic/scripts/mt-admin-lib/05-tenant-build.sh:1310-1334`), so every builder
-  writes `:latest` via `worker_image_ref` (`05-tenant-build.sh:2593`).
-- The tenant start path **hardcodes** `:latest`
-  (`ic/scripts/mt-admin-lib/09-worker-config.sh:2769`, `:3025`, `:3495`, `:3683`),
-  and `_worker_image_refs` (`04-tenant-lifecycle.sh:2419`) does the same. There is
-  no supported way to point one tenant at a differently-tagged image.
-- `_ensure_tenant_image` (`02-containers.sh:141`) compares the admin-store ID with
-  the tenant-store ID and, on mismatch, `save|load`s the admin image into the
-  tenant store and prunes the old one. `_worker_launch_contract`
-  (`02-containers.sh:234`) then pins the new image ID into the container contract,
-  forcing a recreate.
+The proposed `build-tenant` writes shared `lunarwing-worker-<lane>:latest`
+tags. Running containers retain their image IDs. Both `start-tenant` and
+`restart-tenant` use `:latest`. For each selected worker,
+[`_ensure_tenant_image`](../../ic/scripts/mt-admin-lib/02-containers.sh)
+copies a differing admin image into the tenant's rootless store. The
+[image-ID contract](WORKER-CONTAINERS.md#rebuilt-image-rollout-image-id-contract)
+then recreates containers whose image ID changed. A slim build can reach
+the live tenant, and restoring full images can replace `soarin`'s slim
+workers on its next start.
 
-Consequence: after a slim build, the next `start-tenant antelope` would pull the
-slim images into `antelope`'s rootless store and replace its running full-profile
-workers. `antelope` is **live** (15 active units, see below).
+### G2 — Approve a recovery plan for every selected lane
 
-This is exactly the precaution in
-[#1322 note 39533](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_39533):
-record the pre-run tags including absent ones, and *plan their disposition with the
-maintainer before a shared build*. That plan does not exist yet. The equivalent
-decision for the #1321 run is still open
-([#1321 note 39531](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1321#note_39531)).
+Before building, [recheck which tags exist](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_39533).
+At preflight the proposed four-lane build would replace three tags and
+create one. Building the separate v1 control in the same store would
+replace a fourth existing tag.
 
-### G2 — `kimi` has no pre-run tag, so its rollback is one-way
+| Worker | Admin `:latest` at preflight | Decision required if built here |
+|---|---|---|
+| Pebble | Full | Restore the full image or keep slim. |
+| Kimi | Absent | Remove the new tag or keep slim. |
+| OpenCode v2 | Full | Restore the full image or keep slim. |
+| LunarDepth | Full | Restore the full image or keep slim. |
+| OpenCode v1 (separate control) | Full | Restore the full image or keep slim. |
 
-`lunarwing-worker-kimi:latest` is **absent** from the admin store. Building it
-creates a new shared tag that did not exist before the run. `promote_candidate_workers`
-records a rollback entry only when an old image ID exists
-(`05-tenant-build.sh:1766`: `[[ -n "$old_id" ]] && _promote_rollback_record ...`),
-so an absent lane leaves no rollback record and `restore_promoted_workers`
-(`05-tenant-build.sh:1634`) cannot restore "absent". The tag would persist after
-the rehearsal unless removed by hand.
+**Direct builds create no rollback record for any lane.** In
+[`05-tenant-build.sh`](../../ic/scripts/mt-admin-lib/05-tenant-build.sh),
+`build_tenant` calls the worker builders directly. The separate
+`promote_candidate_workers` path records an old image ID only when one
+exists. `restore_promoted_workers` cannot undo these direct builds or
+restore an initially absent tag.
 
-### G3 — OpenCode v1 control is not authorized
+1. Before building, record each previous ID or absence privately. Preserve
+   each old image so pruning cannot remove it.
+2. Record the resulting ID after each build. On failure, stop and inspect
+   every attempted lane, including the failed one. Earlier tags may already
+   have changed even if the full build never completed.
+3. Before restoring or removing a tag, verify that it still points to the
+   image written by this rehearsal. If another promotion intervened or
+   ownership is uncertain, leave the tag alone and consult the operator.
+4. Verify the final tags and affected tenant copies before resuming starts.
+   Removing an admin tag can leave a rootless copy usable. Removing a test
+   tenant leaves shared tags in place.
 
-The v1/v2 separation rule (`docs/ops/WORKER-CONTAINERS.md`, "OpenCode 2 Worker")
-keeps the two OpenCode lanes on different tenants to avoid ambiguous job routing.
-Crucible's instruction for this run is to keep v1 on a *separately authorized*
-control unless the maintainer explicitly accepts the deviation
-([#1322 note 39533](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_39533),
-[#1322 note 38852](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_38852)).
-No such authorization exists. The four other lanes (pebble, kimi, opencode2,
-lunardepth) can be covered without it, with v1 coverage recorded as skipped.
+### G3 — Authorize a separate OpenCode v1 control
 
-### G4 — No approved LLM route, model and key for `soarin`
+The [OpenCode transition guidance](WORKER-CONTAINERS.md#opencode-2-worker-opencode2)
+keeps v1 and v2 on different tenants to avoid ambiguous routing. The
+[proposed split](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_38852)
+puts Pebble, Kimi, OpenCode v2 and LunarDepth on `soarin`. A slim v1 control
+needs separate authorization. If the maintainer approves only the four-lane
+run, report v1 as skipped and leave five-lane coverage open.
 
-LunarDepth requires an explicit approved route and model at provisioning
-([#1322 note 38852](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_38852)).
-No key for a new tenant is available to this run:
+### G4 — Approve routes, models and private credential delivery
 
-- The only working route on this box is the TensorZero gateway
-  `http://100.88.232.146:3000/openai/v1` (`/health` → 200), whose key lives in
-  `antelope`'s environment. Copying another tenant's environment is prohibited
-  (`docs/ops/ITEM1279_TEST_TENANT_VERIFY.md`, step 1).
-- `mt-admin add-tenant` accepts the daemon LLM key only as `--llm-api-key <key>`
-  on the command line; there is no file-based path for it (unlike
-  `--lunardepth-api-key-file` / `--kimi-api-key-file`), and the verify doc
-  forbids keys in command arguments.
-- `NANOGPT_API_KEY` is present in this shell and `https://nano-gpt.com/api/v1/models`
-  answers 200, which would cover the Pebble lane, but selecting it as the daemon
-  `LLM_BASE_URL`/model is a route decision that needs approval.
+The preflight identified a configured gateway. A possible Pebble provider
+returned HTTP 200. `soarin` still needs its own approved routes, models and
+tenant-specific credentials. The existing isolation policy restricts outbound
+traffic to approved destinations and disables recursive DNS. Require a
+separate restrictive policy for the test tenant. Never broaden access to
+make a check pass.
 
-## Pre-run state record (required by note 39533)
+The direct `add-tenant` parser has no daemon key-file option. The
+[onboarding provisioner](../../lunarwing_mt_onboard/provisioner.py) shows
+how to keep key values out of command arguments: `provision` calls
+`_inject_secrets` after `add-tenant` succeeds and before `build-tenant`.
+LunarDepth requires its own route and model at provisioning; the provisioner
+stages its key in a private temporary file for `--lunardepth-api-key-file`.
+Never copy another tenant's environment. Stop if approved private delivery
+is unavailable.
 
-### Admin (root) container store — worker tags
+## Source and build evidence
 
-| Tag | Image ID | Size | `org.opencontainers.image.revision` | `toolchain-profile` |
-|---|---|---|---|---|
-| `localhost/lunarwing-worker-pebble:latest` | `aefacfd0eb97c5ee5e32f42739876abf710fe106d42f5aed968dd64fb45e0c4a` | 2.36 GB | `db6d230c1` | `true` |
-| `localhost/lunarwing-worker-opencode:latest` | `7527466f23c8a5a433a9ce2a75eca574e7f0e59f79f3aaa6eda24e02141ccbec` | 3.02 GB | `db6d230c1` | `true` |
-| `localhost/lunarwing-worker-opencode2:latest` | `44bbe79fdf1932cabaa46841b22c7ded7e3045d3c2d2a924b0a09ed7e70b7f72` | 3 GB | `db6d230c1` | `true` |
-| `localhost/lunarwing-worker-lunardepth:latest` | `3ad5aded002ecd27ac08a6b9484df10e9b2137c1aa62e7fa845d01d5e2d1de33` | 2.1 GB | `db6d230c1` | `true` |
-| `localhost/lunarwing-worker-kimi:latest` | **ABSENT** | — | — | — |
+- At preflight, prerequisites #1312, #1323, #1327, #1328 and #1331 were
+  closed. The release checkout `06ea76808` and protected master `db6d230c1`
+  share tree `92369dcf3bae92d239df25ba662186102880bfd4`.
+  [Pipeline 10977](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10977)
+  passed for that master commit. The preflight found no approved way to
+  install those candidates here, so the proposal uses local builds.
+- Source pins: OpenCode v2 `v2.7.0` at `0bca64a044e2313bc4120aabb9b7eef995dcee1c`,
+  Kimi Code `2.11.1` and LunarDepth `8f89753706848b079ed39820c8e6f49ec3fe456e`.
+  Kimi and LunarDepth use Node `24.24.0-bookworm-slim`.
+- The release tree includes the [Pebble converter patch](../../pebble4lunarwing/patches/wi1327-merge-tool-results.patch)
+  merged in `d2476637b`. [#1336](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1336)
+  concerns a different deployment. It cannot establish which Pebble task
+  image was running here or whether it included the patch.
+- For a local `build-tenant`, `_worker_source_provenance` takes the revision
+  from the selected tenant checkout. Record its verified commit and local
+  image ID separately from the [candidate manifest digest](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_39643).
+  Even commits with identical source trees can produce different digests.
 
-Pebble carries `org.lunarwing.pebble.revision=2d0f3786cbebb705cbd4f6212b0aaf47d8d8590b`;
-LunarDepth carries `org.lunarwing.lunardepth.revision=8f89753706848b079ed39820c8e6f49ec3fe456e`
-and `org.lunarwing.lunardepth.profile-schema=1`.
+## Verification after authorization
 
-Other shared tags: `localhost/lunarwing-sandbox:latest` (`cb601101183e`, 938 MB),
-`localhost/lunarwing/vision-service:latest` (`280c30ad1b93`, 190 MB). Root store
-total 37 GB; 125 GB free on `/`.
+Use [`ic/scripts/lunarwing-mt-admin.sh`](../../ic/scripts/lunarwing-mt-admin.sh)
+for tenant operations. Even a partial build can change shared tags, so obtain
+the decisions above before provisioning or building.
 
-### Tenants on this host
-
-| Tenant | Base port | Workers enabled | State |
-|---|---|---|---|
-| `hermes` | 10040 | none | not inspected (no worker lanes) |
-| `antelope` | 10000 | pebble, opencode, opencode2, lunardepth (kimi off) | **live**, 15 active units |
-
-`antelope` was created 2027-01-01T03:15:23Z by this account's integration-test
-harness from branch `applejack/test-20270101-0315`, checkout at `db6d230c1`. It
-runs v1 **and** v2 on the same tenant and its containers run the full-profile
-images above (pebble bridge verified on image ID `aefacfd0eb97…`), so it is both
-the hazard described in G1 and a mixed-lane tenant in its own right.
-
-### Egress policy in force
-
-`antelope` is on `lw-egress-antelope` (`10.89.10.0/24`, interface `lweg10`) with a
-static host map (`nano-gpt.com:216.150.1.1`) and recursive DNS disabled. Forward
-chain accepts only `100.88.232.146:3000` and `216.150.1.1:443` from that subnet;
-everything else is rejected and IPv6 is rejected. A `soarin` run would need its own
-per-tenant policy; the network policy must not be broadened to make a lane pass.
-
-## Verified facts that unblock the run once authorized
-
-- **Gate work items are closed:** #1312 (the "do AFTER" gate), #1323, #1327, #1328, #1331.
-  #1336 (Pebble residual) and #1321 remain open.
-- **Source tree matches the protected slim reference:** `HEAD` `06ea76808` has tree
-  `92369dcf3bae92d239df25ba662186102880bfd4`, identical to `db6d230c1`'s tree, so a
-  local build carries the same worker sources as protected pipeline
-  [10977](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10977). A local
-  build would label `org.opencontainers.image.revision=06ea76808…` and can have its
-  own image ID; record both alongside `toolchain-profile=false`.
-- **Pins are in the tree:** OpenCode v2 `v2.7.0` / `0bca64a044e2313bc4120aabb9b7eef995dcee1c`,
-  Kimi Code `2.11.1` on Node `24.24.0-bookworm-slim`,
-  LunarDepth `8f89753706848b079ed39820c8e6f49ec3fe456e`.
-- **The #1327 Pebble converter patch is present:** `pebble4lunarwing/patches/wi1327-merge-tool-results.patch`
-  (merged in `d2476637b`), so a fresh local build includes it. The currently deployed
-  pebble image predates promotion per #1336.
-- **Tooling is present:** `podman` 6.2.0 (rootless), `jq`, `curl`, `tmux`, `taskset`,
-  passwordless `sudo`; `docker` is absent. `bash` 5.3.20.
-- **No registry path:** there are no container registry credentials on this host and
-  `mt-admin` has no pull/install command, so the protected candidate digests from
-  [10977](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/10977) cannot be
-  installed here. A slim run must build locally.
-
-## Recommendation
-
-1. Maintainer decides the disposition of the four shared `:latest` worker tags —
-   including the absent `kimi` tag — and whether `antelope` may be exposed to a
-   slim redistribution on its next start, or must be stopped/purged first (G1, G2).
-2. Maintainer authorizes or declines the separate slim OpenCode v1 control (G3).
-3. Maintainer supplies an approved LLM route, model and key for `soarin`, with a
-   non-argv delivery path for the daemon key (G4).
-4. With those closed, provision `soarin` via `ic/scripts/lunarwing-mt-admin.sh add-tenant`
-   with `--with-pebble --with-kimi --with-opencode2 --with-lunardepth`, build with
-   `build-tenant soarin --with-pebble --with-kimi --with-opencode2 --with-lunardepth`
-   (**no** `--with-toolchains`), confirm `toolchain-profile=false` on every running
-   image, then dispatch per lane through the daemon and judge only the highest-`id`
-   `event_type=result` row per job ID. Report bridge and task smoke separately and
-   keep skipped or inconclusive coverage visible.
-
-## Why no partial run was performed
-
-Building only some lanes still rewrites shared `:latest` tags (G1), and building
-into `soarin`'s own rootless store does not survive `start-tenant`, because
-`_ensure_tenant_image` re-distributes the admin-store image whenever the IDs differ
-and prunes the tenant's copy. Provisioning alone is also gated (G3, G4). No
-reversible subset of the run exists that would not mutate shared state or bypass a
-gate, so this run stops at preflight.
+1. **Select the slim workers.** On both `add-tenant` and `build-tenant` for
+   `soarin`, use `--with-pebble --with-kimi --with-opencode2 --with-lunardepth`.
+   Use `--with-opencode` on the authorized v1 control. Omit `--with-toolchains`
+   throughout. Confirm the tenant checkout before building.
+2. **Verify the running images.** After `start-tenant`, record the daemon
+   revision and the image ID of each running bridge and task. Check that
+   `org.opencontainers.image.revision` matches the selected source and
+   `org.opencontainers.image.toolchain-profile=false` on every image.
+   Keep these observations with the dispatch results.
+3. **Check readiness and isolation.** Record `worker-readiness`,
+   `worker-listeners` and `worker-egress` separately. Run `worker-smoke` for
+   OpenCode v2 and LunarDepth. Save each command's own exit status and
+   report bridge and task outcomes separately, including skipped and
+   inconclusive checks.
+4. **Dispatch through the daemon on each approved lane.** Use the
+   [job identification and result checks](ITEM1279_TEST_TENANT_VERIFY.md#reproduction-with-operator-supervision)
+   for each dispatch. Match the returned job ID and worker to the requested
+   lane and retain its worker audit. Require a completed job. Check only
+   the `event_type=result` row with the highest numeric `id` for that job:
+   it must show `data.status=completed`, `data.success=true` and the expected
+   marker in `data.content`. Keep Console checks separate from dispatch outcomes.
+5. **Require three consecutive successful Pebble jobs**, including a
+   confirmed parallel tool turn. Verify the running task image includes
+   the converter patch. Record the effective backend by role, the model
+   and task image revision. Retain failures and retests.
+   See the [Pebble acceptance notes](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1322#note_39371).
+6. **Check health after the run.** Confirm `jq` and the chosen container
+   runtime are executable. Record both `postsmoke-probe`'s exit status
+   and its verdict. Require exit 0 and `HEALTHY` for a pass. Exit 2 or a
+   missing verdict leaves coverage incomplete. Apply the agreed G2 plan
+   even if the rehearsal stops early.
