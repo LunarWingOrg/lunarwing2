@@ -29,8 +29,8 @@ worker types enabled (**with toolchains**) and test all functionality.
 | #1312 gate | closed 2026-12-31T17:07:53Z — the stated precondition for this run |
 | #1331 fix | `7b9472297` is an ancestor of HEAD (opencode2 v2.7.0 headless `--single --skip-web-ui`) |
 | #1327 fix | `d2476637b` is an ancestor of HEAD (pebble build inputs / egress) |
-| LLM gateway | `http://100.88.232.146:3000/openai/v1` reachable, returns HTTP 200 |
-| Pebble backend | `https://nano-gpt.com/api` reachable, returns HTTP 200 |
+| LLM gateway | the operator-configured private LLM gateway route — reachable, returns HTTP 200 |
+| Pebble backend | the operator-provisioned Pebble provider backend — reachable, returns HTTP 200 |
 | Existing worker images | admin store holds fat (`toolchain-profile=true`) `pebble`/`opencode`/`kimi` at revision `509b70d5d`; **no** `opencode2` or `lunardepth` image exists |
 
 ### Scope decision: all five lanes on one tenant
@@ -94,13 +94,15 @@ Tenant checkout is at `b94291f73`, whose tree is identical to release
 
 ### Worker routes
 
-- **Pebble** — `configure-pebble --base-url https://nano-gpt.com/api`, using
-  the same NanoGPT key the host already provisions to `scootaloo` and
-  `antelope` (identical key fingerprint on both). This is the WI#1327 lane:
-  the backend is pinned into `pebble.env`, and the worker egress allowlist is
-  derived from that same key so the dialled and admitted addresses cannot drift.
-- **LunarDepth** — explicit route `http://100.88.232.146:3000/openai/v1`,
-  model `tensorzero::function_name::lunarwing`, with
+- **Pebble** — `configure-pebble --base-url <operator-provisioned Pebble
+  provider backend>`, using the same provider key the host already provisions
+  to `scootaloo` and `antelope` (identical key fingerprint on both). This is
+  the WI#1327 lane: the backend is pinned into `pebble.env`, and the worker
+  egress allowlist is derived from that same key so the dialled and admitted
+  addresses cannot drift.
+- **LunarDepth** — explicit route to the operator-configured private LLM
+  gateway (OpenAI-compatible path), model
+  `tensorzero::function_name::lunarwing`, with
   `--lunardepth-allow-insecure-http` and
   `--lunardepth-allow-unauthenticated-gateway` as separate opt-ins (the
   gateway accepts unauthenticated requests, as the WI#1279 tenant also found).
@@ -169,9 +171,9 @@ profile.
 ### Pebble: two failures, two distinct causes
 
 **Attempt 1** (`dc6ebbe7-970e-4ef1-9742-5ea6e70ea669`) — the lane is **not**
-blocked by the WI#1327 egress gap. `nano-gpt.com` (216.150.1.1:443) is present
-in the live nftables allowlist and the worker reached the provider. The job
-events record the real refusal:
+blocked by the WI#1327 egress gap. The Pebble provider backend
+(resolved address, tcp/443) is present in the live nftables allowlist and the
+worker reached the provider. The job events record the real refusal:
 
 > `api returned 400 Bad Request (invalid_request_error): Your credit balance is
 > too low. NanoGPT: GPT 5.2 is not included in your subscription, so it is
@@ -247,7 +249,7 @@ Recorded separately from dispatch results, per the review's instruction.
 |---|---|---|
 | Readiness | `worker-readiness fleetfoot` | exit **0** |
 | Exposure audit | `worker-listeners fleetfoot` | `worker listener audit: clean`, exit **0** |
-| Egress control 1 | `worker-egress fleetfoot` | `filter: live`, exit **0** — allowlist admits `100.88.232.146:3000` (gateway) and `216.150.1.1:443` (nano-gpt) |
+| Egress control 1 | `worker-egress fleetfoot` | `filter: live`, exit **0** — allowlist admits the private LLM gateway route (tcp/3000) and the Pebble provider backend (tcp/443) |
 | Post-smoke gate | `postsmoke-probe fleetfoot` | `post-smoke verdict: HEALTHY`, exit **0** |
 | Runtime smoke | `worker-smoke fleetfoot lunardepth` | exit **0** (task + bridge) |
 | Runtime smoke | `worker-smoke fleetfoot opencode2` | exit **1** — see F2 |
@@ -256,9 +258,9 @@ Recorded separately from dispatch results, per the review's instruction.
 `nft`), so the exit **0** is a measured verdict and not a setup failure
 masking one — the #1328 distinction.
 
-No worker self-exposed: every published mapping is host loopback
-(`127.0.0.1`), task containers publish nothing, and no lane opened an inbound
-path (WI#357).
+No worker self-exposed: every published mapping is host loopback (the
+loopback address), task containers publish nothing, and no lane opened an
+inbound path (WI#357).
 
 ### Finding F2 — opencode2 bridge smoke cannot read the task-owned home
 
