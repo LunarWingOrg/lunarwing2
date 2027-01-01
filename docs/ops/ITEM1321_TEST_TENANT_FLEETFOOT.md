@@ -192,6 +192,11 @@ quoting `GPT 5.2`. **The model change never reached the worker.**
 
 ### Finding F1 — `PEBBLE_MODEL` does not reach the pebble containers
 
+> **Follow-up status.** This finding is owned by
+> [WI#1336](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1336)
+> (override-env launch contract) and was found by this run. The measured
+> observation below is unchanged; the correction and the fix live in that item.
+
 `configure-pebble --model` writes `PEBBLE_MODEL` into `env/pebble.env` and
 `env/pebble-task-overrides.env`, and `prepare_worker_task_launch` correctly
 appends `--env-file` for that overrides file. But `restart-worker` reuses the
@@ -263,6 +268,11 @@ loopback address), task containers publish nothing, and no lane opened an
 inbound path (WI#357).
 
 ### Finding F2 — opencode2 bridge smoke cannot read the task-owned home
+
+> **Follow-up status.** This finding is owned by
+> [WI#1339](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1339)
+> (role-scoped identity probe, inconclusive verdict). The measured results
+> below are unchanged; the corrected interpretation lives in that item.
 
 `worker-smoke fleetfoot opencode2` exits **1**. The bridge container runs as
 `opencode2-bridge` (uid 10103) but `check_opentunnel_identity` probes
@@ -363,3 +373,41 @@ each completed a real end-to-end prompt job through the daemon.
    `pebble4lunarwing/entrypoint.sh:113` remains `openai/gpt-5.2`.
 5. **New admin-store tags** — `opencode2` and `lunardepth` `:latest` did not
    exist before this run (see above).
+
+## Shared-report redaction (documentation follow-up)
+
+This record is a shared report. The
+[WI#1279 verification guidance](ITEM1279_TEST_TENANT_VERIFY.md) keeps
+credentials, private endpoints, prompts and raw logs out of shared reports, and
+a review of the published record found the same class of leak here. This
+section records what was removed and what was deliberately kept. No rerun was
+needed and no host, tenant or image state was touched by the correction.
+
+**Removed from the shared record**
+
+| What | Replaced with |
+|---|---|
+| the private LLM gateway endpoint (address, port and path) | role label "the operator-configured private LLM gateway route" |
+| the Pebble provider backend URL | role label "the operator-provisioned Pebble provider backend" |
+| the resolved provider address and port in the egress rows | role label plus the transport port only (tcp/443, tcp/3000) |
+| the literal host loopback address | "host loopback" |
+
+The exact endpoint-to-host mapping and the raw host inventory stay
+operator-only, in the local evidence directory used during the run.
+
+**Deliberately kept**
+
+- every measured result: response status, the explicit
+  `--lunardepth-allow-insecure-http` and
+  `--lunardepth-allow-unauthenticated-gateway` opt-ins, the model choice
+  `tensorzero::function_name::lunarwing`, the policy verdict (`filter: live`,
+  exit **0**), and the separate bridge and task smoke results
+- job IDs, terminal states, markers, image IDs and the toolchain proofs
+- the verbatim provider refusal quoted from the job events, which is a
+  measurement rather than a host map
+- the container env-var **names** observed in the F1 diagnostic, with no values
+
+**Other copies of the pre-correction text.** Earlier commits keep the removed
+literals reachable, and the merged rehearsal branches (release and master)
+still carry the pre-correction file. How to handle those copies is a maintainer
+decision; this follow-up corrects the current record only.
