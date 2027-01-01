@@ -390,6 +390,7 @@ COORD_AGENT_ID=<tenant-name>
 COORD_AGENT_ALIASES=
 COORD_RESPONDER_ROSTER=
 COORD_CHANNELS=
+COORD_ADMIN_USERS=
 COORD_ADMIN_TOKEN=<generated-secret>
 COORD_ADMIN_PORT=<allocated-port>
 ```
@@ -405,15 +406,28 @@ Agent IDs must be 1–128 ASCII characters using letters, digits, `@.-_/:+~`.
 Transient XMPP thinking, tool, and reasoning statuses are suppressed in those
 rooms by default. Set `COORD_XMPP_STATUS_UPDATES=true` only to show them.
 
+`COORD_ADMIN_USERS` is a comma-separated list of exact sender IDs. In an
+XMPP room, use the full occupant JID, e.g. `ops@conference.example/sun`.
+The account JID `sun@example.org` does not match that room identity.
+This applies to both the engagement bypass and task reassignment.
+
 ### Task hand-off (WI#1081)
 
 Durable delegation between tenants in the same room, ledgered per tenant:
 
 ```bash
-COORD_TASK_SHARE=false      # recognize + ledger inbound TASK: lines
-COORD_TASK_PUBLISH=false    # teach the model the format and allow sending
-COORD_TASK_PUBLISHERS=      # room occupancy is not authentication: deny-all when empty
+COORD_TASK_SHARE=false
+COORD_TASK_PUBLISH=false
+COORD_TASK_PUBLISHERS=
 ```
+
+Set `COORD_TASK_SHARE=true` to record incoming tasks. An empty
+`COORD_TASK_PUBLISHERS` denies all offers. As with `COORD_KNOWLEDGE_PUBLISHERS`,
+the list matches case-insensitively. Prefer full occupant JIDs such as
+`ops@conference.example/Alpha,ops@conference.example/beta` and reserve
+trusted nicknames on the server. Listing `ops@conference.example` explicitly
+allows **every occupant** of that room to offer tasks. It does not let them
+accept tasks on another owner's behalf.
 
 Wire format (single line, subject to the 420-character cap):
 
@@ -424,15 +438,34 @@ TASK: DONE   | <task-id> | <completion-summary-or-#wi-ref>
 TASK: DROP   | <task-id> | <reason>
 ```
 
-`<task-id>` is `<agentslug>-<6-char-base32>`, minted by the offering agent, so
-cross-tenant collision is impossible without coordination. The grammar is
-closed: an unknown operation, a wrong field count, or a `TASK: NEW` from a
-sender that is not on `COORD_TASK_PUBLISHERS` is a coordination strike.
+The offering agent mints `<task-id>` as `<agentslug>-<6-char-base32>`.
+In XMPP, prefix the full occupant JID with `@` for both owner and accepter.
+The bridge supplies `ops@conference.example/applejack` as the sender, so
+`@applejack` alone cannot claim the task. For example:
 
-Roll out recognition before emission. `TASK` is schema-valid on this build, so a
-mixed-version room records zero strikes while `COORD_TASK_PUBLISH=false`;
-pre-`TASK` daemons strike unknown tags, so only enable publish once every
-daemon in the room accepts it. The ledger is file-backed at
+```text
+TASK: NEW | rarity-a2c3d4 | @ops@conference.example/applejack | Review the release
+TASK: ACCEPT | rarity-a2c3d4 | @ops@conference.example/applejack
+```
+
+Include `@ops@conference.example/applejack` in the receiving agent's
+`COORD_AGENT_ALIASES` for the engagement hook to recognize that mention.
+An admin may use `ACCEPT` to reassign a task in its original room.
+With ingestion enabled, an unknown operation, incorrect field count, or
+unauthorized `NEW` incurs a coordination strike.
+
+Roll out recognition before emission. With ingestion off, this build ignores
+`TASK:` records even when they mention the local agent. Replays and refused
+transitions also stay out of the model's input.
+
+Older builds can strike senders for an unknown tag. Enable
+`COORD_TASK_PUBLISH` only after every listener accepts `TASK:`. The switch
+controls model instructions and messages beginning with `TASK:` in replies,
+direct message tool sends and proactive broadcasts.
+`add-tenant` preserves these settings and the election settings below;
+`patch-env` fills in missing keys with the defaults shown.
+
+The ledger is file-backed at
 `$LUNARWING_BASE_DIR/coordination-tasks.json` and is local truth — each tenant
 indexes what it saw, and the room transcript stays the shared source of truth.
 Read it through the loopback admin server:
@@ -457,15 +490,12 @@ COORD_QUIET_ROSTER_SECS=900     # dark-roster window before one escalation
 COORD_ELECT_ESCALATE=off        # captain | off
 ```
 
-Election v2 changes only inbound acceptance per daemon and emits no new wire
-tags, so a mixed-version room keeps working; legacy daemons elect the old way
-and the worst case during rollout is today's behavior. Presence is an advisory
-local snapshot, not a consensus result: daemons that see different participant
-sets can briefly diverge, and the first-responder claim TTL stays authoritative
-for who actually replies. When no roster member has been available for
-`COORD_QUIET_ROSTER_SECS`, one escalation fires per tenant (deduplicated on the
-quiet window) through the existing repeated-problem lane; captain-in-the-loop
-answering is deliberately out of scope.
+Election v2 changes only inbound acceptance and emits no new tags. Each
+daemon sees its own presence snapshot. Different views can lead to duplicate
+or missing answers; the first-responder claim only deduplicates deliveries
+within one daemon. With `COORD_ELECT_ESCALATE=captain`, a query after
+`COORD_QUIET_ROSTER_SECS` of observed roster absence triggers a structured
+warning once per quiet window. The hook does not send a room reply or a push.
 
 Presence needs a channel adapter to feed the snapshot. The daemon's live
 coordination transport is the installable XMPP channel, which currently exposes

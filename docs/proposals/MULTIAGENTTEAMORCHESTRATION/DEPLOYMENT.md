@@ -146,8 +146,9 @@ channel, native and installable WASM XMPP channels coalesce identically.
 
 - 2s window (default), max 3 merges; merged same-tag messages join with
   `" | "`, first tag wins on mixed tags, exact duplicates stripped.
-- `ALERT:` messages bypass coalescing entirely. `KNOW:` messages also bypass:
-  one wire message is one topic/body record, so merging would corrupt its grammar.
+- `ALERT:` messages bypass coalescing entirely. Each `KNOW:` finding and
+  [`TASK:` operation](../../ops/TENANT-CONFIGURATION.md#task-hand-off-wi1081)
+  also travels in its own message to preserve the field count.
 - Overflow beyond 420 chars flushes the pending message first, then buffers
   the new one (sequential delivery).
 - Lookup/merge/insert happen atomically under one lock and timer identity is a

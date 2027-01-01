@@ -193,6 +193,28 @@ envval() {  # <key> — extract DECODED value from the last-written fixture env
   (( failures == 0 ))
 )
 
+# Exercise both full renders and patch-env, including the empty allowlist key.
+assert_task_settings() {
+  local label="$1" pair key
+  shift
+  for pair in "$@"; do
+    key="${pair%%=*}"
+    assert_eq "$label has one $key" "$(grep -c "^${key}=" "$MT_FIXTURE/env/lunarwing.env" || true)" "1"
+    assert_eq "$label $key" "$(envval "$key")" "${pair#*=}"
+  done
+}
+task_defaults=(COORD_TASK_SHARE=false COORD_TASK_PUBLISH=false COORD_TASK_PUBLISHERS=
+  COORD_PRESENCE_ELECTION=false COORD_QUIET_ROSTER_SECS=900 COORD_ELECT_ESCALATE=off)
+task_overrides=(COORD_TASK_SHARE=true COORD_TASK_PUBLISH=1
+  'COORD_TASK_PUBLISHERS=ops@conference.example/Alpha,ops@conference.example/beta'
+  COORD_PRESENCE_ELECTION=true COORD_QUIET_ROSTER_SECS=123 COORD_ELECT_ESCALATE=captain)
+set_task_overrides() {
+  local pair
+  for pair in "${task_overrides[@]}"; do
+    sed -i "s|^${pair%%=*}=.*|$pair|" "$MT_FIXTURE/env/lunarwing.env"
+  done
+}
+
 # Case 1: defaults (no flags) on first write
 out="$(run_writer fixture-tenant)"
 assert_eq "default LLM_MODEL" "$(envval LLM_MODEL)" "tensorzero::function_name::lunarwing"
@@ -231,6 +253,7 @@ assert_eq "default coordination knowledge global hourly cap" \
   "$(envval COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR)" "300"
 assert_eq "default coordination knowledge minimum length" \
   "$(envval COORD_KNOWLEDGE_MIN_CHARS)" "12"
+assert_task_settings "new tenant" "${task_defaults[@]}"
 assert_eq "coordination admin token generated" \
   "$(envval COORD_ADMIN_TOKEN)" "token-fixture-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 assert_eq "coordination admin port allocated" "$(envval COORD_ADMIN_PORT)" "20009"
@@ -323,6 +346,7 @@ SANDBOX_TUNNEL_WIREGUARD_CANARY=100.100.0.1
 SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=45
 EOF
 # Now re-run WITHOUT the new flags (pass empty for slots 9-11) — file exists.
+set_task_overrides
 write_tenant_lunarwing_env fixture-tenant \
   "fixture-tenant@xmpp.localhost" "" "http://tz:3030" "" "" \
   "" "" ""
@@ -347,6 +371,7 @@ assert_eq "rerun preserves COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR" \
   "$(envval COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR)" "777"
 assert_eq "rerun preserves COORD_KNOWLEDGE_MIN_CHARS" \
   "$(envval COORD_KNOWLEDGE_MIN_CHARS)" "24"
+assert_task_settings "rerun preserves" "${task_overrides[@]}"
 assert_eq "rerun preserves COORD_ADMIN_TOKEN" "$(envval COORD_ADMIN_TOKEN)" "preserved-coord-token"
 assert_eq "rerun preserves LW2STUDYMCP_HOME" \
   "$(envval LW2STUDYMCP_HOME)" "/srv/lunarwing/lw2studymcp"
@@ -1027,6 +1052,8 @@ assert_eq "backfill coordination knowledge global hourly cap" \
   "$(envval COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR)" "300"
 assert_eq "backfill coordination knowledge minimum length" \
   "$(envval COORD_KNOWLEDGE_MIN_CHARS)" "12"
+assert_task_settings "backfill" "${task_defaults[@]}"
+set_task_overrides
 assert_eq "backfill coordination admin users" "$(envval COORD_ADMIN_USERS)" ""
 assert_eq "backfill coordination token" \
   "$(envval COORD_ADMIN_TOKEN)" "token-fixture-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1047,6 +1074,7 @@ assert_eq "backfill knowledge global hourly cap remains stable" \
   "$(envval COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR)" "888"
 assert_eq "backfill knowledge minimum remains stable" \
   "$(envval COORD_KNOWLEDGE_MIN_CHARS)" "20"
+assert_task_settings "backfill preserves" "${task_overrides[@]}"
 assert_eq "backfill token remains stable" "$(envval COORD_ADMIN_TOKEN)" "backfill-preserved"
 assert_eq "backfill env mode" \
   "$(stat -c '%a' "$MT_FIXTURE/env/lunarwing.env")" "600"
@@ -1326,6 +1354,12 @@ COORD_KNOWLEDGE_PUBLISHERS=
 COORD_KNOWLEDGE_MAX_PER_HOUR=30
 COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR=300
 COORD_KNOWLEDGE_MIN_CHARS=12
+COORD_TASK_SHARE=false
+COORD_TASK_PUBLISH=false
+COORD_TASK_PUBLISHERS=
+COORD_PRESENCE_ELECTION=false
+COORD_QUIET_ROSTER_SECS=900
+COORD_ELECT_ESCALATE=off
 COORD_ADMIN_USERS=
 COORD_ADMIN_TOKEN=fixture-token
 COORD_ADMIN_PORT=20009
@@ -1375,6 +1409,12 @@ COORD_KNOWLEDGE_PUBLISHERS=
 COORD_KNOWLEDGE_MAX_PER_HOUR=30
 COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR=300
 COORD_KNOWLEDGE_MIN_CHARS=12
+COORD_TASK_SHARE=false
+COORD_TASK_PUBLISH=false
+COORD_TASK_PUBLISHERS=
+COORD_PRESENCE_ELECTION=false
+COORD_QUIET_ROSTER_SECS=900
+COORD_ELECT_ESCALATE=off
 COORD_ADMIN_USERS=
 COORD_ADMIN_TOKEN=B-SECRET-COORD-ADMIN-TOKEN
 COORD_ADMIN_PORT=20555

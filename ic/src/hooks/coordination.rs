@@ -256,10 +256,9 @@ const MAX_TRACKED_CHANNELS: usize = 256;
 
 /// In-process room-presence snapshot fed by a channel adapter.
 ///
-/// Presence is advisory only: it is a timestamped local view, not a consensus
-/// result, so a daemon that sees a different participant set than a sibling may
-/// briefly elect differently. The first-responder claim TTL stays authoritative
-/// for who actually replies.
+/// Each daemon uses its own snapshot. Daemons with different views may elect
+/// different responders; the first-responder claim only deduplicates local
+/// deliveries.
 #[derive(Debug, Clone, Default)]
 pub struct CoordinationPresence {
     inner: Arc<std::sync::RwLock<std::collections::BTreeMap<String, Vec<String>>>>,
@@ -370,9 +369,8 @@ pub struct CoordinationHookConfig {
     pub knowledge_publish_enabled: bool,
     /// Task hand-off ingestion switch (`COORD_TASK_SHARE`, default false).
     ///
-    /// `TASK` is always schema-valid on this build, so a mixed-version room
-    /// never strikes a sender for the tag alone. Ledgering the operations is
-    /// opt-in: with this off, `TASK:` lines are recognized and ignored.
+    /// This build recognizes `TASK` without a strike for the tag alone.
+    /// With ingestion off, task records never reach the model.
     pub task_share_enabled: bool,
     /// Task hand-off emission switch (`COORD_TASK_PUBLISH`, default false).
     ///
@@ -567,6 +565,7 @@ impl CoordinationPromptPolicy {
             " Hand work to a sibling tenant with 'TASK: NEW | <task-id> | @<owner> | <goal>', \
              claim it with 'TASK: ACCEPT | <task-id> | @<you>', and close it with \
              'TASK: DONE | <task-id> | <summary>' or 'TASK: DROP | <task-id> | <reason>'. \
+             In XMPP rooms, use @room@server/nick for the owner and accepter. \
              Mint <task-id> as '<your-agent-slug>-<6 lowercase base32 chars>'.",
         );
         let instruction = format!(
@@ -1047,6 +1046,7 @@ pub struct EngagementPolicyHook {
     agent_id: String,
     agent_aliases: Vec<String>,
     responder_roster: Vec<String>,
+    task_ingest_enabled: bool,
     presence_election_enabled: bool,
     presence: Option<Arc<dyn PresenceSource>>,
     quiet_roster_window: Duration,
@@ -1071,6 +1071,7 @@ impl EngagementPolicyHook {
             agent_id,
             agent_aliases,
             responder_roster,
+            task_ingest_enabled: false,
             presence_election_enabled: false,
             presence: None,
             quiet_roster_window: Duration::from_secs(DEFAULT_QUIET_ROSTER_SECS),
@@ -1143,10 +1144,7 @@ impl EngagementPolicyHook {
 
     /// Availability-aware election over one room's participant snapshot.
     ///
-    /// Presence is advisory and never a guarantee: a member can drop after
-    /// joining or freeze mid-hop, so a stale snapshot only ever costs a
-    /// bounded window of divergence, and the first-responder claim TTL stays
-    /// authoritative for who actually replies.
+    /// A stale snapshot can elect an agent that has already left the room.
     async fn elect_available<'a>(
         &'a self,
         occupants: &[String],
@@ -1230,6 +1228,11 @@ impl Hook for EngagementPolicyHook {
         };
         if !self.state.is_coordination_channel(scope).await {
             return Ok(HookOutcome::ok());
+        }
+        // The schema accepts TASK during rollout. Without the ingestion hook
+        // there is no publisher check, so even a direct @mention must be inert.
+        if !self.task_ingest_enabled && crate::hooks::coordination_task::is_task_record(content) {
+            return Ok(HookOutcome::reject("coord: task ingestion disabled"));
         }
         let actor = sender_id.as_deref().unwrap_or(user_id);
         // Messages from this agent or from admins always pass.
@@ -1436,8 +1439,8 @@ impl Hook for TagSchemaHook {
         // Inbound validation prevents malformed room traffic from waking the
         // model. Schema validation stays at TransformResponse so malformed
         // output consumes one local-agent strike (ISSUE-004). BeforeOutbound
-        // only enforces the non-striking KNOW publish gate as a final safety
-        // net for callers that bypass response transforms.
+        // enforces the non-striking KNOW and TASK publish gates for callers
+        // that bypass response transforms.
         &[
             HookPoint::BeforeInbound,
             HookPoint::BeforeOutbound,
@@ -1697,6 +1700,7 @@ pub async fn register_coordination_hooks_with_tasks(
         config.agent_aliases.clone(),
         config.responder_roster.clone(),
     );
+    engagement.task_ingest_enabled = config.task_share_enabled && task_ledger.is_some();
     let presence_available = presence.is_some();
     if config.presence_election_enabled {
         match presence.as_ref() {
@@ -3086,6 +3090,91 @@ mod tests {
             hook.execute(&event, &ctx()).await,
             Ok(HookOutcome::Continue { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn recognition_only_ignores_addressed_tasks_without_striking_the_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ViolationStore::new(
+            dir.path().join("violations.json"),
+            Default::default(),
+        ));
+        let room = "coord@conference.example";
+        let sender = "coord@conference.example/rarity";
+        for share in [false, true] {
+            let registry = Arc::new(HookRegistry::new());
+            let mut config = test_config();
+            // With no ledger, even a requested opt-in must degrade to recognition only.
+            config.task_share_enabled = share;
+            register_coordination_hooks(&registry, config, Some(Arc::clone(&store))).await;
+            let offer = inbound(sender, room, "tAsK: NEW | rarity-a2c3d4 | @agent1 | review");
+            assert!(matches!(
+                registry.run(&offer).await,
+                Err(HookError::Rejected { reason }) if reason.contains("task ingestion disabled")
+            ));
+            assert_eq!(store.status(sender), ViolationStatus::Active);
+            assert!(
+                registry
+                    .run(&inbound(sender, room, "QUERY: @agent1 ready?"))
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_task_hook_engages_once_for_an_authorized_claim() {
+        use crate::hooks::coordination_task::{
+            CoordTaskLedger, TaskApply, TaskState, parse_task_op,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(CoordTaskLedger::new(dir.path().join("tasks.json")));
+        let room = "coord@conference.example";
+        let offer = parse_task_op(
+            "TASK: NEW | rarity-a2c3d4 | @coord@conference.example/agent1 | review",
+            420,
+        )
+        .unwrap();
+        assert_eq!(
+            ledger.apply(room, "coord@conference.example/rarity", &offer, false),
+            TaskApply::Applied
+        );
+        let registry = Arc::new(HookRegistry::new());
+        let mut config = test_config();
+        config.task_share_enabled = true;
+        config
+            .agent_aliases
+            .push("@coord@conference.example/agent1".into());
+        register_coordination_hooks_with_tasks(
+            &registry,
+            config,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&ledger)),
+            None,
+            None,
+        )
+        .await;
+        let claim = HookEvent::Inbound {
+            user_id: "workspace-owner".into(),
+            sender_id: Some("coord@conference.example/agent1".into()),
+            channel: "xmpp".into(),
+            content: "TASK: ACCEPT | rarity-a2c3d4 | @coord@conference.example/agent1".into(),
+            thread_id: None,
+            policy_scope: Some(room.into()),
+        };
+        assert!(registry.run(&claim).await.is_ok());
+        assert_eq!(
+            ledger.get(offer.task_id()).unwrap().state,
+            TaskState::Accepted
+        );
+        assert!(matches!(
+            registry.run(&claim).await,
+            Err(HookError::Rejected { reason }) if reason.contains("duplicate")
+        ));
+        assert!(ledger.flush());
     }
 
     #[tokio::test]

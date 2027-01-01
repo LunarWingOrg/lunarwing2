@@ -18,12 +18,14 @@ const COORD_ENABLED_ENV: &str = "COORD_ENABLED";
 const COORD_CHANNELS_ENV: &str = "COORD_CHANNELS";
 const COORD_XMPP_STATUS_UPDATES_ENV: &str = "COORD_XMPP_STATUS_UPDATES";
 const COORD_KNOWLEDGE_PUBLISH_ENV: &str = "COORD_KNOWLEDGE_PUBLISH";
+const COORD_TASK_PUBLISH_ENV: &str = "COORD_TASK_PUBLISH";
 
 #[derive(Debug, Clone, Default)]
 struct CoordinationStatusPolicy {
     enabled: bool,
     xmpp_status_updates: bool,
     knowledge_publish_enabled: bool,
+    task_publish_enabled: bool,
     coordination_channels: Vec<String>,
 }
 
@@ -33,6 +35,7 @@ impl CoordinationStatusPolicy {
             enabled: env_flag(COORD_ENABLED_ENV),
             xmpp_status_updates: env_flag(COORD_XMPP_STATUS_UPDATES_ENV),
             knowledge_publish_enabled: env_flag(COORD_KNOWLEDGE_PUBLISH_ENV),
+            task_publish_enabled: env_flag(COORD_TASK_PUBLISH_ENV),
             coordination_channels: std::env::var(COORD_CHANNELS_ENV)
                 .map(|value| {
                     value
@@ -63,19 +66,41 @@ impl CoordinationStatusPolicy {
         let Some(scope) = routing_target_from_metadata(metadata) else {
             return false;
         };
-        self.coordination_channels
-            .iter()
-            .any(|configured| configured.eq_ignore_ascii_case(&scope))
+        self.is_coordination_target(&scope)
     }
 
-    fn blocks_knowledge_publish(&self, target: &str, content: &str) -> bool {
-        self.enabled
-            && !self.knowledge_publish_enabled
-            && self
-                .coordination_channels
-                .iter()
-                .any(|configured| configured.eq_ignore_ascii_case(target))
+    fn is_coordination_target(&self, target: &str) -> bool {
+        self.coordination_channels
+            .iter()
+            .any(|configured| configured.eq_ignore_ascii_case(target))
+    }
+
+    /// Proactive sends can skip the response hooks. Enforce both opt-ins
+    /// before handing text to a channel.
+    fn check_publish(
+        &self,
+        channel: &str,
+        target: &str,
+        content: &str,
+    ) -> Result<(), ChannelError> {
+        if !self.enabled || !self.is_coordination_target(target) {
+            return Ok(());
+        }
+        let reason = if !self.knowledge_publish_enabled
             && crate::hooks::coordination::is_knowledge_share_record(content)
+        {
+            "KNOW publishing is disabled; set COORD_KNOWLEDGE_PUBLISH=true only after confirming fleet compatibility"
+        } else if !self.task_publish_enabled
+            && crate::hooks::coordination_task::is_task_record(content)
+        {
+            "TASK publishing is disabled; set COORD_TASK_PUBLISH=true only after confirming fleet compatibility"
+        } else {
+            return Ok(());
+        };
+        Err(ChannelError::SendFailed {
+            name: channel.to_string(),
+            reason: reason.to_string(),
+        })
     }
 }
 
@@ -96,14 +121,6 @@ fn is_transient_progress(status: &StatusUpdate) -> bool {
             | StatusUpdate::ReasoningUpdate { .. }
             | StatusUpdate::ReasoningStream(_)
     )
-}
-
-fn knowledge_publish_blocked(channel_name: &str) -> ChannelError {
-    ChannelError::SendFailed {
-        name: channel_name.to_string(),
-        reason: "KNOW publishing is disabled; set COORD_KNOWLEDGE_PUBLISH=true only after confirming fleet compatibility"
-            .to_string(),
-    }
 }
 
 fn startup_failure(name: &str) -> ChannelError {
@@ -318,12 +335,8 @@ impl ChannelManager {
         response: OutgoingResponse,
     ) -> Result<(), ChannelError> {
         let target = msg.routing_target().unwrap_or_else(|| msg.user_id.clone());
-        if self
-            .coordination_status_policy
-            .blocks_knowledge_publish(&target, &response.content)
-        {
-            return Err(knowledge_publish_blocked(&msg.channel));
-        }
+        self.coordination_status_policy
+            .check_publish(&msg.channel, &target, &response.content)?;
         if let Some(channel) = self.get_channel(&msg.channel).await {
             channel.respond(msg, response).await
         } else {
@@ -411,12 +424,8 @@ impl ChannelManager {
         user_id: &str,
         response: OutgoingResponse,
     ) -> Result<(), ChannelError> {
-        if self
-            .coordination_status_policy
-            .blocks_knowledge_publish(user_id, &response.content)
-        {
-            return Err(knowledge_publish_blocked(channel_name));
-        }
+        self.coordination_status_policy
+            .check_publish(channel_name, user_id, &response.content)?;
         if let Some(channel) = self.get_channel(channel_name).await {
             channel.broadcast(user_id, response).await
         } else {
@@ -445,13 +454,13 @@ impl ChannelManager {
         let mut results = Vec::new();
 
         for (name, channel) in channels.iter() {
-            let result = if self
-                .coordination_status_policy
-                .blocks_knowledge_publish(user_id, &response.content)
-            {
-                Err(knowledge_publish_blocked(name))
-            } else {
-                channel.broadcast(user_id, response.clone()).await
+            let result = match self.coordination_status_policy.check_publish(
+                name,
+                user_id,
+                &response.content,
+            ) {
+                Ok(()) => channel.broadcast(user_id, response.clone()).await,
+                Err(error) => Err(error),
             };
             results.push((name.clone(), result));
         }
@@ -540,6 +549,7 @@ mod tests {
             enabled: true,
             xmpp_status_updates,
             knowledge_publish_enabled: false,
+            task_publish_enabled: false,
             coordination_channels: vec!["ops@conference.example".to_string()],
         }
     }
@@ -625,6 +635,58 @@ mod tests {
             .await
             .expect("enabled KNOW publish reaches channel boundary");
         assert_eq!(captures.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn task_publish_opt_in_is_independent_for_broadcasts_and_replies() {
+        use crate::testing::RecordingBroadcastChannel;
+
+        let room = "OPS@conference.example";
+        let record = OutgoingResponse::text("  tAsK: NEW | ops-a2c3d4 | @peer | review");
+        let message = IncomingMessage::new("xmpp", "owner", "request")
+            .with_sender_id("ops@conference.example/peer")
+            .with_metadata(serde_json::json!({"xmpp_target": room}));
+
+        for enabled in [false, true] {
+            let mut policy = coordination_policy(false);
+            policy.task_publish_enabled = enabled;
+            policy.knowledge_publish_enabled = !enabled;
+            let manager = ChannelManager::with_coordination_status_policy(policy);
+            let (channel, captures) = RecordingBroadcastChannel::new("xmpp");
+            manager.add(Box::new(channel)).await;
+
+            let result = manager.broadcast("xmpp", room, record.clone()).await;
+            assert_eq!(result.is_ok(), enabled);
+            if let Err(error) = result {
+                assert!(error.to_string().contains("COORD_TASK_PUBLISH"));
+            }
+            let results = manager.broadcast_all(room, record.clone()).await;
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].1.is_ok(), enabled);
+            assert_eq!(captures.lock().await.len(), if enabled { 2 } else { 0 });
+            manager
+                .broadcast("xmpp", "other@conference.example", record.clone())
+                .await
+                .unwrap();
+            manager
+                .broadcast("xmpp", room, OutgoingResponse::text("STATUS: ready"))
+                .await
+                .unwrap();
+            let know = OutgoingResponse::text("KNOW: topic | finding long enough");
+            assert_eq!(
+                manager.broadcast("xmpp", room, know).await.is_ok(),
+                !enabled
+            );
+
+            let (stub, _) = StubChannel::new("xmpp");
+            let replies = stub.captured_responses_handle();
+            manager.add(Box::new(stub)).await;
+            assert_eq!(
+                manager.respond(&message, record.clone()).await.is_ok(),
+                enabled
+            );
+            assert_eq!(replies.lock().unwrap().len(), usize::from(enabled));
+        }
     }
 
     #[tokio::test]

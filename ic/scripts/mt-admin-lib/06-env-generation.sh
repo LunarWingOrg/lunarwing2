@@ -1273,6 +1273,8 @@ write_tenant_lunarwing_env() {
   local gateway_token bridge_token relay_password secrets_key webhook_secret pg_password darkirc_adapter_secret
   local coord_enabled coord_agent_id coord_agent_aliases coord_responder_roster coord_channels coord_admin_users coord_admin_token coord_admin_port
   local coord_knowledge_share coord_knowledge_publish coord_knowledge_publishers coord_knowledge_max_per_hour coord_knowledge_global_max_per_hour coord_knowledge_min_chars
+  local coord_task_share coord_task_publish coord_task_publishers
+  local coord_presence_election coord_quiet_roster_secs coord_elect_escalate
   local study_notes_home study_notes_state_home study_notes_allow_write knowledge_seed_flag
   local knowledge_sync_enabled knowledge_sync_cadence knowledge_sync_max_records knowledge_sync_max_bytes
   gateway_token="$(_env_existing "$env_snapshot" GATEWAY_AUTH_TOKEN)";   gateway_token="${gateway_token:-$(generate_token)}"
@@ -1303,6 +1305,12 @@ write_tenant_lunarwing_env() {
   coord_knowledge_max_per_hour="$(_env_existing "$env_snapshot" COORD_KNOWLEDGE_MAX_PER_HOUR)"; coord_knowledge_max_per_hour="${coord_knowledge_max_per_hour:-30}"
   coord_knowledge_global_max_per_hour="$(_env_existing "$env_snapshot" COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR)"; coord_knowledge_global_max_per_hour="${coord_knowledge_global_max_per_hour:-300}"
   coord_knowledge_min_chars="$(_env_existing "$env_snapshot" COORD_KNOWLEDGE_MIN_CHARS)"; coord_knowledge_min_chars="${coord_knowledge_min_chars:-12}"
+  coord_task_share="$(_env_existing "$env_snapshot" COORD_TASK_SHARE)"
+  coord_task_publish="$(_env_existing "$env_snapshot" COORD_TASK_PUBLISH)"
+  coord_task_publishers="$(_env_existing "$env_snapshot" COORD_TASK_PUBLISHERS)"
+  coord_presence_election="$(_env_existing "$env_snapshot" COORD_PRESENCE_ELECTION)"
+  coord_quiet_roster_secs="$(_env_existing "$env_snapshot" COORD_QUIET_ROSTER_SECS)"
+  coord_elect_escalate="$(_env_existing "$env_snapshot" COORD_ELECT_ESCALATE)"
   coord_admin_users="$(_env_existing "$env_snapshot" COORD_ADMIN_USERS)"
   coord_admin_token="$(_env_existing "$env_snapshot" COORD_ADMIN_TOKEN)"; coord_admin_token="${coord_admin_token:-$(generate_token)}"
   coord_admin_port="$(_env_existing "$env_snapshot" COORD_ADMIN_PORT)"
@@ -1682,6 +1690,12 @@ COORD_KNOWLEDGE_PUBLISHERS=$coord_knowledge_publishers
 COORD_KNOWLEDGE_MAX_PER_HOUR=$coord_knowledge_max_per_hour
 COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR=$coord_knowledge_global_max_per_hour
 COORD_KNOWLEDGE_MIN_CHARS=$coord_knowledge_min_chars
+COORD_TASK_SHARE=${coord_task_share:-false}
+COORD_TASK_PUBLISH=${coord_task_publish:-false}
+COORD_TASK_PUBLISHERS=$coord_task_publishers
+COORD_PRESENCE_ELECTION=${coord_presence_election:-false}
+COORD_QUIET_ROSTER_SECS=${coord_quiet_roster_secs:-900}
+COORD_ELECT_ESCALATE=${coord_elect_escalate:-off}
 COORD_ADMIN_USERS=$coord_admin_users
 COORD_ADMIN_TOKEN=$coord_admin_token
 COORD_ADMIN_PORT=$coord_admin_port
@@ -3782,6 +3796,16 @@ patch_tenant_coordination_env() {
     printf 'COORD_KNOWLEDGE_MIN_CHARS=12\n' | _tenant_env_append "$name" "$env_path" || die "could not safely update $env_path"
     say "added COORD_KNOWLEDGE_MIN_CHARS=12 to $env_path"
   fi
+  # WI#1081: backfill only missing keys, keeping ingestion and publication independent.
+  local coord_default coord_key
+  for coord_default in COORD_TASK_SHARE=false COORD_TASK_PUBLISH=false COORD_TASK_PUBLISHERS= \
+      COORD_PRESENCE_ELECTION=false COORD_QUIET_ROSTER_SECS=900 COORD_ELECT_ESCALATE=off; do
+    coord_key="${coord_default%%=*}"
+    if ! grep -q "^${coord_key}=" "$env_snapshot"; then
+      printf '%s\n' "$coord_default" | _tenant_env_append "$name" "$env_path" || die "could not safely update $env_path"
+      say "added $coord_key to $env_path"
+    fi
+  done
   if ! grep -q '^COORD_ADMIN_USERS=' "$env_snapshot"; then
     printf 'COORD_ADMIN_USERS=\n' | _tenant_env_append "$name" "$env_path" || die "could not safely update $env_path"
     say "added COORD_ADMIN_USERS to $env_path"

@@ -42,7 +42,9 @@ use crate::bootstrap::lunarwing_base_dir;
 use crate::hooks::coordination::{
     CoordinationState, DEFAULT_MAX_MESSAGE_LENGTH, valid_coordination_agent_id,
 };
-use crate::hooks::coordination_knowledge::{sender_on_allowlist, usable_sender};
+use crate::hooks::coordination_knowledge::{
+    sender_on_allowlist, truncate_char_boundary, usable_sender,
+};
 use crate::hooks::hook::{
     Hook, HookContext, HookError, HookEvent, HookFailureMode, HookOutcome, HookPoint,
 };
@@ -156,7 +158,7 @@ impl TaskOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum TaskDropReason {
-    /// `sender_id` was missing, overlong, or carried control bytes.
+    /// The channel actor is missing, invalid, or outside the named room.
     InvalidSender = 0,
     /// Sender is not on `COORD_TASK_PUBLISHERS`.
     NotAllowedPublisher = 1,
@@ -266,7 +268,11 @@ impl TaskShareLimits {
         let Ok(raw) = std::env::var("COORD_TASK_PUBLISHERS") else {
             return limits;
         };
-        for entry in raw.split(',') {
+        for entry in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
             if limits.publishers.len() >= MAX_PUBLISHERS {
                 tracing::warn!(
                     max = MAX_PUBLISHERS,
@@ -276,7 +282,6 @@ impl TaskShareLimits {
             }
             let Some(validated) = usable_sender(entry) else {
                 tracing::warn!(
-                    entry,
                     "COORD_TASK_PUBLISHERS entry is not a usable sender ID; skipping it"
                 );
                 continue;
@@ -291,6 +296,20 @@ impl TaskShareLimits {
         }
         limits
     }
+}
+
+/// Only a channel actor can mutate the ledger. An XMPP room JID identifies
+/// the destination; the resource identifies the occupant in that room.
+fn task_sender<'a>(channel: &str, scope: &str, sender: Option<&'a str>) -> Option<&'a str> {
+    let raw = sender?;
+    let actor = usable_sender(raw).filter(|actor| *actor == raw)?;
+    if channel.eq_ignore_ascii_case("xmpp") {
+        let (room, nick) = actor.split_once('/')?;
+        if !room.eq_ignore_ascii_case(scope) || nick.is_empty() {
+            return None;
+        }
+    }
+    Some(actor)
 }
 
 /// Whether `content` is a `TASK:` line, regardless of grammar validity.
@@ -320,18 +339,6 @@ pub fn valid_task_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
 }
 
-/// Truncate on a UTF-8 character boundary.
-fn bounded_text(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
-}
-
 fn required_task_id(field: &str) -> Result<String, TaskDropReason> {
     valid_task_id(field)
         .then(|| field.to_string())
@@ -350,7 +357,7 @@ fn required_text(field: &str) -> Result<String, TaskDropReason> {
     if text.is_empty() {
         return Err(TaskDropReason::MalformedFields);
     }
-    Ok(bounded_text(text, MAX_TASK_TEXT_BYTES).to_string())
+    Ok(truncate_char_boundary(text, MAX_TASK_TEXT_BYTES).to_string())
 }
 
 /// Parse one `TASK:` line into an operation.
@@ -411,7 +418,7 @@ fn reference_url(text: &str) -> Option<String> {
         .find_map(|token| {
             url::Url::parse(token)
                 .ok()
-                .map(|_| bounded_text(token, MAX_TASK_URL_BYTES).to_string())
+                .map(|_| truncate_char_boundary(token, MAX_TASK_URL_BYTES).to_string())
         })
 }
 
@@ -485,6 +492,7 @@ struct ApplyContext<'a> {
 pub struct CoordTaskLedger {
     path: PathBuf,
     inner: Mutex<LedgerState>,
+    flush_lock: Mutex<()>,
 }
 
 impl CoordTaskLedger {
@@ -506,6 +514,7 @@ impl CoordTaskLedger {
         }
         Self {
             path,
+            flush_lock: Mutex::new(()),
             inner: Mutex::new(LedgerState {
                 tasks,
                 dirty: false,
@@ -523,6 +532,11 @@ impl CoordTaskLedger {
     /// to persist them.
     pub fn apply(&self, channel: &str, sender: &str, op: &TaskOp, is_admin: bool) -> TaskApply {
         let mut guard = self.lock();
+        if let Some(record) = guard.tasks.get(op.task_id())
+            && !record.channel.eq_ignore_ascii_case(channel)
+        {
+            return TaskApply::Ignored(TaskDropReason::StateConflict);
+        }
         let context = ApplyContext {
             channel,
             sender,
@@ -691,6 +705,16 @@ impl CoordTaskLedger {
 
     /// Persist pending mutations. Blocking; call from a blocking context.
     pub fn flush(&self) -> bool {
+        self.flush_with(persist)
+    }
+
+    fn flush_with(&self, write: impl FnOnce(&Path, &LedgerFile) -> bool) -> bool {
+        // Concurrent hooks share the temp path. Serialize snapshots through
+        // rename, leaving the in-memory map available during disk I/O.
+        let _writer = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let snapshot = {
             let mut guard = self.lock();
             if !guard.dirty {
@@ -701,7 +725,7 @@ impl CoordTaskLedger {
                 tasks: guard.tasks.clone(),
             }
         };
-        if persist(&self.path, &snapshot) {
+        if write(&self.path, &snapshot) {
             return true;
         }
         self.lock().dirty = true;
@@ -832,12 +856,20 @@ impl CoordTaskHook {
         )))
     }
 
-    fn ledger_outcome(&self, op: &TaskOp, applied: TaskApply) {
-        match applied {
-            TaskApply::Applied => self.diagnostics.record_applied(op),
-            TaskApply::Duplicate => self.diagnostics.record_drop(TaskDropReason::Duplicate),
-            TaskApply::Ignored(reason) => self.diagnostics.record_drop(reason),
-        }
+    fn ledger_outcome(&self, op: &TaskOp, applied: TaskApply) -> HookOutcome {
+        let reason = match applied {
+            TaskApply::Applied => {
+                self.diagnostics.record_applied(op);
+                self.schedule_flush();
+                return HookOutcome::ok();
+            }
+            TaskApply::Duplicate => TaskDropReason::Duplicate,
+            TaskApply::Ignored(reason) => reason,
+        };
+        // Do not turn a replay or a refused transition into a fresh model
+        // request via the @mention in the record. These drops carry no strike.
+        self.diagnostics.record_drop(reason);
+        HookOutcome::reject(format!("coord: task ignored ({})", reason.label()))
     }
 
     fn schedule_flush(&self) {
@@ -861,7 +893,7 @@ impl Hook for CoordTaskHook {
     }
 
     fn failure_mode(&self) -> HookFailureMode {
-        HookFailureMode::FailOpen
+        HookFailureMode::FailClosed
     }
 
     async fn execute(
@@ -870,7 +902,7 @@ impl Hook for CoordTaskHook {
         _ctx: &HookContext,
     ) -> Result<HookOutcome, HookError> {
         let HookEvent::Inbound {
-            user_id,
+            channel,
             sender_id,
             content,
             ..
@@ -889,17 +921,17 @@ impl Hook for CoordTaskHook {
         }
         // An unusable actor cannot be attributed or allowlisted, so the line is
         // dropped without a strike rather than blamed on an unknown sender.
-        let Some(sender) = usable_sender(sender_id.as_deref().unwrap_or(user_id)) else {
+        let Some(sender) = task_sender(channel, scope, sender_id.as_deref()) else {
             self.diagnostics.record_drop(TaskDropReason::InvalidSender);
             tracing::warn!("coordination task line ignored: invalid or missing sender_id");
-            return Ok(HookOutcome::ok());
+            return Ok(HookOutcome::reject("coord: invalid task sender"));
         };
         let op = match parse_task_op(content, self.max_message_chars) {
             Ok(op) => op,
             Err(reason) => return self.strike(sender, reason, scope).await,
         };
-        // Room occupancy is not authentication: only operator-listed senders
-        // may put work on the board.
+        // A room-wide publisher entry authorizes offers only. All transitions
+        // still use the actual sender, including the occupant resource.
         if op.is_new() && !sender_on_allowlist(&self.limits.publishers, sender) {
             return self
                 .strike(sender, TaskDropReason::NotAllowedPublisher, scope)
@@ -908,11 +940,7 @@ impl Hook for CoordTaskHook {
         let applied = self
             .ledger
             .apply(scope, sender, &op, self.state.is_admin(sender));
-        self.ledger_outcome(&op, applied);
-        if matches!(applied, TaskApply::Applied) {
-            self.schedule_flush();
-        }
-        Ok(HookOutcome::ok())
+        Ok(self.ledger_outcome(&op, applied))
     }
 }
 
@@ -921,17 +949,15 @@ mod tests {
     use super::*;
 
     const CHANNEL: &str = "coord@conference.example";
+    const PUBLISHER: &str = "coord@conference.example/rarity";
+    const OWNER: &str = "coord@conference.example/applejack";
+    const OFFER: &str = "TASK: NEW | rarity-a2c3d4 | @coord@conference.example/applejack | goal";
+    const ACCEPT: &str = "TASK: ACCEPT | rarity-a2c3d4 | @coord@conference.example/applejack";
 
-    fn temp_ledger(tag: &str) -> (CoordTaskLedger, PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "coord-task-ledger-{tag}-{}-{nanos}.json",
-            std::process::id()
-        ));
-        (CoordTaskLedger::new(path.clone()), path)
+    fn temp_ledger(tag: &str) -> (CoordTaskLedger, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = CoordTaskLedger::new(dir.path().join(format!("{tag}.json")));
+        (ledger, dir)
     }
 
     fn state() -> CoordinationState {
@@ -1032,7 +1058,7 @@ mod tests {
 
     #[test]
     fn ledger_replay_yields_one_owner_and_one_completion() {
-        let (ledger, _path) = temp_ledger("replay");
+        let (ledger, _dir) = temp_ledger("replay");
         let new = parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack | goal", 420)
             .expect("test fixture parses");
         let accept = parse_task_op("TASK: ACCEPT | rarity-a2c3d4 | @applejack", 420)
@@ -1074,7 +1100,7 @@ mod tests {
 
     #[test]
     fn ledger_survives_restart_with_one_owner() {
-        let (ledger, path) = temp_ledger("restart");
+        let (ledger, _dir) = temp_ledger("restart");
         let new = parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack | goal", 420)
             .expect("test fixture parses");
         let accept = parse_task_op("TASK: ACCEPT | rarity-a2c3d4 | @applejack", 420)
@@ -1089,7 +1115,7 @@ mod tests {
         );
         assert!(ledger.flush());
 
-        let reopened = CoordTaskLedger::new(path);
+        let reopened = CoordTaskLedger::new(ledger.path.clone());
         assert_eq!(
             reopened.apply(CHANNEL, "applejack", &accept, false),
             TaskApply::Duplicate
@@ -1098,8 +1124,48 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_flushes_preserve_the_newer_acceptance_on_restart() {
+        let (ledger, _dir) = temp_ledger("concurrent");
+        let offer = parse_task_op(OFFER, 420).unwrap();
+        let accept = parse_task_op(ACCEPT, 420).unwrap();
+        assert_eq!(
+            ledger.apply(CHANNEL, PUBLISHER, &offer, false),
+            TaskApply::Applied
+        );
+
+        // Pause the first writer after its snapshot. The owner can update the
+        // map now, but the second writer must wait until the first rename.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let ledger = &ledger;
+            assert!(ledger.flush_with(|path, snapshot| {
+                assert_eq!(snapshot.tasks[offer.task_id()].state, TaskState::Offered);
+                scope.spawn(move || {
+                    assert_eq!(
+                        ledger.apply(CHANNEL, OWNER, &accept, false),
+                        TaskApply::Applied
+                    );
+                    assert!(matches!(
+                        ledger.flush_lock.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    tx.send(()).unwrap();
+                    assert!(ledger.flush());
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                persist(path, snapshot)
+            }));
+        });
+
+        let reopened = CoordTaskLedger::new(ledger.path.clone());
+        let task = reopened.get(offer.task_id()).unwrap();
+        assert_eq!(task.state, TaskState::Accepted);
+        assert_eq!(task.accepter.as_deref(), Some(OWNER));
+    }
+
+    #[test]
     fn terminal_transitions_reject_foreign_senders() {
-        let (ledger, _path) = temp_ledger("owners");
+        let (ledger, _dir) = temp_ledger("owners");
         let new = parse_task_op("TASK: NEW | rarity-a2c3d4 | @applejack | goal", 420)
             .expect("test fixture parses");
         let accept = parse_task_op("TASK: ACCEPT | rarity-a2c3d4 | @applejack", 420)
@@ -1126,7 +1192,7 @@ mod tests {
 
     #[test]
     fn done_on_unknown_task_is_a_no_op() {
-        let (ledger, _path) = temp_ledger("unknown");
+        let (ledger, _dir) = temp_ledger("unknown");
         let done =
             parse_task_op("TASK: DONE | rarity-a2c3d4 | done", 420).expect("test fixture parses");
         assert_eq!(
@@ -1138,12 +1204,12 @@ mod tests {
 
     #[tokio::test]
     async fn non_allowlisted_offerer_is_struck_without_a_ledger_row() {
-        let (ledger, _path) = temp_ledger("allowlist");
-        let hook = hook(Arc::new(ledger), &["rarity"]);
+        let (ledger, _dir) = temp_ledger("allowlist");
+        let hook = hook(Arc::new(ledger), &[PUBLISHER]);
         let outcome = hook
             .execute(
                 &inbound(
-                    "fluttershy",
+                    "coord@conference.example/fluttershy",
                     "TASK: NEW | rarity-a2c3d4 | @applejack | goal",
                 ),
                 &HookContext::default(),
@@ -1160,30 +1226,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_publisher_entry_allows_offers_but_never_claims_for_another_owner() {
+        let (ledger, _dir) = temp_ledger("room-entry");
+        let hook = hook(Arc::new(ledger), &[CHANNEL]);
+        let ctx = HookContext::default();
+        assert!(matches!(
+            hook.execute(&inbound(PUBLISHER, OFFER), &ctx).await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+        assert!(matches!(
+            hook.execute(&inbound(PUBLISHER, ACCEPT), &ctx).await,
+            Ok(HookOutcome::Reject { reason }) if reason.contains("not_owner")
+        ));
+        let task = hook.ledger.get("rarity-a2c3d4").unwrap();
+        assert_eq!(task.created_by, PUBLISHER);
+        assert_eq!(task.state, TaskState::Offered);
+        assert!(hook.ledger.flush());
+    }
+
+    #[tokio::test]
+    async fn task_ingest_never_substitutes_the_owner_or_another_room_for_the_actor() {
+        let (ledger, _dir) = temp_ledger("actor");
+        let other = "other@conference.example/rarity";
+        let hook = hook(Arc::new(ledger), &[PUBLISHER, CHANNEL, other]);
+        for actor in [
+            None,
+            Some(CHANNEL),
+            Some(other),
+            Some("coord@conference.example/"),
+        ] {
+            let mut event = inbound(PUBLISHER, OFFER);
+            if let HookEvent::Inbound { sender_id, .. } = &mut event {
+                *sender_id = actor.map(str::to_string);
+            }
+            assert!(matches!(
+                hook.execute(&event, &HookContext::default()).await,
+                Ok(HookOutcome::Reject { .. })
+            ));
+        }
+        assert!(hook.ledger.list().is_empty());
+    }
+
+    #[tokio::test]
     async fn malformed_line_is_struck_and_allowlisted_new_is_ledgered() {
-        let (ledger, _path) = temp_ledger("ingest");
-        let hook = hook(Arc::new(ledger), &["rarity"]);
+        let (ledger, _dir) = temp_ledger("ingest");
+        let hook = hook(Arc::new(ledger), &[PUBLISHER]);
         let malformed = hook
             .execute(
-                &inbound("rarity", "TASK: VERIFY | rarity-a2c3d4 | x"),
+                &inbound(PUBLISHER, "TASK: VERIFY | rarity-a2c3d4 | x"),
                 &HookContext::default(),
             )
             .await;
         assert!(matches!(malformed, Ok(HookOutcome::Reject { .. })));
 
         let accepted = hook
-            .execute(
-                &inbound("rarity", "TASK: NEW | rarity-a2c3d4 | @applejack | goal"),
-                &HookContext::default(),
-            )
+            .execute(&inbound(PUBLISHER, OFFER), &HookContext::default())
             .await;
         assert!(matches!(accepted, Ok(HookOutcome::Continue { .. })));
         assert_eq!(hook.ledger.list().len(), 1);
+        assert_eq!(hook.ledger.list()[0].created_by, PUBLISHER);
+        assert!(matches!(
+            hook.execute(&inbound(PUBLISHER, OFFER), &HookContext::default()).await,
+            Ok(HookOutcome::Reject { reason }) if reason.contains("duplicate")
+        ));
+        assert!(hook.ledger.flush());
+    }
+
+    #[tokio::test]
+    async fn xmpp_owner_and_accepter_use_the_full_occupant_jid_in_the_offering_room() {
+        let (ledger, _dir) = temp_ledger("occupant");
+        let hook = hook(Arc::new(ledger), &[PUBLISHER]);
+        let ctx = HookContext::default();
+        hook.execute(&inbound(PUBLISHER, OFFER), &ctx)
+            .await
+            .unwrap();
+        let short = "TASK: ACCEPT | rarity-a2c3d4 | @applejack";
+        assert!(matches!(
+            hook.execute(&inbound(OWNER, short), &ctx).await,
+            Ok(HookOutcome::Reject { reason }) if reason.contains("not_owner")
+        ));
+        for content in [ACCEPT, "TASK: DONE | rarity-a2c3d4 | finished"] {
+            assert!(matches!(
+                hook.execute(&inbound(OWNER, content), &ctx).await,
+                Ok(HookOutcome::Continue { .. })
+            ));
+        }
+        let task = hook.ledger.get("rarity-a2c3d4").unwrap();
+        assert_eq!(task.owner, OWNER);
+        assert_eq!(task.accepter.as_deref(), Some(OWNER));
+        assert_eq!(task.state, TaskState::Done);
+        assert!(hook.ledger.flush());
+    }
+
+    #[test]
+    fn even_an_admin_cannot_transition_a_task_from_another_room() {
+        let (ledger, _dir) = temp_ledger("channel");
+        let offer = parse_task_op(OFFER, 420).unwrap();
+        let accept = parse_task_op(ACCEPT, 420).unwrap();
+        assert_eq!(
+            ledger.apply(CHANNEL, PUBLISHER, &offer, false),
+            TaskApply::Applied
+        );
+        assert_eq!(
+            ledger.apply(
+                "other@conference.example",
+                "other@conference.example/sun",
+                &accept,
+                true
+            ),
+            TaskApply::Ignored(TaskDropReason::StateConflict)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_exact_occupant_admin_can_reassign_in_a_room() {
+        let (ledger, _dir) = temp_ledger("admin");
+        let mut hook = hook(Arc::new(ledger), &[PUBLISHER]);
+        let admin = "coord@conference.example/sun";
+        let claim = "TASK: ACCEPT | rarity-a2c3d4 | @coord@conference.example/other";
+        let ctx = HookContext::default();
+        hook.execute(&inbound(PUBLISHER, OFFER), &ctx)
+            .await
+            .unwrap();
+        for (entry, expected) in [
+            ("sun@example.org", TaskState::Offered),
+            (admin, TaskState::Accepted),
+        ] {
+            hook.state = CoordinationState::new(vec![CHANNEL.into()], vec![entry.into()], None);
+            let outcome = hook.execute(&inbound(admin, claim), &ctx).await.unwrap();
+            assert_eq!(
+                matches!(outcome, HookOutcome::Continue { .. }),
+                expected == TaskState::Accepted
+            );
+            assert_eq!(hook.ledger.get("rarity-a2c3d4").unwrap().state, expected);
+        }
+        assert!(hook.ledger.flush());
     }
 
     #[tokio::test]
     async fn non_coordination_channels_and_other_tags_are_inert() {
-        let (ledger, _path) = temp_ledger("inert");
+        let (ledger, _dir) = temp_ledger("inert");
         let hook = hook(Arc::new(ledger), &["rarity"]);
         let mut event = inbound("rarity", "TASK: NEW | rarity-a2c3d4 | @applejack | goal");
         if let HookEvent::Inbound { policy_scope, .. } = &mut event {
