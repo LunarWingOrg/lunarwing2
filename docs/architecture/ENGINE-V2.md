@@ -979,27 +979,24 @@ and unparseable mission documents, failed webhook hydration and failed project/m
 listings; both listing failures also emit a WARN, and the boot DEBUG line
 exposes the total as `missions_dropped` (WI#963).
 
+**Workspace scope for quarantine records.** The engine reads missions from the
+daemon's primary workspace. The authenticated web memory read route uses the
+caller's workspace, which may include additional read scopes. The memory CLI
+always uses `default`, even when `LUNARWING_OWNER_ID` is set. Use it only for
+a verified `default` owner in the daemon's database. A successful web read
+does not establish that the CLI addresses the same record.
+
 A drop is never repaired automatically (WI#1185): inventing a `cadence` would
 silently stop scheduled work, so the record stays dropped until an operator
 repairs the stored file or deliberately moves it. What the boot scan adds is
 the escalation half. Each quarantined record publishes an operator alert at
 `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json`
 carrying `kind` (`mission.quarantined`), the validated mission id, the record
-path, its quarantine copy, `error_kind`, `field`, `missing_field`,
-`absent_required_fields`, `line`, `column`, `content_bytes`, the SHA-256 of the
-quarantined bytes, `boots_quarantined`, `first_seen`, and
-`unchanged_since_first_quarantine`.
+path, its quarantine copy, `error_kind`, `field`, `missing_field`, `line`,
+`column`, `content_bytes`, the SHA-256 of the quarantined bytes,
+`boots_quarantined`, `first_seen`, and `unchanged_since_first_quarantine`.
 Only allowlisted schema names, validated identifiers, counts and positions are
-written — never stored content. `absent_required_fields` lists every top-level
-`Mission` field without a serde default that the quarantined document omits
-(`id`, `project_id`, `name`, `goal`, `status`, `cadence`, `created_at`,
-`updated_at`); it is empty when the document carries them all. Both `field` and
-`missing_field` name at most one field, and `mission_parse_field` skips absent
-fields entirely, so neither establishes that repairing the reported field is
-enough. A non-empty `absent_required_fields` says up front that it is not: a
-record with no `id` key reports `mission_id=unknown` and can still report
-`field="cadence"`, and repairing only that cadence leaves a second quarantined
-record for `missing field \`id\``. A sibling
+written — never stored content. A sibling
 `tally-<digest16 of the record path>.json` carries the boot count forward, so
 the alert is deduplicated by content: a record whose bytes change restarts at
 one boot, and unchanged bytes advance. Once unchanged bytes reach eight
@@ -1018,37 +1015,17 @@ file leaves its alert standing. Recovery preserves the quarantine copy.
 Every step is best-effort: a failed tally read or write, alert publish or
 withdrawal warns and never fails the boot.
 
-### Repairing a quarantined mission record (operator procedure)
-
-The engine never repairs a record on its own, so a quarantined mission needs an
-operator with workspace write access. The agent-facing memory tools and the web
-memory-write route both reserve `engine/**` and `backups/**`, so the repair runs
-through the workspace CLI (`lunarwing memory read` / `lunarwing memory write`),
-which writes the workspace directly; the web memory *read* route can be used to
-fetch the bytes first. Steps:
-
-1. Read the alert at
-   `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json`
-   and note `mission_path`, `quarantine_path`, `field`, `missing_field` and
-   `absent_required_fields`.
-2. Read the quarantine copy at `quarantine_path` (and the original at
-   `mission_path`) — the copy holds the exact bytes that failed. Keep it: the
-   recovery check preserves it as evidence.
-3. Repair the **whole** document, not only the field named by `field`. Every
-   name in `absent_required_fields` has to be supplied as well, and the intended
-   mission id, owner/project binding and cadence must be confirmed against
-   trusted history first. A record that cannot be reconstructed must not be
-   guessed into `Manual`: that loads a mission whose scheduled work is still
-   stopped, which is the defect rather than a repair.
-4. Write the repaired document back to the **original** `mission_path`. The
-   alert and tally are keyed by that path, so a rename or a new directory leaves
-   the old alert standing.
-5. Reload the daemon and verify recovery: the mission enters the loaded set at
-   the intended cadence, no repeat drop is logged for that path, both the alert
-   and the tally are withdrawn, and the quarantine copy still exists. A clean
-   parse or a `mission.recovery_pending` alert is not recovery. If the mission
-   was intentionally retired, delete the record and its alert deliberately
-   instead — deleting only the record leaves the alert and tally standing.
+The `mission.quarantined` alert also includes `absent_required_fields`. For a
+JSON object, the alert and parse WARN list every required top-level `Mission`
+key the object omits. `field` and `missing_field` each name at most one field.
+For example, `field="goal"` and `absent_required_fields=["goal"]` can describe
+the same omission. Supplying the goal may suffice. A record with an invalid
+cadence and no `id` can report `mission_id=unknown`, `field="cadence"` and
+`absent_required_fields=["id"]`. Fixing the cadence still leaves the ID
+missing. An empty list cannot establish validity: present keys can have
+invalid values, and the alert also reports `[]` for malformed JSON or a
+non-object. See the
+[operator procedure](#repairing-a-quarantined-mission-record-operator-procedure).
 
 Generic record hydration has the same per-file and aggregate warnings for
 projects, conversations, threads, step batches, event batches, and leases. Each
@@ -1146,6 +1123,44 @@ run's side effects are partially applied and payload-less cron/manual fires
 carry no dedup key, so an automatic re-fire could duplicate real work.
 Refiring is an operator decision — manual re-fire, or the next cadence tick
 for cron missions.
+
+### Repairing a quarantined mission record (operator procedure)
+
+1. **Verify the workspace.** Confirm the tenant database and the daemon's
+   primary workspace owner from its effective configuration. A `default--…`
+   project directory does not identify the owner. Use `lunarwing memory read`
+   and `lunarwing memory write` only after verifying that the owner is
+   `default` and the CLI connects to that same database. For a named or
+   uncertain owner, stop and obtain an authorized procedure targeting the
+   correct primary workspace. A CLI write can create a second record under
+   `default` while the original remains quarantined. The web memory write
+   route and agent tools block writes to `engine/**` and `backups/**`.
+2. **Identify the original.** In the verified workspace, find the
+   `mission.quarantined` alert under `engine/.runtime/mission-quarantine/`.
+   The suffix in `alert-<digest16>.json` is the first 16 hex digits of the
+   SHA-256 of the original path. Confirm `mission_path` against trusted history
+   or the boot warning. Read that path using the same access method you will
+   use to write. Check the byte count and SHA-256 against `content_bytes` and
+   `content_sha256`. When using `lunarwing memory read`, exclude only the one
+   newline the CLI adds. Stop on a missing record or any mismatch.
+3. **Preserve the evidence.** Verify that the copy at `quarantine_path`
+   matches the original and retain it. If the copy failed, `quarantine_path`
+   can be null. Securely save the exact original bytes before any change.
+   For an approved retirement, record the decision and the disposition of
+   the original, alert and tally. Moving or deleting the original leaves both
+   runtime documents in place. Keep the backup and skip the repair steps.
+4. **Repair in place.** Confirm the intended mission ID, owner, project and
+   cadence from trusted history. Stop if any are uncertain. Guessing `Manual`
+   can leave scheduled work disabled. Correct the invalid values, supply all
+   keys in `absent_required_fields` and validate the whole document. Re-read
+   the original and stop if its path or content has changed. Replace it at
+   the original `mission_path` and verify the saved content there.
+5. **Verify recovery on a controlled reload.** The engine withdraws the alert
+   and tally only after the original path wins duplicate selection, hydrates
+   successfully and enters the loaded set. Verify the intended identity and
+   cadence, no repeat drop for that path, removal of both runtime documents
+   and retention of the backup. A `mission.recovery_pending` alert means
+   selection or hydration failed despite a clean parse.
 
 ### What a restart may safely resume (WI#1215)
 

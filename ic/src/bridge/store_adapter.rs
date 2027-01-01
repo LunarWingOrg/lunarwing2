@@ -2008,8 +2008,7 @@ struct MissionQuarantineDiagnosis {
     error_kind: &'static str,
     field: &'static str,
     missing_field: &'static str,
-    /// Required top-level fields the document omits, so a repair of `field`
-    /// alone is known up front to be insufficient.
+    /// Required keys missing from the JSON object, possibly including `field`.
     absent_required_fields: Vec<&'static str>,
     position: (usize, usize),
     quarantine_path: Option<String>,
@@ -2049,9 +2048,8 @@ struct MissionQuarantineAlert {
     error_kind: String,
     field: String,
     missing_field: String,
-    /// Required top-level fields the quarantined document omits. Empty when
-    /// the document carries every one of them; a non-empty list means
-    /// repairing `field` alone leaves the record unparseable.
+    /// Missing required keys, which may overlap `field` and `missing_field`.
+    /// Empty for malformed JSON, non-objects and objects with all keys present.
     absent_required_fields: Vec<String>,
     line: usize,
     column: usize,
@@ -2155,12 +2153,9 @@ const MISSION_SCHEMA_FIELDS: &[&str] = &[
 
 /// Top-level `Mission` fields with no `#[serde(default)]` (WI#1185).
 ///
-/// A stored record that omits one of these cannot deserialize whatever else an
-/// operator repairs, so the boot scan reports the whole set instead of only the
-/// first one serde happens to stop at. The list mirrors the type; the
-/// `mission_absent_required_fields_matches_the_schema` test pins it against a
-/// serialized mission, so a field that gains or loses a default fails at
-/// review time rather than silently changing this diagnosis.
+/// `mission_absent_required_fields_matches_the_schema` checks that these keys
+/// suffice. The engine test `legacy_defaults_do_not_fabricate_required_mission_fields`
+/// checks that each is necessary.
 const MISSION_REQUIRED_FIELDS: &[&str] = &[
     "id",
     "project_id",
@@ -2174,10 +2169,9 @@ const MISSION_REQUIRED_FIELDS: &[&str] = &[
 
 /// Required top-level `Mission` fields the stored document does not carry.
 ///
-/// [`mission_missing_field`] names only the first field serde stops at, and
-/// [`mission_parse_field`] skips absent fields entirely, so neither tells an
-/// operator whether repairing the reported field is enough to make the record
-/// load. Only schema names are returned — never stored content.
+/// [`mission_parse_field`] uses the name from [`mission_missing_field`] when
+/// available, then falls back to probing present values. This independent
+/// presence check returns only names from the required schema, never values.
 fn mission_absent_required_fields(raw: &serde_json::Value) -> Vec<&'static str> {
     let Some(stored) = raw.as_object() else {
         return Vec::new();
@@ -3426,12 +3420,8 @@ mod tests {
 
     #[test]
     fn mission_absent_required_fields_matches_the_schema() {
-        // WI#1185: the absent-field diagnosis is only worth acting on if it
-        // agrees with the type. Pin every required name against a serialized
-        // mission (a required field always serializes; one that gained a
-        // default is still serialized here, so the list is checked from the
-        // other side by the deserialization below) and against a document
-        // that omits them.
+        // WI#1185: check the allowlist against a serialized mission, then
+        // verify that the diagnosis reports each omitted key.
         let mut complete = baseline_mission_value();
         assert!(
             mission_absent_required_fields(&complete).is_empty(),
