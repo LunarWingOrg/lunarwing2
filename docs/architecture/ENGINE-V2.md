@@ -1323,6 +1323,65 @@ rejects it, the notice is handed back via
 recorded as delivered. `Channel::broadcast`'s trait default is an explicit
 `MissingRoutingTarget` error, so a channel with no override never reports
 silent acceptance.
+
+**A mission with no notify channels owes nothing — and nothing will ever
+report it (WI#1343).** `notify_channels` defaults to empty, and an empty list
+is the engine's "nothing owed" case: `send_outcome_notification` returns
+`true` before the shutdown check, so the fire skips both the broadcast and the
+`pending_outcome_notification` stamp. The boot sweep has nothing to deliver,
+and restarting the daemon does *not* produce an outcome notice for that fire.
+The operator-visible consequence is that a daily delivery mission which jams
+stays jammed invisibly for the rest of the day. Configure at least one
+channel on any mission whose output someone is waiting for.
+
+Every settled fire therefore emits one line of its own, so silence is never
+the whole record:
+
+| Condition | Level | Message |
+|---|---|---|
+| Failed (or stopped / max-iterations), no retry planned, no channel | `ERROR` | `mission fire failed with no retry planned and no notification channel; nothing was delivered` |
+| Owed notice, channel configured, no live receiver | `WARN` | `mission fire settled without delivering its outcome notice; deferred to the boot sweep` |
+| Owed notice, no channel configured | `WARN` | `mission fire settled with no notification channel; outcome notice not delivered` |
+| Anything else | `INFO` | `mission fire settled` |
+
+Each line carries `mission_id`, `thread_id`, `terminal`, `retry_scheduled`,
+`attempts_spent`, `max_retries`, `channels_configured` and
+`notice_delivered`. The `terminal` spelling is stable: `completed`,
+`completed_silent`, `stopped`, `max_iterations`, `gate_paused`, or
+`failed_<kind>` (`failed_model`, `failed_no_progress`,
+`failed_consecutive_errors`, `failed_budget_exhausted`, `failed_interrupted`,
+`failed_orchestrator`, `failed_unknown`).
+
+`notice_delivered` is a confirmed fact, not an inference from "not owed": it
+is true only when a notice was owed, a channel was configured, a live
+receiver took it, and the daemon was not shutting down. A successful run on a
+channel-less mission settles at WARN, not ERROR — an empty channel list is
+the default posture, not a fault.
+
+The retry chain is visible at default level too: `mission fired` now carries
+`attempt`, and `mission retry scheduled`, `mission retry fired` and
+`mission retry bypassed` are INFO/WARN rather than debug. Three fires in one
+schedule window are distinguishable from three schedules.
+
+The same facts are persisted per fire in the mission row's
+`fire_settlements` map — keyed by thread id, bounded to the most recent 50
+records, each holding `terminal`, `retry_scheduled`, `attempts_spent`,
+`max_retries`, `channels_configured`, `notice_delivered` and `settled_at` —
+so a failed day is queryable rather than archaeological. Recording is
+best-effort: a failed save loses only that queryable history, never the
+outcome itself.
+
+Host-side LLM failures name their victim as well. The
+`Rejected corrupted REPL arguments before execution` WARN
+(`llm/stream_integrity.rs`) and the orchestrator's
+`model request failed after provider recovery` WARN both carry `thread_id`
+and `mission_id`, read from the observational attribution the engine stamps
+into `LlmCallConfig::metadata` (`lunarwing_thread_id`,
+`lunarwing_mission_id`). A request built outside the engine's executor logs
+`none` for both rather than omitting the fields. The attribution never
+reaches a provider wire payload and never joins a response-cache key, so it
+cannot fragment the cache per thread.
+
 A run that finished during the shutdown window has its real outcome
 recorded too. A run that does not settle within the grace cannot have its
 thread row written (its own final save lands during teardown), so the
