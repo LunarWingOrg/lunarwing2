@@ -269,21 +269,47 @@ runtime-smoke: 5/6 checks passed      (bridge)
 runtime-smoke: 6/6 checks passed      (task)
 ```
 
-The underlying property holds — verified directly inside the task container,
-which owns the home:
+> **Correction (WI#1339, review BOO-1).** The interpretation below was wrong
+> and is superseded by the paragraph after it; the measured results above and
+> the `ls` output below are unchanged. This run's own record, as written:
+>
+> The underlying property holds — verified directly inside the task container,
+> which owns the home:
+>
+> ```
+> $ ls -ld /home/opencode2/.local/share/opentunnel \
+>          /home/opencode2/.local/state/opentunnel /home/opencode2/.opentunnel
+> No such file or directory   (all three)
+> ```
+>
+> No OpenTunnel identity exists, so this is a **harness defect in the probe's
+> permission handling**, not an exposure. `runtime_smoke.py` should treat
+> `PermissionError` as "cannot prove absence" and say so, rather than scoring it
+> as a failed security check. The five other bridge checks pass
+> (`service_config`, `listeners`, `share_disabled`, `base_url`,
+> `remote_refused` with guard refusal `rc=77`).
 
-```
-$ ls -ld /home/opencode2/.local/share/opentunnel \
-         /home/opencode2/.local/state/opentunnel /home/opencode2/.opentunnel
-No such file or directory   (all three)
-```
+**Corrected interpretation.** Task 6/6. Bridge 5/6: identity check
+inconclusive (permission denied). Keep exit 1 until the bridge check can
+establish absence. No exposure was observed by the listener audit.
 
-No OpenTunnel identity exists, so this is a **harness defect in the probe's
-permission handling**, not an exposure. `runtime_smoke.py` should treat
-`PermissionError` as "cannot prove absence" and say so, rather than scoring it
-as a failed security check. The five other bridge checks pass
-(`service_config`, `listeners`, `share_disabled`, `base_url`,
-`remote_refused` with guard refusal `rc=77`).
+The `ls` above ran in the **task** container and clears the **task** role's
+home. The bridge role has its own home (`/home/opencode2-bridge`) on its own
+filesystem: the two containers share the workspace and the IPC volume, and
+neither maps `/home/opencode2` between them, so a task-container answer is not
+evidence about the bridge. `worker-smoke` runs the suite separately in each
+role for that reason. The bridge error therefore establishes neither presence
+nor absence of an identity in the bridge — it is inconclusive, which is not the
+same as a detected identity and not the same as a clean result either. The
+successful dispatch, the clean listener audit and the healthy post-smoke result
+are separate observations and stand on their own.
+
+The probe was also wrong to look at the other role's home at all: each role can
+only read the home it owns. WI#1339 scopes the probe to the running role's own
+home and XDG locations, reports an unreadable probe as `INCONCLUSIVE` rather
+than as a failed security check, and keeps a nonzero exit for a required check
+that cannot establish absence. The measured numbers in this record are not
+restated: they were produced by the pre-fix suite.
 
 Note the earlier `worker-smoke … | tail` in this run reported exit 0 because
 the pipeline's status came from `tail`; the command's own exit is **1**.
@@ -343,8 +369,15 @@ each completed a real end-to-end prompt job through the daemon.
    documented `restart-worker` recovery; `_container_config_changed` hashes
    `lunarwing.env` only, so `pebble.env` edits never recreate the containers.
 2. **F2** — `worker-smoke <tenant> opencode2` exits 1 because the bridge
-   cannot read the task-owned `/home/opencode2` home; `PermissionError` should
-   not score as a failed security check.
+   identity check is **inconclusive**: it probed the task-owned
+   `/home/opencode2` home, which the bridge uid cannot read. That error proves
+   neither presence nor absence of an identity in the bridge, and the task
+   container's clean `ls` does not clear the bridge role — the roles have
+   separate homes on separate filesystems. Keep exit 1 until the bridge check
+   can establish absence. WI#1339 scopes the probe to each role's own home,
+   reports an unreadable probe as `INCONCLUSIVE` instead of a failed security
+   check, and keeps the nonzero status; see the corrected interpretation in
+   Finding F2 above. No exposure was observed by the listener audit.
 3. **Scope** — the v1/v2 single-tenant split the reviewer recommended was not
    confirmed; this run covered all five lanes on one tenant per the work item
    body. Every dispatch was lane-verified, and no routing confusion was
