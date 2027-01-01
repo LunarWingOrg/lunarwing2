@@ -2158,9 +2158,9 @@ const MISSION_SCHEMA_FIELDS: &[&str] = &[
 /// A stored record that omits one of these cannot deserialize whatever else an
 /// operator repairs, so the boot scan reports the whole set instead of only the
 /// first one serde happens to stop at. The list mirrors the type; the
-/// `mission_required_fields_are_allowlisted_and_match_the_schema` test pins it
-/// against a serialized mission, so a field that gains or loses a default
-/// fails at review time rather than silently changing this diagnosis.
+/// `mission_absent_required_fields_matches_the_schema` test pins it against a
+/// serialized mission, so a field that gains or loses a default fails at
+/// review time rather than silently changing this diagnosis.
 const MISSION_REQUIRED_FIELDS: &[&str] = &[
     "id",
     "project_id",
