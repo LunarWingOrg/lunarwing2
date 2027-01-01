@@ -3,6 +3,12 @@
 > Run 2027-01-01 by SweetieBot (autonomous).
 > Branch `sweetiebot/kimi-wi1321-20270101-0005`.
 > [Work item #1321](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1321)
+>
+> Documentation follow-up 2027-01-01 by SweetieBot (autonomous) on
+> `sweetiebot/kimi-wi1321-20270101-1505`: private endpoint and
+> network-destination literals replaced with role labels. Measured results are
+> unchanged and no rerun was performed — see
+> [Shared-report redaction](#shared-report-redaction-documentation-follow-up).
 
 ## Task
 
@@ -23,8 +29,8 @@ worker types enabled (**with toolchains**) and test all functionality.
 | #1312 gate | closed 2026-12-31T17:07:53Z — the stated precondition for this run |
 | #1331 fix | `7b9472297` is an ancestor of HEAD (opencode2 v2.7.0 headless `--single --skip-web-ui`) |
 | #1327 fix | `d2476637b` is an ancestor of HEAD (pebble build inputs / egress) |
-| LLM gateway | `http://100.88.232.146:3000/openai/v1` reachable, returns HTTP 200 |
-| Pebble backend | `https://nano-gpt.com/api` reachable, returns HTTP 200 |
+| LLM gateway | the operator-configured private LLM gateway route — reachable, returns HTTP 200 |
+| Pebble backend | the operator-provisioned Pebble provider backend — reachable, returns HTTP 200 |
 | Existing worker images | admin store holds fat (`toolchain-profile=true`) `pebble`/`opencode`/`kimi` at revision `509b70d5d`; **no** `opencode2` or `lunardepth` image exists |
 
 ### Scope decision: all five lanes on one tenant
@@ -88,13 +94,15 @@ Tenant checkout is at `b94291f73`, whose tree is identical to release
 
 ### Worker routes
 
-- **Pebble** — `configure-pebble --base-url https://nano-gpt.com/api`, using
-  the same NanoGPT key the host already provisions to `scootaloo` and
-  `antelope` (identical key fingerprint on both). This is the WI#1327 lane:
-  the backend is pinned into `pebble.env`, and the worker egress allowlist is
-  derived from that same key so the dialled and admitted addresses cannot drift.
-- **LunarDepth** — explicit route `http://100.88.232.146:3000/openai/v1`,
-  model `tensorzero::function_name::lunarwing`, with
+- **Pebble** — `configure-pebble --base-url <operator-provisioned Pebble
+  provider backend>`, using the same provider key the host already provisions
+  to `scootaloo` and `antelope` (identical key fingerprint on both). This is
+  the WI#1327 lane: the backend is pinned into `pebble.env`, and the worker
+  egress allowlist is derived from that same key so the dialled and admitted
+  addresses cannot drift.
+- **LunarDepth** — explicit route to the operator-configured private LLM
+  gateway (OpenAI-compatible path), model
+  `tensorzero::function_name::lunarwing`, with
   `--lunardepth-allow-insecure-http` and
   `--lunardepth-allow-unauthenticated-gateway` as separate opt-ins (the
   gateway accepts unauthenticated requests, as the WI#1279 tenant also found).
@@ -163,9 +171,9 @@ profile.
 ### Pebble: two failures, two distinct causes
 
 **Attempt 1** (`dc6ebbe7-970e-4ef1-9742-5ea6e70ea669`) — the lane is **not**
-blocked by the WI#1327 egress gap. `nano-gpt.com` (216.150.1.1:443) is present
-in the live nftables allowlist and the worker reached the provider. The job
-events record the real refusal:
+blocked by the WI#1327 egress gap. The Pebble provider backend
+(resolved address, tcp/443) is present in the live nftables allowlist and the
+worker reached the provider. The job events record the real refusal:
 
 > `api returned 400 Bad Request (invalid_request_error): Your credit balance is
 > too low. NanoGPT: GPT 5.2 is not included in your subscription, so it is
@@ -183,6 +191,11 @@ and `restart-worker fleetfoot pebble`, the job failed identically, still
 quoting `GPT 5.2`. **The model change never reached the worker.**
 
 ### Finding F1 — `PEBBLE_MODEL` does not reach the pebble containers
+
+> **Follow-up status.** This finding is owned by
+> [WI#1336](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1336)
+> (override-env launch contract) and was found by this run. The measured
+> observation below is unchanged; the correction and the fix live in that item.
 
 `configure-pebble --model` writes `PEBBLE_MODEL` into `env/pebble.env` and
 `env/pebble-task-overrides.env`, and `prepare_worker_task_launch` correctly
@@ -241,7 +254,7 @@ Recorded separately from dispatch results, per the review's instruction.
 |---|---|---|
 | Readiness | `worker-readiness fleetfoot` | exit **0** |
 | Exposure audit | `worker-listeners fleetfoot` | `worker listener audit: clean`, exit **0** |
-| Egress control 1 | `worker-egress fleetfoot` | `filter: live`, exit **0** — allowlist admits `100.88.232.146:3000` (gateway) and `216.150.1.1:443` (nano-gpt) |
+| Egress control 1 | `worker-egress fleetfoot` | `filter: live`, exit **0** — allowlist admits the private LLM gateway route (tcp/3000) and the Pebble provider backend (tcp/443) |
 | Post-smoke gate | `postsmoke-probe fleetfoot` | `post-smoke verdict: HEALTHY`, exit **0** |
 | Runtime smoke | `worker-smoke fleetfoot lunardepth` | exit **0** (task + bridge) |
 | Runtime smoke | `worker-smoke fleetfoot opencode2` | exit **1** — see F2 |
@@ -250,11 +263,16 @@ Recorded separately from dispatch results, per the review's instruction.
 `nft`), so the exit **0** is a measured verdict and not a setup failure
 masking one — the #1328 distinction.
 
-No worker self-exposed: every published mapping is host loopback
-(`127.0.0.1`), task containers publish nothing, and no lane opened an inbound
-path (WI#357).
+No worker self-exposed: every published mapping is host loopback (the
+loopback address), task containers publish nothing, and no lane opened an
+inbound path (WI#357).
 
 ### Finding F2 — opencode2 bridge smoke cannot read the task-owned home
+
+> **Follow-up status.** This finding is owned by
+> [WI#1339](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1339)
+> (role-scoped identity probe, inconclusive verdict). The measured results
+> below are unchanged; the corrected interpretation lives in that item.
 
 `worker-smoke fleetfoot opencode2` exits **1**. The bridge container runs as
 `opencode2-bridge` (uid 10103) but `check_opentunnel_identity` probes
@@ -388,3 +406,41 @@ each completed a real end-to-end prompt job through the daemon.
    `pebble4lunarwing/entrypoint.sh:113` remains `openai/gpt-5.2`.
 5. **New admin-store tags** — `opencode2` and `lunardepth` `:latest` did not
    exist before this run (see above).
+
+## Shared-report redaction (documentation follow-up)
+
+This record is a shared report. The
+[WI#1279 verification guidance](ITEM1279_TEST_TENANT_VERIFY.md) keeps
+credentials, private endpoints, prompts and raw logs out of shared reports, and
+a review of the published record found the same class of leak here. This
+section records what was removed and what was deliberately kept. No rerun was
+needed and no host, tenant or image state was touched by the correction.
+
+**Removed from the shared record**
+
+| What | Replaced with |
+|---|---|
+| the private LLM gateway endpoint (address, port and path) | role label "the operator-configured private LLM gateway route" |
+| the Pebble provider backend URL | role label "the operator-provisioned Pebble provider backend" |
+| the resolved provider address and port in the egress rows | role label plus the transport port only (tcp/443, tcp/3000) |
+| the literal host loopback address | "host loopback" |
+
+The exact endpoint-to-host mapping and the raw host inventory stay
+operator-only, in the local evidence directory used during the run.
+
+**Deliberately kept**
+
+- every measured result: response status, the explicit
+  `--lunardepth-allow-insecure-http` and
+  `--lunardepth-allow-unauthenticated-gateway` opt-ins, the model choice
+  `tensorzero::function_name::lunarwing`, the policy verdict (`filter: live`,
+  exit **0**), and the separate bridge and task smoke results
+- job IDs, terminal states, markers, image IDs and the toolchain proofs
+- the verbatim provider refusal quoted from the job events, which is a
+  measurement rather than a host map
+- the container env-var **names** observed in the F1 diagnostic, with no values
+
+**Other copies of the pre-correction text.** Earlier commits keep the removed
+literals reachable, and the merged rehearsal branches (release and master)
+still carry the pre-correction file. How to handle those copies is a maintainer
+decision; this follow-up corrects the current record only.
