@@ -106,7 +106,6 @@ class LeftoverInventory:
             label="cron schedules",
             reason="no LunarWing routine is created; re-create each job in the tenant",
             carried="activated",
-            follow_up="need review",
         )
     )
     mcp_servers: Leftover = field(
@@ -133,7 +132,6 @@ class LeftoverInventory:
             label="hooks",
             reason="inventoried only; no imported script is executed",
             carried="executed",
-            follow_up="need review",
         )
     )
     plugin_data: Leftover = field(
@@ -142,7 +140,6 @@ class LeftoverInventory:
             label="plugin data entries",
             reason="per-plugin stores are not read",
             carried="read",
-            follow_up="need review",
         )
     )
 

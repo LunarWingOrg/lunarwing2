@@ -67,6 +67,7 @@ def _render_report(source: str, mapped: MappedAgent, extra: list[str] | None = N
     out(f"  settings         : {counts['settings']}")
     out(f"  skills           : {counts['skills']}")
     out(f"  provider facts   : {counts['provider_facts']}")
+
     if mapped.provider_facts:
         out("")
         out("[bold]Memory providers[/bold] (facts -> memory_documents, one row each):")
