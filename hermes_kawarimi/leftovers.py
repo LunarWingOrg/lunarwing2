@@ -76,11 +76,11 @@ def _category_lines(item: Leftover) -> list[str]:
     lines = [f"  {item.count_line}", f"      {item.reason}"]
     for name in item.entries:
         lines.append(f"      - {escape(name)}")
-    if item.items > len(item.entries):
-        lines.append(f"      … and {item.items - len(item.entries)} more")
-    elif not item.entries:
+    if not item.entries:
         # Media is counted, never named: the file names are message text.
         lines.append("      (file names are not shown)")
+    elif item.items > len(item.entries):
+        lines.append(f"      … and {item.items - len(item.entries)} more")
     return lines
 
 
