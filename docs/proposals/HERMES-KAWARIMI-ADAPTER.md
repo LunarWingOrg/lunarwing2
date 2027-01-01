@@ -133,7 +133,9 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   (`add-tenant --database-backend libsql-local`). The importer accepts
   `libsql`, `turso` and `sqlite` only with the local provisioning marker.
   Unknown backends and `LIBSQL_URL` replicas are refused before population,
-  including on reuse.
+  including on reuse. Every tenant env value is read raw, like
+  `optional_env` — case is normalized, padding is not — so the importer never
+  classifies or opens a target the daemon would reject or not read.
   `hermes_kawarimi/libsql_path.py` owns the classification and the list of open
   prerequisites, so the refusal stays fail-closed and its reason shrinks as
   prerequisites land — provisioning and the writer have landed, the remote
@@ -188,6 +190,12 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   `score_skill` when source frontmatter is available. The adapter checks the
   installed prompt against the registry's discovery limit, then reports budget
   skips separately for the configured native selector and stock Engine V2.
+  Because selection reads `SKILL.md` alone, the file half is checked separately:
+  a carried sidecar that is missing or changed on disk, a file this import did
+  not write, and each source file the write path cannot carry (empty,
+  non-UTF-8, oversized — with the reason) are reported per installed skill.
+  That is still a file comparison: it does not prove a live tenant selected or
+  executed the skill.
 - **Phase 2 — memory providers (done):** Mem0 OSS (local Qdrant) and Enfold
   (`memory_store.db`) facts → one `memory_documents` row each, read by
   `memory_providers.py`. Qdrant points are decoded with a restricted opcode
@@ -208,6 +216,10 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   tenants default to NULL vectors for runtime backfill once embeddings are
   enabled. Explicit tenant env settings can enable import-time embeddings.
   Invalid vectors and provider failures leave NULL vectors with a warning.
+  Provider validation is all-or-nothing per call: one short vector or one
+  invalid component fails the whole response, so the document gets no vectors
+  rather than the good ones — distinct from the writer's per-vector guard
+  against the tenant's index.
 - **Phase 2 — libSQL (local path implemented, #1318 task 1 partial):** mt-admin
   provisions a libSQL-local tenant on request: `add-tenant --database-backend
   libsql-local` records the choice in the port registry, the env render writes
@@ -234,7 +246,11 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   local snapshots — including message text, document scope, chunk text, vectors
   and vector index presence — so a text-only change under an unchanged id is a
   difference. A match cannot establish remote synchronization or search
-  coverage. The [#1318 checklist](../../hermes_kawarimi/README.md#remaining-verification-for-1318)
+  coverage. The writer's half of tenant isolation is covered offline with a
+  distinct vector per owner: scope holds across 1,000 repeated scoped reads, and
+  each hit is checked for document identity and content as well as owner, so a
+  tied-vector tie-break is never read as a leak or as a correct answer.
+  The [#1318 checklist](../../hermes_kawarimi/README.md#remaining-verification-for-1318)
   tracks the outstanding live checks, supervised skill run and cleanup on
   a dedicated throwaway tenant.
 - **Remote replicas (open, #1318):** gate on `libsql-remote-replica` and use

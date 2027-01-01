@@ -284,6 +284,19 @@ receives JSON at `POST {OLLAMA_BASE_URL}/api/embed` without that credential.
 Missing credentials, provider errors, malformed vectors and dimension mismatches
 produce warnings and leave NULL vectors for backfill.
 
+**Provider validation is all-or-nothing per call.** One response is validated
+as a unit: the vector count must match the inputs, every vector must have
+exactly `EMBEDDING_DIMENSION` components, and every component must be a finite
+in-range number. The first failure raises, so a document whose middle vector is
+short gets **0 of N** embeddings and one warning — the good vectors of a partly
+bad response are never returned — and the next document is unaffected. This is
+distinct from the per-vector guard in `libsql_store._vector_blob`, which drops a
+single mis-sized vector against the tenant's index and keeps the rest. Stubbing
+`embed_batch` bypasses `_check_vectors` entirely and will not reproduce this.
+A *configured* mismatch (the importer's own `EMBEDDING_DIMENSION` disagreeing
+with the tenant's index) is refused before any request or write, by
+`libsql_store._check_vector_index`.
+
 ## libSQL tenants
 
 **Local imports.** A managed `--apply` import uses PostgreSQL by default.
@@ -296,6 +309,18 @@ A nonempty `LIBSQL_URL` always refuses population, even with `--force`.
 environment, lists missing prerequisites and reports differences in embedding
 settings. `libsql_path_tests.py` checks PostgreSQL acceptance, acceptance of a
 provisioned local tenant and refusal of everything else.
+
+**Values are read raw, like the daemon's.** `optional_env`
+(`ic/src/config/helpers.rs`) skips an *empty* value and never trims, and
+`DatabaseBackend::from_str` only lowercases. So classification lowercases
+without trimming: a padded `DATABASE_BACKEND` is a spelling the runtime rejects
+at startup and stays refused, a whitespace-only `LIBSQL_URL` is still a replica
+request (`libsql_url.is_some()` then demands a token), and `LIBSQL_PATH`,
+`LUNARWING_BASE_DIR` and `SKILLS_DIR` are used verbatim so the importer opens
+the file the daemon opens. An empty or absent `DATABASE_BACKEND` is the
+runtime's own default (PostgreSQL); a whitespace-only one is a daemon startup
+error, not that default. The provisioning marker still tolerates padding: no
+runtime code reads it, so it cannot make the two sides disagree.
 
 The env-level assessment never decides a dimension outcome for a provisioned
 tenant — the writer does. A **configured** mismatch (the importer's usable
@@ -514,8 +539,13 @@ owner conflicts, tied history repair, rollback, the wrong-dimension case and
 local snapshot differences. `libsql_store_tests.py::IsolationTest` imports two
 owners into one file and reads them back through the runtime's own scoped
 full-text and `vector_top_k` query shapes, so an import for one owner never
-becomes another owner's hit. That is the writer's half of tenant isolation only:
-a live primary/replica isolation check still belongs to the rehearsal below.
+becomes another owner's hit. Owner scope and recall are measured separately,
+with a distinct vector per owner: scope holds across 1,000 repeated scoped
+reads, and each hit is checked for document identity and content as well as
+owner, so a tied-vector tie-break can never be mistaken for either a leak or a
+correct answer. Two owners importing the same path keep two documents with
+their own bodies. That is the writer's half of tenant isolation only: a live
+primary/replica isolation check still belongs to the rehearsal below.
 `loader_tests.py::BackendSelectionTest` checks that
 an unprovisioned libSQL env is still refused, and
 `loader_tests.py::LibSqlImportTest` that a provisioned one is populated with no
@@ -674,8 +704,11 @@ nested files can be collected without a path warning.
   records only the path and size. An oversized `SKILL.md` can still be
   mapped because the separate manifest read has no such limit.
 - `skills_mapper.py` keeps only sidecars with nonempty UTF-8 text. Empty
-  files, non-UTF-8 assets and files that fail the text read can disappear
-  without a warning. Text reads normalize CRLF and CR to LF.
+  files, non-UTF-8 assets and files that fail the text read are **not
+  installed**, and each one is now reported: `HermesSkillFile.skipped_reason`
+  records which case it was (`empty`, `unreadable`, `oversized`), and the
+  mapped row carries the omitted paths with their reasons plus a per-skill
+  warning naming each one. Text reads normalize CRLF and CR to LF.
 
 **Discovery cap.** LunarWing stops discovering after
 `MAX_DISCOVERED_SKILLS = 100` per directory. The report flags an overflow
@@ -687,13 +720,25 @@ prominently, since the excess would otherwise vanish silently.
 mapped text sidecars at their relative paths. The destination is
 resolved the way the daemon resolves it: `SKILLS_DIR`, else
 `<LUNARWING_BASE_DIR>/skills` (mt-admin sets `LUNARWING_BASE_DIR` to the tenant
-state dir).
+state dir). Both values are read raw, like `optional_env`, which skips an empty
+string and never trims — a padded value names a directory the daemon does not
+read.
 
-**Check required files before using the skill.** The selection check reads
-the installed `SKILL.md` only. It can pass even when an asset is missing.
-Compare required scripts, templates, references and assets with the source,
-including contents and permissions. Keep the source until you reconcile
-any differences.
+**Check required files before using the skill.** Selection reads the installed
+`SKILL.md` only, so it passes even when a file the prompt names is absent. The
+import therefore reports the file half separately, per installed skill, in the
+`files` entry of its check:
+
+| Field | Meaning |
+|---|---|
+| `missing` | a sidecar the import carried that is not readable on disk |
+| `changed` | an installed sidecar whose bytes differ from the imported text |
+| `unexpected` | a file in the installed directory this import did not write |
+| `not_installed` | a source file the write path cannot carry, with its reason |
+
+Each finding is also a warning. Keep the source until the differences are
+reconciled, and compare permissions as well as contents — a file comparison
+never proves a live tenant selected or ran the skill.
 
 **Collisions are resolved before anything is written.** Flattening drops the
 category level, so `creative/demo` and `devops/demo` can both map to
