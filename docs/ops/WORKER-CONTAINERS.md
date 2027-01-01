@@ -939,7 +939,7 @@ page. Everything below is maintained here.
 |---|---|
 | How do Kimi and Pebble emit heartbeat and progress events, and what do the request index and elapsed seconds mean? | [Heartbeat and progress events](#heartbeat-and-progress-events) |
 | How is the LLM request timeout configured, what is its default, and how are timeout and cancellation reported? | [Per-attempt request timeouts](#per-attempt-request-timeouts), then [Stop reasons: timeout, silence and cancellation](#stop-reasons-timeout-silence-and-cancellation) |
-| What bounds the whole task, and how do task deadlines differ from the per-attempt limits? | [Task deadlines and cancellation](#task-deadlines-and-cancellation) (in [Non-root bridge and task pairs](#non-root-bridge-and-task-pairs-wi454-supersedes-wi400)) |
+| What bounds the whole task, and how do task deadlines differ from the per-attempt limits? | [Task deadlines and cancellation](#task-deadlines-and-cancellation) |
 
 Large coding turns are not expected to finish at ordinary chat latency. A small
 direct request can answer in under a minute, while a large request with a long
@@ -1007,7 +1007,8 @@ index with a low `elapsed` is normal multi-step progress.
 
 These are **per-attempt** limits, not a promise for a whole turn: retries can
 multiply the wait (Pebble defaults to two retries after the initial attempt),
-and each task's existing `timeout_ms` remains the outer bound. Choose values
+and each task's existing `timeout_ms` remains the outer bound — see
+[Task deadlines and cancellation](#task-deadlines-and-cancellation). Choose values
 that accommodate the expected large-request envelope, and inspect the visible
 retry/failure event rather than waiting silently for the outer task deadline.
 
