@@ -1380,8 +1380,24 @@ write_tenant_lunarwing_env() {
   # existing DATABASE_URL (preserving an already-initialised DB's password).
   # Run-166 LF-3: a refusal must be fatal — an empty password rendered into
   # DATABASE_URL would brick the tenant's DB connection at first start.
-  if ! pg_password="$(tenant_pg_password "$name")"; then
-    die "could not resolve the PostgreSQL password for tenant '$name'"
+  # WI#1318: only a PostgreSQL tenant needs a password. A libSQL tenant keeps
+  # none, so a resume that cannot read a never-created pg.secret must not fail
+  # the whole render; no PostgreSQL credentials are written for it either.
+  local database_backend db_url libsql_path
+  database_backend="$(tenant_database_backend "$name")"
+  pg_password=""
+  db_url=""
+  libsql_path=""
+  if [[ "$database_backend" == "postgres" ]]; then
+    if ! pg_password="$(tenant_pg_password "$name")"; then
+      die "could not resolve the PostgreSQL password for tenant '$name'"
+    fi
+    db_url="postgres://lunarwing:${pg_password}@127.0.0.1:${pg_port}/lunarwing"
+  else
+    # The daemon owns this file: it creates the schema on first boot and is the
+    # only writer at runtime. Keep it inside the tenant's own state directory
+    # (LUNARWING_BASE_DIR), never in a shared or world-writable location.
+    libsql_path="${state_dir}/lunarwing.db"
   fi
 
   # LLM endpoint the daemon's OpenAI-compatible client dials. When the proxy is
@@ -1631,15 +1647,31 @@ write_tenant_lunarwing_env() {
   # cannot redirect the write onto an attacker-chosen path.
   local staged_env
   staged_env="$(mktemp)" || die "could not stage the env render for tenant '$name'"
-  cat >"$staged_env" <<ENVEOF
+  # WI#1318: a libSQL tenant carries no PostgreSQL credentials and no replica
+  # settings. DATABASE_BACKEND gets the runtime's own spelling ("libsql" — see
+  # ic/src/config/database.rs::DatabaseBackend::from_str) while
+  # LUNARWING_MT_DATABASE_BACKEND records the deliberate mt-admin choice, which
+  # is what tells the Hermes importer this tenant was provisioned for libSQL
+  # rather than found with an unexpected backend. LIBSQL_PATH points at the
+  # file the daemon itself owns inside the tenant's own state directory;
+  # LIBSQL_URL / LIBSQL_AUTH_TOKEN are deliberately absent because mt-admin
+  # provisions no remote replica (see MT_DATABASE_BACKENDS in
+  # 03-ports-registry.sh).
+  local db_backend_env="$database_backend"
+  if [[ "$database_backend" == "libsql-local" ]]; then
+    db_backend_env="libsql"
+    printf 'LIBSQL_PATH=%s\n' "$libsql_path" >>"$staged_env"
+    printf 'LUNARWING_MT_DATABASE_BACKEND=%s\n' "$database_backend" >>"$staged_env"
+  fi
+  cat >>"$staged_env" <<ENVEOF
 LUNARWING_BASE_DIR=$state_dir
 # WI#991: per-tenant scratch space (the daemon runs without PrivateTmp=)
 TMPDIR=${tenant_tmp_effective}
 LUNARWING_SOCKET=$run_dir/lunarwing.sock
 
 # Database
-DATABASE_BACKEND=postgres
-DATABASE_URL=postgres://lunarwing:${pg_password}@127.0.0.1:${pg_port}/lunarwing
+DATABASE_BACKEND=${db_backend_env}
+${db_url:+DATABASE_URL=$db_url}
 DATABASE_SSLMODE=disable
 PGSSLMODE=disable
 

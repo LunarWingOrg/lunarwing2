@@ -45,8 +45,21 @@ _root_store_pg_container_present() {  # <tenant> <container_name> -> 0 if presen
   _root_ctr container inspect "$container_name" &>/dev/null
 }
 
+# WI#1318: a libSQL tenant has no PostgreSQL container, port or data. Every
+# PostgreSQL lifecycle verb short-circuits here, before it reads a port or
+# touches a container, so start-tenant / stop-tenant / start-pg / stop-pg /
+# backup / restore stay safe on a backend that never had one.
+_tenant_skips_postgres() {  # <tenant>
+  tenant_uses_libsql "$1" || return 1
+  say "PostgreSQL: skipped for tenant '$1' (database_backend=libsql-local)" >&2
+  return 0
+}
+
 start_tenant_postgres() {
   local name="$1"
+  if _tenant_skips_postgres "$name"; then
+    return 0
+  fi
   ensure_container_runtime
 
   local pg_port container_name
@@ -229,6 +242,9 @@ start_tenant_postgres() {
 
 stop_tenant_postgres() {
   local name="$1"
+  if _tenant_skips_postgres "$name"; then
+    return 0
+  fi
   if _tenant_stop_skips_missing_account "$name" PostgreSQL; then
     return 0
   fi
@@ -251,6 +267,9 @@ stop_tenant_postgres() {
 
 reset_tenant_postgres() {
   local name="$1"
+  if _tenant_skips_postgres "$name"; then
+    return 0
+  fi
   # WI#688: the data volume of a rootless tenant whose account is gone stays
   # in the store under its former home; mt-admin cannot reach it any more.
   if tenant_rootless_account_gone "$name"; then
@@ -277,6 +296,10 @@ rotate_tenant_pg_password() {
   ensure_container_runtime
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  # WI#1318: there is no role to rotate on a libSQL tenant. Refuse instead of
+  # reporting a rotation that would only have rewritten a dead DATABASE_URL.
+  tenant_uses_libsql "$name" \
+    && die "tenant '$name' uses database_backend=libsql-local and has no PostgreSQL password to rotate"
 
   local container_name="lunarwing-pg-$name"
   _ctr_inspect "$name" -f '{{.State.Running}}' "$container_name" 2>/dev/null | grep -q true \
@@ -329,6 +352,10 @@ tenant_psql() {
   local name="$1"; shift
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  # WI#1318: no container means no psql. Refuse before ensure_container_runtime
+  # so a libSQL tenant on a host without a container runtime says why.
+  tenant_uses_libsql "$name" \
+    && die "tenant '$name' uses database_backend=libsql-local and has no PostgreSQL container for psql"
   ensure_container_runtime
 
   local container_name="lunarwing-pg-$name"
@@ -644,6 +671,12 @@ tenant_postgres_image_status() {
   local name="$1" container_name image_ref=missing image_id=missing version=unavailable present=true
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  # WI#1318: a read-only status verb. A libSQL tenant has no PostgreSQL image,
+  # so report that and succeed instead of demanding a container runtime.
+  if tenant_uses_libsql "$name"; then
+    say "tenant '$name': database_backend=libsql-local (no PostgreSQL container or image)"
+    return 0
+  fi
   ensure_container_runtime
   container_name="lunarwing-pg-$name"
   if _ctr_inspect "$name" "$container_name" &>/dev/null; then
@@ -663,6 +696,9 @@ refresh_tenant_postgres_image() {
   local name="$1" activity
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  # WI#1318: nothing to refresh on a libSQL tenant; refuse before any pull or stop.
+  tenant_uses_libsql "$name" \
+    && die "tenant '$name' uses database_backend=libsql-local and has no PostgreSQL image to refresh"
   ensure_container_runtime
   ensure_init_system
   _pg_named_volume_present "$name" \
@@ -711,6 +747,10 @@ backup_tenant_postgres() {
   local name="$1"
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
+  # WI#1318: pg_dump cannot read a libSQL file, and mt-admin has no libSQL
+  # backup verb yet. Refuse rather than write an empty or misleading dump.
+  tenant_uses_libsql "$name" \
+    && die "tenant '$name' uses database_backend=libsql-local; pg_dump cannot back it up (copy $(tenant_state_dir "$name")/lunarwing.db while the tenant is stopped)"
   ensure_container_runtime
   local container_name="lunarwing-pg-$name"
 
@@ -776,6 +816,10 @@ list_tenant_backups() {
 # be stopped (no concurrent writes) and an explicit --yes.
 restore_tenant_postgres() {
   local name="$1" file="$2" confirmed="${3:-false}"
+  # WI#1318: pg_restore cannot load a libSQL tenant, and a restore would have
+  # to replace the daemon-owned file. Refuse before anything destructive.
+  tenant_uses_libsql "$name" \
+    && die "tenant '$name' uses database_backend=libsql-local; pg_restore cannot restore it"
   name="$(sanitize_name "$name")"
   tenant_exists_in_registry "$name" || die "tenant '$name' not found in registry"
   [[ -f "$file" ]] || die "backup file not found: $file"

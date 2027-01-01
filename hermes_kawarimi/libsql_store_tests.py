@@ -22,8 +22,10 @@ import tempfile
 import unittest
 import uuid
 from datetime import datetime, timezone
+from unittest import mock
 
-from hermes_kawarimi import libsql_store
+from hermes_kawarimi import libsql_store, loader
+from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.embeddings import EmbeddingSettings
 from hermes_kawarimi.kanban import HermesKanbanBoard, HermesKanbanTask
 from hermes_kawarimi.mapper import map_agent, message_row_id
@@ -40,6 +42,7 @@ from hermes_kawarimi.model import (
     MappedSecret,
     MappedSetting,
 )
+from lunarwing_mt_onboard.provisioner import PhaseResult
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 MIGRATIONS_RS = REPO_ROOT / "ic" / "src" / "db" / "libsql_migrations.rs"
@@ -335,6 +338,59 @@ class SchemaTest(_LibSqlTestCase):
         self.addCleanup(cur.close)
         self.assertIsNone(libsql_store.vector_index_dimension(cur))
         self.assertFalse(libsql_store.vector_index_present(cur))
+
+
+@unittest.skipUnless(
+    libsql_store.driver_available(), "the libsql driver is not installed"
+)
+class ManagedImportTest(_LibSqlTestCase):
+    # mt-admin leaves embeddings disabled on a fresh tenant. The daemon
+    # migrates the full-text tables but skips ensure_vector_index().
+    dimension = None
+
+    def _stage(self, agent: MappedAgent, **overrides: str) -> loader.ImportResult:
+        env = {
+            "DATABASE_BACKEND": "libsql",
+            "LUNARWING_MT_DATABASE_BACKEND": "libsql-local",
+            "LIBSQL_PATH": str(self.primary),
+            "LUNARWING_BASE_DIR": str(self.root),
+            "LUNARWING_OWNER_ID": OWNER,
+            "SECRETS_MASTER_KEY": "0" * 64,
+            **overrides,
+        }
+        plan = ImportPlan(
+            tenant=OWNER, source=str(self.root), database_backend="libsql-local", apply=True
+        )
+        phase = PhaseResult(name="mt", returncode=0)
+        with (
+            mock.patch.object(loader, "ensure_mt_admin", return_value="mt"),
+            mock.patch.object(loader, "run_command", return_value=phase),
+            mock.patch.object(loader.secrets_ops, "parse_tenant_env", return_value=env),
+        ):
+            return loader.run_import(plan, agent)
+
+    def test_default_import_is_searchable_and_replays_without_vectors(self) -> None:
+        agent = _agent()
+        for expected_chunks in (1, 0):
+            result = self._stage(agent)
+            self.assertTrue(result.ok, result.error)
+            self.assertTrue(result.staged)
+            self.assertEqual(result.counts["chunks"], expected_chunks)
+            self.assertEqual(result.counts["embedded_chunks"], 0)
+            self.assertEqual(result.counts["secrets"], 1)
+            hits = self.rows(
+                "SELECT d.user_id, d.path, c.embedding FROM memory_chunks_fts f "
+                "JOIN memory_chunks c ON c._rowid = f.rowid "
+                "JOIN memory_documents d ON d.id = c.document_id "
+                "WHERE memory_chunks_fts MATCH 'hello'"
+            )
+            self.assertEqual(hits, [(OWNER, "notes/a.md", None)])
+
+    def test_enabled_embeddings_still_require_an_index_before_writing(self) -> None:
+        result = self._stage(_agent(), EMBEDDING_ENABLED="true")
+        self.assertFalse(result.ok)
+        self.assertIn("idx_memory_chunks_embedding", result.error or "")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM memory_documents"), [(0,)])
 
 
 @unittest.skipUnless(
@@ -756,6 +812,30 @@ class ReplicaTest(_LibSqlTestCase):
         self.assertIn(chunk_id, details)
         self.assertNotIn("hello world", details)
         self.assertNotIn("replacement text", details)
+
+    def test_message_text_only_change_is_a_difference(self) -> None:
+        """A message body change under an unchanged id must not compare equal."""
+        conn = self.connect()
+        message_id = conn.execute("SELECT id FROM conversation_messages").fetchone()[0]
+        conn.execute(
+            "UPDATE conversation_messages SET content = 'replacement text' WHERE id = ?",
+            (message_id,),
+        )
+        conn.commit()
+        report = libsql_store.compare_replica(self.primary, self.replica)
+        self.assertFalse(report.matches)
+        details = " ".join(report.differences)
+        self.assertIn("conversation_messages", details)
+        self.assertIn(message_id, details)
+        self.assertNotIn("replacement text", details)
+
+    def test_settings_value_change_is_a_difference(self) -> None:
+        conn = self.connect()
+        conn.execute("UPDATE settings SET value = '{\"v\": 2}'")
+        conn.commit()
+        report = libsql_store.compare_replica(self.primary, self.replica)
+        self.assertFalse(report.matches)
+        self.assertIn("settings", " ".join(report.differences))
 
     def test_equal_counts_do_not_hide_scope_body_vector_or_index_changes(self) -> None:
         for sql, label in (

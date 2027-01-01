@@ -255,6 +255,70 @@ class AskTest(unittest.TestCase):
         self.assertEqual(plan.copy_dir_list(), ["data", "volumes/x"])
 
 
+class DatabaseBackendTest(unittest.TestCase):
+    def test_a_valid_plan_passes_for_each_backend(self) -> None:
+        for backend in ("", "postgres", "libsql-local"):
+            with self.subTest(backend=backend):
+                errors = wizard.validate_plan(
+                    ImportPlan(tenant="kageho", database_backend=backend),
+                    existing_tenants=[],
+                )
+                self.assertEqual(errors, [])
+
+    def test_an_unprovisionable_backend_is_refused(self) -> None:
+        errors = wizard.validate_plan(
+            ImportPlan(tenant="kageho", database_backend="libsql-remote"),
+            existing_tenants=[],
+        )
+        self.assertIn("unsupported database backend", errors[0])
+
+    def test_the_answer_is_recorded(self) -> None:
+        plan = ImportPlan(tenant="kageho")
+        with mock.patch.object(wizard, "_q_select", return_value="libsql-local") as select:
+            wizard._ask_database_backend(plan, _quiet)
+        self.assertEqual(plan.database_backend, "libsql-local")
+        self.assertEqual(select.call_args.args[2], "postgres")
+
+    def test_an_unknown_saved_backend_falls_back_to_postgres(self) -> None:
+        plan = ImportPlan(tenant="kageho", database_backend="mysql")
+        with mock.patch.object(wizard, "_q_select", return_value="postgres") as select:
+            wizard._ask_database_backend(plan, _quiet)
+        self.assertEqual(select.call_args.args[2], "postgres")
+
+    def test_the_select_fallback_keeps_the_default_on_a_blank_answer(self) -> None:
+        with (
+            mock.patch.object(wizard, "_interactive", return_value=False),
+            mock.patch("builtins.input", return_value=""),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(
+                wizard._q_select("backend", ["postgres", "libsql-local"], "postgres"),
+                "postgres",
+            )
+
+    def test_the_select_fallback_accepts_a_number(self) -> None:
+        with (
+            mock.patch.object(wizard, "_interactive", return_value=False),
+            mock.patch("builtins.input", return_value="2"),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(
+                wizard._q_select("backend", ["postgres", "libsql-local"], "postgres"),
+                "libsql-local",
+            )
+
+    def test_the_select_fallback_ignores_an_unknown_answer(self) -> None:
+        with (
+            mock.patch.object(wizard, "_interactive", return_value=False),
+            mock.patch("builtins.input", return_value="mysql"),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(
+                wizard._q_select("backend", ["postgres", "libsql-local"], "postgres"),
+                "postgres",
+            )
+
+
 class RunWizardTest(unittest.TestCase):
     def test_a_missing_source_stops_before_any_question(self) -> None:
         plan = ImportPlan(source="/definitely/not/here")

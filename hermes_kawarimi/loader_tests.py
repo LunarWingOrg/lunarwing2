@@ -321,9 +321,36 @@ class BackendSelectionTest(unittest.TestCase):
         self.assertIn("DATABASE_URL", loader._check_tenant_env(env) or "")
 
     def test_non_postgres_backends_are_refused_even_with_a_local_path(self) -> None:
+        """An env mt-admin never provisioned stays refused, whatever it says."""
         for raw in ("libsql", "turso", "sqlite", "mysql"):
             env = self._env(DATABASE_BACKEND=raw, LIBSQL_PATH="/srv/t/lunarwing.db")
             self.assertIn("require DATABASE_BACKEND=postgres", loader._check_tenant_env(env) or "")
+
+    def test_provisioned_libsql_is_accepted_without_a_database_url(self) -> None:
+        env = self._env(
+            DATABASE_BACKEND="libsql",
+            DATABASE_URL="",
+            LIBSQL_PATH="/srv/t/lunarwing.db",
+            LUNARWING_MT_DATABASE_BACKEND="libsql-local",
+        )
+        self.assertIsNone(loader._check_tenant_env(env))
+
+    def test_provisioned_libsql_without_a_path_or_base_dir_is_refused(self) -> None:
+        env = self._env(
+            DATABASE_BACKEND="libsql",
+            DATABASE_URL="",
+            LUNARWING_MT_DATABASE_BACKEND="libsql-local",
+        )
+        self.assertIn("LIBSQL_PATH", loader._check_tenant_env(env) or "")
+
+    def test_provisioned_libsql_falls_back_to_the_base_dir(self) -> None:
+        env = self._env(
+            DATABASE_BACKEND="libsql",
+            DATABASE_URL="",
+            LUNARWING_BASE_DIR="/srv/t/state",
+            LUNARWING_MT_DATABASE_BACKEND="libsql-local",
+        )
+        self.assertIsNone(loader._check_tenant_env(env))
 
     def test_remote_replica_is_refused_not_guessed(self) -> None:
         env = self._env(
@@ -378,7 +405,117 @@ class BackendSelectionTest(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("DATABASE_BACKEND=postgres", result.error or "")
         self.assertNotIn("start-tenant", verbs)
-        populate.assert_not_called()
+
+
+class LibSqlImportTest(unittest.TestCase):
+    """A provisioned libSQL tenant is populated without any PostgreSQL verb."""
+
+    def _env(self, **overrides: str) -> dict[str, str]:
+        env = {
+            "DATABASE_BACKEND": "libsql",
+            "LIBSQL_PATH": "/srv/t/lunarwing.db",
+            "LUNARWING_MT_DATABASE_BACKEND": "libsql-local",
+            "SECRETS_MASTER_KEY": "key",
+            "LUNARWING_OWNER_ID": "owner",
+        }
+        env.update(overrides)
+        return env
+
+    def _run(self, plan: ImportPlan, *, populate=None, secrets=None):
+        verbs: list[str] = []
+
+        def fake_run_command(args, **_kw):  # noqa: ANN001, ANN202
+            verbs.append(args[1])
+            return PhaseResult(name=args[1], returncode=0)
+
+        with (
+            mock.patch("hermes_kawarimi.loader.ensure_mt_admin", return_value="mt"),
+            mock.patch(
+                "hermes_kawarimi.loader.run_command", side_effect=fake_run_command
+            ),
+            mock.patch.object(
+                loader.secrets_ops, "parse_tenant_env", return_value=self._env()
+            ),
+            mock.patch("hermes_kawarimi.loader.libsql_store.wait_for_schema"),
+            mock.patch.object(loader.libsql_store, "populate", new=populate or mock.Mock(return_value={"memory_docs": 1})),
+            mock.patch.object(
+                loader.libsql_store,
+                "insert_secrets",
+                new=secrets or mock.Mock(return_value=(2, [])),
+            ),
+            mock.patch.object(loader, "_populate") as pg_populate,
+            mock.patch.object(loader, "_insert_secrets") as pg_secrets,
+        ):
+            result = loader.run_import(plan, MappedAgent())
+        return result, verbs, pg_populate, pg_secrets
+
+    def test_no_start_pg_and_no_postgres_writer(self) -> None:
+        result, verbs, pg_populate, pg_secrets = self._run(
+            ImportPlan(tenant="t1", apply=True, database_backend="libsql-local")
+        )
+        self.assertTrue(result.ok, result.error)
+        self.assertNotIn("start-pg", verbs)
+        self.assertNotIn("stop-pg", verbs)
+        self.assertEqual(
+            verbs,
+            [
+                "add-tenant",
+                "build-tenant",
+                "install-wasm",
+                "start-tenant",
+                "stop-writers",
+                "stop-tenant",
+            ],
+        )
+        pg_populate.assert_not_called()
+        pg_secrets.assert_not_called()
+        self.assertEqual(result.counts["memory_docs"], 1)
+        self.assertEqual(result.counts["secrets"], 2)
+
+    def test_add_tenant_carries_the_backend_flag(self) -> None:
+        args = loader._add_tenant_args(
+            "mt", ImportPlan(tenant="t1", database_backend="libsql-local")
+        )
+        self.assertIn("--database-backend", args)
+        self.assertEqual(args[args.index("--database-backend") + 1], "libsql-local")
+
+    def test_postgres_plan_adds_no_backend_flag(self) -> None:
+        args = loader._add_tenant_args("mt", ImportPlan(tenant="t1"))
+        self.assertNotIn("--database-backend", args)
+
+    def test_populate_failure_leaves_no_postgres_to_stop(self) -> None:
+        failing = mock.Mock(side_effect=loader.libsql_store.LibSqlStoreError("no index"))
+        result, verbs, _pg_populate, _pg_secrets = self._run(
+            ImportPlan(tenant="t1", apply=True, database_backend="libsql-local"),
+            populate=failing,
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("no index", result.error or "")
+        self.assertNotIn("stop-pg", verbs)
+
+    def test_preflight_requires_the_driver_for_a_libsql_import(self) -> None:
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(
+                loader.secrets_ops, "ensure_dependencies", return_value=True
+            ),
+            mock.patch.object(loader.libsql_store, "driver_available", return_value=False),
+            self.assertRaisesRegex(loader.ImportError_, "libsql driver"),
+        ):
+            loader.preflight(
+                ImportPlan(tenant="t1", apply=True, database_backend="libsql-local")
+            )
+
+    def test_preflight_does_not_need_the_driver_for_postgres(self) -> None:
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(
+                loader.secrets_ops, "ensure_dependencies", return_value=True
+            ),
+            mock.patch.object(loader.secrets_ops, "list_tenants", return_value=[]),
+            mock.patch.object(loader.libsql_store, "driver_available", return_value=False),
+        ):
+            loader.preflight(ImportPlan(tenant="t1", apply=True))
 
 
 if __name__ == "__main__":

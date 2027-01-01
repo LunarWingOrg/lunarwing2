@@ -43,6 +43,20 @@ Services (openrc):
   lunarwing-pg-gentoo-t: started
 """
 
+LIBSQL_STATUS = """\
+=== Tenant: libsql-t ===
+
+Ports:
+  gateway:          10000
+
+PostgreSQL: n/a (database_backend=libsql-local; /home/libsql-t/lunarwing/state/lunarwing.db present)
+Nanocode (retired): no container in active runtime store
+
+Services (systemd):
+  lunarwing-libsql-t.service: active
+  xmpp-bridge-libsql-t.service: active
+"""
+
 STOPPED_STATUS = """\
 === Tenant: lunarium ===
 
@@ -50,6 +64,43 @@ Services (systemd):
   lunarwing-lunarium.service: inactive
   xmpp-bridge-lunarium.service: inactive
 """
+
+
+class LibSqlTenantTests(unittest.TestCase):
+    """A libSQL tenant has no PostgreSQL container to require."""
+
+    def _run(self, status: str):
+        completed = SimpleNamespace(stdout=status, stderr="", returncode=0)
+        return check_tenant_status(
+            "libsql-t", runner=lambda _argv: completed
+        )
+
+    def test_a_libsql_tenant_is_not_asked_for_postgres(self) -> None:
+        results = self._run(LIBSQL_STATUS)
+        self.assertEqual([r.label for r in results], ["service lunarwing-libsql-t"])
+        self.assertTrue(all(r.ok for r in results), results)
+
+    def test_a_postgres_tenant_still_requires_the_container(self) -> None:
+        completed = SimpleNamespace(stdout=SYSTEMD_STATUS, stderr="", returncode=0)
+        results = check_tenant_status("lunarium", runner=lambda _argv: completed)
+        self.assertIn("PostgreSQL", [r.label for r in results])
+
+    def test_only_explicit_libsql_status_exempts_postgres(self) -> None:
+        for line in ("", "PostgreSQL: n/a", "PostgreSQL: n/a (database_backend=unknown)"):
+            with self.subTest(line=line):
+                results = self._run(f"{line}\n  lunarwing-libsql-t: started\n")
+                self.assertEqual([r.label for r in results if not r.ok], ["PostgreSQL"])
+
+    def test_openrc_libsql_still_checks_selected_workers(self) -> None:
+        status = (
+            "PostgreSQL: n/a (database_backend=libsql-local; /state/lunarwing.db present)\n"
+            "  lunarwing-libsql-t: started\n"
+        )
+        completed = SimpleNamespace(stdout=status, stderr="", returncode=0)
+        results = check_tenant_status(
+            "libsql-t", workers=("pebble",), runner=lambda _argv: completed
+        )
+        self.assertEqual([r.label for r in results if not r.ok], ["Pebble worker"])
 
 
 class ParseDaemonStateTests(unittest.TestCase):

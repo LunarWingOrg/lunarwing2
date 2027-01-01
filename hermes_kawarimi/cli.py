@@ -331,12 +331,31 @@ def _cmd_import(
 
 def _planned_steps(plan: ImportPlan) -> list[str]:
     final = f"start-tenant {plan.tenant}" if plan.start else "leave STAGED (stopped)"
+    backend = plan.database_backend.strip() or "postgres"
+    if backend == "libsql-local":
+        # The daemon owns the database file, so there is no database service to
+        # bring back up for the populate window.
+        window = "3. stop-writers (verified writer quiescence) then stop-tenant"
+        populate = (
+            "4. populate libSQL documents / conversations / agent_jobs / settings "
+            "+ encrypt secrets + index chunks through the driver that maintains "
+            "libsql_vector_idx (embeddings if configured)"
+        )
+    else:
+        window = (
+            "3. stop-writers (verified writer quiescence), stop-tenant, "
+            "then start-pg (PostgreSQL alone)"
+        )
+        populate = (
+            "4. populate PostgreSQL documents / conversations / agent_jobs / settings "
+            "+ encrypt secrets + index chunks (embeddings if configured)"
+        )
     return [
-        f"1. add-tenant {plan.tenant} --no-health (+ workers) + build-tenant + install-wasm",
+        f"1. add-tenant {plan.tenant} --no-health --database-backend {backend} "
+        "(+ workers) + build-tenant + install-wasm",
         "2. start-tenant (create DB schema via migrations)",
-        "3. stop-writers (verified writer quiescence) then stop-tenant",
-        ("4. populate PostgreSQL documents / conversations / agent_jobs / settings "
-         "+ encrypt secrets + index chunks (embeddings if configured)"),
+        window,
+        populate,
         "5. install skills + copy workspace files",
         f"6. {final}",
     ]
@@ -366,6 +385,8 @@ def _plan_from_args(args: argparse.Namespace) -> ImportPlan:
         plan.tensorzero_url = args.tensorzero_url
     if args.llm_model:
         plan.llm_model = args.llm_model
+    if getattr(args, "database_backend", ""):
+        plan.database_backend = args.database_backend
     if getattr(args, "mem0_api_base", ""):
         plan.mem0_api_base = args.mem0_api_base
     elif args.command != "wizard" and plan.mem0_api_base:
@@ -428,6 +449,13 @@ def _add_import_flags(imp: argparse.ArgumentParser) -> None:
     imp.add_argument("--with-vision", action="store_true", help="unsupported by mt-admin — will fail in preflight")
     imp.add_argument("--tensorzero-url", default="")
     imp.add_argument("--llm-model", default="")
+    imp.add_argument(
+        "--database-backend",
+        default="",
+        help="database backend mt-admin provisions for the tenant: postgres "
+        "(default) or libsql-local (an embedded file the daemon owns; remote "
+        "libSQL replicas are not supported)",
+    )
     imp.add_argument("--save", help="write the resolved import plan to this JSON file")
     imp.add_argument("--resume", help="load an import plan from this JSON file")
     imp.add_argument(

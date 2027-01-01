@@ -921,21 +921,18 @@ render_tenant_openrc_units() {
   local weechat_home
   weechat_home="$(tenant_home "$name")/.config/weechat"
 
-  # Resolve the container runtime path + tenant identity so the dedicated
-  # Postgres init service can bring the container up (rootless: as the tenant
-  # user; rootful docker: as root). Empty runtime -> the pg service no-ops.
-  ensure_container_runtime
-  local pg_runtime_bin="" pg_container="lunarwing-pg-$name"
-  [[ -n "${CONTAINER_RT:-}" ]] && pg_runtime_bin="$(command -v "$CONTAINER_RT" 2>/dev/null || true)"
-  local pg_uid pg_home
-  pg_uid="$(id -u "$name" 2>/dev/null || echo "")"
-  pg_home="$(tenant_home "$name")"
+  # OpenRC health checks discover init scripts directly. Only create the
+  # database service, supervisor and daemon dependencies for a real container.
+  local pg_rc_dep=""
+  if ! tenant_uses_libsql "$name"; then
+    ensure_container_runtime
+    local pg_runtime_bin="" pg_container="lunarwing-pg-$name" pg_uid pg_home
+    pg_rc_dep=" $pg_container"
+    [[ -n "${CONTAINER_RT:-}" ]] && pg_runtime_bin="$(command -v "$CONTAINER_RT" 2>/dev/null || true)"
+    pg_uid="$(id -u "$name" 2>/dev/null || echo "")"
+    pg_home="$(tenant_home "$name")"
 
-  # ── Postgres container init script (dedicated service; the daemon needs it) ──
-  # A first-class unit (not a daemon start_pre side-effect) so the host self-heal
-  # pipeline — which auto-discovers /etc/init.d units — can remediate a crashed
-  # Postgres independently.
-  cat >"$OPENRC_INITD_DIR/lunarwing-pg-${name}" <<INITEOF
+    cat >"$OPENRC_INITD_DIR/$pg_container" <<INITEOF || return 1
 #!/sbin/openrc-run
 
 description="LunarWing Postgres container ($name)"
@@ -1002,8 +999,9 @@ status() {
     einfo "\${pg_container}: stopped"; return 3
 }
 INITEOF
-  chmod 0755 "$OPENRC_INITD_DIR/lunarwing-pg-${name}"
-  render_container_babysitter_unit "$name" pg "$pg_container" "$pg_uid" "$pg_home"
+    chmod 0755 "$OPENRC_INITD_DIR/$pg_container" || return 1
+    render_container_babysitter_unit "$name" pg "$pg_container" "$pg_uid" "$pg_home" || return 1
+  fi
 
   # ── Main daemon init script ──
   # Work item #54: convert the workload CPU quota for rc_cgroup_settings.
@@ -1245,10 +1243,10 @@ error_log="\${lunarwing_error_log}"
 required_files="\${lunarwing_openrc_env_exec} \${lunarwing_command} \${lunarwing_env_file}"
 
 depend() {
-    need net localmount lunarwing-pg-${name}
+    need net localmount${pg_rc_dep}
     want \${lunarwing_rc_need}
     use dns logger
-    after firewall lunarwing-pg-${name} xmpp-bridge-${name}${proxy_rc_after}${weechat_rc_after}${darkirc_rc_after}
+    after firewall${pg_rc_dep} xmpp-bridge-${name}${proxy_rc_after}${weechat_rc_after}${darkirc_rc_after}
 }
 
 start_pre() {
@@ -1271,8 +1269,6 @@ start_pre() {
     checkpath -d -m 0700 -o root:root /run/lunarwing/mt-admin/darkirc
     checkpath -f -m 0640 -o "\${lunarwing_user}:\${lunarwing_group}" "\${output_log}"
     checkpath -f -m 0640 -o "\${lunarwing_user}:\${lunarwing_group}" "\${error_log}"
-    # Postgres is brought up by the dedicated lunarwing-pg-${name} service, which
-    # this unit declares as a hard dependency (need), so the DB is already up.
     umask "\${lunarwing_umask}"
 }
 INITEOF
@@ -1614,10 +1610,15 @@ start_tenant_openrc() {
   # the optional units that actually came up. Idempotent.
   _openrc_update add "lunarwing-${name}" default >/dev/null 2>&1 || true
 
-  # Postgres first: the daemon `need`s it (and it's idempotent if already up).
-  _openrc_service "lunarwing-pg-${name}" start
-  # Start PG babysitter (supervises the container via podman wait)
-  _openrc_service "lunarwing-pg-${name}-sup" start 2>/dev/null || true
+  # The daemon owns its libSQL file. Only PostgreSQL needs a service before
+  # the daemon starts and a place in the boot runlevel.
+  local -a boot_svcs=()
+  if ! tenant_uses_libsql "$name"; then
+    local pg_service="lunarwing-pg-${name}"
+    _openrc_service "$pg_service" start || return 1
+    _openrc_service "${pg_service}-sup" start 2>/dev/null || true
+    boot_svcs+=("$pg_service" "${pg_service}-sup")
+  fi
   # Optional channels next, non-fatal: a missing weechat/aiohttp must not abort
   # the core stack (the main daemon does not depend on them). WeeChat units are
   # skipped entirely when the tenant's registry flag disables them (ISSUE-006):
@@ -1652,7 +1653,7 @@ start_tenant_openrc() {
 
   # Auto-enable on boot whatever is actually running (idempotent, OpenRC only).
   local svc
-  local boot_svcs=("lunarwing-pg-${name}" "lunarwing-pg-${name}-sup" "xmpp-bridge-${name}" "lunarwing-${name}" "lunarwing-voice-${name}" "lunarwing-voice-${name}-sup")
+  boot_svcs+=("xmpp-bridge-${name}" "lunarwing-${name}" "lunarwing-voice-${name}" "lunarwing-voice-${name}-sup")
   if tenant_vision_local "$name"; then
     boot_svcs+=("lunarwing-vision-${name}" "lunarwing-vision-${name}-sup")
   fi
