@@ -946,7 +946,8 @@ job that shows `ok` proves nothing about this lane. Run the command in step 3
 with `--nocapture` and require the lane's own stderr markers —
 `LUNARWING-NETBIRD-FRESH-START-SECONDS` and
 `LUNARWING-NETBIRD-RUN-RECOVERY-SECONDS` — before treating a run as live
-validation.
+validation. A closed gate is a skip; a run that reports `kill_ok=false` is a
+failed check, not a recovery demonstration.
 
 1. Use the dedicated account and serial execution described above. Prepare an
    isolated, throwaway NetBird management deployment and one
@@ -997,7 +998,13 @@ validation.
       in the sidecar must fail.
    7. **Per-run recovery.** The lane kills the sidecar and requires
       `container_for_run()` to replace it inside the per-run budget, printing
-      `LUNARWING-NETBIRD-RUN-RECOVERY-SECONDS`.
+      `LUNARWING-NETBIRD-RUN-RECOVERY-SECONDS` with `ok=` and `kill_ok=`.
+      Both must be `true`, and the final result must include the lane's
+      cleanup. A failed kill leaves the original sidecar healthy, so a
+      successful lookup afterwards proves nothing about replacement: the lane
+      now fails in that case instead of returning success. Treat an earlier
+      run that showed `kill_ok=false` with a passing result as not having
+      demonstrated replacement.
 5. To restart the throwaway management deployment instead of only reconnecting
    the client, set `LUNARWING_E2E_NETBIRD_SERVER_CONTAINER` to a space-separated
    server/proxy list. The lane requires stable health and another joined
