@@ -982,31 +982,40 @@ exposes the total as `missions_dropped` (WI#963).
 A drop is never repaired automatically (WI#1185): inventing a `cadence` would
 silently stop scheduled work, so the record stays dropped until an operator
 repairs the stored file or deliberately moves it. What the boot scan adds is
-the escalation half. Each quarantined record publishes an operator alert at
-`engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json`
-carrying `kind` (`mission.quarantined`), the validated mission id, the record
-path, its quarantine copy, `error_kind`, `field`, `missing_field`, `line`,
-`column`, `content_bytes`, the SHA-256 of the quarantined bytes,
-`boots_quarantined`, `first_seen`, and `unchanged_since_first_quarantine`.
-Only allowlisted schema names, validated identifiers, counts and positions are
-written — never stored content. A sibling
-`tally-<digest16 of the record path>.json` carries the boot count forward, so
-the alert is deduplicated by content: a record whose bytes change restarts at
-one boot, and unchanged bytes advance. Once unchanged bytes reach eight
-consecutive boots, one escalated WARN states that no repair has happened. The
-alert and tally live under `engine/.runtime/**`, which is engine-owned runtime
-state — excluded from search indexing and hidden from the agent-facing memory
-tree and memory tools, but readable by an authenticated operator through the
-web memory read route and the CLI, so the drop is actionable without log
-access. An unexpected tally read error preserves prior evidence; malformed
-timestamps cannot be copied into the next alert. A parseable replacement
-that loses duplicate selection or fails webhook hydration leaves a
+the escalation half.
+
+**Where an unparseable `mission.json` is quarantined (WI#1185).** Three files per
+dropped record, all named from the record's own path or bytes so two records
+never share an alert:
+
+| What | Workspace path | Purpose |
+|---|---|---|
+| Quarantine copy | `backups/<mission path>.unparseable-<SHA-256 of the bytes>` | The exact bytes, byte-for-byte. Content-named, so unchanged bytes reuse one copy across boots and changed-but-still-broken bytes get their own; nothing prunes them. The original stays in place. |
+| Operator alert | `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json` | `kind` (`mission.quarantined`), validated mission id, record path, quarantine copy, `error_kind`, `field`, `missing_field`, `line`, `column`, `content_bytes`, SHA-256 of the quarantined bytes, `boots_quarantined`, `first_seen`, `unchanged_since_first_quarantine`. |
+| Boot tally | `engine/.runtime/mission-quarantine/tally-<digest16 of the record path>.json` | Carries the boot count forward so the alert is deduplicated by content. |
+
+`engine/.runtime/**` is engine-owned runtime state: excluded from search
+indexing, hidden from the agent-facing memory tree, and rejected by the memory
+tools — but readable by an authenticated operator through the web memory read
+route and the CLI. That is the point: the drop is actionable without log
+access, and it is not something a steered agent can read, rewrite, or inject
+into its own context. Only allowlisted schema names, validated identifiers,
+counts and positions are written — never stored content.
+
+A record repaired **in place** keeps its path and has its alert and tally
+withdrawn by the recovery check; a record whose *path* changes leaves the old
+alert behind, which an operator removes by hand. Deleting a broken file also
+leaves its alert standing. Recovery preserves the quarantine copy.
+
+The alert is deduplicated by content through the tally: a record whose bytes
+change restarts at one boot, and unchanged bytes advance. Once unchanged bytes
+reach eight consecutive boots, one escalated WARN states that no repair has
+happened. An unexpected tally read error preserves prior evidence; malformed
+timestamps cannot be copied into the next alert. A parseable replacement that
+loses duplicate selection or fails webhook hydration leaves a
 `mission.recovery_pending` alert with the record path and a fixed reason
-(`superseded` or `hydration_failed`). Only the selected path that actually
-enters the loaded set has its alert and tally withdrawn. Deleting a broken
-file leaves its alert standing. Recovery preserves the quarantine copy.
-Every step is best-effort: a failed tally read or write, alert publish or
-withdrawal warns and never fails the boot.
+(`superseded` or `hydration_failed`). Every step is best-effort: a failed tally
+read or write, alert publish or withdrawal warns and never fails the boot.
 
 Generic record hydration has the same per-file and aggregate warnings for
 projects, conversations, threads, step batches, event batches, and leases. Each
