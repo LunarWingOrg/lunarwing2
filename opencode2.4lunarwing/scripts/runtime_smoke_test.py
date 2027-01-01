@@ -280,7 +280,7 @@ class OpentunnelIdentityTests(unittest.TestCase):
 
     def test_local_home_probes_follow_effective_user(self) -> None:
         cases = (
-            (0, ["/root", "/home/opencode2"]),
+            (0, ["/root", "/home/opencode2", "/home/opencode2-bridge"]),
             (10003, ["/home/opencode2"]),
             (10103, ["/home/opencode2-bridge"]),
         )
@@ -375,8 +375,9 @@ class RoleScopedIdentityTests(unittest.TestCase):
         result = smoke.check_opentunnel_identity(transport, _env())
         self.assertFalse(result.ok, "an unreadable required check must not pass")
         self.assertEqual(result.verdict, smoke.INCONCLUSIVE)
-        self.assertIn("INCONCLUSIVE", result.detail)
+        self.assertEqual(smoke.status_label(result), "INCONCLUSIVE")
         self.assertIn("absence is not established", result.detail)
+        self.assertIn(self.BRIDGE_PATH, result.detail)
         self.assertNotIn("identity present", result.detail)
 
     def test_presence_wins_over_an_unreadable_sibling(self) -> None:
@@ -396,15 +397,11 @@ class RoleScopedIdentityTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.verdict, smoke.FAIL)
 
-    def test_unknown_uid_keeps_every_lane_home(self) -> None:
-        self.assertEqual(
-            smoke._role_homes(None),
-            (smoke.ROOT_HOME, smoke.TASK_HOME, smoke.BRIDGE_HOME),
-        )
-        self.assertEqual(
-            smoke._role_homes(4242),
-            (smoke.ROOT_HOME, smoke.TASK_HOME, smoke.BRIDGE_HOME),
-        )
+    def test_root_and_unknown_uid_keep_every_lane_home(self) -> None:
+        every = (smoke.ROOT_HOME, smoke.TASK_HOME, smoke.BRIDGE_HOME)
+        for uid in (0, 4242, None):
+            with self.subTest(uid=uid):
+                self.assertEqual(smoke._role_homes(uid), every)
 
     def test_task_pass_never_clears_a_bridge_inconclusive(self) -> None:
         # The exact release shape: task 6/6, bridge 5/6 on a permission denial.

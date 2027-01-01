@@ -164,10 +164,11 @@ class LocalTransport(Transport):
         return _safe_read(self._resolve(path))
 
     def exists(self, path: str) -> bool:
-        # WI#1339: Path.exists() reports EACCES as False, which would score a
-        # permission denial on a home this role cannot traverse as a clean
-        # absence. stat() lets the denial through so the check can call it
-        # inconclusive.
+        # WI#1339: whether Path.exists() reports EACCES as False or raises
+        # depends on the Python version (it raised on the image's 3.11, which
+        # is what the release run scored as a generic failed check, and returns
+        # False on 3.12+). stat() makes the denial surface on every version, so
+        # a home this role cannot traverse can never read as a clean absence.
         try:
             os.stat(self._resolve(path))
         except (FileNotFoundError, NotADirectoryError):
@@ -366,15 +367,16 @@ def _role_homes(uid: int | None) -> tuple[str, ...]:
     Only the role's own home is probed. The task uid owns `/home/opencode2`
     (0700) and the bridge uid owns `/home/opencode2-bridge`, so a role must not
     probe the other role's home: it cannot read it, and the other role's
-    filesystem is not evidence about this role anyway. An unknown uid falls
-    back to every lane home so the check stays strict rather than narrower.
+    filesystem is not evidence about this role anyway. Root and an unknown uid
+    fall back to every lane home so the check stays strict rather than narrower.
     """
-    if uid == 0:
-        return (ROOT_HOME, TASK_HOME)
     if uid == DEFAULT_TASK_UID:
         return (TASK_HOME,)
     if uid == DEFAULT_BRIDGE_UID:
         return (BRIDGE_HOME,)
+    # Root and any uid the lane does not know stay strict rather than narrower:
+    # every lane home is probed, so an unrecognised role cannot silently skip
+    # the home a planted identity would live in.
     return (ROOT_HOME, TASK_HOME, BRIDGE_HOME)
 
 
@@ -460,8 +462,8 @@ def check_opentunnel_identity(
         return CheckResult(
             "opentunnel_identity",
             False,
-            "INCONCLUSIVE: identity check could not read "
-            f"{unreadable}; absence is not established",
+            f"identity check could not read {unreadable}; "
+            "absence is not established",
             INCONCLUSIVE,
         )
     return CheckResult(
