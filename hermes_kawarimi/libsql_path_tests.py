@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from pathlib import Path
 
 from hermes_kawarimi import libsql_path
 
@@ -439,7 +440,7 @@ class ReplicaGapTest(unittest.TestCase):
         self.assertEqual(len(gaps), 3)
         self.assertTrue(any("LIBSQL_AUTH_TOKEN" in gap for gap in gaps))
 
-    def test_whitespace_token_does_not_satisfy_the_runtime(self) -> None:
+    def test_whitespace_token_counts_as_present_for_the_runtime(self) -> None:
         """A whitespace token is non-empty, so the runtime takes the replica path."""
         gaps = libsql_path.replica_gaps(
             _libsql_env(LIBSQL_URL="libsql://x", LIBSQL_AUTH_TOKEN="  ")
@@ -479,6 +480,41 @@ class LoaderIntegrationTest(unittest.TestCase):
         from hermes_kawarimi import loader
 
         self.assertIsNone(loader._check_tenant_env(self._provisioned_libsql_env()))
+
+    def test_managed_destinations_must_be_absolute(self) -> None:
+        from hermes_kawarimi import loader
+
+        for key, env in (
+            ("LIBSQL_PATH", _libsql_env(LIBSQL_PATH=" /srv/private/db ")),
+            ("LIBSQL_PATH", _libsql_env(LIBSQL_PATH=" ", LUNARWING_BASE_DIR="/srv/t")),
+            ("LUNARWING_BASE_DIR", _libsql_env(LIBSQL_PATH="", LUNARWING_BASE_DIR="state")),
+            ("SKILLS_DIR", _libsql_env(SKILLS_DIR=" /srv/private/skills ")),
+            ("SKILLS_DIR", _postgres_env(SKILLS_DIR="skills")),
+            ("LUNARWING_BASE_DIR", _postgres_env(LUNARWING_BASE_DIR="./state")),
+        ):
+            with self.subTest(key=key, backend=env["DATABASE_BACKEND"]):
+                reason = loader._check_tenant_env(env) or ""
+                self.assertIn(key, reason)
+                self.assertIn("absolute", reason)
+                self.assertNotIn("/srv/private", reason)
+
+    def test_empty_overrides_and_unused_postgres_libsql_path_are_ignored(self) -> None:
+        from hermes_kawarimi import loader
+
+        env = _libsql_env(LIBSQL_PATH="", LUNARWING_BASE_DIR="/srv/t", SKILLS_DIR="")
+        self.assertIsNone(loader._check_tenant_env(env))
+        self.assertIsNone(loader._check_tenant_env(_postgres_env(LIBSQL_PATH="unused")))
+
+    def test_default_destinations_share_the_untrimmed_absolute_base(self) -> None:
+        from hermes_kawarimi import libsql_store, loader, workspace_files
+        from hermes_kawarimi.config import ImportPlan
+
+        base = Path("/srv/t/state ")
+        env = _libsql_env(LIBSQL_PATH="", LUNARWING_BASE_DIR=str(base))
+        self.assertIsNone(loader._check_tenant_env(env))
+        self.assertEqual(libsql_store.resolve_path(env), base / "lunarwing.db")
+        self.assertEqual(loader._skills_dir(env, ImportPlan(tenant="t")), base / "skills")
+        self.assertEqual(workspace_files.destination_root(env, "t"), base / "workspace")
 
     def test_check_tenant_env_still_requires_the_postgres_keys(self) -> None:
         from hermes_kawarimi import loader

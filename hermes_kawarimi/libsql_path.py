@@ -22,9 +22,8 @@ Three independent prerequisites gated a managed libSQL import:
    (declared and pinned for CI), which maintains that index, and binds exactly
    ``N * 4`` little-endian f32 bytes. A **configured** dimension mismatch —
    usable importer settings that disagree with the tenant's index — refuses
-   the tenant before the first write; only an individual mis-sized vector
-   returned by a provider is left NULL for the runtime backfill instead of
-   aborting the import.
+   the tenant before the first write. An invalid provider response leaves
+   every chunk of that document unembedded for runtime backfill.
 3. **Replica verification — open.** A remote replica needs the non-default
    ``libsql-remote-replica`` feature (WI#331) and writes delegated to the
    primary; mt-admin provisions no such tenant and the importer refuses one it
@@ -132,19 +131,12 @@ class Assessment:
     def refusal(self) -> str | None:
         """A single operator-facing reason, or None when the env is supported.
 
-        A supported env is still refused by the writer when embeddings are
-        enabled and the tenant cannot hold the vectors this import would
-        write. Two mismatches are different and must not be read as one:
-
-        * a **configured** mismatch — the importer's usable settings disagree
-          with the dimension the migration resolves, or embeddings are enabled
-          for the importer but the migration skipped index setup — makes
-          ``libsql_store._check_vector_index`` refuse the tenant *before*
-          writing anything, so no partial import is left behind;
-        * an individual **malformed or mis-sized vector** returned by a
-          provider is dropped by ``libsql_store._vector_blob`` with a warning,
-          leaving that one chunk NULL for the runtime backfill instead of
-          aborting the transaction.
+        When embeddings are enabled, ``libsql_store._check_vector_index``
+        refuses a missing index or a dimension mismatch with usable importer
+        settings before writing. Later, ``embed_batch`` rejects the entire
+        document's response on any invalid vector. Only the writer's final
+        ``_vector_blob`` guard can drop a single vector that disagrees with
+        the index.
         """
         if self.supported:
             return None
@@ -183,12 +175,10 @@ def provisioned_backend(env: dict[str, str]) -> str:
 def classify(env: dict[str, str]) -> str:
     """Which backend the tenant env selects.
 
-    Every value is read **raw**, exactly as the daemon reads it
-    (``ic/src/config/helpers.rs::optional_env`` returns the environment string
-    untrimmed, and ``DatabaseBackend::from_str`` only lowercases it). Case is
-    therefore normalized and padding is **not**: a padded ``" libsql "`` is a
-    spelling the runtime rejects at startup, so classifying it as importable
-    would populate a tenant whose daemon cannot boot.
+    Read ``DATABASE_BACKEND`` and ``LIBSQL_URL`` without trimming, matching
+    ``ic/src/config/helpers.rs::optional_env``. ``DatabaseBackend::from_str``
+    only lowercases the backend, so the runtime rejects ``" libsql "`` at
+    startup. The importer-only provisioning marker tolerates padding.
 
     ``LIBSQL_URL`` wins over the backend field: a replica is never guessed
     away, and any non-empty value counts — including whitespace, which the
@@ -321,12 +311,8 @@ def assess(env: dict[str, str]) -> Assessment:
         # there, so it is not computed and cannot change acceptance.
         return Assessment(backend=POSTGRES)
     if backend == LIBSQL_LOCAL:
-        # mt-admin provisioned it and libsql_store writes it through the driver
-        # that maintains the vector index, so a local tenant has no open
-        # prerequisite. Parity is still reported, and the writer decides what
-        # it means: a configured mismatch with usable embeddings refuses the
-        # tenant before its first write, while a single mis-sized vector from
-        # a provider is left NULL for the runtime backfill.
+        # Report settings differences here. The writer checks the actual
+        # tenant index before writing; provider validation happens per document.
         return Assessment(
             backend=backend,
             vector_dimension=vector_index_dimension(env),

@@ -107,10 +107,9 @@ def _changes(cur) -> int:
 def resolve_path(env: dict[str, str]) -> Path:
     """The tenant's database file, resolved the way ``DatabaseConfig`` does.
 
-    Both values are read **raw**, like the daemon's: ``optional_env`` skips an
-    empty string but never trims, so ``LIBSQL_PATH=" /srv/t/db "`` opens a
-    differently-named file than the importer would write to if it trimmed.
-    A padded value is used verbatim so the importer and the daemon agree.
+    Preserve whitespace in nonempty values. A leading space before ``/``
+    makes the result relative to the caller's working directory. Managed
+    imports reject relative paths in ``loader._check_tenant_env``.
     """
     explicit = env.get("LIBSQL_PATH") or ""
     if explicit:

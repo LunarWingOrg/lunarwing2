@@ -12,11 +12,11 @@ This module lets the importer do the work at populate time instead: it ports
 embedding endpoints the runtime uses (``openai`` / ``openai_compatible`` via
 ``POST {base}/v1/embeddings``, ``ollama`` via ``POST {base}/api/embed``).
 
-Everything is fail-soft. A missing provider, an unreachable endpoint or a
-dimension mismatch leaves the chunk's embedding NULL, which is exactly the
-state the runtime's own backfill understands — the import never fails because
-an embedding service was down. ``lunarwing_cloud`` is not supported here: it
-needs the daemon's session manager, so those chunks are left for the runtime.
+An unavailable provider or an invalid response leaves all embeddings for the
+affected document NULL for runtime backfill. The managed libSQL writer checks
+the configured dimension against the index before requesting embeddings.
+``lunarwing_cloud`` needs the daemon's session manager, so those chunks are
+left for the runtime.
 """
 
 from __future__ import annotations

@@ -269,7 +269,6 @@ class EmbedBatchTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-
     def test_http_error_is_an_error_without_the_key(self) -> None:
         server, base = self._serve({"error": "nope"}, status=500)
         try:
@@ -320,10 +319,6 @@ class EmbedBatchTest(unittest.TestCase):
 
     def test_empty_batch_short_circuits(self) -> None:
         self.assertEqual(embed_batch(EmbeddingSettings(enabled=True), []), [])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class MultiChunkValidationTest(unittest.TestCase):
@@ -424,3 +419,7 @@ class MultiChunkValidationTest(unittest.TestCase):
             with self.assertRaises(EmbeddingError) as ctx:
                 embed_batch(settings, list(self.TEXTS))
         self.assertIn("expected 4", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

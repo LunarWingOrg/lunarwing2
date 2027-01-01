@@ -133,13 +133,14 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   (`add-tenant --database-backend libsql-local`). The importer accepts
   `libsql`, `turso` and `sqlite` only with the local provisioning marker.
   Unknown backends and `LIBSQL_URL` replicas are refused before population,
-  including on reuse. Every tenant env value is read raw, like
-  `optional_env` — case is normalized, padding is not — so the importer never
-  classifies or opens a target the daemon would reject or not read.
-  `hermes_kawarimi/libsql_path.py` owns the classification and the list of open
-  prerequisites, so the refusal stays fail-closed and its reason shrinks as
-  prerequisites land — provisioning and the writer have landed, the remote
-  replica and live verification have not.
+  including on reuse. The importer lowercases `DATABASE_BACKEND` and checks
+  `LIBSQL_URL` for a nonempty value without trimming either field. It trims
+  the provisioning marker and the embedding provider and model names.
+  Nonempty `LUNARWING_BASE_DIR`, `SKILLS_DIR` and, for libSQL, `LIBSQL_PATH`
+  must be absolute. This prevents different importer and service working
+  directories from changing the destination.
+  `hermes_kawarimi/libsql_path.py` classifies backends and lists the remaining
+  prerequisites for remote replicas.
 - **Secrets never on argv**; reuse the runtime-matching crypto; secret names
   validated (`^[a-zA-Z0-9_/-]+$`).
 - **Idempotent** re-import: deterministic `uuid5` + `ON CONFLICT DO UPDATE`
@@ -185,17 +186,16 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   flattened and frontmatter-translated, then installed by `skills_install.py` on
   `--apply`. Duplicate destinations are rejected before any write, symlinked
   ancestors are refused before `mkdir`, the publish is an atomic swap through a
-  sibling backup rename, and each installed file is re-read and compared with the
-  **original Hermes frontmatter** (not the mapped text) by a Python port of
-  `score_skill` when source frontmatter is available. The adapter checks the
-  installed prompt against the registry's discovery limit, then reports budget
-  skips separately for the configured native selector and stock Engine V2.
-  Because selection reads `SKILL.md` alone, the file half is checked separately:
-  a carried sidecar that is missing or changed on disk, a file this import did
-  not write, and each source file the write path cannot carry (empty,
-  non-UTF-8, oversized — with the reason) are reported per installed skill.
-  That is still a file comparison: it does not prove a live tenant selected or
-  executed the skill.
+  sibling backup rename, and a Python port of `score_skill` compares selection
+  for the installed `SKILL.md` with the **original Hermes frontmatter** when
+  available. The adapter checks the installed prompt against the registry's
+  discovery limit, then reports budget skips separately for the configured
+  native selector and stock Engine V2.
+  The extractor normalizes line endings in source text. Verification compares
+  installed sidecar bytes with the UTF-8 encoding of that mapped text. It
+  reports missing, changed and unexpected files, plus the reason for each
+  collected file omitted during mapping. Live selection and execution still
+  need separate verification.
 - **Phase 2 — memory providers (done):** Mem0 OSS (local Qdrant) and Enfold
   (`memory_store.db`) facts → one `memory_documents` row each, read by
   `memory_providers.py`. Qdrant points are decoded with a restricted opcode
@@ -215,11 +215,9 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   with the document, making full-text search available immediately. Managed
   tenants default to NULL vectors for runtime backfill once embeddings are
   enabled. Explicit tenant env settings can enable import-time embeddings.
-  Invalid vectors and provider failures leave NULL vectors with a warning.
-  Provider validation is all-or-nothing per call: one short vector or one
-  invalid component fails the whole response, so the document gets no vectors
-  rather than the good ones — distinct from the writer's per-vector guard
-  against the tenant's index.
+  Each request covers one document's chunks. A failed request, a short
+  vector or an invalid component leaves all of that document's embeddings
+  NULL with one warning. The next document is processed independently.
 - **Phase 2 — libSQL (local path implemented, #1318 task 1 partial):** mt-admin
   provisions a libSQL-local tenant on request: `add-tenant --database-backend
   libsql-local` records the choice in the port registry, the env render writes
@@ -231,14 +229,15 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   makes the daemon's vector index a prerequisite for import.
   `hermes_kawarimi/libsql_store.py` populates the tenant through the
   `libsql` driver, which maintains the runtime's `libsql_vector_idx()` index;
-  it binds `N * 4` little-endian f32 bytes per non-NULL embedding, refuses a
-  tenant whose usable embedding settings disagree with its vector index before
-  the first write (a single mis-sized vector from a provider is left NULL
-  instead of letting the index abort the import),
-  inserts documents with `INSERT OR IGNORE` (the NULL-agent uniqueness is the
-  expression index `idx_memory_documents_unique_path`, which no column-list
-  `ON CONFLICT` can name) and checks writes through `changes()`. The final
-  document per path supplies both the body and the search projection.
+  it binds `N * 4` little-endian f32 bytes per non-NULL embedding. A mismatch
+  between usable embedding settings and the index stops the import before the
+  first write. Only the writer's final `_vector_blob` guard can leave a single
+  chunk unembedded if a vector still disagrees with the index after validation.
+  The writer uses `INSERT OR IGNORE` and checks writes through `changes()`.
+  NULL-agent uniqueness relies on the expression index
+  `idx_memory_documents_unique_path`, which no column-list `ON CONFLICT` can
+  name. The final document per path supplies both the body and the search
+  projection.
   Re-import refuses owner, message parent and job source conflicts. Tied tool
   exchanges reuse available `rowid` positions within native message boundaries;
   an unsafe repair rolls back the transaction. Secrets commit separately.
@@ -246,10 +245,9 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   local snapshots — including message text, document scope, chunk text, vectors
   and vector index presence — so a text-only change under an unchanged id is a
   difference. A match cannot establish remote synchronization or search
-  coverage. The writer's half of tenant isolation is covered offline with a
-  distinct vector per owner: scope holds across 1,000 repeated scoped reads, and
-  each hit is checked for document identity and content as well as owner, so a
-  tied-vector tie-break is never read as a leak or as a correct answer.
+  coverage. Offline tests run 1,000 searches per owner with both vectors in the
+  candidate set. A separate `k=1` test checks the matching document's identity
+  and content and requires no hit for the other owner's vector in that scope.
   The [#1318 checklist](../../hermes_kawarimi/README.md#remaining-verification-for-1318)
   tracks the outstanding live checks, supervised skill run and cleanup on
   a dedicated throwaway tenant.

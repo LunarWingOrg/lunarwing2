@@ -294,15 +294,21 @@ def _check_tenant_env(env: dict[str, str]) -> str | None:
     if problem:
         return problem
     required = ["SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"]
+    paths = ["LUNARWING_BASE_DIR", "SKILLS_DIR"]
     if libsql_path.classify(env) == libsql_path.POSTGRES:
         required.append("DATABASE_URL")
-    elif not env.get("LIBSQL_PATH") and not env.get("LUNARWING_BASE_DIR"):
-        # Raw, like ``optional_env``: a whitespace-only value is not empty, so
-        # the daemon would open a path that cannot exist.
-        return "tenant env missing LIBSQL_PATH and LUNARWING_BASE_DIR after provisioning"
+    else:
+        if not env.get("LIBSQL_PATH") and not env.get("LUNARWING_BASE_DIR"):
+            return "tenant env missing LIBSQL_PATH and LUNARWING_BASE_DIR after provisioning"
+        paths.append("LIBSQL_PATH")
     for key in required:
         if not env.get(key):
             return f"tenant env missing {key} after provisioning"
+    # The service and importer can start in different working directories.
+    # Check the untrimmed value: even a space before '/' makes a path relative.
+    for key in paths:
+        if env.get(key) and not Path(env[key]).is_absolute():
+            return f"tenant env {key} must be an absolute path for managed imports"
     return None
 
 
@@ -408,9 +414,8 @@ def _skills_dir(env: dict[str, str], plan: ImportPlan) -> Path:
 
     ``ic/src/config/skills.rs`` reads ``SKILLS_DIR`` first and otherwise uses
     ``<LUNARWING_BASE_DIR>/skills``; mt-admin sets ``LUNARWING_BASE_DIR`` to the
-    tenant state dir. Both values are read raw, like ``optional_env``: it skips
-    an empty string and never trims, so a padded value names a directory the
-    daemon does not read and the import would install skills nothing discovers.
+    tenant state dir. Empty overrides fall through. Preserve whitespace in
+    nonempty values; ``_check_tenant_env`` requires absolute managed paths.
     """
     explicit = env.get("SKILLS_DIR") or ""
     if explicit:
@@ -553,9 +558,9 @@ def _verify_installed_files(
     identically when that file never landed. This reports, separately from
     selection and execution:
 
-    * ``missing`` — a sidecar the mapper carried that is not on disk;
-    * ``changed`` — a sidecar whose installed bytes differ from the mapped
-      text, so a concurrent writer or a partial replace is visible;
+    * ``missing`` — a carried sidecar that is absent or unreadable;
+    * ``changed`` — a sidecar whose installed bytes differ from the UTF-8
+      encoding of the mapped text, including changes to line endings;
     * ``unexpected`` — a file in the installed directory this import did not
       write (an install is replaced wholesale, so this means something else
       put it there);
@@ -568,12 +573,16 @@ def _verify_installed_files(
     missing: list[str] = []
     changed: list[str] = []
     for rel_path, content in sorted(written.items()):
+        expected = content.encode("utf-8")
         try:
-            on_disk = (installed_dir / rel_path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            # One extra byte detects appended data without reading an entire
+            # replacement file. Text mode would normalize CRLF and CR again.
+            with (installed_dir / rel_path).open("rb") as handle:
+                on_disk = handle.read(len(expected) + 1)
+        except OSError:
             missing.append(rel_path)
             continue
-        if on_disk != content:
+        if on_disk != expected:
             changed.append(rel_path)
     unexpected = sorted(
         entry.relative_to(installed_dir).as_posix()

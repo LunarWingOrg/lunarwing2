@@ -267,6 +267,22 @@ class InstalledFilesTest(unittest.TestCase):
         self.assertEqual(result.skill_checks[0]["files"]["changed"], ["scripts/run.py"])
         self.assertTrue(any("differs from the imported text" in w for w in result.warnings))
 
+    def test_installed_sidecars_are_compared_byte_for_byte(self) -> None:
+        source = self._source(sidecars={"scripts/run.py": "hello\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._install(Path(tmp), source.sidecars)
+            for data in (b"hello\r\n", b"hello\r", b"hello\n!", b"\xff\xfe\x00"):
+                with self.subTest(data=data):
+                    (Path(path) / "scripts/run.py").write_bytes(data)
+                    result = self._verify(path, source)
+                    check = result.skill_checks[0]
+                    self.assertEqual(check["files"]["changed"], ["scripts/run.py"])
+                    self.assertEqual(check["files"]["missing"], [])
+                    self.assertTrue(all(c["ok"] for c in check["checks"]))
+                    self.assertTrue(
+                        any("differs" in w and "scripts/run.py" in w for w in result.warnings)
+                    )
+
     def test_unexpected_file_is_reported(self) -> None:
         source = self._source(sidecars={"scripts/run.py": "print(1)\n"})
         with tempfile.TemporaryDirectory() as tmp:
@@ -293,27 +309,27 @@ class InstalledFilesTest(unittest.TestCase):
         self.assertIn("unreadable", warning)
 
     def test_unreadable_installed_sidecar_counts_as_missing(self) -> None:
-        source = self._source(sidecars={"assets/logo.png": "not really text"})
+        source = self._source(sidecars={"assets/notes.txt": "text"})
         with tempfile.TemporaryDirectory() as tmp:
-            path = self._install(Path(tmp), {"assets/keep.txt": "x"})
-            (Path(path) / "assets" / "logo.png").write_bytes(b"\xff\xfe\x00")
+            path = self._install(Path(tmp), {})
+            # Reading a directory fails even when the suite runs as root.
+            (Path(path) / "assets/notes.txt").mkdir(parents=True)
             result = self._verify(path, source)
-        self.assertEqual(result.skill_checks[0]["files"]["missing"], ["assets/logo.png"])
+        self.assertEqual(result.skill_checks[0]["files"]["missing"], ["assets/notes.txt"])
+        self.assertEqual(result.skill_checks[0]["files"]["changed"], [])
 
     def test_end_to_end_install_reports_an_omitted_asset(self) -> None:
         """Extraction -> mapping -> install -> verification, one skill."""
-        from hermes_kawarimi.model import HermesSkill, HermesSkillFile
+        from hermes_kawarimi.model import HermesAgentSnapshot
         from hermes_kawarimi.skills_extract import extract_skills
         from hermes_kawarimi.skills_install import install_skills
-        from hermes_kawarimi.skills_mapper import map_skill
-        from hermes_kawarimi.model import HermesAgentSnapshot
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             skill_dir = home / "skills" / "demo"
             (skill_dir / "assets").mkdir(parents=True)
             (skill_dir / "SKILL.md").write_text(_skill().skill_md, encoding="utf-8")
-            (skill_dir / "assets" / "notes.txt").write_text("keep me", encoding="utf-8")
+            (skill_dir / "assets" / "notes.txt").write_bytes(b"keep me\r\nsecond line\r")
             (skill_dir / "assets" / "empty.txt").write_bytes(b"")
             (skill_dir / "assets" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe")
 
@@ -324,6 +340,9 @@ class InstalledFilesTest(unittest.TestCase):
 
             skills_dir = Path(tmp) / "skills"
             install_skills([row], skills_dir)
+            self.assertEqual(
+                (skills_dir / "demo/assets/notes.txt").read_bytes(), b"keep me\nsecond line\n"
+            )
             result = self._verify(str(skills_dir / "demo"), row)
 
         files = result.skill_checks[0]["files"]
