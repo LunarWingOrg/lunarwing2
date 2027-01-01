@@ -473,6 +473,11 @@ def _map_skills(snap: HermesAgentSnapshot, out: MappedAgent) -> None:
     mapped, warnings = map_skills(snap.skills)
     out.skills.extend(mapped)
     out.warnings.extend(warnings)
+    # Per-skill translation notes also ride on the row for the preview, but the
+    # import result only carries agent-level warnings — so lift them here or a
+    # lossy translation would reach an operator only in the dry run.
+    for skill in mapped:
+        out.warnings.extend(f"skill {skill.source_rel}: {w}" for w in skill.warnings)
 
 
 # --------------------------------------------------------------------------- #

@@ -12,11 +12,11 @@ This module lets the importer do the work at populate time instead: it ports
 embedding endpoints the runtime uses (``openai`` / ``openai_compatible`` via
 ``POST {base}/v1/embeddings``, ``ollama`` via ``POST {base}/api/embed``).
 
-Everything is fail-soft. A missing provider, an unreachable endpoint or a
-dimension mismatch leaves the chunk's embedding NULL, which is exactly the
-state the runtime's own backfill understands — the import never fails because
-an embedding service was down. ``lunarwing_cloud`` is not supported here: it
-needs the daemon's session manager, so those chunks are left for the runtime.
+An unavailable provider or an invalid response leaves all embeddings for the
+affected document NULL for runtime backfill. The managed libSQL writer checks
+the configured dimension against the index before requesting embeddings.
+``lunarwing_cloud`` needs the daemon's session manager, so those chunks are
+left for the runtime.
 """
 
 from __future__ import annotations
@@ -161,7 +161,16 @@ def is_search_indexable_path(path: str) -> bool:
 
 
 def embed_batch(settings: EmbeddingSettings, texts: list[str]) -> list[list[float]]:
-    """Embed *texts* with the tenant's provider, or raise :class:`EmbeddingError`."""
+    """Embed *texts* with the tenant's provider, or raise :class:`EmbeddingError`.
+
+    Validation is **all-or-nothing per call**, not per vector: one short
+    vector or one invalid component raises, so the caller gets no vectors at
+    all and leaves every chunk of this document NULL for the runtime backfill.
+    It does not return the good vectors of a partly bad response, and a
+    document that fails this way does not affect the next one. Callers that
+    need per-vector leniency must apply it themselves; stubbing this function
+    bypasses :func:`_check_vectors` and will not reproduce that behaviour.
+    """
     if not texts:
         return []
     if not settings.usable:
@@ -203,6 +212,13 @@ def _vectors_from(settings: EmbeddingSettings, data: dict[str, object]) -> objec
 def _check_vectors(
     vectors: object, texts: list[str], dimension: int
 ) -> list[list[float]]:
+    """Validate a whole response, or raise — never return a partial result.
+
+    A batch is refused as a unit: the count must match ``texts``, every vector
+    must have exactly ``dimension`` components, and every component must be a
+    finite in-range number. The first failure raises, so a response with one
+    bad vector yields no vectors rather than the good ones.
+    """
     if not isinstance(vectors, list) or len(vectors) != len(texts):
         raise EmbeddingError("provider returned no usable embedding list")
     for vector in vectors:

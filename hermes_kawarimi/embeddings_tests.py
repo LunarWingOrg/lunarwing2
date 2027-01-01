@@ -14,6 +14,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import ClassVar
+from unittest import mock
 
 from hermes_kawarimi.embeddings import (
     CHUNK_SIZE,
@@ -266,6 +267,7 @@ class EmbedBatchTest(unittest.TestCase):
                 embed_batch(self._openai(base), ["hello"])
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_http_error_is_an_error_without_the_key(self) -> None:
         server, base = self._serve({"error": "nope"}, status=500)
@@ -317,6 +319,106 @@ class EmbedBatchTest(unittest.TestCase):
 
     def test_empty_batch_short_circuits(self) -> None:
         self.assertEqual(embed_batch(EmbeddingSettings(enabled=True), []), [])
+
+
+class MultiChunkValidationTest(unittest.TestCase):
+    """A batch is validated as a unit — one bad vector yields no vectors.
+
+    Run 892 measured 0/3 embeddings and one warning for a document whose middle
+    vector was short, then 1/1 for the next document, in both response shapes.
+    Stubbing ``embed_batch`` itself reports 2/3 because it skips
+    ``_check_vectors`` entirely, so these cases go through the real validator
+    with only ``_post`` mocked.
+    """
+
+    GOOD = [1.0, 2.0, 3.0]
+    TEXTS = ["one", "two", "three"]
+
+    def _settings(self, provider: str = "openai") -> EmbeddingSettings:
+        return EmbeddingSettings(
+            enabled=True,
+            provider=provider,
+            model="m",
+            dimension=3,
+            base_url="http://127.0.0.1:9",
+            api_key="sk-secret",
+        )
+
+    def _openai_payload(self, vectors: list[object]) -> dict:
+        return {"data": [{"embedding": vector} for vector in vectors]}
+
+    def _ollama_payload(self, vectors: list[object]) -> dict:
+        return {"embeddings": vectors}
+
+    def _embed(self, payload: dict, provider: str = "openai") -> list[list[float]]:
+        with mock.patch("hermes_kawarimi.embeddings._post", return_value=payload):
+            return embed_batch(self._settings(provider), list(self.TEXTS))
+
+    def test_one_short_vector_fails_the_whole_batch(self) -> None:
+        vectors: list[object] = [self.GOOD, [1.0, 2.0], self.GOOD]
+        for provider, payload in (
+            ("openai", self._openai_payload(vectors)),
+            ("ollama", self._ollama_payload(vectors)),
+        ):
+            with self.subTest(provider=provider):
+                with self.assertRaises(EmbeddingError) as ctx:
+                    self._embed(payload, provider)
+                self.assertIn("expected 3", str(ctx.exception))
+                self.assertNotIn("sk-secret", str(ctx.exception))
+
+    def test_one_invalid_component_fails_the_whole_batch(self) -> None:
+        for bad in ("x", True, None, float("nan"), float("inf"), 1e39):
+            vectors: list[object] = [self.GOOD, [1.0, bad, 3.0], self.GOOD]
+            with self.subTest(component=bad):
+                with self.assertRaises(EmbeddingError) as ctx:
+                    self._embed(self._openai_payload(vectors))
+                self.assertIn("invalid embedding component", str(ctx.exception))
+
+    def test_the_good_vectors_of_a_partly_bad_response_are_not_returned(self) -> None:
+        """No partial result: the caller cannot accidentally embed 2 of 3."""
+        vectors: list[object] = [self.GOOD, [1.0, 2.0], self.GOOD]
+        with self.assertRaises(EmbeddingError):
+            self._embed(self._openai_payload(vectors))
+
+    def test_a_clean_batch_still_returns_every_vector(self) -> None:
+        vectors: list[object] = [self.GOOD, [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+        self.assertEqual(
+            self._embed(self._openai_payload(vectors)),
+            [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+        )
+
+    def test_a_failed_document_does_not_affect_the_next_one(self) -> None:
+        bad: list[object] = [self.GOOD, [1.0, 2.0], self.GOOD]
+        with self.assertRaises(EmbeddingError):
+            self._embed(self._openai_payload(bad))
+        with mock.patch(
+            "hermes_kawarimi.embeddings._post",
+            return_value=self._openai_payload([self.GOOD]),
+        ):
+            self.assertEqual(embed_batch(self._settings(), ["next"]), [self.GOOD])
+
+    def test_a_vector_count_mismatch_is_refused_before_any_component_check(self) -> None:
+        """A provider answering 2 vectors for 3 inputs is not partly usable."""
+        with self.assertRaises(EmbeddingError) as ctx:
+            self._embed(self._openai_payload([self.GOOD, self.GOOD]))
+        self.assertIn("no usable embedding list", str(ctx.exception))
+
+    def test_the_importer_settings_decide_the_expected_dimension(self) -> None:
+        """``settings.dimension`` is what a returned vector is measured against.
+
+        This layer still calls the provider — a *configured* mismatch is refused
+        before any request or write by ``libsql_store._check_vector_index``,
+        which ``libsql_store_tests`` pins separately.
+        """
+        settings = self._settings()
+        settings.dimension = 4
+        with mock.patch(
+            "hermes_kawarimi.embeddings._post",
+            return_value=self._openai_payload([self.GOOD, self.GOOD, self.GOOD]),
+        ):
+            with self.assertRaises(EmbeddingError) as ctx:
+                embed_batch(settings, list(self.TEXTS))
+        self.assertIn("expected 4", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ from hermes_kawarimi.model import (
     MappedJob,
     MappedMemoryDoc,
     MappedMessage,
+    MappedSkill,
 )
 from hermes_kawarimi.skills_install import (
     SkillInstallError,
@@ -293,15 +294,21 @@ def _check_tenant_env(env: dict[str, str]) -> str | None:
     if problem:
         return problem
     required = ["SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"]
+    paths = ["LUNARWING_BASE_DIR", "SKILLS_DIR"]
     if libsql_path.classify(env) == libsql_path.POSTGRES:
         required.append("DATABASE_URL")
-    elif not (env.get("LIBSQL_PATH") or "").strip() and not (
-        env.get("LUNARWING_BASE_DIR") or ""
-    ).strip():
-        return "tenant env missing LIBSQL_PATH and LUNARWING_BASE_DIR after provisioning"
+    else:
+        if not env.get("LIBSQL_PATH") and not env.get("LUNARWING_BASE_DIR"):
+            return "tenant env missing LIBSQL_PATH and LUNARWING_BASE_DIR after provisioning"
+        paths.append("LIBSQL_PATH")
     for key in required:
         if not env.get(key):
             return f"tenant env missing {key} after provisioning"
+    # The service and importer can start in different working directories.
+    # Check the untrimmed value: even a space before '/' makes a path relative.
+    for key in paths:
+        if env.get(key) and not Path(env[key]).is_absolute():
+            return f"tenant env {key} must be an absolute path for managed imports"
     return None
 
 
@@ -407,12 +414,13 @@ def _skills_dir(env: dict[str, str], plan: ImportPlan) -> Path:
 
     ``ic/src/config/skills.rs`` reads ``SKILLS_DIR`` first and otherwise uses
     ``<LUNARWING_BASE_DIR>/skills``; mt-admin sets ``LUNARWING_BASE_DIR`` to the
-    tenant state dir.
+    tenant state dir. Empty overrides fall through. Preserve whitespace in
+    nonempty values; ``_check_tenant_env`` requires absolute managed paths.
     """
-    explicit = (env.get("SKILLS_DIR") or "").strip()
+    explicit = env.get("SKILLS_DIR") or ""
     if explicit:
         return Path(explicit)
-    base = (env.get("LUNARWING_BASE_DIR") or "").strip()
+    base = env.get("LUNARWING_BASE_DIR") or ""
     if base:
         return Path(base) / "skills"
     return Path(f"/home/{plan.tenant}/lunarwing/state/skills")
@@ -506,6 +514,7 @@ def _verify_installed_skill(
         checks = verify_selection(original, on_disk, _probe_messages(original))
         differences = compare_fields(original, on_disk)
     unreachable = _unreachable_note(installed_text, on_disk, max_active_skills, max_context_tokens)
+    files = _verify_installed_files(name, path, source, result)
     result.skill_checks.append(
         {
             "name": name,
@@ -514,6 +523,7 @@ def _verify_installed_skill(
             "field_differences": differences,
             "native_limits_valid": max_active_skills is not None and max_context_tokens is not None,
             "unreachable": unreachable,
+            "files": files,
             "checks": [
                 {
                     "message": c.message,
@@ -536,6 +546,77 @@ def _verify_installed_skill(
         result.warnings.append(f"{name}: field differs after install — {difference}")
     if unreachable:
         result.warnings.append(f"{name}: installed skill — {unreachable}")
+
+
+def _verify_installed_files(
+    name: str, path: str, source: MappedSkill | None, result: ImportResult
+) -> dict[str, object]:
+    """Compare the files the skill needs on disk with what the import wrote.
+
+    Selection reads ``SKILL.md`` alone, so a skill whose prompt names
+    ``scripts/run.py`` or ``assets/logo.png`` still selects and scores
+    identically when that file never landed. This reports, separately from
+    selection and execution:
+
+    * ``missing`` — a carried sidecar that is absent or unreadable;
+    * ``changed`` — a sidecar whose installed bytes differ from the UTF-8
+      encoding of the mapped text, including changes to line endings;
+    * ``unexpected`` — a file in the installed directory this import did not
+      write (an install is replaced wholesale, so this means something else
+      put it there);
+    * ``not_installed`` — a source file the write path cannot carry, with the
+      reason, so an operator can reconcile it against the source.
+    """
+    installed_dir = Path(path)
+    written = dict(source.sidecars) if source else {}
+    not_installed = dict(source.skipped_sidecars) if source else {}
+    missing: list[str] = []
+    changed: list[str] = []
+    for rel_path, content in sorted(written.items()):
+        expected = content.encode("utf-8")
+        try:
+            # One extra byte detects appended data without reading an entire
+            # replacement file. Text mode would normalize CRLF and CR again.
+            with (installed_dir / rel_path).open("rb") as handle:
+                on_disk = handle.read(len(expected) + 1)
+        except OSError:
+            missing.append(rel_path)
+            continue
+        if on_disk != expected:
+            changed.append(rel_path)
+    unexpected = sorted(
+        entry.relative_to(installed_dir).as_posix()
+        for entry in installed_dir.rglob("*")
+        if entry.is_file()
+        and entry.relative_to(installed_dir).as_posix() not in written
+        and entry.relative_to(installed_dir).as_posix() != "SKILL.md"
+    )
+    for rel_path in missing:
+        result.warnings.append(
+            f"{name}: required file missing after install — {rel_path} "
+            f"(the prompt may name it; selection does not check files)"
+        )
+    for rel_path in changed:
+        result.warnings.append(
+            f"{name}: installed file differs from the imported text — {rel_path}"
+        )
+    for rel_path in unexpected:
+        result.warnings.append(
+            f"{name}: unexpected file in the installed skill — {rel_path} "
+            f"(not written by this import)"
+        )
+    for rel_path, reason in sorted(not_installed.items()):
+        result.warnings.append(
+            f"{name}: source file not installed — {rel_path} [{reason}]; "
+            f"reconcile against the source before using the skill"
+        )
+    return {
+        "written": len(written),
+        "missing": missing,
+        "changed": changed,
+        "unexpected": unexpected,
+        "not_installed": not_installed,
+    }
 
 
 def _unreachable_note(
