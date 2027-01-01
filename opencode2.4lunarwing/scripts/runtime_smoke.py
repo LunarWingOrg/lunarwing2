@@ -45,7 +45,18 @@ let a listener opened as another in-container uid escape the gate. The check sta
 exactly as strict as WI#424 wrote it and judges every row of whatever socket
 table its namespace shows.
 
-Exit codes: 0 all checks passed, 1 a check failed, 2 usage/transport error.
+WI#1339: the opentunnel identity check is scoped to the home each role owns.
+The split bridge (uid 10103, ``/home/opencode2-bridge``) used to probe the
+task-owned ``/home/opencode2``, which is mode 0700 and unreadable for it, so
+the probe raised ``PermissionError`` and the suite scored a generic failed
+check while never looking at the home the bridge actually uses. The two roles
+have separate home filesystems, so one role's answer never applied to the
+other. A probe that cannot be read is now reported as INCONCLUSIVE — it
+establishes neither presence nor absence — and still fails the suite, because
+a required check that cannot prove absence must not pass.
+
+Exit codes: 0 all checks passed, 1 a check failed or was inconclusive,
+2 usage/transport error.
 """
 
 from __future__ import annotations
@@ -68,8 +79,22 @@ LANE_WRAPPER = "/usr/local/bin/opencode"
 LOOPBACK_V4 = "127.0.0.1"
 LOOPBACK_V6 = "::1"
 
+# WI#1339: the split roles own separate homes on separate filesystems. The
+# bridge (uid 10103) cannot traverse the task's 0700 home, and the task cannot
+# traverse the bridge's, so each role probes only the home it owns plus the XDG
+# locations its own environment names.
+ROOT_HOME = "/root"
+TASK_HOME = "/home/opencode2"
+BRIDGE_HOME = "/home/opencode2-bridge"
+DEFAULT_TASK_UID = 10003
+DEFAULT_BRIDGE_UID = 10103
+
 # /proc/net/tcp{,6} socket states. 0A is TCP LISTEN.
 _TCP_LISTEN = "0A"
+
+PASS = "pass"
+FAIL = "fail"
+INCONCLUSIVE = "inconclusive"
 
 
 @dataclass(frozen=True)
@@ -77,6 +102,14 @@ class CheckResult:
     name: str
     ok: bool
     detail: str
+    # WI#1339: a check that could not read what it inspects is not the same as
+    # a check that found a violation. `ok` stays False either way, so an
+    # inconclusive required check still fails the suite; `verdict` says which.
+    verdict: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.verdict:
+            object.__setattr__(self, "verdict", PASS if self.ok else FAIL)
 
 
 class Transport:
@@ -106,6 +139,10 @@ class Transport:
     def environment(self) -> dict[str, str]:
         raise NotImplementedError
 
+    def effective_uid(self) -> int | None:
+        """uid this transport inspects as; None when it cannot be determined."""
+        return None
+
 
 def _safe_read(path: Path) -> str | None:
     try:
@@ -127,7 +164,13 @@ class LocalTransport(Transport):
         return _safe_read(self._resolve(path))
 
     def exists(self, path: str) -> bool:
-        return self._resolve(path).exists()
+        # WI#1339: Path.exists() can suppress access errors. Only a missing
+        # path or a non-directory ancestor establishes absence.
+        try:
+            os.stat(self._resolve(path))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True
 
     def is_dir(self, path: str) -> bool:
         return self._resolve(path).is_dir()
@@ -162,12 +205,31 @@ class LocalTransport(Transport):
         return "\n".join(parts)
 
     def home_dirs(self) -> Iterable[str]:
-        if os.geteuid() == 0:
-            yield "/root"
-        yield "/home/opencode2"
+        for home in _role_homes(self.effective_uid()):
+            yield home
 
     def environment(self) -> dict[str, str]:
         return dict(os.environ)
+
+    def effective_uid(self) -> int | None:
+        return os.geteuid()
+
+
+# Run in the worker as its own uid. A shell `test -e` cannot distinguish a
+# missing ancestor from one the role cannot traverse. Match LocalTransport.
+_REMOTE_STAT = """\
+import os
+import sys
+
+try:
+    os.stat(sys.argv[1])
+except (FileNotFoundError, NotADirectoryError):
+    print("absent")
+except PermissionError:
+    print("denied")
+else:
+    print("present")
+"""
 
 
 class ContainerTransport(Transport):
@@ -198,8 +260,20 @@ class ContainerTransport(Transport):
         raise OSError(f"{path} exists but is unreadable: {out.strip()}")
 
     def exists(self, path: str) -> bool:
-        rc, _ = self._exec(["test", "-e", path])
-        return rc == 0
+        # Avoid worker-controlled PATH and Python imports. Pass the candidate
+        # as a separate argument and accept only the probe's exact response.
+        rc, out = self._exec(
+            ["/usr/bin/python3", "-I", "-S", "-c", _REMOTE_STAT, path]
+        )
+        if rc != 0:
+            raise OSError(f"container stat failed (exit {rc})")
+        if out == "present\n":
+            return True
+        if out == "absent\n":
+            return False
+        if out == "denied\n":
+            raise PermissionError(13, "Permission denied", path)
+        raise OSError("unexpected container stat response")
 
     def is_dir(self, path: str) -> bool:
         rc, _ = self._exec(["test", "-d", path])
@@ -220,13 +294,23 @@ class ContainerTransport(Transport):
         return out
 
     def home_dirs(self) -> Iterable[str]:
-        return ("/root", "/home/opencode2")
+        for home in _role_homes(self.effective_uid()):
+            yield home
 
     def environment(self) -> dict[str, str]:
         rc, out = self._exec(["env"])
         if rc != 0:
             raise OSError(f"cannot read container environment: {out.strip()}")
         return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def effective_uid(self) -> int | None:
+        rc, out = self._exec(["id", "-u"])
+        if rc != 0:
+            return None
+        try:
+            return int(out.strip().splitlines()[0])
+        except (ValueError, IndexError):
+            return None
 
 
 def parse_listeners(table: str) -> list[tuple[str, int]]:
@@ -285,6 +369,25 @@ def service_config_path(env: dict[str, str]) -> str:
     return f"{xdg}/opencode/service.json"
 
 
+def _role_homes(uid: int | None) -> tuple[str, ...]:
+    """Homes the role running as `uid` owns and may read (WI#1339).
+
+    Only the role's own home is probed. The task uid owns `/home/opencode2`
+    (0700) and the bridge uid owns `/home/opencode2-bridge`, so a role must not
+    probe the other role's home: it cannot read it, and the other role's
+    filesystem is not evidence about this role anyway. Root and an unknown uid
+    fall back to every lane home so the check stays strict rather than narrower.
+    """
+    if uid == DEFAULT_TASK_UID:
+        return (TASK_HOME,)
+    if uid == DEFAULT_BRIDGE_UID:
+        return (BRIDGE_HOME,)
+    # Root and any uid the lane does not know stay strict rather than narrower:
+    # every lane home is probed, so an unrecognised role cannot silently skip
+    # the home a planted identity would live in.
+    return (ROOT_HOME, TASK_HOME, BRIDGE_HOME)
+
+
 def opentunnel_dirs(env: dict[str, str], homes: Iterable[str]) -> list[str]:
     candidates: list[str] = []
     for base_key in ("XDG_DATA_HOME", "XDG_STATE_HOME"):
@@ -336,17 +439,43 @@ def check_service_config(transport: Transport, env: dict[str, str]) -> CheckResu
 def check_opentunnel_identity(
     transport: Transport, env: dict[str, str]
 ) -> CheckResult:
-    found = [
-        path
-        for path in opentunnel_dirs(env, transport.home_dirs())
-        if transport.exists(path)
-    ]
+    """No opentunnel identity directory in any location this role can read.
+
+    WI#1339: a probe that cannot be read (permission denied on a home this
+    role does not own) establishes neither presence nor absence, so it is
+    INCONCLUSIVE rather than a detected identity — and it still fails, because
+    a required check that cannot prove absence must not pass.
+
+    A detected identity wins over an unreadable sibling: presence is a
+    finding whatever else could not be read.
+    """
+    unreadable: list[str] = []
+    found: list[str] = []
+    for path in opentunnel_dirs(env, transport.home_dirs()):
+        try:
+            present = transport.exists(path)
+        except OSError as exc:
+            unreadable.append(f"{path} ({exc.strerror or exc})")
+            continue
+        if present:
+            found.append(path)
     if found:
         return CheckResult(
-            "opentunnel_identity", False, f"opentunnel identity present: {found}"
+            "opentunnel_identity",
+            False,
+            f"opentunnel identity present: {found}",
+            FAIL,
+        )
+    if unreadable:
+        return CheckResult(
+            "opentunnel_identity",
+            False,
+            f"identity check could not read {unreadable}; "
+            "absence is not established",
+            INCONCLUSIVE,
         )
     return CheckResult(
-        "opentunnel_identity", True, "no opentunnel identity directory"
+        "opentunnel_identity", True, "no opentunnel identity directory", PASS
     )
 
 
@@ -436,7 +565,7 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
                 return False
 
         def exists(self, path: str) -> bool:
-            # `test -e` needs only to traverse the parent, so a 0600 document
+            # `stat` needs only to traverse the parent, so a 0600 document
             # the bridge uid cannot open is still seen and reported (WI#1071).
             try:
                 return transport.exists(path)
@@ -538,15 +667,47 @@ def run_checks(
         try:
             results.append(check())
         except Exception as exc:  # noqa: BLE001 - one check must not kill all
-            results.append(CheckResult(name, False, f"check raised: {exc}"))
+            # WI#1339: a check that could not read what it inspects is
+            # INCONCLUSIVE, not a detected violation — but it still fails.
+            results.append(
+                CheckResult(name, False, f"check raised: {exc}", INCONCLUSIVE)
+            )
     return results
 
 
 def build_env(transport: Transport, health_port: int) -> dict[str, str]:
     env = transport.environment()
-    env.setdefault("HOME", "/root")
+    env.setdefault("HOME", ROOT_HOME)
     env["HEALTH_PORT"] = str(health_port)
     return env
+
+
+def status_label(result: CheckResult) -> str:
+    """Per-check status word: ok / FAIL (violation) / INCONCLUSIVE (unreadable)."""
+    if result.ok:
+        return "ok"
+    return "INCONCLUSIVE" if result.verdict == INCONCLUSIVE else "FAIL"
+
+
+def summary_line(results: Sequence[CheckResult]) -> str:
+    passed = sum(1 for result in results if result.ok)
+    inconclusive = [result.name for result in results if result.verdict == INCONCLUSIVE]
+    summary = f"{passed}/{len(results)} checks passed"
+    if inconclusive:
+        summary += f"; INCONCLUSIVE (unreadable, not proven absent): {inconclusive}"
+    return summary
+
+
+def role_label(transport: Transport) -> str:
+    """Default role for the text summary and the top-level JSON role field."""
+    uid = transport.effective_uid()
+    if uid == DEFAULT_BRIDGE_UID:
+        return "bridge"
+    if uid == DEFAULT_TASK_UID:
+        return "task"
+    if uid == 0:
+        return "root"
+    return f"uid-{uid}" if uid is not None else "unknown"
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -594,6 +755,14 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help=f"in-container health port excepted from the listener rule (default {DEFAULT_HEALTH_PORT})",
     )
     parser.add_argument("--json", action="store_true", help="emit machine-readable output")
+    parser.add_argument(
+        "--role",
+        default="",
+        help=(
+            "label the role this run inspects (bridge/task); defaults to the "
+            "uid the transport reports"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -619,24 +788,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError as exc:
         print(f"runtime-smoke: {exc}", file=sys.stderr)
         return 2
+    role = args.role or role_label(transport)
     results = run_checks(transport, args.health_port, args.config, args.wrapper, env)
     failures = [result for result in results if not result.ok]
+    inconclusive = [result for result in results if result.verdict == INCONCLUSIVE]
     if args.json:
         print(
             json.dumps(
                 {
                     "profile": args.profile,
+                    "role": role,
                     "results": [result.__dict__ for result in results],
                     "failed": len(failures),
+                    "inconclusive": [result.name for result in inconclusive],
                 },
                 indent=2,
             )
         )
     else:
         for result in results:
-            status = "ok" if result.ok else "FAIL"
-            print(f"{status}: {result.name}: {result.detail}")
-        print(f"runtime-smoke: {len(results) - len(failures)}/{len(results)} checks passed")
+            print(f"{status_label(result)}: {result.name}: {result.detail}")
+        print(f"runtime-smoke[{role}]: {summary_line(results)}")
     return 0 if not failures else 1
 
 

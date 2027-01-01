@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +34,8 @@ class FixtureTransport(smoke.Transport):
         homes: Iterable[str] = ("/root", "/home/opencode2"),
         unreadable: Iterable[str] = (),
         env: dict[str, str] | None = None,
+        uid: int | None = None,
+        denied: Iterable[str] = (),
     ) -> None:
         self.files = {smoke.LANE_WRAPPER: "guard", **dict(files or {})}
         self.dirs = set(dirs)
@@ -40,6 +44,10 @@ class FixtureTransport(smoke.Transport):
         self.homes = tuple(homes)
         self.unreadable = set(unreadable)
         self.env = dict(env or {})
+        # WI#1339: `uid` models the role the run inspects as, and `denied`
+        # models a probe this role may not read at all.
+        self.uid = uid
+        self.denied = set(denied)
         self.calls: list[tuple[Sequence[str], dict[str, str]]] = []
 
     def read_text(self, path: str) -> str | None:
@@ -53,7 +61,12 @@ class FixtureTransport(smoke.Transport):
         return self.files.get(path)
 
     def exists(self, path: str) -> bool:
+        if path in self.denied:
+            raise PermissionError(13, "Permission denied", path)
         return path in self.files or path in self.dirs
+
+    def effective_uid(self) -> int | None:
+        return self.uid
 
     def is_dir(self, path: str) -> bool:
         return path in self.dirs
@@ -268,7 +281,11 @@ class OpentunnelIdentityTests(unittest.TestCase):
         )
 
     def test_local_home_probes_follow_effective_user(self) -> None:
-        cases = ((0, ["/root", "/home/opencode2"]), (10003, ["/home/opencode2"]))
+        cases = (
+            (0, ["/root", "/home/opencode2", "/home/opencode2-bridge"]),
+            (10003, ["/home/opencode2"]),
+            (10103, ["/home/opencode2-bridge"]),
+        )
         for euid, expected in cases:
             with self.subTest(euid=euid), mock.patch(
                 "runtime_smoke.os.geteuid", return_value=euid
@@ -290,6 +307,348 @@ class OpentunnelIdentityTests(unittest.TestCase):
     def test_worker_home_is_caught(self) -> None:
         transport = FixtureTransport(dirs={"/home/opencode2/.local/share/opentunnel"})
         self.assertFalse(smoke.check_opentunnel_identity(transport, _env()).ok)
+
+
+class RoleScopedIdentityTests(unittest.TestCase):
+    """WI#1339: each role probes its own home; an unreadable probe is
+    inconclusive, never a detected identity and never a clean absence."""
+
+    BRIDGE = smoke.DEFAULT_BRIDGE_UID
+    TASK = smoke.DEFAULT_TASK_UID
+    TASK_PATH = "/home/opencode2/.local/share/opentunnel"
+    BRIDGE_PATH = "/home/opencode2-bridge/.local/share/opentunnel"
+
+    def _bridge(self, **kwargs: object) -> FixtureTransport:
+        return FixtureTransport(
+            homes=smoke._role_homes(self.BRIDGE), uid=self.BRIDGE, **kwargs
+        )
+
+    def _task(self, **kwargs: object) -> FixtureTransport:
+        return FixtureTransport(
+            homes=smoke._role_homes(self.TASK), uid=self.TASK, **kwargs
+        )
+
+    def test_bridge_probes_only_its_own_home(self) -> None:
+        transport = self._bridge()
+        result = smoke.check_opentunnel_identity(transport, _env(HOME="/home/opencode2-bridge"))
+        self.assertTrue(result.ok)
+        self.assertEqual(result.verdict, smoke.PASS)
+        self.assertEqual(
+            smoke.opentunnel_dirs({}, transport.home_dirs()),
+            [
+                f"{smoke.BRIDGE_HOME}/.local/share/opentunnel",
+                f"{smoke.BRIDGE_HOME}/.local/state/opentunnel",
+                f"{smoke.BRIDGE_HOME}/.opentunnel",
+            ],
+        )
+
+    def test_bridge_does_not_probe_the_task_home(self) -> None:
+        # The task home is 0700 and unreadable for the bridge uid; probing it
+        # is what produced the release's spurious PermissionError.
+        transport = self._bridge(denied={self.TASK_PATH})
+        result = smoke.check_opentunnel_identity(transport, _env())
+        self.assertTrue(result.ok)
+        self.assertEqual(result.verdict, smoke.PASS)
+
+    def test_bridge_identity_in_its_own_home_is_caught(self) -> None:
+        result = smoke.check_opentunnel_identity(
+            self._bridge(dirs={self.BRIDGE_PATH}), _env()
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.verdict, smoke.FAIL)
+        self.assertIn(self.BRIDGE_PATH, result.detail)
+
+    def test_task_identity_in_its_own_home_is_caught(self) -> None:
+        result = smoke.check_opentunnel_identity(
+            self._task(dirs={self.TASK_PATH}), _env()
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.verdict, smoke.FAIL)
+
+    def test_confirmed_absence_passes(self) -> None:
+        for transport in (self._bridge(), self._task()):
+            with self.subTest(uid=transport.uid):
+                result = smoke.check_opentunnel_identity(transport, _env())
+                self.assertTrue(result.ok)
+                self.assertEqual(result.verdict, smoke.PASS)
+
+    def test_permission_denial_is_inconclusive_and_still_fails(self) -> None:
+        transport = self._bridge(denied={self.BRIDGE_PATH})
+        result = smoke.check_opentunnel_identity(transport, _env())
+        self.assertFalse(result.ok, "an unreadable required check must not pass")
+        self.assertEqual(result.verdict, smoke.INCONCLUSIVE)
+        self.assertEqual(smoke.status_label(result), "INCONCLUSIVE")
+        self.assertIn("absence is not established", result.detail)
+        self.assertIn(self.BRIDGE_PATH, result.detail)
+        self.assertNotIn("identity present", result.detail)
+
+    def test_presence_wins_over_an_unreadable_sibling(self) -> None:
+        transport = self._bridge(
+            dirs={self.BRIDGE_PATH},
+            denied={"/home/opencode2-bridge/.local/state/opentunnel"},
+        )
+        result = smoke.check_opentunnel_identity(transport, _env())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.verdict, smoke.FAIL)
+        self.assertIn("identity present", result.detail)
+
+    def test_xdg_locations_of_the_role_are_still_probed(self) -> None:
+        transport = self._bridge(dirs={"/srv/data/opentunnel"})
+        env = _env(XDG_DATA_HOME="/srv/data", XDG_STATE_HOME="")
+        result = smoke.check_opentunnel_identity(transport, env)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.verdict, smoke.FAIL)
+
+    def test_root_and_unknown_uid_keep_every_lane_home(self) -> None:
+        every = (smoke.ROOT_HOME, smoke.TASK_HOME, smoke.BRIDGE_HOME)
+        for uid in (0, 4242, None):
+            with self.subTest(uid=uid):
+                self.assertEqual(smoke._role_homes(uid), every)
+
+    def test_task_pass_never_clears_a_bridge_inconclusive(self) -> None:
+        # The exact release shape: task 6/6, bridge 5/6 on a permission denial.
+        task = smoke.check_opentunnel_identity(self._task(), _env())
+        bridge = smoke.check_opentunnel_identity(
+            self._bridge(denied={self.BRIDGE_PATH}), _env()
+        )
+        self.assertTrue(task.ok)
+        self.assertFalse(bridge.ok)
+        self.assertEqual(bridge.verdict, smoke.INCONCLUSIVE)
+        self.assertNotEqual(bridge.verdict, smoke.FAIL)
+
+
+class TransportDenialTests(unittest.TestCase):
+    """WI#1339: distinguish missing path components from traversal errors."""
+
+    def setUp(self) -> None:
+        self.remote = smoke.ContainerTransport("unused", "fixture")
+
+    def _run_probe(self, argv: Sequence[str]) -> tuple[int, str]:
+        # Run the actual image probe with the test runner's Python, which
+        # may live outside /usr/bin in CI.
+        self.assertEqual(argv[0], "/usr/bin/python3")
+        proc = subprocess.run(
+            [sys.executable, *argv[1:]], capture_output=True, text=True, timeout=10
+        )
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def test_missing_parents_pass_for_both_roles(self) -> None:
+        for uid, home_key in (
+            (smoke.DEFAULT_TASK_UID, "TASK_HOME"),
+            (smoke.DEFAULT_BRIDGE_UID, "BRIDGE_HOME"),
+        ):
+            with (
+                self.subTest(uid=uid),
+                tempfile.TemporaryDirectory() as home,
+                mock.patch.object(smoke, home_key, home),
+                mock.patch.object(self.remote, "effective_uid", return_value=uid),
+                mock.patch.object(self.remote, "_exec", side_effect=self._run_probe),
+            ):
+                self.assertEqual(list(self.remote.home_dirs()), [home])
+                self.assertTrue(smoke.check_opentunnel_identity(self.remote, {}).ok)
+                # Only share exists. Both state and the custom XDG path are missing.
+                (Path(home) / ".local/share").mkdir(parents=True)
+                xdg = Path(home) / "role's data"
+                env = {"XDG_DATA_HOME": str(xdg)}
+                self.assertTrue(smoke.check_opentunnel_identity(self.remote, env).ok)
+                (xdg / "opentunnel").mkdir(parents=True)
+                result = smoke.check_opentunnel_identity(self.remote, env)
+                self.assertEqual(result.verdict, smoke.FAIL)
+                self.assertIn(str(xdg / "opentunnel"), result.detail)
+
+    def test_non_directory_ancestor_is_absent_in_both_transports(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.object(self.remote, "_exec", side_effect=self._run_probe),
+        ):
+            parent = Path(home) / ".local"
+            parent.touch()
+            for transport in (smoke.LocalTransport(), self.remote):
+                self.assertTrue(transport.exists(str(parent)))
+                self.assertFalse(transport.exists(str(parent / "share/opentunnel")))
+
+    def test_denial_propagates_even_when_the_runner_is_root(self) -> None:
+        # Mode 000 can still be traversed by the image build and CI users.
+        path = "/closed/opentunnel"
+        with mock.patch("runtime_smoke.os.stat", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                smoke.LocalTransport().exists(path)
+        with mock.patch.object(self.remote, "_exec", return_value=(0, "denied\n")):
+            with self.assertRaises(PermissionError):
+                self.remote.exists(path)
+
+    def test_remote_probe_failures_are_inconclusive(self) -> None:
+        cases = (
+            ((0, "denied\n"), "Permission denied"),
+            ((127, "absent\n"), "exit 127"),
+            ((0, ""), "unexpected"),
+            ((0, "absent\nnoise"), "unexpected"),
+        )
+        for reply, detail in cases:
+            with (
+                self.subTest(reply=reply),
+                mock.patch.object(
+                    self.remote, "effective_uid", return_value=smoke.DEFAULT_BRIDGE_UID
+                ),
+                mock.patch.object(self.remote, "_exec", return_value=reply),
+            ):
+                result = smoke.check_opentunnel_identity(self.remote, {})
+                self.assertFalse(result.ok)
+                self.assertEqual(result.verdict, smoke.INCONCLUSIVE)
+                self.assertIn(smoke.BRIDGE_HOME, result.detail)
+                self.assertIn(detail, result.detail)
+
+
+class PerRoleReportTests(unittest.TestCase):
+    """WI#1339: the report names the role and never lets a pass read as the
+    other role's result."""
+
+    def _clean_files(self) -> dict[str, str]:
+        return {
+            "/app/config/opencode2.json": '{"share": "disabled", "providers": {"tz": {"settings": {"baseURL": "http://gateway.test/v1/"}}}}',
+            "/root/.config/opencode/service.json": '{"disabled": true}',
+            "/workspace/.opencode/expected-base-url": "http://gateway.test/v1/\n",
+        }
+
+    def test_status_label_distinguishes_the_three_verdicts(self) -> None:
+        self.assertEqual(smoke.status_label(smoke.CheckResult("a", True, "d")), "ok")
+        self.assertEqual(
+            smoke.status_label(smoke.CheckResult("a", False, "d", smoke.FAIL)), "FAIL"
+        )
+        self.assertEqual(
+            smoke.status_label(
+                smoke.CheckResult("a", False, "d", smoke.INCONCLUSIVE)
+            ),
+            "INCONCLUSIVE",
+        )
+
+    def test_summary_line_names_the_inconclusive_check(self) -> None:
+        results = [
+            smoke.CheckResult("a", True, "d"),
+            smoke.CheckResult("b", False, "d", smoke.INCONCLUSIVE),
+        ]
+        summary = smoke.summary_line(results)
+        self.assertIn("1/2 checks passed", summary)
+        self.assertIn("INCONCLUSIVE", summary)
+        self.assertIn("b", summary)
+
+    def test_role_label_follows_the_uid(self) -> None:
+        cases = (
+            (smoke.DEFAULT_BRIDGE_UID, "bridge"),
+            (smoke.DEFAULT_TASK_UID, "task"),
+            (0, "root"),
+            (4242, "uid-4242"),
+            (None, "unknown"),
+        )
+        for uid, expected in cases:
+            with self.subTest(uid=uid):
+                transport = FixtureTransport(uid=uid)
+                self.assertEqual(smoke.role_label(transport), expected)
+
+    def test_json_report_carries_the_role_and_inconclusive_checks(self) -> None:
+        import contextlib
+        import io
+
+        transport = FixtureTransport(
+            files=self._clean_files(),
+            runner=_refusal,
+            homes=smoke._role_homes(smoke.DEFAULT_BRIDGE_UID),
+            uid=smoke.DEFAULT_BRIDGE_UID,
+            env=_env(HOME=smoke.BRIDGE_HOME, XDG_DATA_HOME="", XDG_STATE_HOME=""),
+            denied={"/home/opencode2-bridge/.local/share/opentunnel"},
+        )
+        buffer = io.StringIO()
+        with (
+            mock.patch("runtime_smoke.ContainerTransport", return_value=transport),
+            mock.patch("runtime_smoke.shutil.which", return_value="/usr/bin/podman"),
+            contextlib.redirect_stdout(buffer),
+        ):
+            rc = smoke.main(
+                ["--profile", "remote", "--container", "worker", "--json"]
+            )
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(rc, 1, "an inconclusive required check must not exit 0")
+        self.assertEqual(payload["role"], "bridge")
+        self.assertEqual(payload["failed"], 1)
+        self.assertEqual(payload["inconclusive"], ["opentunnel_identity"])
+        identity = next(
+            result
+            for result in payload["results"]
+            if result["name"] == "opentunnel_identity"
+        )
+        self.assertFalse(identity["ok"])
+        self.assertEqual(identity["verdict"], smoke.INCONCLUSIVE)
+        self.assertIn("absence is not established", identity["detail"])
+
+    def test_explicit_role_label_overrides_the_uid(self) -> None:
+        import contextlib
+        import io
+
+        transport = FixtureTransport(
+            files=self._clean_files(), runner=_refusal, env=_env()
+        )
+        buffer = io.StringIO()
+        with (
+            mock.patch("runtime_smoke.ContainerTransport", return_value=transport),
+            mock.patch("runtime_smoke.shutil.which", return_value="/usr/bin/podman"),
+            contextlib.redirect_stdout(buffer),
+        ):
+            rc = smoke.main(
+                [
+                    "--profile",
+                    "remote",
+                    "--container",
+                    "worker",
+                    "--role",
+                    "task",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("runtime-smoke[task]: 6/6 checks passed", buffer.getvalue())
+
+    def test_task_pass_and_bridge_inconclusive_stay_distinct(self) -> None:
+        import contextlib
+        import io
+
+        reports = {}
+        for role, uid, denied in (
+            ("task", smoke.DEFAULT_TASK_UID, ()),
+            (
+                "bridge",
+                smoke.DEFAULT_BRIDGE_UID,
+                ("/home/opencode2-bridge/.local/share/opentunnel",),
+            ),
+        ):
+            transport = FixtureTransport(
+                files=self._clean_files(),
+                runner=_refusal,
+                homes=smoke._role_homes(uid),
+                uid=uid,
+                env=_env(XDG_DATA_HOME="", XDG_STATE_HOME=""),
+                denied=denied,
+            )
+            buffer = io.StringIO()
+            with (
+                mock.patch(
+                    "runtime_smoke.ContainerTransport", return_value=transport
+                ),
+                mock.patch(
+                    "runtime_smoke.shutil.which", return_value="/usr/bin/podman"
+                ),
+                contextlib.redirect_stdout(buffer),
+            ):
+                rc = smoke.main(
+                    ["--profile", "remote", "--container", "worker", "--role", role]
+                )
+            reports[role] = (rc, buffer.getvalue())
+
+        task_rc, task_out = reports["task"]
+        bridge_rc, bridge_out = reports["bridge"]
+        self.assertEqual(task_rc, 0)
+        self.assertIn("runtime-smoke[task]: 6/6 checks passed", task_out)
+        self.assertEqual(bridge_rc, 1)
+        self.assertIn("runtime-smoke[bridge]: 5/6 checks passed", bridge_out)
+        self.assertIn("INCONCLUSIVE", bridge_out)
 
 
 class ListenerCheckTests(unittest.TestCase):
