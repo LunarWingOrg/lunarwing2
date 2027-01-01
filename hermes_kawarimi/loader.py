@@ -58,6 +58,7 @@ from hermes_kawarimi.model import (
     MappedJob,
     MappedMemoryDoc,
     MappedMessage,
+    MappedSkill,
 )
 from hermes_kawarimi.skills_install import (
     SkillInstallError,
@@ -508,6 +509,7 @@ def _verify_installed_skill(
         checks = verify_selection(original, on_disk, _probe_messages(original))
         differences = compare_fields(original, on_disk)
     unreachable = _unreachable_note(installed_text, on_disk, max_active_skills, max_context_tokens)
+    files = _verify_installed_files(name, path, source, result)
     result.skill_checks.append(
         {
             "name": name,
@@ -516,6 +518,7 @@ def _verify_installed_skill(
             "field_differences": differences,
             "native_limits_valid": max_active_skills is not None and max_context_tokens is not None,
             "unreachable": unreachable,
+            "files": files,
             "checks": [
                 {
                     "message": c.message,
@@ -538,6 +541,73 @@ def _verify_installed_skill(
         result.warnings.append(f"{name}: field differs after install — {difference}")
     if unreachable:
         result.warnings.append(f"{name}: installed skill — {unreachable}")
+
+
+def _verify_installed_files(
+    name: str, path: str, source: MappedSkill | None, result: ImportResult
+) -> dict[str, object]:
+    """Compare the files the skill needs on disk with what the import wrote.
+
+    Selection reads ``SKILL.md`` alone, so a skill whose prompt names
+    ``scripts/run.py`` or ``assets/logo.png`` still selects and scores
+    identically when that file never landed. This reports, separately from
+    selection and execution:
+
+    * ``missing`` — a sidecar the mapper carried that is not on disk;
+    * ``changed`` — a sidecar whose installed bytes differ from the mapped
+      text, so a concurrent writer or a partial replace is visible;
+    * ``unexpected`` — a file in the installed directory this import did not
+      write (an install is replaced wholesale, so this means something else
+      put it there);
+    * ``not_installed`` — a source file the write path cannot carry, with the
+      reason, so an operator can reconcile it against the source.
+    """
+    installed_dir = Path(path)
+    written = dict(source.sidecars) if source else {}
+    not_installed = dict(source.skipped_sidecars) if source else {}
+    missing: list[str] = []
+    changed: list[str] = []
+    for rel_path, content in sorted(written.items()):
+        try:
+            on_disk = (installed_dir / rel_path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            missing.append(rel_path)
+            continue
+        if on_disk != content:
+            changed.append(rel_path)
+    unexpected = sorted(
+        entry.relative_to(installed_dir).as_posix()
+        for entry in installed_dir.rglob("*")
+        if entry.is_file()
+        and entry.relative_to(installed_dir).as_posix() not in written
+        and entry.relative_to(installed_dir).as_posix() != "SKILL.md"
+    )
+    for rel_path in missing:
+        result.warnings.append(
+            f"{name}: required file missing after install — {rel_path} "
+            f"(the prompt may name it; selection does not check files)"
+        )
+    for rel_path in changed:
+        result.warnings.append(
+            f"{name}: installed file differs from the imported text — {rel_path}"
+        )
+    for rel_path in unexpected:
+        result.warnings.append(
+            f"{name}: unexpected file in the installed skill — {rel_path} "
+            f"(not written by this import)"
+        )
+    for rel_path, reason in sorted(not_installed.items()):
+        result.warnings.append(
+            f"{name}: source file not installed — {rel_path} [{reason}]; "
+            f"reconcile against the source before using the skill"
+        )
+    return {
+        "written": len(written),
+        "missing": missing,
+        "changed": changed,
+        "unexpected": unexpected,
+        "not_installed": not_installed,
+    }
 
 
 def _unreachable_note(

@@ -202,6 +202,147 @@ class VerifyInstalledSkillTest(unittest.TestCase):
             self.assertTrue(any("could not re-read" in w for w in result.warnings))
 
 
+class InstalledFilesTest(unittest.TestCase):
+    """Files a skill needs, checked separately from selection and execution.
+
+    Selection reads ``SKILL.md`` alone, so a skill whose prompt names a script
+    or an asset selects identically when that file never landed. These cases
+    are the file half of the Run 893 finding: a missing, changed or unexpected
+    file, and a source file the write path could not carry, must each be
+    reported even though every selection check passes.
+    """
+
+    def _install(self, root: Path, files: dict[str, str], skill_md: str | None = None) -> str:
+        dest = root / "demo"
+        for rel_path, content in files.items():
+            target = dest / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "SKILL.md").write_text(skill_md or _skill().skill_md, encoding="utf-8")
+        return str(dest)
+
+    def _source(self, **kwargs) -> MappedSkill:
+        skill = _skill()
+        for key, value in kwargs.items():
+            setattr(skill, key, value)
+        return skill
+
+    def _verify(self, path: str, source: MappedSkill) -> ImportResult:
+        result = ImportResult()
+        _verify_installed_skill(
+            "demo", path, MappedAgent(skills=[source]), result, **_BUDGET
+        )
+        return result
+
+    def test_faithful_files_report_nothing(self) -> None:
+        source = self._source(sidecars={"scripts/run.py": "print(1)\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._install(Path(tmp), {"scripts/run.py": "print(1)\n"})
+            result = self._verify(path, source)
+        files = result.skill_checks[0]["files"]
+        self.assertEqual(files["written"], 1)
+        self.assertEqual(files["missing"], [])
+        self.assertEqual(files["changed"], [])
+        self.assertEqual(files["unexpected"], [])
+        self.assertEqual(files["not_installed"], {})
+        # Selection still passes and no file warning was added.
+        self.assertTrue(all(c["ok"] for c in result.skill_checks[0]["checks"]))
+        self.assertEqual(result.warnings, [])
+
+    def test_missing_sidecar_is_reported_although_selection_passes(self) -> None:
+        source = self._source(sidecars={"scripts/run.py": "print(1)\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._install(Path(tmp), {})
+            result = self._verify(path, source)
+        self.assertEqual(result.skill_checks[0]["files"]["missing"], ["scripts/run.py"])
+        self.assertTrue(all(c["ok"] for c in result.skill_checks[0]["checks"]))
+        self.assertTrue(any("required file missing" in w for w in result.warnings))
+
+    def test_changed_sidecar_is_reported(self) -> None:
+        source = self._source(sidecars={"scripts/run.py": "print(1)\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._install(Path(tmp), {"scripts/run.py": "print(2)\n"})
+            result = self._verify(path, source)
+        self.assertEqual(result.skill_checks[0]["files"]["changed"], ["scripts/run.py"])
+        self.assertTrue(any("differs from the imported text" in w for w in result.warnings))
+
+    def test_unexpected_file_is_reported(self) -> None:
+        source = self._source(sidecars={"scripts/run.py": "print(1)\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._install(
+                Path(tmp), {"scripts/run.py": "print(1)\n", "stray.txt": "x"}
+            )
+            result = self._verify(path, source)
+        self.assertEqual(result.skill_checks[0]["files"]["unexpected"], ["stray.txt"])
+        self.assertTrue(any("unexpected file" in w for w in result.warnings))
+
+    def test_source_file_the_writer_cannot_carry_is_named(self) -> None:
+        source = self._source(
+            skipped_sidecars={"assets/logo.png": "unreadable (99 bytes)"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._install(Path(tmp), {})
+            result = self._verify(path, source)
+        self.assertEqual(
+            result.skill_checks[0]["files"]["not_installed"],
+            {"assets/logo.png": "unreadable (99 bytes)"},
+        )
+        warning = next(w for w in result.warnings if "source file not installed" in w)
+        self.assertIn("assets/logo.png", warning)
+        self.assertIn("unreadable", warning)
+
+    def test_unreadable_installed_sidecar_counts_as_missing(self) -> None:
+        source = self._source(sidecars={"assets/logo.png": "not really text"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._install(Path(tmp), {"assets/keep.txt": "x"})
+            (Path(path) / "assets" / "logo.png").write_bytes(b"\xff\xfe\x00")
+            result = self._verify(path, source)
+        self.assertEqual(result.skill_checks[0]["files"]["missing"], ["assets/logo.png"])
+
+    def test_end_to_end_install_reports_an_omitted_asset(self) -> None:
+        """Extraction -> mapping -> install -> verification, one skill."""
+        from hermes_kawarimi.model import HermesSkill, HermesSkillFile
+        from hermes_kawarimi.skills_extract import extract_skills
+        from hermes_kawarimi.skills_install import install_skills
+        from hermes_kawarimi.skills_mapper import map_skill
+        from hermes_kawarimi.model import HermesAgentSnapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            skill_dir = home / "skills" / "demo"
+            (skill_dir / "assets").mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(_skill().skill_md, encoding="utf-8")
+            (skill_dir / "assets" / "notes.txt").write_text("keep me", encoding="utf-8")
+            (skill_dir / "assets" / "empty.txt").write_bytes(b"")
+            (skill_dir / "assets" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe")
+
+            snap = HermesAgentSnapshot(source_path=str(home))
+            extract_skills(home, snap)
+            row = map_skill(snap.skills[0])
+            self.assertIsNotNone(row)
+
+            skills_dir = Path(tmp) / "skills"
+            install_skills([row], skills_dir)
+            result = self._verify(str(skills_dir / "demo"), row)
+
+        files = result.skill_checks[0]["files"]
+        self.assertEqual(files["written"], 1)
+        self.assertEqual(files["missing"], [])
+        self.assertEqual(files["changed"], [])
+        self.assertEqual(files["unexpected"], [])
+        # Both textless assets are named, with distinct reasons, and selection
+        # passes anyway — which is exactly why the file check is separate.
+        self.assertEqual(
+            files["not_installed"],
+            {"assets/empty.txt": "empty (0 bytes)", "assets/logo.png": "unreadable (10 bytes)"},
+        )
+        self.assertTrue(all(c["ok"] for c in result.skill_checks[0]["checks"]))
+        self.assertEqual(result.skill_checks[0]["field_differences"], [])
+        warned = [w for w in result.warnings if "not installed" in w]
+        self.assertEqual(len(warned), 2)
+
+
 class UnreachableSkillTest(unittest.TestCase):
     """Check the two selection budgets independently of source fidelity."""
 
