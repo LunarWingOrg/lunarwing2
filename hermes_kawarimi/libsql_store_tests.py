@@ -822,19 +822,36 @@ class IsolationTest(_LibSqlTestCase):
     ``memory_documents`` and filtered by ``user_id`` and ``agent_id``. Live
     primary/replica isolation stays a #1318 rehearsal check; this pins the
     writer's half — an import for one owner never becomes another owner's hit.
+
+    Owner scope and recall are measured separately, with **distinct** vectors
+    per owner. Tied vectors cannot answer the recall question: when both owners
+    hold the same vector, ``vector_top_k`` may return either owner's row for a
+    scoped query, which is a tie-break, not a leak. Every hit is therefore
+    checked for document identity and content as well as owner.
     """
 
     OTHER_OWNER = "owner2"
+    OWNER_VECTOR = [0.1, 0.2, 0.3]
+    OTHER_VECTOR = [0.9, 0.8, 0.7]
+    OWNER_PATH = "notes/a.md"
+    OTHER_PATH = "notes/b.md"
+    OWNER_TEXT = "hello world "
+    OTHER_TEXT = "hello other "
 
     def setUp(self) -> None:
         super().setUp()
         self._real_embed = libsql_store.embed_batch
-        libsql_store.embed_batch = lambda _settings, texts: [_vector(DIMENSION) for _ in texts]
         self.addCleanup(setattr, libsql_store, "embed_batch", self._real_embed)
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OWNER_VECTOR) for _ in texts
+        ]
         self.populate(_agent())
         other = _agent()
-        other.memory_docs[0].path = "notes/b.md"
-        other.memory_docs[0].content = "hello other " * 200
+        other.memory_docs[0].path = self.OTHER_PATH
+        other.memory_docs[0].content = self.OTHER_TEXT * 200
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OTHER_VECTOR) for _ in texts
+        ]
         libsql_store.populate(
             self.primary,
             self.OTHER_OWNER,
@@ -853,35 +870,86 @@ class IsolationTest(_LibSqlTestCase):
             (owner,),
         )
 
-    def _vector_hits(self, owner: str) -> list[tuple]:
+    def _vector_hits(self, owner: str, query: list[float] | None = None) -> list[tuple]:
+        """Scoped ``vector_top_k`` hits as ``(user_id, path, document_id, content)``.
+
+        The projection carries identity and content as well as owner, so a hit
+        can be checked for *which* document it is, not only whose it is.
+        """
         return self.rows(
-            "SELECT d.user_id, d.path FROM "
+            "SELECT d.user_id, d.path, d.id, c.content FROM "
             "vector_top_k('idx_memory_chunks_embedding', vector(?), 10) AS top_k "
             "JOIN memory_chunks c ON c._rowid = top_k.id "
             "JOIN memory_documents d ON d.id = c.document_id "
             "WHERE d.user_id = ? AND d.agent_id IS NULL",
-            (libsql_store.f32_blob(_vector(DIMENSION)), owner),
+            (libsql_store.f32_blob(query or self.OWNER_VECTOR), owner),
         )
 
+    def _document_id(self, owner: str, path: str) -> str:
+        (document_id,) = self.rows(
+            "SELECT id FROM memory_documents WHERE user_id = ? AND path = ?",
+            (owner, path),
+        )[0]
+        return document_id
+
     def test_scoped_full_text_search_never_crosses_owners(self) -> None:
-        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, self.OWNER_PATH)])
         self.assertEqual(
-            self._fts_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+            self._fts_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, self.OTHER_PATH)]
         )
         self.assertEqual(self._fts_hits("owner3"), [])
 
     def test_scoped_vector_search_never_crosses_owners(self) -> None:
-        self.assertEqual(self._vector_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(self._vector_hits(OWNER)[0][:2], (OWNER, self.OWNER_PATH))
         self.assertEqual(
-            self._vector_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+            self._vector_hits(self.OTHER_OWNER)[0][:2], (self.OTHER_OWNER, self.OTHER_PATH)
         )
         self.assertEqual(self._vector_hits("owner3"), [])
+
+    def test_owner_scope_holds_across_a_thousand_repeated_queries(self) -> None:
+        """Scope is the repeated property; a single read could be luck."""
+        foreign = 0
+        for _ in range(1000):
+            for owner, path in (
+                (OWNER, self.OWNER_PATH),
+                (self.OTHER_OWNER, self.OTHER_PATH),
+            ):
+                for user_id, hit_path, _, _ in self._vector_hits(owner):
+                    if user_id != owner or hit_path != path:
+                        foreign += 1
+        self.assertEqual(foreign, 0)
+
+    def test_recall_answers_with_the_owners_own_document_identity(self) -> None:
+        """With distinct vectors, a scoped query returns that owner's document.
+
+        Identity and content are checked, not just the owner: a hit that
+        belonged to the right owner but to another document would still be a
+        wrong answer.
+        """
+        for owner, path, text, query in (
+            (OWNER, self.OWNER_PATH, self.OWNER_TEXT, self.OWNER_VECTOR),
+            (self.OTHER_OWNER, self.OTHER_PATH, self.OTHER_TEXT, self.OTHER_VECTOR),
+        ):
+            with self.subTest(owner=owner):
+                hits = self._vector_hits(owner, query)
+                self.assertEqual(len(hits), 1)
+                user_id, hit_path, document_id, content = hits[0]
+                self.assertEqual(user_id, owner)
+                self.assertEqual(hit_path, path)
+                self.assertEqual(document_id, self._document_id(owner, path))
+                self.assertTrue(content.startswith(text.strip()))
+
+    def test_a_foreign_query_vector_still_respects_the_owners_scope(self) -> None:
+        """Asking owner1's scope with owner2's vector never reaches owner2's row."""
+        hits = self._vector_hits(OWNER, self.OTHER_VECTOR)
+        self.assertEqual([hit[:2] for hit in hits], [(OWNER, self.OWNER_PATH)])
+        self.assertNotIn(self.OTHER_TEXT.strip(), hits[0][3])
 
     def test_a_second_owner_import_leaves_the_first_owners_rows_intact(self) -> None:
         self.assertEqual(
             self.rows("SELECT user_id, path FROM memory_documents ORDER BY user_id, path"),
-            [(OWNER, "notes/a.md"), (OWNER, "notes/empty.md"),
-             (self.OTHER_OWNER, "notes/b.md"), (self.OTHER_OWNER, "notes/empty.md")],
+            [(OWNER, self.OWNER_PATH), (OWNER, "notes/empty.md"),
+             (self.OTHER_OWNER, self.OTHER_PATH), (self.OTHER_OWNER, "notes/empty.md")],
         )
         self.assertEqual(
             self.rows("SELECT DISTINCT user_id FROM conversations ORDER BY user_id"),
@@ -892,14 +960,55 @@ class IsolationTest(_LibSqlTestCase):
             [(OWNER,), (self.OTHER_OWNER,)],
         )
 
+    def test_a_second_owner_importing_the_same_path_keeps_both_documents(self) -> None:
+        """The same path for two owners is two documents, not one overwritten."""
+        same = _agent()
+        same.memory_docs[0].path = self.OWNER_PATH
+        same.memory_docs[0].content = self.OTHER_TEXT * 200
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OTHER_VECTOR) for _ in texts
+        ]
+        libsql_store.populate(
+            self.primary,
+            self.OTHER_OWNER,
+            same,
+            embeddings=_embeddings(),
+            require_indexed_vectors=True,
+        )
+        self.assertEqual(
+            self.rows(
+                "SELECT user_id, path, content FROM memory_documents "
+                "WHERE path = ? ORDER BY user_id",
+                (self.OWNER_PATH,),
+            ),
+            [
+                (OWNER, self.OWNER_PATH, self.OWNER_TEXT * 200),
+                (self.OTHER_OWNER, self.OWNER_PATH, self.OTHER_TEXT * 200),
+            ],
+        )
+        # Each owner's scoped read still answers with its own body.
+        self.assertTrue(
+            self._vector_hits(OWNER, self.OWNER_VECTOR)[0][3].startswith(
+                self.OWNER_TEXT.strip()
+            )
+        )
+        self.assertTrue(
+            self._vector_hits(self.OTHER_OWNER, self.OTHER_VECTOR)[0][3].startswith(
+                self.OTHER_TEXT.strip()
+            )
+        )
+
     def test_an_owner_scoped_reimport_cannot_rewrite_another_owners_document(self) -> None:
         before = self.rows(
-            "SELECT content FROM memory_documents WHERE user_id = ? AND path = 'notes/a.md'",
-            (OWNER,),
+            "SELECT content FROM memory_documents WHERE user_id = ? AND path = ?",
+            (OWNER, self.OWNER_PATH),
         )
         thief = _agent()
-        thief.memory_docs[0].path = "notes/a.md"
+        thief.memory_docs[0].path = self.OWNER_PATH
         thief.memory_docs[0].content = "hello stolen " * 200
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OTHER_VECTOR) for _ in texts
+        ]
         libsql_store.populate(
             self.primary,
             self.OTHER_OWNER,
@@ -909,12 +1018,16 @@ class IsolationTest(_LibSqlTestCase):
         )
         self.assertEqual(
             self.rows(
-                "SELECT content FROM memory_documents WHERE user_id = ? AND path = 'notes/a.md'",
-                (OWNER,),
+                "SELECT content FROM memory_documents WHERE user_id = ? AND path = ?",
+                (OWNER, self.OWNER_PATH),
             ),
             before,
         )
-        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, self.OWNER_PATH)])
+        # The owner's own vector read is unchanged too, and still its own body.
+        hits = self._vector_hits(OWNER, self.OWNER_VECTOR)
+        self.assertEqual(hits[0][:2], (OWNER, self.OWNER_PATH))
+        self.assertTrue(hits[0][3].startswith(self.OWNER_TEXT.strip()))
 
 
 @unittest.skipUnless(
