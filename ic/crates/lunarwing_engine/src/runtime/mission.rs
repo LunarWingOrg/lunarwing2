@@ -17064,8 +17064,7 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
     async fn settlement_records_are_bounded() {
         let store = Arc::new(TestStore::new());
         let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
-        let (mission, thread) = exhausted_chain_fixture(&store, Vec::new()).await;
-        let mut mission = mission;
+        let (mut mission, thread) = exhausted_chain_fixture(&store, Vec::new()).await;
         for index in 0..(MAX_FIRE_SETTLEMENT_RECORDS + 5) {
             record_mission_fire_settlement(
                 &(Arc::clone(&store) as Arc<dyn Store>),
@@ -17091,7 +17090,6 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
         assert_eq!(records.len(), 1, "one key per thread id, not per fire");
 
         // Distinct threads accumulate until the bound evicts the oldest.
-        let mut mission = mission;
         mission.metadata = serde_json::json!({});
         for index in 0..(MAX_FIRE_SETTLEMENT_RECORDS + 5) {
             let mut thread = Thread::new(
