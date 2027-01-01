@@ -3,8 +3,8 @@
 Which untracked files in this repository are safe to delete, which ignore rule
 covers each one, and how to remove them without touching anything tracked.
 
-Everything listed here is **ignored by design**: it is a local build or test
-byproduct, never a source file. Two rules govern the whole page:
+An ignore rule alone cannot tell you whether a file is disposable. Two
+rules govern the whole page:
 
 - **Never hand-edit or delete anything under `ic/vendor/`.** It is pinned
   third-party source, committed in full. The global ignores explicitly
@@ -22,36 +22,31 @@ byproduct, never a source file. Two rules govern the whole page:
 | `ic/target/` | `ic/.gitignore` → `target/` | The daemon workspace target dir. This is the large one — tens of GB after a debug or release build. |
 | `ic/bridges/xmpp-bridge/target/` | `ic/.gitignore` → `target/` | Satellite crate under `ic/`. |
 | `ic/channels-src/multica/target/` | `ic/.gitignore` → `target/` | Satellite crate. |
-| `ic/tools-src/gitlab/target/` | `ic/.gitignore` → `target/` | Satellite crate. |
+| `ic/tools-src/gitlab/target/` | `ic/tools-src/.gitignore` → `target/` | Satellite crate. |
 | `darkirc_channel_for_lunarwing/darkirc/target/` | root `.gitignore` → `target/` | Outside `ic/`, so the root rule applies. |
-| `lunarwing_weechat_wss/weechat_relay/target/` | root `.gitignore` → `target/` | Same. |
-| `pebble4lunarwing/target/` | root `.gitignore` → `target/` | Same. |
+| `lunarwing_weechat_wss/weechat_relay/target/` | `lunarwing_weechat_wss/.gitignore` → `target` | Local rule takes precedence. |
+| `pebble4lunarwing/target/` | root `.gitignore` → `target/` | Separate Pebble worker build output. |
 
-Both `target/` rules are unanchored, so they match a `target/` directory at any
-depth. They deliberately do **not** reach into `ic/vendor/` — a vendored crate's
-own `cc/src/target/*.rs` source is not build output and stays tracked.
+The root and `ic/` rules match `target/` directories at any depth, subject
+to more specific rules. `ic/.gitignore` explicitly re-includes vendored
+paths such as `ic/vendor/cc-*/src/target/*.rs`, which contain Rust source.
 
-Reclaim the space with `cargo clean`, which is safer than `rm -rf` because it
-only ever removes a target directory:
-
-```bash
-# from ic/ — removes ic/target only
-taskset -c 0-17 cargo clean
-
-# one satellite crate only, without touching ic/target
-taskset -c 0-17 cargo clean -p lunarwing_engine
-```
-
-`cargo clean` has no `-p`-style filter for a *directory*, so for the target
-dirs outside `ic/` use an explicit path:
+From `ic/`, choose one of these previews. Check the paths and confirm no
+other build or deployment depends on the output before repeating the chosen
+command without `--dry-run`. The workspace shares `ic/target/` by default;
+`CARGO_TARGET_DIR` or Cargo configuration can redirect it.
 
 ```bash
-rm -rf pebble4lunarwing/target lunarwing_weechat_wss/weechat_relay/target \
-       darkirc_channel_for_lunarwing/darkirc/target
+# All output in the workspace target directory
+taskset -c 0-11 cargo clean --dry-run --verbose
+
+# Only this workspace member's artifacts in the same target directory
+taskset -c 0-11 cargo clean -p lunarwing_engine --dry-run --verbose
 ```
 
-Deleting a target dir is always safe — the next `cargo check`/`cargo test`
-rebuilds it. It is expensive, not destructive.
+`lunarwing_engine` belongs to the workspace in `ic/Cargo.toml`. To clean
+a separate workspace such as `pebble4lunarwing/`, run the first preview
+from that workspace and verify its target directory independently.
 
 ## TypeScript build output in worker script directories
 
@@ -66,24 +61,20 @@ emits a `.js` sibling next to every `.ts` source. Each worker's own
 | `lunardepth4lunarwing/scripts/*.js` | `lunardepth4lunarwing/.gitignore` → `scripts/*.js` |
 | `kimicode4lunarwing/scripts/node_modules/` | `kimicode4lunarwing/.gitignore` → `scripts/node_modules/` |
 | `lunardepth4lunarwing/scripts/node_modules/` | `lunardepth4lunarwing/.gitignore` → `scripts/node_modules/` |
-| `opencode2.4lunarwing/node_modules/`, `opencode4lunarwing/node_modules/`, `tui/node_modules/` | root `.gitignore` → `node_modules/` |
+| `opencode2.4lunarwing/node_modules/` | root `.gitignore` → `node_modules/` |
+| `opencode4lunarwing/node_modules/`, `tui/node_modules/` | The respective project's `.gitignore` → `node_modules/` |
 
-Two things to know before deleting these:
+Kimi and LunarDepth run the compiled `.js` in their tests and images.
+Before deleting a file, confirm that it was generated from its `.ts` sibling.
+Rebuild with `npm run build` in that worker's `scripts/` directory before
+running the tests. Neither script configuration enables incremental builds
+or normally produces `.tsbuildinfo`.
 
-1. **The compiled `.js` is the thing the tests and the image run.** Kimi's
-   `scripts/package.json` `test` script invokes `node --test … *.js`, and the
-   `Dockerfile` runs `npx tsc -p tsconfig.json` in the builder stage. Delete
-   the `.js` freely — it is regenerated — but rebuild with
-   `npm run build` (or `npx tsc -p tsconfig.json`) from that `scripts/`
-   directory before running the worker self-tests.
-2. **`node_modules/` is never tracked (WI#488).** A committed dependency tree
-   has no manifest/lockfile pinning it in-tree, so a prebuilt blob refresh
-   would have no review surface. Restore it with `npm ci --ignore-scripts`
-   from the directory holding the `package-lock.json`.
-
-There is **no `.tsbuildinfo`** to clean: no `tsconfig.json` in this repository
-sets `incremental` or `composite`. If you see one, it came from a tool outside
-these configs and is not covered by any ignore rule — do not commit it.
+Keep `node_modules/` out of version control (WI#488). If you removed it
+from either of those two `scripts/` directories, restore dependencies there
+with `npm ci --ignore-scripts` using the committed `package-lock.json`.
+Other projects have their own install procedures. For example, `tui/` and
+`opencode4lunarwing/` use `bun.lock`.
 
 Note that `opencode2.4lunarwing/scripts/` and `opencode4lunarwing/scripts/`
 have **no `scripts/*.js` ignore rule**, because they do not compile in place:
@@ -99,26 +90,21 @@ one there.
 |---|---|
 | `**/__pycache__/` | root `.gitignore` and `ic/.gitignore` (`__pycache__/`, unanchored) |
 | `**/*.pyc`, `**/*.pyo`, `**/*.pyd` | root `.gitignore` and `ic/.gitignore` |
-| `**/.pytest_cache/` | pytest writes its own self-ignoring `.gitignore` (`*`) into the directory, so no repo-level rule is needed — `git check-ignore` reports that inner file |
+| `**/.pytest_cache/` | pytest normally writes `*` to `.pytest_cache/.gitignore`. Check a file inside the cache to see that rule. |
 
-Every Python tree in the repository accumulates these — `hermes_kawarimi/`,
-`lunarwing_mt_onboard/`, `lunarwing_mt_onboard_web/`, the worker
-`scripts/` directories, `ic/scripts/`, `ic/tests/e2e/`, `projects/computer-use/`
-and the `.gitlab/` test helpers. All of it is regenerable and none of it is
-imported as source.
+Preview bytecode and cache directories from the repository root. Limit the
+search to the trees you tested. For example:
 
 ```bash
-# remove Python bytecode and caches anywhere in the tree
-find . -path ./ic/vendor -prune -o \
-  \( -name '__pycache__' -o -name '.pytest_cache' \) -type d -print0 |
-  xargs -0 rm -rf
-find . -path ./ic/vendor -prune -o -name '*.pyc' -type f -print0 | xargs -0 rm -f
+find hermes_kawarimi ic/scripts -type d \
+  \( -name '__pycache__' -o -name '.pytest_cache' \) -print -prune \
+  -o -type f -name '*.pyc' -print
 ```
 
-The `-path ./ic/vendor -prune` guard matters: `ic/vendor/` contains Python
-packages whose `__pycache__` directories are part of the committed tree or
-would be re-created by an offline build, and deleting inside `vendor/` is
-never sanctioned.
+Remove only confirmed generated paths from that list. For example, after
+checking that it contains only local bytecode, `rm -rf -- hermes_kawarimi/__pycache__`
+clears that cache. Keep `ic/vendor/` outside the search. A `.pyd` can be a
+native extension; verify how to rebuild it before removing it.
 
 ## Other ignored local-run artifacts
 
@@ -134,20 +120,19 @@ never sanctioned.
 
 ## Checking before you delete
 
-`git status --ignored` lists every ignored entry in the worktree; a clean
-checkout shows nothing but the categories above. `git check-ignore -v <path>`
-names the exact rule that covers a file, which is the reliable way to answer
-"is this disposable?" for anything not listed here:
+`git status --ignored` shows ignored paths. `git check-ignore -v <path>`
+identifies the rule covering a file. Verify that the file is generated and
+can be rebuilt before deleting it. Ignored paths can also hold private
+configuration or persistent state.
 
 ```bash
 git check-ignore -v kimicode4lunarwing/scripts/kimi_task_executor.js
 # kimicode4lunarwing/.gitignore:8:scripts/*.js
 ```
 
-A path that `git check-ignore` does **not** report is not covered by the ignore
-policy. Do not delete it on the assumption that it is build output — it will
-show up as an untracked change, and the fix is a `.gitignore` entry, not a
-cleanup.
+If `git check-ignore` prints nothing, check `git ls-files -- <path>` and
+`git status --short -- <path>`. Leave tracked files and unfamiliar
+untracked files alone.
 
 ## What is *not* disposable
 

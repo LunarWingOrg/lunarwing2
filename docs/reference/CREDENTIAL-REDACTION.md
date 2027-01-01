@@ -199,9 +199,8 @@ applies the tool's exact-match `sensitive_params` and, for an action named
 `http` or `web_fetch` only, delegates to `redact_event_params`. Mission verbs
 take the shared key list directly. The hook payloads of the v1 chat loop, the
 background job worker, and the external-worker tool proxy get
-`sensitive_params` only. So for an `http` call the prompt a user sees matches
-the persisted event; for any tool other than `http` and the mission verbs, the
-prompt is not passed through the key list. `http` declares no
+`sensitive_params` only. For an `http` call the prompt a user sees matches
+the persisted event. `http` declares no
 `sensitive_params`; the HTTP-surface arm is what keeps a raw `Authorization`
 header or `?api_key=…` URL out of the prompt.
 
@@ -233,12 +232,8 @@ assumption that the shared key list was applied to them.
 
 ## Worked example: one call, four surfaces
 
-The following is a real `http` action and the exact display copies the
-redactors produce. It is checked against the same crate's own test
-expectations (`ic/crates/lunarwing_safety/src/credential_detect.rs`), not
-paraphrased.
-
-The gated call as the tool received it:
+This example uses dummy values to show how the same `http` arguments appear
+on different surfaces. The original gated call:
 
 ```json
 {
@@ -320,16 +315,17 @@ the header name matches and the value carries an auth-scheme prefix, whereas
 in step 3 it is untouched: array-item `name` keys are not credential keys, and
 only the HTTP-surface pass handles header values.
 
-So the persisted event for this call shows `"value": "[REDACTED]"`, and the
-approval prompt on Engine V2 matches it. On v1 the approval prompt, the hook
-payload and the failed-tool status apply the same HTTP surface but not
-necessarily the full shared key list — see
-[Which surface gets which redaction](#which-surface-gets-which-redaction)
-before assuming a `ToolCall` hook payload has been through this pass.
+For this call, the Engine V2 approval prompt and persisted event both show
+`"value": "[REDACTED]"`. The v1 approval prompt and failed-tool status use
+`redact_display_params`, which applies the same shared key and HTTP redaction
+to the displayed parameters. Approval resumes with the original arguments.
 
-What the approval prompt is *not* is the resume copy: the gate keeps the real
-parameters in memory, so approving still executes with `abc123`,
-`form-secret` and `Bearer raw`.
+**Keep the v1 `ToolCall` hook payload private.** The chat dispatcher calls
+`redact_params` with only the tool's exact `sensitive_params` list. For
+`http` that list is empty, so the hook receives the original arguments,
+including the URL credentials, `Bearer raw` and `form-secret`. A redacted
+prompt gives no assurance that the hook copy is safe to forward. See
+[Which surface gets which redaction](#which-surface-gets-which-redaction).
 
 ## Inspecting the sanitized strings
 
@@ -338,17 +334,11 @@ parameters in memory, so approving still executes with `abc123`,
 | Live pending gates (Engine V2) | `GET /api/chat/pending-gates` — each `PendingGateView.parameters` is the approval prompt's display copy, pretty-printed as a JSON string; `tool_name` and `resume_kind` identify the call |
 | History envelope | `GET /api/chat/history` — `pending_approval` carries `request_id`, `tool_name`, and the approval prompt's display parameters for a live approval (an Engine V2 gate or a v1 approval) |
 | Persisted event | The thread's `ApprovalRequested` event — `action_name`, `call_id`, `parameters` (redacted with the shared key list), `params_summary` |
-| Hooks | `ToolCall` hook payloads receive the hook copy, which is redacted the same as the persisted event or less |
+| Hooks | Check the [per-surface rules](#which-surface-gets-which-redaction) before handling `ToolCall` parameters. The v1 `http` hook receives raw arguments. |
 
-The prompt and hook copies are redacted as listed
-[per surface](#which-surface-gets-which-redaction), not as the persisted event
-is.
-
-For Engine V2 gates these surfaces expose only the display copy; the
-executable parameters stay on the in-memory gate. To see what an
-approval would actually run, read the pending-gate store
-(`$LUNARWING_BASE_DIR/pending-gates.json`, mode 0600) or the thread transcript —
-both hold the raw copy.
+Engine V2 keeps executable parameters on the in-memory gate. Treat the
+pending-gate store (`$LUNARWING_BASE_DIR/pending-gates.json`, mode 0600)
+and the thread transcript as sensitive: both can contain raw arguments.
 
 ## Configuring and extending redaction
 

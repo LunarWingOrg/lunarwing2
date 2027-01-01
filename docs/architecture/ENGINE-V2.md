@@ -984,28 +984,33 @@ silently stop scheduled work, so the record stays dropped until an operator
 repairs the stored file or deliberately moves it. What the boot scan adds is
 the escalation half.
 
-**Where an unparseable `mission.json` is quarantined (WI#1185).** Three files per
-dropped record, all named from the record's own path or bytes so two records
-never share an alert:
+**Where an unparseable `mission.json` is quarantined (WI#1185).** The boot
+scan attempts to preserve the original bytes and track the drop in the
+daemon's primary workspace:
 
 | What | Workspace path | Purpose |
 |---|---|---|
-| Quarantine copy | `backups/<mission path>.unparseable-<SHA-256 of the bytes>` | The exact bytes, byte-for-byte. Content-named, so unchanged bytes reuse one copy across boots and changed-but-still-broken bytes get their own; nothing prunes them. The original stays in place. |
-| Operator alert | `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json` | `kind` (`mission.quarantined`), validated mission id, record path, quarantine copy, `error_kind`, `field`, `missing_field`, `line`, `column`, `content_bytes`, SHA-256 of the quarantined bytes, `boots_quarantined`, `first_seen`, `unchanged_since_first_quarantine`. |
+| Quarantine copy | `backups/<mission path>.unparseable-<SHA-256 of the bytes>` | Preserves the exact bytes. Unchanged content reuses the same copy across boots. Different content gets its own copy. The original stays in place. |
+| Operator alert | `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json` | `kind` (`mission.quarantined`), `mission_id`, `mission_path`, `quarantine_path` (null if the copy failed), `error_kind`, `field`, `missing_field`, `absent_required_fields` when available, `line`, `column`, `content_bytes`, `content_sha256`, `boots_quarantined`, `first_seen`, `unchanged_since_first_quarantine`. |
 | Boot tally | `engine/.runtime/mission-quarantine/tally-<digest16 of the record path>.json` | Carries the boot count forward so the alert is deduplicated by content. |
 
-`engine/.runtime/**` is engine-owned runtime state: excluded from search
-indexing, hidden from the agent-facing memory tree, and rejected by the memory
-tools — but readable by an authenticated operator through the web memory read
-route and the CLI. That is the point: the drop is actionable without log
-access, and it is not something a steered agent can read, rewrite, or inject
-into its own context. Only allowlisted schema names, validated identifiers,
-counts and positions are written — never stored content.
+The alert carries diagnostic metadata, including allowlisted field names
+and validated identifiers. The record contents stay in the original and
+the backup. `field` and `missing_field` each identify at most one key.
+A record can omit several required keys, so check the whole document
+before a repair.
 
-A record repaired **in place** keeps its path and has its alert and tally
-withdrawn by the recovery check; a record whose *path* changes leaves the old
-alert behind, which an operator removes by hand. Deleting a broken file also
-leaves its alert standing. Recovery preserves the quarantine copy.
+`engine/.runtime/**` is excluded from search indexing and the agent-facing
+memory tree. Agent memory tools reject it. An authenticated operator can
+use the web memory read route within the caller's access scope. Use the
+memory CLI only after verifying that the daemon's primary workspace owner
+is `default` and the CLI targets the same database. A named owner requires
+an authorized operator path for that workspace.
+
+The engine withdraws the alert and tally only after the record at the
+**original path** is selected among duplicates, successfully hydrated and
+loaded. A successful parse alone is insufficient. Moving or deleting the
+original leaves the alert and tally in place. Recovery retains the backup.
 
 The alert is deduplicated by content through the tally: a record whose bytes
 change restarts at one boot, and unchanged bytes advance. Once unchanged bytes

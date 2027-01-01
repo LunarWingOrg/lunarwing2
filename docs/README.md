@@ -65,7 +65,7 @@ How-to guides, build instructions, and setup walkthroughs.
 | [`MIGRATE_IRONCLAW_LIBSQL_TO_MT.md`](guides/MIGRATE_IRONCLAW_LIBSQL_TO_MT.md) | Current unsupported status and safe requirements for libSQL cross-backend ETL |
 | [`TESTING_GUIDE.md`](guides/TESTING_GUIDE.md) | Current manual release matrix and links to bounded automated tiers |
 | [`DEBUG_LOG.md`](guides/DEBUG_LOG.md) | Stable logging levels, service diagnostics, and evidence collection |
-| [`LOCAL-TEST-ARTIFACTS.md`](guides/LOCAL-TEST-ARTIFACTS.md) | Which untracked local-test artifacts are disposable and which ignore rule covers each: Rust target dirs, in-place TypeScript output of the worker script dirs, Python bytecode and pytest caches, bench/coverage/trace/wasm output — plus what is ignored but must not be deleted (`ic/vendor/`, `.env`, `.cargo/config.toml`) |
+| [`LOCAL-TEST-ARTIFACTS.md`](guides/LOCAL-TEST-ARTIFACTS.md) | Ignore rules and cleanup for Rust, TypeScript, Python and test output; how to protect vendored source, configuration and local state |
 | [`EMBEDDINGS_SETUP.md`](guides/EMBEDDINGS_SETUP.md) | Database-backed and environment embedding provider configuration |
 | [`ENABLING_DEV_TOOLS.md`](guides/ENABLING_DEV_TOOLS.md) | Local tool registration, sandbox policy, and approval controls |
 | [`human-delay-mode.md`](guides/human-delay-mode.md) | Current supervised-mode behavior and enablement |
@@ -120,7 +120,7 @@ Protocol specs, contract definitions, and API references.
 | File | Description |
 |------|-------------|
 | [`CREDENTIAL-REDACTION.md`](reference/CREDENTIAL-REDACTION.md) | Credential redaction contract: default redacted parameter keys, WASM `http_request` error/header/body scrubbing and encoded-body refusal, `ApprovalRequested` display parameters, inspection surfaces, and a worked example across all four surfaces |
-| [`PAIRING-STORE.md`](reference/PAIRING-STORE.md) | DM pairing store contract: approve ordering (grant published before the pending row is retired), crash behavior at each point, the three `ApprovalStatus` outcomes, fail-closed handling of damaged snapshots, atomic publication, and operator recovery steps |
+| [`PAIRING-STORE.md`](reference/PAIRING-STORE.md) | DM pairing: grant and cleanup order, `ApprovalStatus` outcomes, crash recovery and handling of damaged snapshots |
 | [`custom_bridges/XMPP.md`](reference/custom_bridges/XMPP.md) | XMPP custom-bridge reference: architecture, loopback HTTP API, env vars, deployment |
 
 ---

@@ -394,7 +394,9 @@ performs the descriptor-relative, no-symlink mkdir walk as the task uid and
 passes the prepared absolute path to the executor. Kimi and Pebble also
 prepare task workspaces on the task side.
 
-**Task deadlines and cancellation.** Kimi/OpenCode handshakes are bounded by
+#### Task deadlines and cancellation
+
+Kimi/OpenCode handshakes are bounded by
 `LUNARWING_TASK_RUNNER_TIMEOUT_MS` (default 15 s); their accepted-run deadline
 is the task timeout plus 60 s. OpenCode cancellation drains for its
 `OPENCODE_SESSION_ABORT_TIMEOUT_MS` (default 5 s, maximum 30 s) plus 5 s.
@@ -407,7 +409,9 @@ task end, bounds stderr drain, and the image uses Tini to reap orphans.
 Across separate PID namespaces the bridge cannot kill task processes;
 runner/container shutdown is responsible for them.
 
-**Health, lifecycle and audits.** Task health connects to the socket and
+#### Health, lifecycle and audits
+
+Task health connects to the socket and
 requires a JSON pong within 2 s and a 1024-byte newline-terminated response;
 `test -S` or a heartbeat file alone is insufficient. Bridge HTTP health
 remains distinct; Python readiness also checks runner heartbeat freshness.
@@ -965,22 +969,25 @@ around each runtime API call through the reviewed
 only by the bridge, so ordinary Pebble CLI JSON output is unchanged. Native
 retries stay on the same logical request index.
 
-A heartbeat is emitted only when no progress has arrived inside the interval,
-so it never duplicates a real event. `KIMI_PROGRESS_HEARTBEAT_MS` (default
-120000, clamped to `0..300000`) and `PEBBLE_PROGRESS_HEARTBEAT_MS` set the
-interval; `0` disables heartbeats — which silences the progress text but does
-**not** extend or disable the API deadline below. Kimi's heartbeat names its
-phase (`response` while awaiting the model, `tool results` while tool calls
-from the previous response are outstanding), for example:
+`KIMI_PROGRESS_HEARTBEAT_MS` and `PEBBLE_PROGRESS_HEARTBEAT_MS` both default
+to `120000` and are clamped to `0..300000`. Setting either to `0` disables
+that worker's heartbeats. Other progress events and deadlines still apply.
+
+- **Kimi** skips a tick if it emitted progress within the interval
+  (`lastProgressAt`). The heartbeat names the current phase: `response`
+  while awaiting the model or `tool results` while calls are outstanding.
+  `elapsed` counts seconds in that phase. The clock resets when Kimi starts
+  waiting for tools, even though the request index stays the same.
+- **Pebble** emits on each tick while the request is marked `awaiting`,
+  even after recent progress. A request start marker sets the index and
+  resets `elapsed`. A matching finish marker suspends heartbeats until
+  the next request starts.
+
+For example, Kimi can report a long tool wait for request 2:
 
 ```
 [worker] Still waiting for Kimi Code tool results; request 2 elapsed 240s; task remains active.
 ```
-
-`elapsed` counts from the start of the *current logical request*, not from
-task start, so it resets each time the request index advances. A rising
-`elapsed` with a stable `request` index is one long request; an advancing
-index with a low `elapsed` is normal multi-step progress.
 
 ### Per-attempt request timeouts
 
@@ -1014,25 +1021,22 @@ retry/failure event rather than waiting silently for the outer task deadline.
 
 ### Stop reasons: timeout, silence and cancellation
 
-The Kimi executor (`kimicode4lunarwing/scripts/kimi_task_executor.ts`) ends a
-task through exactly three paths, and each resolves the terminal
-`task_result` differently. All three preserve whatever output was already
-streamed, so a stopped task is never reported as an empty success.
+The Kimi executor (`kimicode4lunarwing/scripts/kimi_task_executor.ts`)
+distinguishes three stop reasons. Each terminal `task_result` retains
+partial output up to the configured output limit.
 
 | Stop reason | Trigger | Terminal status | `error` field |
 |---|---|---|---|
 | `timeout` | The task's own `timeout_ms` elapses | `timed_out` | `Task timed out after {timeoutMs}ms` |
-| `silence` | `KIMI_SILENCE_TIMEOUT_MS` (default 900000 ms, clamped to `0..86400000`; `0` disables) elapses with no stream-json output | `timed_out` | `kimi produced no stream output for {budget}ms (wedged after {N}ms of runtime); partial output preserved` |
+| `silence` | `KIMI_SILENCE_TIMEOUT_MS` (default 900000 ms, clamped to `0..86400000`; `0` disables) elapses without CLI stdout | `timed_out` | `kimi produced no stream output for {budget}ms (wedged after {N}ms of runtime); partial output preserved` |
 | `cancelled` | The hub cancels the task (`abortSignal` fires) | `cancelled` | `null` |
 
-The silence budget is additionally capped at the remaining task deadline, so
-the watchdog can never outlive the task's own timeout. It is a separate
-mechanism from `KIMI_CODE_LLM_HEADERS_TIMEOUT_MS`: the headers timeout is a
-per-attempt response-headers deadline inside the CLI, while the silence
-watchdog is a whole-CLI no-output watchdog in the executor. A request that is
-still receiving headers has not produced stream output, so both can be in play
-at once — the headers deadline fires first on a genuinely dead upstream, and
-the silence watchdog fires on a CLI that is alive but wedged.
+The executor caps the silence budget at the task timeout. Any byte on CLI
+stdout resets the silence clock; executor heartbeats leave it running.
+`KIMI_CODE_LLM_HEADERS_TIMEOUT_MS` independently limits each attempt to
+receive response headers. Either timer can fire first. For example, a
+shorter silence budget can stop a quiet CLI while it is still waiting for
+headers. Check the terminal error and retry events to identify what fired.
 
 On any stop the executor signals the CLI's **process group** with `SIGTERM`,
 then escalates to `SIGKILL` after `KIMI_KILL_GRACE_MS` (default 7000 ms,
@@ -4678,76 +4682,73 @@ going silent after the boot ERROR.
 
 #### Verifying preserved worker configuration after an upgrade
 
-`upgrade-tenant` (like `add-tenant` and `patch-env`) deliberately preserves any
-`[[sandbox.external_workers]]` entry it cannot prove is generated: a custom
-endpoint, an extra setting, or an entry it cannot locate unambiguously in
-`config.toml`. Preservation is safe, but it means a stale lane can survive an
-upgrade that was supposed to remove it. Two independent reads confirm what
-actually happened — the ports registry (what the operator selected) and the
-tenant's `config.toml` (what the daemon will dial). They must agree.
+`upgrade-tenant`, `add-tenant` and `patch-env` preserve worker entries they
+cannot identify unambiguously as generated. A custom route can therefore
+remain in `config.toml` after its lane is disabled. Use `status` to spot
+possible differences, then compare the registry with the actual TOML tables
+before changing anything. Keep all inspection private to the intended tenant.
 
-**1. Read the registry selection.** The registry is `/etc/lunarwing/ports.json`;
-each tenant carries a `workers` object whose lane flags must be JSON booleans.
-A missing `workers` map or a missing lane flag means the lane is off:
+**1. Read the registry selection.** Set `TENANT` to the verified tenant
+name. This example shows only the five managed worker flags in the default
+ports registry:
 
 ```bash
-sudo jq -r --arg t "$TENANT" '.tenants[$t].workers // {}' /etc/lunarwing/ports.json
+sudo jq -es --arg t "$TENANT" '
+  select(length == 1) | .[0].tenants[$t] | select(type == "object")
+  | if has("workers") then .workers else {} end | select(type == "object")
+  | with_entries(select(.key | IN("pebble", "opencode", "opencode2", "kimi", "lunardepth")))
+  | select(all(.[]; type == "boolean"))
+' /etc/lunarwing/ports.json
 ```
 
-Only the five known lanes are compared: `pebble`, `opencode`, `opencode2`,
-`kimi`, `lunardepth`.
+On a successful read, a missing `workers` map yields `{}` and any absent
+flag means off. A failed command or no output means selection is unconfirmed.
+Check the tenant, registry and boolean types before continuing.
 
-**2. Read the `Worker config:` lines from `status`.** The report is emitted by
-`worker_config_consistency` (`ic/scripts/mt-admin-lib/09-worker-config.sh`) at
-the end of the worker-image section of `status <name>`. It is **read-only** —
-it never edits the registry or the config — and it prints one line per lane:
-
-| Line | Meaning | Action |
-|---|---|---|
-| `Worker config: <lane> enabled in registry and configured for the daemon` | Registry and config agree. | None. |
-| `Worker config: <lane> enabled in registry but MISSING from <path> — the daemon cannot dispatch to it` | The lane was selected but has no route. | The upgrade removed a route the registry still selects, or the entry was never written. Re-run `patch-env <name>`; if it persists, inspect `config.toml` for an entry the editor refused to touch. |
-| `Worker config: <lane> disabled in registry but still configured in <path> — the daemon will dial a lane the operator disabled` | **This is the preserved-entry case.** The registry deselected the lane, the editor could not prove the entry was generated, so it left it in place. | Review the preserved entry by hand (step 3). |
-| `Worker config: cannot confirm <lane> selection in the ports registry` | The registry read failed or the flag is not a boolean. | Fix the registry before trusting anything else; the report is advisory and `status` may still succeed. |
-| `Worker config: <path> is missing, is not a regular file, or is unreadable as tenant '<name>' — cannot confirm the daemon's effective lanes` | The config could not be read. | Do **not** assume consistency. See the read boundary below. |
-| `Worker config: no external workers in <path> — cannot confirm the daemon's effective lanes` | The file parsed but names no lane. | Same: nothing is confirmed. |
-
-Mismatches are **advisory**: `status` can succeed while a mismatch line is
-printed, and `worker_config_consistency`'s non-zero return is deliberately
-discarded by the caller. Read the lines; do not rely on the exit code.
-
-**3. Compare against the preserved `config.toml`.** The file lives in the
-tenant's own state directory, `/home/<tenant>/lunarwing/state/config.toml`.
-Read it **as the tenant account** — the same boundary mt-admin uses:
+**2. Read the `Worker config:` lines.** Run:
 
 ```bash
-sudo -n -u "$TENANT" grep -n '^\[\[sandbox.external_workers\]\]' -A 12 \
-  "/home/$TENANT/lunarwing/state/config.toml"
+sudo ic/scripts/lunarwing-mt-admin.sh status "$TENANT"
 ```
 
-For each lane the report flags, decide whether the preserved entry is a stale
-route to remove or an intentional customization to keep. An entry is only
-auto-removed when it matches the lane's reserved loopback endpoint, contains
-only generated fields, and can be located unambiguously — anything else is
-preserved on purpose. Saving settings in the daemon can add
-`endpoints = []`, `tool_allowlist = []` or a `prompt_context` table, and those
-need review even when every added value is a default. Remove a confirmed stale
-route by hand, then run `restart-tenant <name>`; `config.toml` changes need a
-restart to load.
+`worker_config_consistency` in `ic/scripts/mt-admin-lib/09-worker-config.sh`
+is an **advisory text scan**. `status` ignores its return code. The scan
+matches `^name = "[^"]+"` anywhere in the file, without parsing TOML or
+checking the surrounding table. `name = "kimi"` matches at column one;
+an indented line or `name="kimi"` can configure the same worker and be
+missed. A matching name in an unrelated table can also produce a false match.
 
-**How the report reads the config (and why it can say "unreadable").** Root
-never opens the tenant's config path itself (WI#390). `worker_config_consistency`
-reads it through `tenant_read_regular_file_bounded`, which runs
-`sudo -n -u <tenant> sh -c '[ -f "$1" ] && [ ! -L "$1" ] && exec head -c …'` —
-bounded to 1 MiB and 5 seconds, into a root-private temp copy that is searched
-and then deleted. A symlink, a named pipe, or anything that is not a regular
-file therefore reads as *unreadable* rather than being followed. Only the five
-lane names are extracted (from `name = "…"` lines); **no content from the file
-is ever printed**. That is why the report can confirm *which lanes* the daemon
-has but not *what they are configured with* — step 3 is the only way to see the
-values.
+| Message after `Worker config:` (abbreviated) | What the scan established |
+|---|---|
+| `<lane> enabled in registry and configured for the daemon` | The flag is on and the name matched. The route still needs verification. |
+| `<lane> enabled in registry but MISSING` | The flag is on and the name did not match. Check formatting and the actual table. |
+| `<lane> disabled in registry but still configured` | The flag is off and the name matched. Check for a preserved entry. |
+| `cannot confirm <lane> selection` | The registry read or flag validation failed. |
+| `<path> is missing, is not a regular file, or is unreadable` | The bounded read failed. No lane comparison ran. |
+| `no external workers in <path> — cannot confirm` | No name matched the pattern. No lane comparison ran. |
 
-Keep credentials and endpoint details out of tickets and chat when you paste
-either read.
+When at least one name matches, a disabled lane with no match is silent.
+For example, a single selected and matched Kimi lane can produce one
+success line and no lines for the other four lanes.
+
+The reader (`tenant_read_regular_file_bounded`, WI#390) runs as the tenant,
+rejects symlinks and non-regular files, and has a five-second read timeout.
+The scan searches a private temporary copy of at most the first 1 MiB.
+A successful read can therefore miss entries beyond that limit.
+
+**3. Verify the preserved tables.** As the tenant account, use a trusted
+TOML reader to inspect `sandbox.external_workers` in the tenant's own
+`/home/<tenant>/lunarwing/state/config.toml`. Compare every worker name
+and intended route with the registry selection and operator configuration.
+Keep credentials, endpoints and raw configuration out of reports. If the
+file cannot be read or parsed, stop and resolve that first.
+
+Automatic removal requires an unambiguous generated entry with the lane's
+reserved loopback endpoint and only generated fields. Even `endpoints = []`,
+`tool_allowlist = []` or a `prompt_context` table can cause preservation.
+Confirm whether a difference is intentional before editing or running
+`patch-env`. After an approved change, use `restart-tenant <name>` through
+mt-admin and repeat the comparison.
 
 ### Shared startup isolation (WI#469 / goal 113; WI#552)
 
