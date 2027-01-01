@@ -373,7 +373,15 @@ fn cache_key(model: &str, request: &CompletionRequest) -> Option<String> {
     }
 
     hasher.update(b"|metadata|");
-    let mut metadata: Vec<_> = request.metadata.iter().collect();
+    // WI#1343: the engine stamps observational thread/mission attribution into
+    // request metadata. It names the caller for failure logs and cannot change
+    // the response, so hashing it would fragment the cache per thread and
+    // turn one shared entry into N never-hit ones.
+    let mut metadata: Vec<_> = request
+        .metadata
+        .iter()
+        .filter(|(key, _)| !is_attribution_metadata_key(key))
+        .collect();
     metadata.sort_unstable_by_key(|(left, _)| *left);
     for (key, value) in metadata {
         hasher.update((key.len() as u64).to_le_bytes());
@@ -383,6 +391,12 @@ fn cache_key(model: &str, request: &CompletionRequest) -> Option<String> {
     }
 
     Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Whether a request metadata key is observational attribution rather than a
+/// response-affecting parameter (WI#1343).
+fn is_attribution_metadata_key(key: &str) -> bool {
+    key == lunarwing_engine::THREAD_ID_METADATA_KEY || key == lunarwing_engine::MISSION_ID_METADATA_KEY
 }
 
 #[async_trait]
@@ -1314,6 +1328,41 @@ mod tests {
 
         req_b.metadata.insert("thread".into(), "thread-2".into());
         assert_ne!(cache_key("m", &req_a), cache_key("m", &req_b));
+    }
+
+    /// WI#1343: observational attribution must not split one shared cache
+    /// entry into one never-hit entry per thread.
+    #[test]
+    fn cache_key_ignores_attribution_metadata() {
+        let mut attributed = simple_request();
+        attributed.metadata.insert(
+            lunarwing_engine::THREAD_ID_METADATA_KEY.into(),
+            "thread-1".into(),
+        );
+        attributed.metadata.insert(
+            lunarwing_engine::MISSION_ID_METADATA_KEY.into(),
+            "mission-1".into(),
+        );
+        let mut other_thread = simple_request();
+        other_thread.metadata.insert(
+            lunarwing_engine::THREAD_ID_METADATA_KEY.into(),
+            "thread-2".into(),
+        );
+        other_thread.metadata.insert(
+            lunarwing_engine::MISSION_ID_METADATA_KEY.into(),
+            "mission-2".into(),
+        );
+
+        assert_eq!(
+            cache_key("m", &attributed),
+            cache_key("m", &other_thread),
+            "attribution names the caller; it cannot change the response"
+        );
+        assert_eq!(
+            cache_key("m", &attributed),
+            cache_key("m", &simple_request()),
+            "a request carrying only attribution keys shares the bare key"
+        );
     }
 
     #[test]
