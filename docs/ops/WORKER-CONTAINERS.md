@@ -5519,6 +5519,53 @@ the override digest. That fallback applies only to the digest calculation:
 override to stage the task environment. A failed read there can stop setup.
 See `ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh`.
 
+**Which image is a lane actually serving? (`worker-image`, WI#1336).** Neither
+`status` nor `worker-listeners` answers this. `status` reports the revision of
+the image in the tenant *store*, and `worker-listeners` reports binds, so a
+container still created from a pre-promotion image reads as healthy in both.
+A source tree containing a fix, and even a promoted image in the store, still
+say nothing about the image the running task container was created from.
+
+```bash
+sudo ic/scripts/lunarwing-mt-admin.sh worker-image <tenant>          # every selected lane
+sudo ic/scripts/lunarwing-mt-admin.sh worker-image <tenant> pebble   # one lane
+```
+
+The audit is **read-only** — it inspects and prints, and never tags, removes,
+starts or stops anything; promotion stays an explicit operator step. For each
+selected lane it prints the tenant store image ID with its
+`org.opencontainers.image.revision`, `org.opencontainers.image.toolchain-profile`
+and upstream pin (`org.lunarwing.pebble.revision`,
+`org.lunarwing.lunardepth.revision`, `org.opencontainers.image.kimi-source-ref`
+where the lane's Dockerfile records one), then the **running** task and bridge
+image IDs with the same labels read from the running image ID rather than from
+the store tag. A tag is what is available; an image ID is what ran, and only
+the second answers "which build served this job". Each role is compared with
+the store image ID and reported `STALE` when it differs, so a promotion that
+reached only one role of the pair is still a finding. Exit 0 only when every
+selected lane's pair matches its tenant store image.
+
+Two cases are findings rather than silent passes: an absent container (no
+readable image is not a match) and a missing store image. A lane the ports
+registry cannot confirm is reported `UNCONFIRMED` rather than as a deliberate
+deselection (WI#1300).
+
+The **effective model** is printed next to the image identity but is never
+folded into the verdict, because an override-only model edit recreates the same
+pair on its own (the F1 note above) and would otherwise leave two explanations
+for a recovery. Only pebble's override is read (`PEBBLE_MODEL` in `pebble.env`,
+tenant-side per WI#390); other lanes say they are not read rather than
+printing an absent value as a confirmed default. Record the model alongside
+the image whenever an image comparison is used as evidence, and hold it fixed
+across the comparison where feasible.
+
+Use it as the before/after control for a promotion: run it against the
+pre-promotion tenant to capture what was actually serving, then again after
+promotion to show the pair moved to the new image ID. `worker-image` proves
+which image served; it does not prove the lane works — three consecutive green
+daemon jobs, including a parallel turn, remain the separate acceptance check.
+`ic/scripts/tests/test-mt-admin-worker-image-audit.sh` pins the contract.
+
 **Upgrade rebuilds the containers (WI#796).** The image-ID contract only fires
 when a lane's starter reaches its recreate path, so a lane that soft-skipped or
 failed before it kept serving the pre-upgrade container while `upgrade-tenant`
