@@ -55,7 +55,8 @@ pub use types::event::{EventId, EventKind, ThreadEvent};
 pub use types::memory::{DocId, DocType, MemoryDoc};
 pub use types::message::{ActionImages, MessageRole, ThreadMessage, TransientContentPart};
 pub use types::mission::{
-    Mission, MissionCadence, MissionId, MissionRetryPolicy, MissionStatus, usable_webhook_secret,
+    Mission, MissionCadence, MissionFireSettlement, MissionFireTerminal, MissionId,
+    MissionRetryPolicy, MissionStatus, usable_webhook_secret,
 };
 pub use types::project::{Project, ProjectId};
 pub use types::provenance::Provenance;
@@ -73,7 +74,8 @@ pub use traits::effect::{
     EffectExecutor, ThreadExecutionContext, prompt_context_from_thread_messages,
 };
 pub use traits::llm::{
-    LlmBackend, LlmCallConfig, LlmOutput, LlmStream, LlmStreamChunk, ProviderStreamObservation,
+    LlmBackend, LlmCallConfig, LlmOutput, LlmStream, LlmStreamChunk, MISSION_ID_METADATA_KEY,
+    ProviderStreamObservation, THREAD_ID_METADATA_KEY, thread_attribution_metadata,
 };
 pub use traits::store::Store;
 

@@ -812,6 +812,15 @@ Commands:
                                    registry port missing from the published
                                    mappings, or on a selected lane with no
                                    running bridge to confirm its bind (WI#994)
+  worker-image <name> [lane]       WI#1336: check whether task and bridge are
+                                   running the tenant store image at inspection
+                                   time. Report revision, toolchain profile,
+                                   upstream pin and Pebble's configured override.
+                                   Runtime model unknown. Exit 1 for stopped or
+                                   stale roles, tag changes or unconfirmed checks.
+                                   Tenant checks are read-only; an explicit
+                                   runtime choice can be saved machine-wide
+
   postsmoke-probe <name>           WI#1134 post-smoke gate: re-probe the agent
                                    gateway (/api/health, host side) and every
                                    running worker lane's health endpoint FROM
@@ -1920,6 +1929,13 @@ main() {
     worker-listeners)
       [[ -n "${1:-}" ]] || die "usage: worker-listeners <name>"
       worker_listeners "$1"
+      ;;
+
+    worker-image)
+      # WI#1336: like worker-listeners, this needs access to the tenant's
+      # container store. The shared runtime override preflight still applies.
+      [[ -n "${1:-}" ]] || die "usage: worker-image <name> [lane]"
+      worker_image_audit "$1" "${2:-}"
       ;;
 
     worker-failure-log)

@@ -1751,6 +1751,7 @@ fn render_engine_mission_history(
                 "completed_at": run.completed_at,
                 "duration_secs": run.duration_secs,
                 "status": run.status,
+                "settlement": run.settlement,
                 "result_summary": run.result_summary,
                 "tokens_used": run.tokens_used,
             })
@@ -1793,7 +1794,8 @@ impl Tool for RoutineHistoryTool {
 
     fn description(&self) -> &str {
         "View the execution history of a routine. Shows recent runs with status, duration, and results. \
-         Resolves both v1 routines and Engine V2 mission names (as shown by mission_list)."
+         Resolves both v1 routines and Engine V2 mission names (as shown by mission_list). \
+         Mission settlements report notification enqueueing; channel delivery is unconfirmed."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -2785,6 +2787,15 @@ mod tests {
             runs: vec![crate::bridge::EngineMissionRun {
                 thread_id: "22222222-2222-2222-2222-222222222222".to_string(),
                 status: "Done".to_string(),
+                settlement: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "terminal": "completed", "retry_scheduled": false,
+                        "attempts_spent": 0, "max_retries": 3,
+                        "channels_configured": true, "notice_enqueued": true,
+                        "settled_at": "2026-09-30T00:01:00Z"
+                    }))
+                    .unwrap(),
+                ),
                 started_at: "2026-09-30T00:00:00Z".to_string(),
                 completed_at: Some("2026-09-30T00:01:00Z".to_string()),
                 duration_secs: Some(60),
@@ -2808,6 +2819,8 @@ mod tests {
         assert_eq!(run["id"], "22222222-2222-2222-2222-222222222222");
         assert_eq!(run["duration_secs"], 60);
         assert_eq!(run["result_summary"], "insights written");
+        assert_eq!(run["settlement"]["terminal"], "completed");
+        assert_eq!(run["settlement"]["notice_enqueued"], true);
     }
 
     /// WI#359 (run-91 FH-1): routine_create must reject webhook secrets

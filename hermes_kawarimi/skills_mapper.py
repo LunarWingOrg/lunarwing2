@@ -37,7 +37,12 @@ from __future__ import annotations
 import json
 import re
 
-from hermes_kawarimi.model import HermesSkill, MappedSkill
+from hermes_kawarimi.model import (
+    SKILL_FILE_EMPTY,
+    HermesSkill,
+    HermesSkillFile,
+    MappedSkill,
+)
 
 # Mirrors ic/src/skills/mod.rs
 SKILL_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -180,6 +185,14 @@ def map_skill(skill: HermesSkill) -> MappedSkill | None:
         if f.rel_path != "SKILL.md" and f.content
     }
 
+    # A sidecar with no text cannot be written, but it must not vanish from the
+    # report: the installed skill would be missing a file its prompt may name,
+    # and the selection check reads SKILL.md alone, so nothing else notices.
+    omitted = _omitted_sidecars(skill.files)
+    if omitted:
+        detail = "; ".join(f"{path} [{why}]" for path, why in omitted.items())
+        warnings.append(f"{len(omitted)} sidecar file(s) not installed: {detail}")
+
     dropped = [k for k in fm if k in DROPPED_KEYS]
     if dropped:
         warnings.append(f"dropped Hermes-only keys: {', '.join(sorted(dropped))}")
@@ -189,10 +202,28 @@ def map_skill(skill: HermesSkill) -> MappedSkill | None:
         source_rel=skill.source_rel,
         skill_md=skill_md,
         sidecars=sidecars,
+        skipped_sidecars=omitted,
         keywords=list(activation["keywords"]),
         warnings=warnings,
         source_frontmatter=fm or None,
     )
+
+
+def _omitted_sidecars(files: list[HermesSkillFile]) -> dict[str, str]:
+    """Sidecar paths the write path cannot carry, mapped to why.
+
+    ``rel_path -> reason``. ``SKILL.md`` is excluded: it is rendered from the
+    manifest and body, not copied as a sidecar. The reason comes from the
+    extractor, falling back to "empty" for a file collected before this field
+    existed and for a text file that really is empty.
+    """
+    omitted: dict[str, str] = {}
+    for entry in files:
+        if entry.rel_path == "SKILL.md" or entry.content:
+            continue
+        reason = entry.skipped_reason or SKILL_FILE_EMPTY
+        omitted[entry.rel_path] = f"{reason} ({entry.size} bytes)"
+    return omitted
 
 
 # --------------------------------------------------------------------------- #

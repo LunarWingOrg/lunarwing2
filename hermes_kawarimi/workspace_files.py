@@ -111,7 +111,7 @@ def source_roots(home: Path, extra: list[str] | None = None) -> list[Path]:
 
 
 def destination_root(env: dict[str, str], plan_tenant: str) -> Path:
-    base = (env.get("LUNARWING_BASE_DIR") or "").strip()
+    base = env.get("LUNARWING_BASE_DIR")
     return Path(base or f"/home/{plan_tenant}/lunarwing/state") / "workspace"
 
 

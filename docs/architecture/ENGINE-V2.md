@@ -1000,6 +1000,7 @@ daemon's primary workspace:
 | Quarantine copy | `backups/<mission path>.unparseable-<SHA-256 of the bytes>` | Preserves the exact bytes. Unchanged content reuses the same copy across boots. Different content gets its own copy. The original stays in place. |
 | Operator alert | `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json` | `kind` (`mission.quarantined`), `mission_id`, `mission_path`, `quarantine_path` (null if the copy failed), `error_kind`, `field`, `missing_field`, `absent_required_fields` when available, `line`, `column`, `content_bytes`, `content_sha256`, `boots_quarantined`, `first_seen`, `unchanged_since_first_quarantine`. |
 | Boot tally | `engine/.runtime/mission-quarantine/tally-<digest16 of the record path>.json` | Carries the boot count forward so the alert is deduplicated by content. |
+| Retirement marker | `engine/.runtime/mission-quarantine/retired-<digest16 of the record path>.json` | Operator decision to stop escalating a record that will not be repaired. Only `mission_path` is read; the file name is the alert's with `alert-` replaced by `retired-`. |
 
 The alert carries diagnostic metadata, including allowlisted field names
 and validated identifiers. The record contents stay in the original and
@@ -1014,20 +1015,45 @@ memory CLI only after verifying that the daemon's primary workspace owner
 is `default` and the CLI targets the same database. A named owner requires
 an authorized operator path for that workspace.
 
-The engine withdraws the alert and tally only after the record at the
-**original path** is selected among duplicates, successfully hydrated and
-loaded. A successful parse alone is insufficient. Moving or deleting the
-original leaves the alert and tally in place. Recovery retains the backup.
+Without a valid retirement marker, the engine withdraws the alert and tally
+only after the record at the **original path** wins duplicate selection,
+passes webhook hydration and loads. A successful parse alone is insufficient.
+Moving or deleting the original leaves the alert and tally in place.
+Recovery retains the backup.
+
+**Retiring a record instead of repairing it.** Retirement stops escalation.
+It does not disable a mission: a record that loads again can run. The
+operator writes `retired-<digest16>.json` next to the alert with
+`{"mission_path": "<the record path from the alert>"}`. The engine ignores
+extra fields and does not log the marker contents.
+
+The normalized `mission_path` must be
+`engine/projects/{project}/missions/{mission}/mission.json`. The filename
+must match that path's digest exactly. The engine warns about unreadable,
+malformed or misnamed markers, including another record's filename and
+`.bak` copies. It ignores them and leaves them in place even on recovery.
+
+When the engine reads a retired record at boot, it keeps the backup.
+Parse and webhook hydration failures still count toward the boot warning.
+Superseded duplicates still undergo normal stale-record cleanup. In all
+three cases the engine withdraws any quarantine or pending alert and the
+tally, keeps the marker and publishes no new alert for that path.
+
+If the record at that path loads, the engine withdraws its validated marker
+along with any alert and tally. After successful cleanup, a new failure
+starts at one boot. A missing original cannot trigger cleanup. See the
+[retirement procedure](#retiring-a-quarantined-mission-record-operator-procedure).
 
 The alert is deduplicated by content through the tally: a record whose bytes
 change restarts at one boot, and unchanged bytes advance. Once unchanged bytes
 reach eight consecutive boots, one escalated WARN states that no repair has
 happened. An unexpected tally read error preserves prior evidence; malformed
-timestamps cannot be copied into the next alert. A parseable replacement that
-loses duplicate selection or fails webhook hydration leaves a
-`mission.recovery_pending` alert with the record path and a fixed reason
-(`superseded` or `hydration_failed`). Every step is best-effort: a failed tally
-read or write, alert publish or withdrawal warns and never fails the boot.
+timestamps cannot be copied into the next alert. Without retirement, a
+parseable replacement that loses duplicate selection or fails webhook
+hydration leaves a `mission.recovery_pending` alert with the record path and
+a fixed reason (`superseded` or `hydration_failed`). Every step is best-effort:
+a failed tally read or write, alert publish or withdrawal warns and never
+fails the boot.
 
 The `mission.quarantined` alert also includes `absent_required_fields`. For a
 JSON object, the alert and parse WARN list every required top-level `Mission`
@@ -1160,21 +1186,65 @@ for cron missions.
 3. **Preserve the evidence.** Verify that the copy at `quarantine_path`
    matches the original and retain it. If the copy failed, `quarantine_path`
    can be null. Securely save the exact original bytes before any change.
-   For an approved retirement, record the decision and the disposition of
-   the original, alert and tally. Moving or deleting the original leaves both
-   runtime documents in place. Keep the backup and skip the repair steps.
+   For an approved retirement, follow the
+   [retirement procedure](#retiring-a-quarantined-mission-record-operator-procedure)
+   and skip the repair steps.
 4. **Repair in place.** Confirm the intended mission ID, owner, project and
    cadence from trusted history. Stop if any are uncertain. Guessing `Manual`
    can leave scheduled work disabled. Correct the invalid values, supply all
    keys in `absent_required_fields` and validate the whole document. Re-read
    the original and stop if its path or content has changed. Replace it at
    the original `mission_path` and verify the saved content there.
-5. **Verify recovery on a controlled reload.** The engine withdraws the alert
-   and tally only after the original path wins duplicate selection, hydrates
-   successfully and enters the loaded set. Verify the intended identity and
-   cadence, no repeat drop for that path, removal of both runtime documents
-   and retention of the backup. A `mission.recovery_pending` alert means
-   selection or hydration failed despite a clean parse.
+5. **Verify recovery on a controlled reload.** Confirm the original path
+   wins duplicate selection, hydrates successfully and loads with the intended
+   identity and cadence. Check for repeat drops, verify removal of the alert,
+   tally and any valid retirement marker, and confirm the backup remains.
+   A `mission.recovery_pending` alert reports a selection or hydration failure
+   despite a clean parse. Retirement can also clear these diagnostics, so
+   their absence alone cannot establish recovery.
+
+### Retiring a quarantined mission record (operator procedure)
+
+Use this when the record will not be repaired: its identity, owner or intended
+cadence cannot be confirmed from trusted history, or the mission is no longer
+wanted. Do not guess a `cadence` to make the warning stop — a record that
+loads as `Manual` still leaves scheduled work stopped, it just stops reporting
+that it is stopped.
+
+1. **Verify the workspace** exactly as in step 1 of the repair procedure. The
+   same wrong-owner hazard applies: a write under `default` while the daemon
+   owns a named workspace creates a second document and retires nothing.
+2. **Record the decision outside the workspace** — who decided, when, and why
+   the mission is not being repaired. The marker is not a substitute for that
+   record.
+3. **Preserve the evidence.** Match the original path, byte count and digest
+   to the alert as in step 2 of the repair procedure. Verify and retain the
+   copy at `quarantine_path`. If the copy failed, securely save the exact
+   original bytes before proceeding. Leave the original in place unless its
+   removal is separately approved. A missing record stops being counted and
+   the engine cannot apply the marker to it.
+4. **Write the marker** at
+   `engine/.runtime/mission-quarantine/retired-<digest16>.json` in the daemon's
+   primary workspace. Replace only `alert-` with `retired-` in the alert's
+   filename, keeping the same 16 hex digits and `.json` extension. Copy
+   `mission_path` from that same alert into
+   `{"mission_path": "<the alert's mission_path>"}`. A mismatch or extra
+   filename suffix invalidates the marker.
+   This path is under `engine/**`, so the web memory write route and agent tools
+   cannot write it: use the memory CLI after the step-1 owner check, or an
+   authorized operator path for a named owner.
+5. **Verify on a controlled reload.** For a still-broken record, confirm the
+   drop and the `mission record is retired` log for the exact path. Verify the
+   marker and quarantine copy remain. Check the alert and tally separately:
+   both should be gone. Either can survive a failed delete even when the
+   engine accepted the marker. Check for `quarantine cleanup incomplete` and
+   the path-specific errors, then verify the workspace owner, filename and
+   `mission_path`. After resolving any errors, verify cleanup on the next
+   authorized reload. A superseded record may already have been removed;
+   review any remaining diagnostics manually if the path is gone.
+6. **Undo a retirement** by deleting the marker. If the record at that path
+   loads again, the engine attempts to delete the marker itself. Check for
+   withdrawal errors: a surviving valid marker can suppress a later quarantine.
 
 ### What a restart may safely resume (WI#1215)
 
@@ -1305,10 +1375,9 @@ input state and the `settled_stop_abort_heal_*` tests pin the recovery.
 Markers written in the opposite order by older builds can still pair a live
 marker with a recorded key; the sweep releases that stale key before
 re-arming.
-The shutdown-time "retry scheduled" broadcast has no live consumer, so the
-marker records the notice as undelivered and the boot sweep emits it once
-when re-arming, acknowledging the delivery on the marker itself (the same
-pattern as the WI#301 acknowledgement). A non-retry outcome settling in the
+During shutdown, a retry with configured channels carries `notified: false`
+on its marker. The boot sweep attempts the broadcast when re-arming and
+acknowledges that attempt on the marker. A non-retry outcome settling in the
 same window — a completion, MaxIterations, budget exhaustion, or an
 exhausted retry chain — has no marker to carry that flag, so the owed
 notice is stamped on the mission row as `pending_outcome_notification`
@@ -1323,6 +1392,75 @@ rejects it, the notice is handed back via
 recorded as delivered. `Channel::broadcast`'s trait default is an explicit
 `MissingRoutingTarget` error, so a channel with no override never reports
 silent acceptance.
+
+**With `notify_channels=[]` (the default), check the logs or mission history
+for failures (WI#1343).** The engine skips both the outcome broadcast and
+the `pending_outcome_notification` stamp, even during shutdown. A restart
+cannot produce a notice for that fire. Configure at least one channel to
+receive outcome notices. Any digest or other message the mission sends
+itself is a separate action.
+
+The outcome watcher logs a settlement after the initial mission save:
+
+| Condition | Level | Message |
+|---|---|---|
+| Failure, active stop or max iterations with an error notice, no retry planned, no channel | `ERROR` | `mission fire failed with no retry planned and no notification channel; outcome notice skipped` |
+| Final notice with configured channels, shutdown or no subscriber | `WARN` | `mission fire settled without enqueueing its outcome notice; deferring to the boot sweep` |
+| Successful response, no channel configured | `WARN` | `mission fire settled with no notification channel; outcome notice skipped` |
+| Anything else | `INFO` | `mission fire settled` |
+
+Each line carries `mission_id`, `thread_id`, `terminal`, `retry_scheduled`,
+`max_retries`, `channels_configured`, `notice_enqueued` and, when known,
+`attempts_spent`. The `terminal` spelling is stable: `completed`,
+`completed_silent`, `stopped`, `max_iterations`, `gate_paused`, or
+`failed_<kind>` (`failed_model`, `failed_no_progress`,
+`failed_consecutive_errors`, `failed_budget_exhausted`, `failed_interrupted`,
+`failed_orchestrator`, `failed_unknown`).
+
+`notice_enqueued=true` means the in-process broadcast bus accepted the
+outcome notice at settlement. A lagging subscriber can miss the notice;
+the bridge logs a `skipped` count at WARN. If every channel rejects the
+notice, the bridge can leave a pending notice for the same thread.
+Rejection and boot-time rebroadcast leave the original `notice_enqueued`
+value unchanged. Channel acceptance and receipt of a mission's own output
+remain unknown from this record.
+
+If the mission cannot be loaded or the initial save fails, the watcher logs
+`mission_id`, `thread_id`, `terminal` and `stage` (`load_mission` or
+`save_mission`). A lost join reports `stage=join_thread` and
+`terminal=outcome_unknown`: even a subsequent successful lookup of the
+retry counter cannot recover the outcome. The watcher logs a lost join at
+WARN if it plans a retry, otherwise at ERROR. These diagnostics omit store
+errors and model output. A failed initial save produces an immediate ERROR
+and stops processing before a broadcast or retry marker write. A lost
+join or failed initial save leaves no new settlement record.
+
+`mission fired` carries `attempt`. `mission retry scheduled` reports the
+retry plan after the mission save; check `mission retry fired` or
+`mission retry bypassed` for what happened next. The default cap permits
+the initial fire plus three retries. Three fires alone cannot establish
+exhaustion or retrospectively attribute an earlier warning to a thread.
+
+`mission_history` and the Engine V2 fallback of `routine_history` expose
+`runs[].settlement` for the corresponding thread of the visible mission.
+The mission row's `fire_settlements` map holds up to 50 records, each with
+`terminal`, `retry_scheduled`, `attempts_spent`, `max_retries`,
+`channels_configured`, `notice_enqueued` and `settled_at`. An unreadable
+attempt count is `null`. The settlement is `null` when no usable record
+exists, including older runs and evicted entries. Recording is best-effort:
+a failed history save leaves the earlier mission update intact.
+
+Host-side LLM failures name their victim as well. The
+`Rejected corrupted REPL arguments before execution` WARN
+(`llm/stream_integrity.rs`) and the orchestrator's
+`model request failed after provider recovery` WARN both carry `thread_id`
+and `mission_id`, read from the observational attribution the engine stamps
+into `LlmCallConfig::metadata` (`lunarwing_thread_id`,
+`lunarwing_mission_id`). A request built outside the engine's executor logs
+`none` for both rather than omitting the fields. The attribution never
+reaches a provider wire payload and never joins a response-cache key, so it
+cannot fragment the cache per thread.
+
 A run that finished during the shutdown window has its real outcome
 recorded too. A run that does not settle within the grace cannot have its
 thread row written (its own final save lands during teardown), so the
@@ -1567,10 +1705,10 @@ ownership (own or shared-owner) after the store load, returning
 the newest fires from the mission's `thread_history`
 (default 10, clamp 1-50) in the `routine_history` result shape: per-run
 status, `started_at`/`completed_at`, `duration_secs`, a char-safe
-200-character result summary from the last assistant message, and
-`tokens_used`, plus `total_runs`, `last_fired_at`, and `never_fired` at the
-top level. `routine_history` itself is now in the bridge's v1-only tool
-list, so a v2 thread that asks for a name which shadows both registries
+200-character result summary from the last assistant message, `tokens_used`
+and `settlement` (WI#1343), plus `total_runs`, `last_fired_at`, and
+`never_fired` at the top level. `routine_history` itself is now in the
+bridge's v1-only tool list, so a v2 thread that asks for a name which shadows both registries
 gets an honest "use mission_history" error instead of silently returning
 the v1 object's history for a same-named routine.
 

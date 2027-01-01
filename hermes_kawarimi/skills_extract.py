@@ -29,7 +29,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from hermes_kawarimi.model import HermesAgentSnapshot, HermesSkill, HermesSkillFile
+from hermes_kawarimi.model import (
+    SKILL_FILE_EMPTY,
+    SKILL_FILE_OVERSIZED,
+    SKILL_FILE_UNREADABLE,
+    HermesAgentSnapshot,
+    HermesSkill,
+    HermesSkillFile,
+)
 
 # Sidecar directories worth copying verbatim. Anything else inside a skill dir
 # is still recorded (so nothing is silently lost) but flagged as unexpected.
@@ -121,7 +128,12 @@ def _read_skill(
 
 
 def _collect_files(skill_dir: Path, skill: HermesSkill) -> None:
-    """Record every regular file in the skill dir, size-capped."""
+    """Record every regular file in the skill dir, size-capped.
+
+    A file whose text cannot be carried is still recorded, with the reason:
+    an empty file, a non-UTF-8 asset and an oversized file are three different
+    omissions, and the import has to be able to say which one it met.
+    """
     count = 0
     for path in sorted(skill_dir.rglob("*")):
         if path.is_symlink() or not path.is_file():
@@ -132,6 +144,7 @@ def _collect_files(skill_dir: Path, skill: HermesSkill) -> None:
                 f"file cap reached ({MAX_SKILL_FILES}); remaining files skipped"
             )
             break
+        rel_path = path.relative_to(skill_dir).as_posix()
         try:
             size = path.stat().st_size
         except OSError as exc:
@@ -143,9 +156,10 @@ def _collect_files(skill_dir: Path, skill: HermesSkill) -> None:
             )
             skill.files.append(
                 HermesSkillFile(
-                    rel_path=path.relative_to(skill_dir).as_posix(),
+                    rel_path=rel_path,
                     content="",
                     size=size,
+                    skipped_reason=SKILL_FILE_OVERSIZED,
                 )
             )
             continue
@@ -155,17 +169,19 @@ def _collect_files(skill_dir: Path, skill: HermesSkill) -> None:
             # Binary sidecar (an image in assets/, say) — record it by size only.
             skill.files.append(
                 HermesSkillFile(
-                    rel_path=path.relative_to(skill_dir).as_posix(),
+                    rel_path=rel_path,
                     content="",
                     size=size,
+                    skipped_reason=SKILL_FILE_UNREADABLE,
                 )
             )
             continue
         skill.files.append(
             HermesSkillFile(
-                rel_path=path.relative_to(skill_dir).as_posix(),
+                rel_path=rel_path,
                 content=text,
                 size=size,
+                skipped_reason=SKILL_FILE_EMPTY if not text else "",
             )
         )
 

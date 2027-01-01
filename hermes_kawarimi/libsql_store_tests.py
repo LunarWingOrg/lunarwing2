@@ -21,12 +21,13 @@ import struct
 import tempfile
 import unittest
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from unittest import mock
 
 from hermes_kawarimi import libsql_store, loader
 from hermes_kawarimi.config import ImportPlan
-from hermes_kawarimi.embeddings import EmbeddingSettings
+from hermes_kawarimi.embeddings import CHUNK_SIZE, EmbeddingSettings
 from hermes_kawarimi.kanban import HermesKanbanBoard, HermesKanbanTask
 from hermes_kawarimi.mapper import map_agent, message_row_id
 from hermes_kawarimi.model import (
@@ -252,7 +253,9 @@ class _LibSqlTestCase(unittest.TestCase):
         return conn
 
     def rows(self, sql: str, params: tuple = (), path: pathlib.Path | None = None) -> list:
-        return self.connect(path).execute(sql, params).fetchall()
+        # Repeated searches must release each reader before opening the next.
+        with closing(libsql_store._connect(path or self.primary)) as conn:
+            return conn.execute(sql, params).fetchall()
 
     def populate(self, agent: MappedAgent | None = None, **kwargs) -> dict[str, int]:
         kwargs.setdefault("embeddings", _embeddings() if self.dimension else None)
@@ -295,9 +298,31 @@ class DriverTest(unittest.TestCase):
         with self.assertRaises(libsql_store.LibSqlStoreError):
             libsql_store.resolve_path({})
 
+    def test_resolve_path_reads_padding_the_way_the_daemon_does(self) -> None:
+        """Preserve the raw path here; managed imports reject relative paths."""
+        self.assertEqual(
+            libsql_store.resolve_path({"LIBSQL_PATH": " /srv/t/db "}),
+            pathlib.Path(" /srv/t/db "),
+        )
+        self.assertEqual(
+            libsql_store.resolve_path({"LUNARWING_BASE_DIR": " /srv/t "}),
+            pathlib.Path(" /srv/t /lunarwing.db"),
+        )
+
+    def test_empty_path_falls_through_like_optional_env(self) -> None:
+        self.assertEqual(
+            libsql_store.resolve_path({"LIBSQL_PATH": "", "LUNARWING_BASE_DIR": "/srv/t"}),
+            pathlib.Path("/srv/t/lunarwing.db"),
+        )
+
     def test_remote_replica_is_detected_from_the_url(self) -> None:
         self.assertTrue(libsql_store.remote_replica_requested({"LIBSQL_URL": "libsql://x"}))
-        self.assertFalse(libsql_store.remote_replica_requested({"LIBSQL_URL": "  "}))
+        self.assertFalse(libsql_store.remote_replica_requested({"LIBSQL_URL": ""}))
+        self.assertFalse(libsql_store.remote_replica_requested({}))
+
+    def test_whitespace_url_is_still_a_replica_request(self) -> None:
+        """The runtime only skips an empty value; ``is_some()`` then demands a token."""
+        self.assertTrue(libsql_store.remote_replica_requested({"LIBSQL_URL": "  "}))
 
     def test_timestamps_match_the_runtime_format(self) -> None:
         moment = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
@@ -314,6 +339,20 @@ class DriverTest(unittest.TestCase):
     libsql_store.driver_available(), "the libsql driver is not installed"
 )
 class SchemaTest(_LibSqlTestCase):
+    def test_rows_closes_each_read_before_test_cleanup(self) -> None:
+        with mock.patch.object(libsql_store, "_connect") as connect:
+            conn = connect.return_value
+            fetch = conn.execute.return_value.fetchall
+            fetch.return_value = [(1,)]
+            self.assertEqual(self.rows("SELECT 1"), [(1,)])
+            conn.close.assert_called_once_with()
+
+            conn.close.reset_mock()
+            fetch.side_effect = ValueError("failed read")
+            with self.assertRaisesRegex(ValueError, "failed read"):
+                self.rows("SELECT 1")
+            conn.close.assert_called_once_with()
+
     def test_daemon_schema_creates_the_sentinel_table(self) -> None:
         self.assertTrue(
             self.rows(
@@ -334,7 +373,7 @@ class SchemaTest(_LibSqlTestCase):
     def test_unindexed_tenant_reports_no_dimension(self) -> None:
         path = self.root / "plain.db"
         _build_database(path)
-        cur = libsql_store._connect(path).cursor()
+        cur = self.connect(path).cursor()
         self.addCleanup(cur.close)
         self.assertIsNone(libsql_store.vector_index_dimension(cur))
         self.assertFalse(libsql_store.vector_index_present(cur))
@@ -390,6 +429,14 @@ class ManagedImportTest(_LibSqlTestCase):
         result = self._stage(_agent(), EMBEDDING_ENABLED="true")
         self.assertFalse(result.ok)
         self.assertIn("idx_memory_chunks_embedding", result.error or "")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM memory_documents"), [(0,)])
+
+    def test_relative_skill_path_stops_import_before_startup_or_writes(self) -> None:
+        with mock.patch.object(loader, "_quiesce_for_populate") as quiesce:
+            result = self._stage(_agent(), SKILLS_DIR=" /srv/t/skills")
+        self.assertFalse(result.ok)
+        self.assertIn("SKILLS_DIR", result.error or "")
+        quiesce.assert_not_called()
         self.assertEqual(self.rows("SELECT COUNT(*) FROM memory_documents"), [(0,)])
 
 
@@ -450,14 +497,51 @@ class PopulateTest(_LibSqlTestCase):
         self.populate()
         self.assertEqual(self.rows("SELECT COUNT(*) FROM job_events")[0][0], 1)
 
+    def test_bad_provider_vector_leaves_only_its_document_unembedded(self) -> None:
+        """Exercise the real validator and writer with only the HTTP call stubbed."""
+        libsql_store.embed_batch = self._real_embed
+        good = _vector(DIMENSION)
+        batch = [good, good[:-1], good]
+        for provider, invalid, valid in (
+            (
+                "openai",
+                {"data": [{"embedding": v} for v in batch]},
+                {"data": [{"embedding": good}]},
+            ),
+            ("ollama", {"embeddings": batch}, {"embeddings": [good]}),
+        ):
+            with self.subTest(provider=provider):
+                settings = _embeddings()
+                settings.provider = provider
+                first = MappedMemoryDoc(f"{provider}/a.md", "word " * (2 * CHUNK_SIZE))
+                second = MappedMemoryDoc(f"{provider}/b.md", "next")
+                with mock.patch("hermes_kawarimi.embeddings._post", side_effect=[invalid, valid]):
+                    self.populate(MappedAgent(memory_docs=[first, second]), embeddings=settings)
+                self.assertEqual(len(self.last_warnings), 1)
+                self.assertIn("chunks left unembedded", self.last_warnings[0])
+                self.assertEqual(
+                    self.rows(
+                        "SELECT d.path, COUNT(*), COUNT(c.embedding) FROM memory_chunks c "
+                        "JOIN memory_documents d ON d.id = c.document_id "
+                        "WHERE d.path IN (?, ?) GROUP BY d.path ORDER BY d.path",
+                        (first.path, second.path),
+                    ),
+                    [(first.path, 3, 0), (second.path, 1, 1)],
+                )
+
     def test_wrong_dimension_vector_leaves_the_chunk_unembedded(self) -> None:
-        """A real index rejects a mismatched vector; the import must not abort."""
-        libsql_store.embed_batch = lambda _s, texts: [_vector(DIMENSION + 1) for _ in texts]
-        counts = self.populate()
-        self.assertEqual(counts["embedded_chunks"], 0)
-        self.assertEqual(counts["chunks"], 1)
+        """Bypass provider validation to exercise the writer's per-vector guard."""
+        good = _vector(DIMENSION)
+        libsql_store.embed_batch = lambda _s, texts: [good, _vector(DIMENSION + 1), good]
+        doc = MappedMemoryDoc("notes/a.md", "word " * (2 * CHUNK_SIZE))
+        counts = self.populate(MappedAgent(memory_docs=[doc]))
+        self.assertEqual(counts["embedded_chunks"], 2)
+        self.assertEqual(counts["chunks"], 3)
         self.assertIn("vector index expects", " ".join(self.last_warnings))
-        self.assertEqual(self.rows("SELECT COUNT(embedding) FROM memory_chunks")[0][0], 0)
+        self.assertEqual(
+            self.rows("SELECT embedding IS NULL FROM memory_chunks ORDER BY chunk_index"),
+            [(0,), (1,), (0,)],
+        )
 
     def test_missing_index_is_refused_when_vectors_are_required(self) -> None:
         path = self.root / "plain.db"
@@ -482,11 +566,15 @@ class PopulateTest(_LibSqlTestCase):
     def test_identical_reimport_writes_no_chunks_and_no_duplicates(self) -> None:
         agent = _agent()
         self.populate(agent)
+        # Replacing a job's history may allocate new event IDs on replay.
+        history = "SELECT job_id, event_type, data, created_at FROM job_events ORDER BY id"
+        events = self.rows(history)
+        self.assertEqual(len(events), 1)
         second = self.populate(agent)
         self.assertEqual(second["chunks"], 0)
         self.assertEqual(self.rows("SELECT COUNT(*) FROM memory_chunks")[0][0], 1)
         self.assertEqual(self.rows("SELECT COUNT(*) FROM memory_documents")[0][0], 2)
-        self.assertEqual(self.rows("SELECT COUNT(*) FROM job_events")[0][0], 1)
+        self.assertEqual(self.rows(history), events)
 
     def test_identical_reimport_keeps_documents_indexed(self) -> None:
         agent = _agent()
@@ -790,25 +878,40 @@ class HistoryTest(_LibSqlTestCase):
 class IsolationTest(_LibSqlTestCase):
     """Two owners in one file, read through the runtime's own scoped queries.
 
-    The queries below are the ones ``ic/src/db/libsql/workspace.rs::search``
-    runs: full text through ``memory_chunks_fts`` and vector through
+    The queries follow ``ic/src/db/libsql/workspace.rs::hybrid_search``:
+    full text through ``memory_chunks_fts`` and vector through
     ``vector_top_k('idx_memory_chunks_embedding', …)``, both joined to
     ``memory_documents`` and filtered by ``user_id`` and ``agent_id``. Live
     primary/replica isolation stays a #1318 rehearsal check; this pins the
     writer's half — an import for one owner never becomes another owner's hit.
+
+    Scope checks admit both candidates before filtering by owner. The recall
+    check admits only the closest of two distinct vectors, then checks the
+    owner's document ID, path and content.
     """
 
     OTHER_OWNER = "owner2"
+    OWNER_VECTOR = [0.1, 0.2, 0.3]
+    OTHER_VECTOR = [0.9, 0.8, 0.7]
+    OWNER_PATH = "notes/a.md"
+    OTHER_PATH = "notes/b.md"
+    OWNER_TEXT = "hello world "
+    OTHER_TEXT = "hello other "
 
     def setUp(self) -> None:
         super().setUp()
         self._real_embed = libsql_store.embed_batch
-        libsql_store.embed_batch = lambda _settings, texts: [_vector(DIMENSION) for _ in texts]
         self.addCleanup(setattr, libsql_store, "embed_batch", self._real_embed)
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OWNER_VECTOR) for _ in texts
+        ]
         self.populate(_agent())
         other = _agent()
-        other.memory_docs[0].path = "notes/b.md"
-        other.memory_docs[0].content = "hello other " * 200
+        other.memory_docs[0].path = self.OTHER_PATH
+        other.memory_docs[0].content = self.OTHER_TEXT * 200
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OTHER_VECTOR) for _ in texts
+        ]
         libsql_store.populate(
             self.primary,
             self.OTHER_OWNER,
@@ -822,40 +925,87 @@ class IsolationTest(_LibSqlTestCase):
             "SELECT d.user_id, d.path FROM memory_chunks_fts fts "
             "JOIN memory_chunks c ON c._rowid = fts.rowid "
             "JOIN memory_documents d ON d.id = c.document_id "
-            "WHERE d.user_id = ? AND d.agent_id IS NULL AND memory_chunks_fts MATCH 'hello' "
-            "ORDER BY rank",
-            (owner,),
+            "WHERE d.user_id = ?1 AND d.agent_id IS ?2 AND memory_chunks_fts MATCH ?3 "
+            "ORDER BY rank LIMIT ?4",
+            (owner, None, "hello", 10),
         )
 
-    def _vector_hits(self, owner: str) -> list[tuple]:
+    def _vector_hits(
+        self, owner: str, query: list[float] | None = None, *, k: int = 10
+    ) -> list[tuple]:
+        """Scoped ``vector_top_k`` hits as ``(user_id, path, document_id, content)``.
+
+        The projection carries identity and content as well as owner, so a hit
+        can be checked for *which* document it is, not only whose it is.
+        """
+        vector = self.OWNER_VECTOR if query is None else query
         return self.rows(
-            "SELECT d.user_id, d.path FROM "
-            "vector_top_k('idx_memory_chunks_embedding', vector(?), 10) AS top_k "
+            "SELECT d.user_id, d.path, d.id, c.content FROM "
+            "vector_top_k('idx_memory_chunks_embedding', vector(?1), ?2) AS top_k "
             "JOIN memory_chunks c ON c._rowid = top_k.id "
             "JOIN memory_documents d ON d.id = c.document_id "
-            "WHERE d.user_id = ? AND d.agent_id IS NULL",
-            (libsql_store.f32_blob(_vector(DIMENSION)), owner),
+            "WHERE d.user_id = ?3 AND d.agent_id IS ?4",
+            (json.dumps(vector, separators=(",", ":")), k, owner, None),
         )
 
+    def _document_id(self, owner: str, path: str) -> str:
+        (document_id,) = self.rows(
+            "SELECT id FROM memory_documents WHERE user_id = ? AND path = ?",
+            (owner, path),
+        )[0]
+        return document_id
+
     def test_scoped_full_text_search_never_crosses_owners(self) -> None:
-        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, self.OWNER_PATH)])
         self.assertEqual(
-            self._fts_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+            self._fts_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, self.OTHER_PATH)]
         )
         self.assertEqual(self._fts_hits("owner3"), [])
 
     def test_scoped_vector_search_never_crosses_owners(self) -> None:
-        self.assertEqual(self._vector_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(self._vector_hits(OWNER)[0][:2], (OWNER, self.OWNER_PATH))
         self.assertEqual(
-            self._vector_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+            self._vector_hits(self.OTHER_OWNER)[0][:2], (self.OTHER_OWNER, self.OTHER_PATH)
         )
         self.assertEqual(self._vector_hits("owner3"), [])
+
+    def test_owner_scope_holds_across_a_thousand_repeated_queries(self) -> None:
+        """Scope is the repeated property; a single read could be luck."""
+        for _ in range(1000):
+            for owner, path in (
+                (OWNER, self.OWNER_PATH),
+                (self.OTHER_OWNER, self.OTHER_PATH),
+            ):
+                hits = self._vector_hits(owner)
+                self.assertEqual([hit[:2] for hit in hits], [(owner, path)])
+
+    def test_recall_answers_with_the_owners_own_document_identity(self) -> None:
+        """Only the nearest of two distinct vectors reaches the scope filter."""
+        for owner, path, text, query, opposite in (
+            (OWNER, self.OWNER_PATH, self.OWNER_TEXT, self.OWNER_VECTOR, self.OTHER_VECTOR),
+            (
+                self.OTHER_OWNER, self.OTHER_PATH, self.OTHER_TEXT,
+                self.OTHER_VECTOR, self.OWNER_VECTOR,
+            ),
+        ):
+            with self.subTest(owner=owner):
+                self.assertEqual(
+                    self._vector_hits(owner, query, k=1),
+                    [(owner, path, self._document_id(owner, path), text * 200)],
+                )
+                self.assertEqual(self._vector_hits(owner, opposite, k=1), [])
+
+    def test_a_foreign_query_vector_still_respects_the_owners_scope(self) -> None:
+        """Asking owner1's scope with owner2's vector never reaches owner2's row."""
+        hits = self._vector_hits(OWNER, self.OTHER_VECTOR)
+        self.assertEqual([hit[:2] for hit in hits], [(OWNER, self.OWNER_PATH)])
+        self.assertNotIn(self.OTHER_TEXT.strip(), hits[0][3])
 
     def test_a_second_owner_import_leaves_the_first_owners_rows_intact(self) -> None:
         self.assertEqual(
             self.rows("SELECT user_id, path FROM memory_documents ORDER BY user_id, path"),
-            [(OWNER, "notes/a.md"), (OWNER, "notes/empty.md"),
-             (self.OTHER_OWNER, "notes/b.md"), (self.OTHER_OWNER, "notes/empty.md")],
+            [(OWNER, self.OWNER_PATH), (OWNER, "notes/empty.md"),
+             (self.OTHER_OWNER, self.OTHER_PATH), (self.OTHER_OWNER, "notes/empty.md")],
         )
         self.assertEqual(
             self.rows("SELECT DISTINCT user_id FROM conversations ORDER BY user_id"),
@@ -866,14 +1016,55 @@ class IsolationTest(_LibSqlTestCase):
             [(OWNER,), (self.OTHER_OWNER,)],
         )
 
+    def test_a_second_owner_importing_the_same_path_keeps_both_documents(self) -> None:
+        """The same path for two owners is two documents, not one overwritten."""
+        same = _agent()
+        same.memory_docs[0].path = self.OWNER_PATH
+        same.memory_docs[0].content = self.OTHER_TEXT * 200
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OTHER_VECTOR) for _ in texts
+        ]
+        libsql_store.populate(
+            self.primary,
+            self.OTHER_OWNER,
+            same,
+            embeddings=_embeddings(),
+            require_indexed_vectors=True,
+        )
+        self.assertEqual(
+            self.rows(
+                "SELECT user_id, path, content FROM memory_documents "
+                "WHERE path = ? ORDER BY user_id",
+                (self.OWNER_PATH,),
+            ),
+            [
+                (OWNER, self.OWNER_PATH, self.OWNER_TEXT * 200),
+                (self.OTHER_OWNER, self.OWNER_PATH, self.OTHER_TEXT * 200),
+            ],
+        )
+        # Each owner's scoped read still answers with its own body.
+        self.assertTrue(
+            self._vector_hits(OWNER, self.OWNER_VECTOR)[0][3].startswith(
+                self.OWNER_TEXT.strip()
+            )
+        )
+        self.assertTrue(
+            self._vector_hits(self.OTHER_OWNER, self.OTHER_VECTOR)[0][3].startswith(
+                self.OTHER_TEXT.strip()
+            )
+        )
+
     def test_an_owner_scoped_reimport_cannot_rewrite_another_owners_document(self) -> None:
         before = self.rows(
-            "SELECT content FROM memory_documents WHERE user_id = ? AND path = 'notes/a.md'",
-            (OWNER,),
+            "SELECT content FROM memory_documents WHERE user_id = ? AND path = ?",
+            (OWNER, self.OWNER_PATH),
         )
         thief = _agent()
-        thief.memory_docs[0].path = "notes/a.md"
+        thief.memory_docs[0].path = self.OWNER_PATH
         thief.memory_docs[0].content = "hello stolen " * 200
+        libsql_store.embed_batch = lambda _s, texts: [
+            list(self.OTHER_VECTOR) for _ in texts
+        ]
         libsql_store.populate(
             self.primary,
             self.OTHER_OWNER,
@@ -883,12 +1074,16 @@ class IsolationTest(_LibSqlTestCase):
         )
         self.assertEqual(
             self.rows(
-                "SELECT content FROM memory_documents WHERE user_id = ? AND path = 'notes/a.md'",
-                (OWNER,),
+                "SELECT content FROM memory_documents WHERE user_id = ? AND path = ?",
+                (OWNER, self.OWNER_PATH),
             ),
             before,
         )
-        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, self.OWNER_PATH)])
+        # The owner's own vector read is unchanged too, and still its own body.
+        hits = self._vector_hits(OWNER, self.OWNER_VECTOR)
+        self.assertEqual(hits[0][:2], (OWNER, self.OWNER_PATH))
+        self.assertTrue(hits[0][3].startswith(self.OWNER_TEXT.strip()))
 
 
 @unittest.skipUnless(
@@ -951,6 +1146,7 @@ class ReplicaTest(_LibSqlTestCase):
             ("UPDATE memory_documents SET content = 'private body'", "memory_documents"),
             ("UPDATE conversations SET user_id = 'other'", "conversations"),
             ("UPDATE agent_jobs SET user_id = 'other'", "agent_jobs"),
+            ("UPDATE job_events SET id = id + 1", "job_events"),
             ("UPDATE memory_chunks SET embedding = NULL", "memory_chunks"),
             ("DROP INDEX idx_memory_chunks_embedding", "idx_memory_chunks_embedding"),
         ):

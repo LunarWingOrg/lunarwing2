@@ -281,8 +281,16 @@ If the provisioned env explicitly enables embeddings, the importer uses
 384 for `all-minilm`). OpenAI and OpenAI-compatible endpoints receive
 `POST {EMBEDDING_BASE_URL}/v1/embeddings` with `OPENAI_API_KEY`. Ollama
 receives JSON at `POST {OLLAMA_BASE_URL}/api/embed` without that credential.
-Missing credentials, provider errors, malformed vectors and dimension mismatches
-produce warnings and leave NULL vectors for backfill.
+Missing credentials and provider errors produce warnings and leave NULL vectors
+for backfill.
+
+**Provider validation is all-or-nothing per document.** `embed_batch` groups
+a document's chunks in one request. The vector count must match the inputs,
+each vector must have exactly `EMBEDDING_DIMENSION` components, and each
+component must be a finite, in-range number. With a short middle vector in a
+three-chunk response, the importer writes **three NULL embeddings** and reports
+one warning. The next document gets its own request. Stubbing `embed_batch`
+bypasses this validation.
 
 ## libSQL tenants
 
@@ -297,12 +305,21 @@ environment, lists missing prerequisites and reports differences in embedding
 settings. `libsql_path_tests.py` checks PostgreSQL acceptance, acceptance of a
 provisioned local tenant and refusal of everything else.
 
-The env-level assessment never decides a dimension outcome for a provisioned
-tenant — the writer does. A **configured** mismatch (the importer's usable
-settings disagree with the dimension the migration resolves) refuses the tenant
-before its first write; an individual mis-sized vector returned by a provider
-is left NULL with a warning for the runtime backfill. PostgreSQL stays strict
-in the other direction: only the canonical `postgres` spelling is populated.
+**Backend selection.** After parsing the tenant env file, the importer
+lowercases `DATABASE_BACKEND` without trimming it, matching `optional_env`
+and `DatabaseBackend::from_str`. An absent or empty value defaults to
+PostgreSQL. An explicit PostgreSQL backend must be `postgres` (case-insensitive).
+A padded or whitespace-only backend is refused. Even a whitespace-only
+`LIBSQL_URL` requests a replica. The importer trims the provisioning marker,
+which the daemon does not read.
+
+**Use absolute destinations.** Managed imports require absolute paths for
+nonempty `LUNARWING_BASE_DIR` and `SKILLS_DIR` values and, on libSQL,
+`LIBSQL_PATH`. The importer preserves whitespace inside quoted paths. For
+example, `LIBSQL_PATH=" /srv/t/db"` starts with a space, making it relative
+to the process working directory. The service and importer can start in
+different directories, so the loader refuses such paths before daemon startup
+or population. Empty overrides fall through to the usual defaults.
 
 The local path has fixture coverage. [Live verification](#remaining-verification-for-1318)
 on a dedicated tenant and remote replica support remain open under #1318.
@@ -381,18 +398,19 @@ the managed import requires the daemon's vector index, even if the provider
 is temporarily unavailable. `libsql_store.py` keeps that index valid:
 
 - every non-NULL embedding is bound as `N * 4` little-endian f32 bytes
-  (`f32_blob`), matching `insert_chunk` and `replace_chunks`. A vector whose
-  dimension differs from the tenant's index is **not** written: the index would
-  reject it and abort the whole transaction, so the chunk is left NULL with a
-  warning, which is the state the runtime backfill understands;
+  (`f32_blob`), matching `insert_chunk` and `replace_chunks`. After provider
+  validation, the writer's `_vector_blob` guard checks each vector against the
+  index. If a mismatched vector reaches this guard, only that chunk gets a NULL
+  embedding and a warning. A malformed provider response fails earlier for
+  [the entire document](#memory_chunks-and-embeddings);
 - writes go through the `libsql` driver (declared in `requirements.txt`, pinned
   in `.gitlab/requirements/python-tests.txt`). Python's standard `sqlite3`
   has no `libsql_vector_idx()`, so it cannot maintain an index the daemon
   created — `libsql_store_tests.py` asserts that;
-- `populate(..., require_indexed_vectors=True)` refuses a tenant whose chunk
-  table has no `idx_memory_chunks_embedding`, or whose recorded dimension
-  (`_migrations` version 0) disagrees with the importer's, instead of reporting
-  a working import that vector search cannot use.
+- before any embedding request or data write,
+  `populate(..., require_indexed_vectors=True)` calls `_check_vector_index`.
+  It refuses a missing index or recorded dimension (`_migrations` version 0)
+  and rejects usable importer settings that disagree with that dimension.
 
 The dialect differences from `loader.py` are all handled in `libsql_store.py`:
 
@@ -429,6 +447,8 @@ owner = env["LUNARWING_OWNER_ID"]
 master_key = env["SECRETS_MASTER_KEY"]
 warnings = []
 path = libsql_store.resolve_path(env)          # LIBSQL_PATH or <base>/lunarwing.db
+if not path.is_absolute():
+    raise libsql_store.LibSqlStoreError("Use an absolute local database path")
 libsql_store.wait_for_schema(path, 90)         # the daemon must have migrated it
 counts = libsql_store.populate(
     path, owner, mapped,
@@ -499,11 +519,16 @@ and a dedicated throwaway tenant. Never use an existing tenant.
    `libsql-remote-replica`. Until then, record the remote case as unsupported.
 2. Record the revision and backend. Exercise managed import, scoped full-text
    and vector search, identical re-import, rollback and tenant isolation.
-   Repeat the independent primary and fresh replica checks above after commit
-   and after a daemon restart. Record any missing or failed checks.
+   Count every chunk of a failed provider batch toward backfill. Compare job
+   identity and ordered event contents across imports because event IDs can
+   change. Compare IDs too when checking the primary and a fresh replica at
+   the same commit. Repeat those checks after a daemon restart. Record any
+   missing or failed checks.
 3. With separate approval, stage on the same tenant without `--start`.
-   Reconcile workspace and provider warnings, then supervise a benign skill
-   invocation. Record expected and observed selection and the execution result.
+   Reconcile workspace and provider warnings. Confirm the daemon uses the
+   same absolute skills directory and check required files and permissions
+   before supervising a benign skill invocation. Record file discrepancies,
+   expected and observed selection, and the execution result separately.
 4. Verify the throwaway tenant name before using `mt-admin remove-tenant
    <name> --purge` to delete its account and home. Remove remaining test data,
    restore any shared state and link sanitized results and cleanup evidence
@@ -512,10 +537,13 @@ and a dedicated throwaway tenant. Never use an existing tenant.
 The writer tests cover indexed vector writes, full-text projection, re-import,
 owner conflicts, tied history repair, rollback, the wrong-dimension case and
 local snapshot differences. `libsql_store_tests.py::IsolationTest` imports two
-owners into one file and reads them back through the runtime's own scoped
-full-text and `vector_top_k` query shapes, so an import for one owner never
-becomes another owner's hit. That is the writer's half of tenant isolation only:
-a live primary/replica isolation check still belongs to the rehearsal below.
+owners into one file and exercises scoped full-text and vector searches.
+With `k=10`, both vectors are candidates. Each of 1,000 searches per owner
+must return only that owner's path. With `k=1`, only the nearest vector reaches
+the scope filter: each owner's own vector must return the expected document ID,
+path and content, and the other vector must return no hit. Two owners importing
+the same path keep separate documents. Live primary and replica isolation
+still needs the rehearsal above.
 `loader_tests.py::BackendSelectionTest` checks that
 an unprovisioned libSQL env is still refused, and
 `loader_tests.py::LibSqlImportTest` that a provisioned one is populated with no
@@ -674,8 +702,11 @@ nested files can be collected without a path warning.
   records only the path and size. An oversized `SKILL.md` can still be
   mapped because the separate manifest read has no such limit.
 - `skills_mapper.py` keeps only sidecars with nonempty UTF-8 text. Empty
-  files, non-UTF-8 assets and files that fail the text read can disappear
-  without a warning. Text reads normalize CRLF and CR to LF.
+  files, non-UTF-8 assets and files that fail the text read are **not
+  installed**, and each one is now reported: `HermesSkillFile.skipped_reason`
+  records which case it was (`empty`, `unreadable`, `oversized`), and the
+  mapped row carries the omitted paths with their reasons plus a per-skill
+  warning naming each one. Text reads normalize CRLF and CR to LF.
 
 **Discovery cap.** LunarWing stops discovering after
 `MAX_DISCOVERED_SKILLS = 100` per directory. The report flags an overflow
@@ -684,16 +715,26 @@ prominently, since the excess would otherwise vanish silently.
 ### Installation (the write path)
 
 `--apply` writes the translated `<skills dir>/<name>/SKILL.md` and the
-mapped text sidecars at their relative paths. The destination is
-resolved the way the daemon resolves it: `SKILLS_DIR`, else
-`<LUNARWING_BASE_DIR>/skills` (mt-admin sets `LUNARWING_BASE_DIR` to the tenant
-state dir).
+mapped text sidecars at their relative paths. Set `SKILLS_DIR` to an absolute
+path or leave it empty to use `<LUNARWING_BASE_DIR>/skills`. mt-admin sets
+`LUNARWING_BASE_DIR` to the tenant's absolute state directory.
 
-**Check required files before using the skill.** The selection check reads
-the installed `SKILL.md` only. It can pass even when an asset is missing.
-Compare required scripts, templates, references and assets with the source,
-including contents and permissions. Keep the source until you reconcile
-any differences.
+**Check required files before using the skill.** Selection reads the installed
+`SKILL.md` only, so it passes even when a file the prompt names is absent. The
+import therefore reports the file half separately, per installed skill, in the
+`files` entry of its check:
+
+| Field | Meaning |
+|---|---|
+| `missing` | a sidecar the import carried that is not readable on disk |
+| `changed` | a readable sidecar whose bytes differ from the UTF-8 encoding of the mapped text, including line-ending changes or invalid UTF-8 |
+| `unexpected` | a file in the installed directory this import did not write |
+| `not_installed` | a source file the write path cannot carry, with its reason |
+
+Only the source read normalizes sidecar line endings. Each finding is also a
+warning. Keep the source until the differences are reconciled, and compare
+permissions as well as contents. Live selection and execution need separate
+verification.
 
 **Collisions are resolved before anything is written.** Flattening drops the
 category level, so `creative/demo` and `devops/demo` can both map to

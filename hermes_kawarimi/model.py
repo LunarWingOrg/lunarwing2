@@ -20,6 +20,18 @@ from hermes_kawarimi.kanban import HermesKanbanBoard
 from hermes_kawarimi.leftovers_scan import LeftoverInventory
 from hermes_kawarimi.memory_providers import ProviderStore
 
+# Why a collected skill file carries no text. The extractor records a file it
+# could not read as content="" — the same value a genuinely empty file has —
+# so the reason travels with the row instead of being inferred from the text.
+SKILL_FILE_OVERSIZED = "oversized"
+SKILL_FILE_UNREADABLE = "unreadable"
+SKILL_FILE_EMPTY = "empty"
+SKILL_FILE_SKIPPED_REASONS = (
+    SKILL_FILE_OVERSIZED,
+    SKILL_FILE_UNREADABLE,
+    SKILL_FILE_EMPTY,
+)
+
 # --------------------------------------------------------------------------- #
 # Source IR — mirrors the Hermes on-disk footprint
 # --------------------------------------------------------------------------- #
@@ -68,6 +80,10 @@ class HermesSkillFile:
     content: str
     # Byte size, kept so the report can flag large sidecars without re-reading.
     size: int = 0
+    # Why ``content`` is empty when it is: "" for a readable text file, or one
+    # of SKILL_FILE_SKIPPED_REASONS. An empty file and an unreadable binary are
+    # both "no text", and the import must be able to say which one it was.
+    skipped_reason: str = ""
 
 
 @dataclass
@@ -252,6 +268,10 @@ class MappedSkill:
     skill_md: str
     # Sidecar files keyed by path relative to the skill dir (scripts/... etc).
     sidecars: dict[str, str] = field(default_factory=dict)
+    # Sidecars the write path cannot carry, mapped to why (empty, unreadable,
+    # oversized). Kept so the report and the installed-file check can name the
+    # files an installed skill is missing instead of only the ones it has.
+    skipped_sidecars: dict[str, str] = field(default_factory=dict)
     # Translated activation keywords, kept for reporting/verification.
     keywords: list[str] = field(default_factory=list)
     # Notes about lossy translation (dropped keys, synthesized keywords, ...).
