@@ -20,13 +20,16 @@ Three independent prerequisites gated a managed libSQL import:
    ``run_migrations()``, and the index checks vector dimensions on insert.
    ``hermes_kawarimi.libsql_store`` writes through the ``libsql`` driver
    (declared and pinned for CI), which maintains that index, and binds exactly
-   ``N * 4`` little-endian f32 bytes; a vector of the wrong dimension is left
-   NULL for the runtime backfill instead of aborting the import.
+   ``N * 4`` little-endian f32 bytes. A **configured** dimension mismatch —
+   usable importer settings that disagree with the tenant's index — refuses
+   the tenant before the first write; only an individual mis-sized vector
+   returned by a provider is left NULL for the runtime backfill instead of
+   aborting the import.
 3. **Replica verification — open.** A remote replica needs the non-default
    ``libsql-remote-replica`` feature (WI#331) and writes delegated to the
    primary; mt-admin provisions no such tenant and the importer refuses one it
-   finds. ``libsql_store.compare_replica`` compares selected fields in local
-   files only.
+   finds. ``libsql_store.compare_replica`` compares every column of the
+   content tables (and selected ``agent_jobs`` columns) in local files only.
 
 Nothing here writes to a database. It classifies a tenant env and reports the
 blocking conditions, which keeps unsupported imports fail-closed.
@@ -107,15 +110,31 @@ class Assessment:
         # Parity is a libSQL concern only: PostgreSQL's V9 migration left
         # ``embedding`` as an unconstrained ``vector`` and dropped the HNSW
         # index, so a PostgreSQL tenant accepts any dimension the importer
-        # writes and must keep importing exactly as it does today. The same
-        # holds for a deliberately provisioned libSQL-local tenant: a parity
-        # error is reported, but a mismatch is handled by leaving the affected
-        # vectors NULL for the runtime backfill rather than by refusing.
+        # writes and must keep importing exactly as it does today. A
+        # deliberately provisioned libSQL-local tenant is supported for the
+        # same reason: an assessment here never decides the outcome, the
+        # writer does, and it answers a mismatch before its first write
+        # (``libsql_store._check_vector_index``).
         return self.backend in (POSTGRES, LIBSQL_LOCAL)
 
     @property
     def refusal(self) -> str | None:
-        """A single operator-facing reason, or None when the env is supported."""
+        """A single operator-facing reason, or None when the env is supported.
+
+        A supported env is still refused by the writer when embeddings are
+        enabled and the tenant cannot hold the vectors this import would
+        write. Two mismatches are different and must not be read as one:
+
+        * a **configured** mismatch — the importer's usable settings disagree
+          with the dimension the migration resolves, or embeddings are enabled
+          for the importer but the migration skipped index setup — makes
+          ``libsql_store._check_vector_index`` refuse the tenant *before*
+          writing anything, so no partial import is left behind;
+        * an individual **malformed or mis-sized vector** returned by a
+          provider is dropped by ``libsql_store._vector_blob`` with a warning,
+          leaving that one chunk NULL for the runtime backfill instead of
+          aborting the transaction.
+        """
         if self.supported:
             return None
         parts = [
@@ -140,6 +159,7 @@ class Assessment:
         return "; ".join(parts)
 
 
+
 def provisioned_backend(env: dict[str, str]) -> str:
     """The backend mt-admin deliberately provisioned, or "" when it recorded none."""
     return env.get(PROVISIONED_MARKER, "").strip()
@@ -150,10 +170,15 @@ def classify(env: dict[str, str]) -> str:
 
     ``LIBSQL_URL`` wins over the backend field: a replica is never guessed away.
     A libSQL env is only ``LIBSQL_LOCAL`` when mt-admin recorded the deliberate
-    choice; any other libSQL env (an alias, a hand-written env, a tenant from
-    before WI#1318) is ``UNKNOWN`` and stays refused, because populating a
-    backend nobody provisioned is exactly the silent-wrong-target hazard this
-    module exists to prevent.
+    choice. The marker is what decides, not the spelling: the runtime's own
+    libSQL aliases (``turso``, ``sqlite``) are accepted on a marked env,
+    because the daemon reads the same alias set and the writer's dialect
+    handling does not depend on the name. A libSQL env **without** the marker
+    — hand-written, or a tenant from before WI#1318 — is ``UNKNOWN`` and stays
+    refused whatever its spelling, because populating a backend nobody
+    provisioned is exactly the silent-wrong-target hazard this module exists to
+    prevent. The PostgreSQL side stays strict: only the canonical ``postgres``
+    is populated, since its aliases were never exercised against the importer.
     """
     if env.get("LIBSQL_URL", "").strip():
         return LIBSQL_REMOTE
@@ -260,8 +285,10 @@ def assess(env: dict[str, str]) -> Assessment:
     if backend == LIBSQL_LOCAL:
         # mt-admin provisioned it and libsql_store writes it through the driver
         # that maintains the vector index, so a local tenant has no open
-        # prerequisite. Parity is still reported: the writer answers a mismatch
-        # by leaving the affected vectors NULL for the runtime backfill.
+        # prerequisite. Parity is still reported, and the writer decides what
+        # it means: a configured mismatch with usable embeddings refuses the
+        # tenant before its first write, while a single mis-sized vector from
+        # a provider is left NULL for the runtime backfill.
         return Assessment(
             backend=backend,
             vector_dimension=vector_index_dimension(env),
