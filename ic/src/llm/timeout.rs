@@ -308,7 +308,7 @@ mod tests {
         ToolCompletionRequest::new(vec![crate::llm::ChatMessage::user("hello")], vec![])
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn complete_stream_times_out_before_first_chunk() {
         let provider = Arc::new(TimedStreamingProvider::new(
             Duration::from_millis(100),
@@ -330,10 +330,10 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn complete_stream_times_out_after_visible_chunk() {
         let provider = Arc::new(TimedStreamingProvider::new(
-            Duration::ZERO,
+            Duration::from_millis(5),
             Duration::from_millis(100),
         ));
         let timeout = TimeoutProvider::new(provider, Duration::from_millis(20));
@@ -361,7 +361,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn complete_stream_finishes_within_total_budget() {
         let provider = Arc::new(TimedStreamingProvider::new(
             Duration::from_millis(5),
@@ -391,10 +391,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tool_stream_uses_same_total_budget() {
         let provider = Arc::new(TimedStreamingProvider::new(
-            Duration::ZERO,
+            Duration::from_millis(5),
             Duration::from_millis(100),
         ));
         let timeout = TimeoutProvider::new(provider, Duration::from_millis(20));
@@ -415,6 +415,122 @@ mod tests {
             &chunks[1],
             Err(LlmError::RequestFailed { reason, .. }) if reason.contains("turn budget")
         ));
+    }
+
+    /// Both delays fit inside the budget on their own, but together they
+    /// overrun it, so a deadline shared across the whole stream must fire
+    /// after the first delta. A provider that restarted the budget for every
+    /// item would return `Done` instead and fail this assertion.
+    #[tokio::test(start_paused = true)]
+    async fn tool_stream_shares_budget_across_items_that_each_fit() {
+        let provider = Arc::new(TimedStreamingProvider::new(
+            Duration::from_millis(12),
+            Duration::from_millis(12),
+        ));
+        let timeout = TimeoutProvider::new(provider, Duration::from_millis(20));
+
+        let chunks = timeout
+            .complete_with_tools_stream(make_tool_request())
+            .await
+            .expect("tool stream acquisition should succeed")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(chunks.len(), 2);
+        assert!(matches!(
+            &chunks[0],
+            Ok(LlmStreamChunk::ToolCallDelta { index: 0, .. })
+        ));
+        assert!(matches!(
+            &chunks[1],
+            Err(LlmError::RequestFailed { reason, .. }) if reason.contains("turn budget")
+        ));
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, Ok(LlmStreamChunk::Done { .. })))
+        );
+    }
+
+    /// Control for [`tool_stream_shares_budget_across_items_that_each_fit`]:
+    /// the same 12 ms + 12 ms stream with a budget that covers the sum must
+    /// finish with `Done`, so the assertion above cannot pass by accident.
+    #[tokio::test(start_paused = true)]
+    async fn tool_stream_finishes_when_sum_of_delays_fits_budget() {
+        let provider = Arc::new(TimedStreamingProvider::new(
+            Duration::from_millis(12),
+            Duration::from_millis(12),
+        ));
+        let timeout = TimeoutProvider::new(provider, Duration::from_millis(50));
+
+        let chunks = timeout
+            .complete_with_tools_stream(make_tool_request())
+            .await
+            .expect("tool stream acquisition should succeed")
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(chunks.len(), 2);
+        assert!(matches!(
+            &chunks[0],
+            Ok(LlmStreamChunk::ToolCallDelta { index: 0, .. })
+        ));
+        assert!(matches!(
+            &chunks[1],
+            Ok(LlmStreamChunk::Done { finish_reason, .. }) if finish_reason == "tool_calls"
+        ));
+    }
+
+    /// Negative control: a provider that restarts the budget for every item
+    /// returns `Done` on the 12 ms + 12 ms / 20 ms stream. This proves the
+    /// shared-budget test distinguishes a per-item timer reset from a shared
+    /// deadline; it never exercises production code.
+    #[tokio::test(start_paused = true)]
+    async fn per_item_budget_reset_control_would_pass_each_item() {
+        const BUDGET: Duration = Duration::from_millis(20);
+
+        let chunks = per_item_budget_stream(
+            TimedStreamingProvider::new(Duration::from_millis(12), Duration::from_millis(12))
+                .timed_stream(tool_call_delta(), "tool_calls"),
+            BUDGET,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        assert_eq!(chunks.len(), 2);
+        assert!(matches!(
+            &chunks[0],
+            Ok(LlmStreamChunk::ToolCallDelta { index: 0, .. })
+        ));
+        assert!(matches!(&chunks[1], Ok(LlmStreamChunk::Done { .. })));
+    }
+
+    fn tool_call_delta() -> LlmStreamChunk {
+        LlmStreamChunk::ToolCallDelta {
+            index: 0,
+            id: Some("call_1".to_string()),
+            name: Some("search".to_string()),
+            args_delta: "{}".to_string(),
+        }
+    }
+
+    /// Stand-in for a broken `TimeoutProvider` that gives every item its own
+    /// fresh `budget` instead of one absolute deadline.
+    fn per_item_budget_stream(inner: LlmStream<'static>, budget: Duration) -> LlmStream<'static> {
+        futures::stream::unfold(inner, move |mut inner| async move {
+            match tokio::time::timeout(budget, inner.next()).await {
+                Ok(Some(item)) => Some((item, inner)),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(LlmError::RequestFailed {
+                        provider: "timed".to_string(),
+                        reason: "per-item budget elapsed".to_string(),
+                    }),
+                    inner,
+                )),
+            }
+        })
+        .boxed()
     }
 
     /// A provider that hangs longer than the budget must be aborted with a
