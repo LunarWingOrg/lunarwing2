@@ -1674,7 +1674,7 @@ mod tests {
     fn ledger_file_with(count: usize) -> LedgerFile {
         let tasks = (0..count)
             .map(|index| {
-                let task_id = format!("agent-{index:06}");
+                let task_id = fixture_task_id(index);
                 let record = TaskRecord {
                     task_id: task_id.clone(),
                     owner: "applejack".to_string(),
@@ -1694,11 +1694,14 @@ mod tests {
         LedgerFile { tasks }
     }
 
+    /// A valid `<slug>-<6-char-base32>` task id, unique per index.
+    fn fixture_task_id(index: usize) -> String {
+        format!("agent{index:06}-aaaaaa")
+    }
+
     /// `count` valid task ids, ascending so they match [`ledger_file_with`].
     fn task_ids(count: usize) -> Vec<String> {
-        (0..count)
-            .map(|index| format!("agent-{index:06}"))
-            .collect()
+        (0..count).map(fixture_task_id).collect()
     }
 
     fn offer(task_id: &str) -> TaskOp {
