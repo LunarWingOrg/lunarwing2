@@ -198,14 +198,10 @@ quoting `GPT 5.2`. **The model change never reached the worker.**
 > observation below is unchanged; the correction and the fix live in that item.
 
 `configure-pebble --model` writes `PEBBLE_MODEL` into `env/pebble.env` and
-`env/pebble-task-overrides.env`, and `prepare_worker_task_launch` correctly
-appends `--env-file` for that overrides file. But `restart-worker` reuses the
-already-running containers, and `_container_config_changed`
-(`mt-admin-lib/00-common.sh:799-808`) decides recreation from the hash of
-`env_file_for_hash`, which for pebble is **`lunarwing.env` only**
-(`mt-admin-lib/09-worker-config.sh:771-772`). Editing `pebble.env` therefore
-does not change the hash, so neither container is recreated and neither
-receives the new `PEBBLE_MODEL`.
+`prepare_worker_task_launch` stages `env/pebble-task-overrides.env` for
+`--env-file`. During this run, the Pebble reuse check covered `lunarwing.env`
+but missed the change to `pebble.env`. `restart-worker` therefore reused both
+containers with the old environment.
 
 Observed directly — neither container has the variable:
 
@@ -217,10 +213,11 @@ bridge container: PEBBLE_BASE_URL, NANOGPT_API_KEY, NANOGPT_BASE_URL   (no PEBBL
 The bridge still logged `model=openai/gpt-5.2`, the entrypoint default
 (`pebble4lunarwing/entrypoint.sh:113`).
 
-`configure-pebble` prints "restart the pebble worker to pick up new config",
-so the documented recovery does not work. `configure-opencode`,
+`configure-pebble` prints "restart the pebble worker to pick up new config"
+and shows `stop-tenant` followed by `start-tenant`. This run used the narrower
+`restart-worker fleetfoot pebble` command. `configure-opencode`,
 `configure-opencode2` and `configure-kimi` write their model into
-`lunarwing.env` and are unaffected; LunarDepth hashes its own task env.
+`lunarwing.env`; LunarDepth hashes its own task env.
 
 ## Pebble: resolved, three consecutive passes plus a parallel tool turn
 
@@ -383,9 +380,12 @@ each completed a real end-to-end prompt job through the daemon.
 
 ### Open items for the maintainer
 
-1. **F1** — `configure-pebble --model` does not take effect through the
-   documented `restart-worker` recovery; `_container_config_changed` hashes
-   `lunarwing.env` only, so `pebble.env` edits never recreate the containers.
+1. **F1 (#1321)** — The [worker launch contract](WORKER-CONTAINERS.md#rebuilt-image-rollout-image-id-contract)
+   now includes the digest of a readable `pebble.env`. A model-only change
+   triggers recreation of both containers on the next worker start. This
+   addresses the stale configuration observed here. The separate image
+   promotion decision and post-promotion job checks in #1336 still require
+   operator verification.
 2. **F2** — `worker-smoke <tenant> opencode2` exits 1 because the bridge
    identity check is **inconclusive**: it probed the task-owned
    `/home/opencode2` home, which the bridge uid cannot read. That error proves

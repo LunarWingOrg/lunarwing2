@@ -638,6 +638,25 @@ write_worker_task_runtime_env() {
   printf '%s\n' "$target"
 }
 
+# Hash the optional override for the task and bridge launch contracts (#1321 F1).
+# Read as the tenant (WI#390). The command substitution contains the snapshot
+# helper's fatal exit so a failed read omits only the digest. Staging the task
+# environment still requires a readable snapshot of any configured override.
+# Usage: _worker_override_env_digest <tenant> <worker>
+_worker_override_env_digest() {
+  local name="$1" worker="$2" override_env
+  override_env="$(tenant_env_dir "$name")/${worker}.env"
+  [[ -f "$override_env" ]] || return 0
+  printf '%s' "$(
+    env_snapshot=""
+    _snapshot_tenant_env "$name" "$override_env" env_snapshot 2>/dev/null || exit 0
+    digest="$(sha256sum "$env_snapshot" 2>/dev/null | cut -d' ' -f1 || true)"
+    rm -f -- "$env_snapshot"
+    [[ -n "$digest" ]] || exit 0
+    printf 'override-env=%s' "$digest"
+  )"
+}
+
 prepare_worker_task_study_mounts() {
   local name="$1" worker="$2"
   [[ "$worker" == "opencode" || "$worker" == "opencode2" ]] || return 0

@@ -5357,6 +5357,28 @@ sudo ic/scripts/lunarwing-mt-admin.sh restart-tenant <tenant>  # logs "config ch
 
 Rollout note: the first `start-tenant` after upgrading mt-admin to this version recreates every worker container once, because the stored contract hash gains the image segment. The replaced image stays in the tenant store until the next rebuild's prune. `ic/scripts/tests/test-mt-admin-worker-image-contract.sh` pins the behaviour for all five lanes on both paths.
 
+**Override env files are part of the contract (#1321 F1).** All five lanes
+(`pebble`, `opencode`, `opencode2`, `kimi` and `lunardepth`) use a digest of
+the optional `<tenant>/env/<worker>.env` file to decide whether to reuse
+the task and bridge. On OpenRC and systemd, adding, changing or removing a
+readable override causes mt-admin to recreate both containers on the next
+worker start. On the first start after this upgrade, mt-admin also recreates
+an existing pair with a readable override as the stored contract gains the
+digest. Rewriting identical bytes leaves the digest unchanged.
+
+For example, `configure-pebble --model` writes `PEBBLE_MODEL` to `pebble.env`.
+When the bridge container exists, the command prints `stop-tenant <tenant>`
+followed by `start-tenant <tenant>`. The `restart-worker <tenant> pebble`
+used in the fleetfoot rehearsal also checks the contract on start. A model
+change alone now triggers replacement, even with the same image.
+
+`_worker_override_env_digest` reads a snapshot as the tenant (WI#390).
+If the file is absent or the read fails, `_worker_launch_contract` omits
+the override digest. That fallback applies only to the digest calculation:
+`prepare_worker_task_launch` still needs a readable snapshot of a configured
+override to stage the task environment. A failed read there can stop setup.
+See `ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh`.
+
 **Upgrade rebuilds the containers (WI#796).** The image-ID contract only fires
 when a lane's starter reaches its recreate path, so a lane that soft-skipped or
 failed before it kept serving the pre-upgrade container while `upgrade-tenant`
