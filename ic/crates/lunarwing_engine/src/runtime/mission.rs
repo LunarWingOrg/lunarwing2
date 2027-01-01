@@ -4996,7 +4996,7 @@ fn log_mission_fire_settlement(
         error!(
             mission_id = %mission.id,
             %thread_id,
-            terminal,
+            terminal = %terminal,
             retry_scheduled,
             attempts_spent,
             max_retries,
@@ -5008,7 +5008,7 @@ fn log_mission_fire_settlement(
         warn!(
             mission_id = %mission.id,
             %thread_id,
-            terminal,
+            terminal = %terminal,
             retry_scheduled,
             attempts_spent,
             max_retries,
@@ -5020,7 +5020,7 @@ fn log_mission_fire_settlement(
         warn!(
             mission_id = %mission.id,
             %thread_id,
-            terminal,
+            terminal = %terminal,
             retry_scheduled,
             attempts_spent,
             max_retries,
@@ -5032,7 +5032,7 @@ fn log_mission_fire_settlement(
         info!(
             mission_id = %mission.id,
             %thread_id,
-            terminal,
+            terminal = %terminal,
             retry_scheduled,
             attempts_spent,
             max_retries,
@@ -13530,16 +13530,29 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
             .expect("a marker-write failure is best-effort, not a processing error");
         assert!(pending.is_some(), "the retry is still planned");
 
-        // The order the end state cannot show: the mission-row save attempt
+        // The order the end state cannot show: a mission-row save attempt
         // precedes the marker (thread) save attempt — even with the marker
         // write failing, the log records both attempts in call order.
-        assert_eq!(
-            *store.write_log.read().await,
-            vec![
-                TestStoreWrite::Mission(mission.id),
-                TestStoreWrite::Thread(thread.id),
-            ],
-            "the mission row must save before the retry marker is attempted"
+        //
+        // WI#1343 added a second mission-row save (the per-fire settlement
+        // record), so the log is no longer a fixed-length vector. The
+        // invariant this test exists to pin is unchanged: the marker is the
+        // final commit write, and no marker is ever attempted before the
+        // mission row it depends on has been saved.
+        let log = store.write_log.read().await.clone();
+        let marker_at = log
+            .iter()
+            .position(|write| *write == TestStoreWrite::Thread(thread.id))
+            .expect("the marker write is attempted");
+        assert!(
+            log[..marker_at].contains(&TestStoreWrite::Mission(mission.id)),
+            "the mission row must save before the retry marker is attempted: {log:?}"
+        );
+        assert!(
+            !log[marker_at + 1..]
+                .iter()
+                .any(|write| matches!(write, TestStoreWrite::Thread(_))),
+            "the retry marker must be the final commit write: {log:?}"
         );
 
         let saved_mission = store.load_mission(mission.id).await.unwrap().unwrap();
@@ -16781,5 +16794,480 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
 
         assert!(logs_contain("mission explicitly completed"));
         assert!(!logs_contain("auto-completing mission"));
+    }
+
+    // ── WI#1343 mission settlement visibility ─────────────────
+
+    /// A mission whose retry chain is already at its cap: the thread record
+    /// carries a `retry_attempt` stamp equal to `max_retries`, so settling a
+    /// retryable failure plans no further retry. This is the shape crucible
+    /// asked for — an exhausted chain, not merely "three fires observed".
+    async fn exhausted_chain_fixture(
+        store: &Arc<TestStore>,
+        notify_channels: Vec<String>,
+    ) -> (Mission, Thread) {
+        let mission = Mission {
+            notify_channels,
+            ..Mission::new(
+                ProjectId::new(),
+                "test-user",
+                "digest",
+                "goal",
+                MissionCadence::Manual,
+            )
+        };
+        store.save_mission(&mission).await.unwrap();
+        let thread =
+            push_history_thread(store, &mission, ThreadState::Failed, "provider cut").await;
+        let mut stamped = thread.clone();
+        stamped.metadata = serde_json::json!({
+            RETRY_ATTEMPT_METADATA_KEY: mission.retry_policy.max_retries,
+        });
+        store.save_thread(&stamped).await.unwrap();
+        (mission, stamped)
+    }
+
+    /// Acceptance: a mission with empty `notify_channels` whose chain exhausts
+    /// produces an immediate ERROR-level line — not a debug line, and not a
+    /// notice deferred to the next daemon restart.
+    #[tokio::test]
+    #[traced_test]
+    async fn exhausted_chain_without_notify_channels_errors_immediately() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let (mission, thread) = exhausted_chain_fixture(&store, Vec::new()).await;
+        let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+
+        let outcome = ThreadOutcome::Failed {
+            kind: ThreadFailureKind::Model(ModelFailureKind::Transient),
+            error: "provider cut".to_string(),
+        };
+        let pending = process_mission_outcome_and_notify(
+            &store_dyn,
+            mission.id,
+            thread.id,
+            &outcome,
+            &mgr.notification_tx,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            pending.is_none(),
+            "the fixture must actually exhaust the chain, or the ERROR is untested"
+        );
+
+        let mission_id = mission.id.to_string();
+        let thread_id = thread.id.to_string();
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "ERROR",
+                &[
+                    "mission fire failed with no retry planned and no notification channel",
+                    &format!("mission_id={mission_id}"),
+                    &format!("thread_id={thread_id}"),
+                    "terminal=failed_model",
+                    "retry_scheduled=false",
+                    "channels_configured=false",
+                    "notice_delivered=false",
+                    &format!("attempts_spent={}", mission.retry_policy.max_retries),
+                ],
+            )
+        });
+
+        // Nothing was delivered, and nothing is owed to a boot sweep either:
+        // an empty channel list means the engine skips the notice entirely.
+        let saved = store.load_mission(mission.id).await.unwrap().unwrap();
+        assert!(
+            saved
+                .metadata
+                .get(PENDING_OUTCOME_NOTIFICATION_KEY)
+                .is_none(),
+            "an empty channel list owes no notice for a restart to deliver"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// A successful run on a channel-less mission is the default posture, not a
+    /// fault: it must settle at WARN with `notice_delivered=false`, never ERROR.
+    #[tokio::test]
+    #[traced_test]
+    async fn successful_fire_without_notify_channels_warns_but_does_not_error() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let (mission, thread) = exhausted_chain_fixture(&store, Vec::new()).await;
+        let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+
+        let outcome = ThreadOutcome::Completed {
+            response: Some("digest body".to_string()),
+        };
+        process_mission_outcome_and_notify(
+            &store_dyn,
+            mission.id,
+            thread.id,
+            &outcome,
+            &mgr.notification_tx,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let thread_id = thread.id.to_string();
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "mission fire settled with no notification channel",
+                    &format!("thread_id={thread_id}"),
+                    "terminal=completed",
+                    "notice_delivered=false",
+                ],
+            )?;
+            assert_no_log_carries_at_or_above(
+                lines,
+                "mission fire failed with no retry planned",
+                "ERROR",
+            )
+        });
+        mgr.shutdown().await;
+    }
+
+    /// A configured channel with a live receiver is the only case that counts
+    /// as delivery: the settle line must say so, at INFO.
+    #[tokio::test]
+    #[traced_test]
+    async fn delivered_notice_settles_at_info() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let mut rx = mgr.subscribe_notifications();
+        let (mission, thread) = exhausted_chain_fixture(&store, vec!["darkirc".into()]).await;
+        let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+
+        let outcome = ThreadOutcome::Completed {
+            response: Some("digest body".to_string()),
+        };
+        process_mission_outcome_and_notify(
+            &store_dyn,
+            mission.id,
+            thread.id,
+            &outcome,
+            &mgr.notification_tx,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            rx.try_recv().is_ok(),
+            "a configured channel with a live receiver must receive the notice"
+        );
+        let thread_id = thread.id.to_string();
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "INFO",
+                &[
+                    "mission fire settled",
+                    &format!("thread_id={thread_id}"),
+                    "terminal=completed",
+                    "channels_configured=true",
+                    "notice_delivered=true",
+                ],
+            )
+        });
+        mgr.shutdown().await;
+    }
+
+    /// Acceptance: the day's events must be reconstructable from the persisted
+    /// record, not just from logs — one entry per fire, keyed by thread id.
+    #[tokio::test]
+    async fn settlement_records_are_persisted_per_fire() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let (mission, first) = exhausted_chain_fixture(&store, Vec::new()).await;
+        // A second, independent fire of the same mission with its own exhausted
+        // lineage — the shape a daily digest produces when it jams.
+        let mut second = push_history_thread(&store, &mission, ThreadState::Failed, "provider cut")
+            .await;
+        second.metadata = serde_json::json!({
+            RETRY_ATTEMPT_METADATA_KEY: mission.retry_policy.max_retries,
+        });
+        store.save_thread(&second).await.unwrap();
+        let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+
+        for thread_id in [first.id, second.id] {
+            process_mission_outcome_and_notify(
+                &store_dyn,
+                mission.id,
+                thread_id,
+                &ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::Model(ModelFailureKind::Transient),
+                    error: "provider cut".to_string(),
+                },
+                &mgr.notification_tx,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+
+        let saved = store.load_mission(mission.id).await.unwrap().unwrap();
+        let records = saved
+            .metadata
+            .get(FIRE_SETTLEMENT_KEY)
+            .and_then(serde_json::Value::as_object)
+            .expect("each settled fire leaves a record on the mission row");
+        assert_eq!(records.len(), 2, "one record per fire, keyed by thread id");
+        for thread_id in [first.id, second.id] {
+            let record = records
+                .get(&thread_id.0.to_string())
+                .expect("the record is keyed by the settling thread");
+            assert_eq!(record["terminal"], serde_json::json!("failed_model"));
+            assert_eq!(record["retry_scheduled"], serde_json::json!(false));
+            assert_eq!(record["channels_configured"], serde_json::json!(false));
+            assert_eq!(record["notice_delivered"], serde_json::json!(false));
+            assert!(
+                record.get("settled_at").is_some(),
+                "the record must be orderable by settle time"
+            );
+        }
+        mgr.shutdown().await;
+    }
+
+    /// The record map is bounded: a long-lived mission must not grow its row
+    /// without limit.
+    #[tokio::test]
+    async fn settlement_records_are_bounded() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let (mission, thread) = exhausted_chain_fixture(&store, Vec::new()).await;
+        let mut mission = mission;
+        for index in 0..(MAX_FIRE_SETTLEMENT_RECORDS + 5) {
+            record_mission_fire_settlement(
+                &(Arc::clone(&store) as Arc<dyn Store>),
+                &mut mission,
+                thread.id,
+                &MissionFireSettlement {
+                    terminal: MissionFireTerminal::Completed,
+                    retry_scheduled: false,
+                    attempts_spent: Some(index as u32),
+                    channels_configured: false,
+                    notice_owed: true,
+                    notified: true,
+                    shutting_down: false,
+                },
+            )
+            .await;
+        }
+        let records = mission
+            .metadata
+            .get(FIRE_SETTLEMENT_KEY)
+            .and_then(serde_json::Value::as_object)
+            .expect("records exist");
+        assert_eq!(records.len(), 1, "one key per thread id, not per fire");
+
+        // Distinct threads accumulate until the bound evicts the oldest.
+        let mut mission = mission;
+        mission.metadata = serde_json::json!({});
+        for index in 0..(MAX_FIRE_SETTLEMENT_RECORDS + 5) {
+            let mut thread = Thread::new(
+                "goal",
+                ThreadType::Mission,
+                mission.project_id,
+                "test-user",
+                ThreadConfig::default(),
+            );
+            thread.id = ThreadId(uuid::Uuid::from_u128(index as u128 + 1));
+            record_mission_fire_settlement(
+                &(Arc::clone(&store) as Arc<dyn Store>),
+                &mut mission,
+                thread.id,
+                &MissionFireSettlement {
+                    terminal: MissionFireTerminal::Completed,
+                    retry_scheduled: false,
+                    attempts_spent: Some(0),
+                    channels_configured: false,
+                    notice_owed: true,
+                    notified: true,
+                    shutting_down: false,
+                },
+            )
+            .await;
+        }
+        let records = mission
+            .metadata
+            .get(FIRE_SETTLEMENT_KEY)
+            .and_then(serde_json::Value::as_object)
+            .expect("records exist");
+        assert_eq!(
+            records.len(),
+            MAX_FIRE_SETTLEMENT_RECORDS,
+            "the map stays bounded for a long-lived mission"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// A gate-paused fire is resumable, not final: it must not be reported as
+    /// a settled failure, and must not claim delivery it never made.
+    #[test]
+    fn gate_paused_is_neither_final_nor_failure() {
+        let terminal = ThreadOutcome::GatePaused {
+            gate_name: "approval".into(),
+            action_name: "shell".into(),
+            call_id: "call-1".into(),
+            parameters: serde_json::json!({}),
+            resume_kind: crate::gate::ResumeKind::Approval { allow_always: false },
+            resume_output: None,
+        }
+        .terminal_class();
+        assert_eq!(terminal.as_str(), "gate_paused");
+        assert!(!terminal.is_final(), "a gate pause can still resume");
+        assert!(!terminal.is_failure(), "a gate pause is not a failure");
+    }
+
+    /// Every terminal spelling is stable, so an operator can grep for it and a
+    /// later refactor cannot silently rename a classification.
+    #[test]
+    fn terminal_classifications_are_stable() {
+        let cases = [
+            (
+                ThreadOutcome::Completed {
+                    response: Some("x".into()),
+                },
+                "completed",
+            ),
+            (
+                ThreadOutcome::Completed { response: None },
+                "completed_silent",
+            ),
+            (ThreadOutcome::Stopped, "stopped"),
+            (ThreadOutcome::MaxIterations, "max_iterations"),
+            (
+                ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::NoProgress,
+                    error: "x".into(),
+                },
+                "failed_no_progress",
+            ),
+            (
+                ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::BudgetExhausted,
+                    error: "x".into(),
+                },
+                "failed_budget_exhausted",
+            ),
+            (
+                ThreadOutcome::Failed {
+                    kind: ThreadFailureKind::Interrupted,
+                    error: "x".into(),
+                },
+                "failed_interrupted",
+            ),
+        ];
+        for (outcome, expected) in cases {
+            assert_eq!(outcome.terminal_class().as_str(), expected);
+        }
+    }
+
+    /// A notice owed with a configured channel but no live receiver is the one
+    /// case that still defers to the boot sweep — and the settle line must say
+    /// so rather than claiming delivery.
+    #[tokio::test]
+    #[traced_test]
+    async fn owed_notice_without_receiver_warns_deferred_to_boot() {
+        let store = Arc::new(TestStore::new());
+        let mgr = make_mission_manager(Arc::clone(&store) as Arc<dyn Store>);
+        let (mission, thread) = exhausted_chain_fixture(&store, vec!["darkirc".into()]).await;
+        let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+
+        // No subscriber: the broadcast send fails, so nothing is delivered.
+        process_mission_outcome_and_notify(
+            &store_dyn,
+            mission.id,
+            thread.id,
+            &ThreadOutcome::Completed {
+                response: Some("digest body".to_string()),
+            },
+            &mgr.notification_tx,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let thread_id = thread.id.to_string();
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "mission fire settled without delivering its outcome notice",
+                    &format!("thread_id={thread_id}"),
+                    "notice_delivered=false",
+                ],
+            )
+        });
+        let saved = store.load_mission(mission.id).await.unwrap().unwrap();
+        assert!(
+            saved
+                .metadata
+                .get(PENDING_OUTCOME_NOTIFICATION_KEY)
+                .is_some(),
+            "a configured channel still owes the notice to the boot sweep"
+        );
+        mgr.shutdown().await;
+    }
+
+    /// The retry chain must be visible at default level: an operator counting
+    /// attempts needs the re-fire line, not a debug line.
+    #[tokio::test]
+    #[traced_test]
+    async fn retry_refire_is_visible_at_info() {
+        let store = Arc::new(TestStore::new());
+        let mgr = Arc::new(make_mission_manager(Arc::clone(&store) as Arc<dyn Store>));
+        let (mission, thread) = exhausted_chain_fixture(&store, Vec::new()).await;
+        // Spend one attempt so a retry is plannable.
+        let mut stamped = thread.clone();
+        stamped.metadata = serde_json::json!({ RETRY_ATTEMPT_METADATA_KEY: 1 });
+        store.save_thread(&stamped).await.unwrap();
+        let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+
+        let pending = process_mission_outcome_and_notify(
+            &store_dyn,
+            mission.id,
+            thread.id,
+            &ThreadOutcome::Failed {
+                kind: ThreadFailureKind::Model(ModelFailureKind::Transient),
+                error: "provider cut".to_string(),
+            },
+            &mgr.notification_tx,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("a spent attempt below the cap plans the next retry");
+
+        let thread_id = thread.id.to_string();
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "INFO",
+                &[
+                    "mission retry scheduled",
+                    &format!("mission_id={}", mission.id),
+                    &format!("thread_id={thread_id}"),
+                    "attempt=2",
+                ],
+            )?;
+            // A plannable retry is not a silent failure: no ERROR yet.
+            assert_no_log_carries_at_or_above(
+                lines,
+                "mission fire failed with no retry planned",
+                "ERROR",
+            )
+        });
+        assert_eq!(pending.attempt, 2);
+        mgr.shutdown().await;
     }
 }
