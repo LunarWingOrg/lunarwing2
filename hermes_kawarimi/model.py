@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Any
 
 from hermes_kawarimi.kanban import HermesKanbanBoard
+from hermes_kawarimi.leftovers_scan import LeftoverInventory
 from hermes_kawarimi.memory_providers import ProviderStore
 
 # --------------------------------------------------------------------------- #
@@ -121,6 +122,9 @@ class HermesAgentSnapshot:
     memory_providers: list[ProviderStore] = field(default_factory=list)
     # The agent's kanban board (``kanban.db``), or None when it has none.
     kanban: HermesKanbanBoard | None = None
+    # What the home holds that no stage of this import carries (schedules,
+    # MCP declarations, media, hooks, plugin data). Counted, never copied.
+    leftovers: LeftoverInventory | None = None
     # Non-fatal problems encountered while reading (surfaced in reports).
     warnings: list[str] = field(default_factory=list)
 
@@ -273,6 +277,9 @@ class MappedAgent:
     secrets: list[MappedSecret] = field(default_factory=list)
     settings: list[MappedSetting] = field(default_factory=list)
     skills: list[MappedSkill] = field(default_factory=list)
+    # What the source home holds that this import does not carry. Carried
+    # through unchanged so every preview can report the same gaps.
+    leftovers: LeftoverInventory | None = None
     # Per-provider fact counts, for the report ("mem0": 7062, ...).
     provider_facts: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)

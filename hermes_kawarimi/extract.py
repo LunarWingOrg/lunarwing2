@@ -15,6 +15,10 @@ Hermes layout (all under ``$HERMES_HOME``, confirmed against hermes-agent):
     .env                    credentials                 (hermes_constants.py:1203)
     auth.json               oauth tokens / grants
     skills/**/SKILL.md      prompt skills + sidecars   (ic/src/skills/)
+
+Everything else in the home (cron schedules, MCP declarations, attachment
+media, hooks, plugin data) is counted by ``leftovers_scan`` and reported as
+left behind rather than silently dropped (WI#1324).
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from pathlib import Path
 
 from hermes_kawarimi import mem0_api
 from hermes_kawarimi.kanban import read_kanban
+from hermes_kawarimi.leftovers_scan import read_leftovers
 from hermes_kawarimi.memory_providers import read_providers
 from hermes_kawarimi.model import (
     HermesAgentSnapshot,
@@ -75,6 +80,7 @@ def extract(
     extract_skills(home, snap, include_archived=include_archived)
     _read_memory_providers(home, snap, mem0_api_base)
     _read_kanban(home, snap)
+    snap.leftovers = read_leftovers(home, snap.config)
     return snap
 
 
