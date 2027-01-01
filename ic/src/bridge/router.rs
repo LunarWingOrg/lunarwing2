@@ -2028,7 +2028,10 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    debug!("mission notification receiver lagged by {n}");
+                    warn!(
+                        skipped = n,
+                        "mission notification receiver lagged; notices missed"
+                    );
                 }
             }
         }
@@ -2114,10 +2117,10 @@ pub async fn init_engine(agent: &Agent) -> Result<(), Error> {
         .deliver_pending_outcome_notifications()
         .await
     {
-        Ok(delivered) if !delivered.is_empty() => {
+        Ok(cleared) if !cleared.is_empty() => {
             debug!(
-                "engine v2: delivered {} owed mission outcome notice(s)",
-                delivered.len()
+                missions = cleared.len(),
+                "engine v2: cleared pending outcome notices after broadcast attempts"
             );
         }
         Err(e) => tracing::warn!("engine v2: deliver_pending_outcome_notifications failed: {e}"),
@@ -5089,6 +5092,8 @@ pub struct MissionRunTiming {
 pub struct EngineMissionRun {
     pub thread_id: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<lunarwing_engine::MissionFireSettlement>,
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
@@ -5656,7 +5661,10 @@ pub async fn get_engine_mission_history_by_name(
     Ok(Some(EngineMissionHistory {
         info: mission_to_info(&mission),
         cadence: public_cadence_json(&mission.cadence),
-        runs: threads.iter().map(mission_thread_run).collect(),
+        runs: threads
+            .iter()
+            .map(|thread| mission_thread_run(&mission, thread))
+            .collect(),
     }))
 }
 
@@ -5695,7 +5703,10 @@ fn mission_visible_to(mission: &lunarwing_engine::Mission, user_id: &str) -> boo
 }
 
 /// Render one mission fire as a `routine_history`-shaped run entry.
-fn mission_thread_run(thread: &lunarwing_engine::Thread) -> EngineMissionRun {
+fn mission_thread_run(
+    mission: &lunarwing_engine::Mission,
+    thread: &lunarwing_engine::Thread,
+) -> EngineMissionRun {
     let duration_secs = thread.completed_at.map(|completed| {
         completed
             .signed_duration_since(thread.created_at)
@@ -5704,6 +5715,7 @@ fn mission_thread_run(thread: &lunarwing_engine::Thread) -> EngineMissionRun {
     EngineMissionRun {
         thread_id: thread.id.to_string(),
         status: format!("{:?}", thread.state),
+        settlement: mission.fire_settlement(thread.id),
         started_at: thread.created_at.to_rfc3339(),
         completed_at: thread.completed_at.map(|dt| dt.to_rfc3339()),
         duration_secs,
@@ -8972,7 +8984,7 @@ pub(crate) mod tests {
         let _guard = ENGINE_STATE_TEST_LOCK.lock().await;
         let store = Arc::new(TestStore::new());
         let project = lunarwing_engine::ProjectId::new();
-        seed_mission_with_runs(
+        let id = seed_mission_with_runs(
             &store,
             project,
             "alice",
@@ -8980,6 +8992,18 @@ pub(crate) mod tests {
             "run done",
         )
         .await;
+        let mut mission = store.load_mission(id).await.unwrap().unwrap();
+        mission.metadata = serde_json::json!({
+            "fire_settlements": {
+                (mission.thread_history[0].0.to_string()): {
+                    "terminal": "failed_model", "retry_scheduled": false,
+                    "attempts_spent": 3, "max_retries": 3,
+                    "channels_configured": false, "notice_enqueued": false,
+                    "settled_at": "2027-01-01T15:19:00Z"
+                }
+            }
+        });
+        store.save_mission(&mission).await.unwrap();
 
         let mut state = make_expected_test_state(store.clone());
         state.default_project_id = project;
@@ -8993,6 +9017,10 @@ pub(crate) mod tests {
         assert_eq!(history.info.name, "conversation-insights");
         assert_eq!(history.info.thread_count, 2);
         assert_eq!(history.runs.len(), 2);
+        assert!(history.runs[0].settlement.is_none());
+        let settlement = history.runs[1].settlement.as_ref().unwrap();
+        assert_eq!(settlement.attempts_spent, Some(3));
+        assert!(!settlement.notice_enqueued);
         assert!(history.runs.iter().all(|run| {
             run.result_summary
                 .as_deref()

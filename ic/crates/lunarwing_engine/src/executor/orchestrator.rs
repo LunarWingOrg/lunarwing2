@@ -20,7 +20,6 @@
 
 use std::sync::Arc;
 
-use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Mutex;
 
@@ -38,7 +37,9 @@ use crate::runtime::messaging::{SignalReceiver, ThreadFailureKind, ThreadOutcome
 use crate::traits::effect::{
     EffectExecutor, ThreadExecutionContext, prompt_context_from_thread_messages,
 };
-use crate::traits::llm::{LlmBackend, LlmCallConfig, LlmOutput, ProviderStreamObservation};
+use crate::traits::llm::{
+    LlmBackend, LlmCallConfig, LlmOutput, ProviderStreamObservation, thread_attribution_metadata,
+};
 use crate::traits::store::Store;
 use crate::types::error::{EngineError, ModelFailureKind};
 use crate::types::event::{EventKind, ThreadEvent, summarize_params};
@@ -47,7 +48,7 @@ use crate::types::project::ProjectId;
 use crate::types::provenance::Provenance;
 use crate::types::shared_owner_id;
 use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
-use crate::types::thread::{Thread, ThreadState, ThreadType};
+use crate::types::thread::{Thread, ThreadId, ThreadState, ThreadType};
 
 use super::llm_stream::{LlmStreamDelta, collect_llm_stream};
 use super::loop_engine::RUNTIME_CHECKPOINT_METADATA_KEY;
@@ -891,6 +892,9 @@ async fn handle_llm_complete(
             .unwrap_or_default()
     };
 
+    let thread_id = thread.id;
+    let room_turn = thread.is_room_turn();
+    let mission_id = thread_mission_id(thread);
     let config = LlmCallConfig {
         max_tokens: explicit_config
             .as_ref()
@@ -904,11 +908,11 @@ async fn handle_llm_complete(
             .map(|v| v as f32),
         force_text,
         depth: thread.config.depth,
-        metadata: HashMap::new(),
+        // WI#1343: attribute the call to this thread (and its mission, when
+        // the record carries one) so host-side LLM failure logs name the
+        // thread instead of leaving operators to guess by timestamp.
+        metadata: thread_attribution_metadata(thread_id, mission_id.as_deref()),
     };
-
-    let thread_id = thread.id;
-    let room_turn = thread.is_room_turn();
 
     // Acquire and collect the stream as one cancellable unit. Returning `None`
     // drops this future, which owns and drops the acquisition future or the
@@ -982,10 +986,29 @@ async fn handle_llm_complete(
             LlmHostCallOutcome::Finished(llm_output_result(output, total_tokens, &observations))
         }
         Some((Err(error), observations, emitted_text)) => {
-            LlmHostCallOutcome::Finished(llm_error_result(error, !emitted_text, &observations))
+            LlmHostCallOutcome::Finished(llm_error_result(
+                error,
+                !emitted_text,
+                &observations,
+                thread_id,
+                mission_id.as_deref(),
+            ))
         }
         None => LlmHostCallOutcome::Cancelled,
     }
+}
+
+/// The mission that owns `thread`, read from the record's own metadata.
+///
+/// Mission threads carry the id from spawn (WI#1343); every other thread
+/// flavor has none, and a thread whose metadata is not an object or holds a
+/// non-string value simply reports no mission.
+fn thread_mission_id(thread: &Thread) -> Option<String> {
+    thread
+        .metadata
+        .get(crate::runtime::mission::MISSION_ID_THREAD_METADATA_KEY)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 fn llm_output_result(
@@ -1045,6 +1068,8 @@ fn llm_error_result(
     error: EngineError,
     retry_safe: bool,
     observations: &[ProviderStreamObservation],
+    thread_id: ThreadId,
+    mission_id: Option<&str>,
 ) -> ExtFunctionResult {
     let kind = match error {
         EngineError::Llm { kind, .. } => kind,
@@ -1057,7 +1082,15 @@ fn llm_error_result(
     } else {
         observation_context(observations)
     };
-    tracing::warn!(failure_kind = %kind, "model request failed after provider recovery");
+    // WI#1343: name the thread (and its mission, when it has one) so an
+    // operator can attribute the failure instead of reconstructing it by
+    // timestamp adjacency. Both ids render unquoted so they are greppable.
+    tracing::warn!(
+        failure_kind = %kind,
+        thread_id = %thread_id,
+        mission_id = %mission_id.unwrap_or("none"),
+        "model request failed after provider recovery"
+    );
     ExtFunctionResult::Return(json_to_monty(&serde_json::json!({
         "type": "model_error",
         "kind": kind.as_str(),
@@ -3298,8 +3331,12 @@ fn extract_u64_kwarg(kwargs: &[(MontyObject, MontyObject)], name: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_test::traced_test;
+
     use crate::runtime::messaging::{ThreadSignal, signal_channel};
-    use crate::traits::llm::{LlmStream, LlmStreamChunk};
+    use crate::traits::llm::{
+        LlmStream, LlmStreamChunk, MISSION_ID_METADATA_KEY, THREAD_ID_METADATA_KEY,
+    };
     use crate::types::capability::{ActionDef, CapabilityLease, EffectType, GrantedActions};
     use crate::types::memory::{DocType, MemoryDoc};
     use crate::types::message::{MessageRole, TransientContentPart};
@@ -8531,5 +8568,226 @@ FINAL(
 )
 "#
         ));
+    }
+
+    // ── WI#1343 model-failure attribution ──────────────────────
+
+    /// An LLM whose stream fails with the corruption class the 2027-01-01
+    /// digest incident hit, after provider recovery was already exhausted.
+    struct CorruptionFailingLlm;
+
+    #[async_trait::async_trait]
+    impl LlmBackend for CorruptionFailingLlm {
+        async fn complete(
+            &self,
+            _: &[ThreadMessage],
+            _: &[crate::types::capability::ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmOutput, EngineError> {
+            Err(EngineError::Llm {
+                kind: ModelFailureKind::ReplArgumentCorruption,
+                reason: "repl arguments rejected before execution".into(),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _: &[ThreadMessage],
+            _: &[crate::types::capability::ActionDef],
+            _: &LlmCallConfig,
+        ) -> Result<LlmStream<'a>, EngineError> {
+            Err(EngineError::Llm {
+                kind: ModelFailureKind::ReplArgumentCorruption,
+                reason: "repl arguments rejected before execution".into(),
+            })
+        }
+
+        fn model_name(&self) -> &str {
+            "corruption-failing"
+        }
+    }
+
+    /// Acceptance: the orchestrator's `model request failed after provider
+    /// recovery` WARN carries `thread_id` (and `mission_id` for a mission
+    /// thread). Before WI#1343 neither field was in scope at that call site,
+    /// so an operator could only reconstruct the victim by timestamp.
+    #[tokio::test]
+    #[traced_test]
+    async fn model_failure_warn_names_thread_and_mission() {
+        let mut thread = Thread::new(
+            "digest",
+            ThreadType::Mission,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig::default(),
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        let mission_id = "c819686e-0000-4000-8000-000000000002";
+        thread.metadata = serde_json::json!({
+            crate::runtime::mission::MISSION_ID_THREAD_METADATA_KEY: mission_id,
+        });
+        let thread_id = thread.id.to_string();
+
+        let llm: Arc<dyn LlmBackend> = Arc::new(CorruptionFailingLlm);
+        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
+        let leases = Arc::new(LeaseManager::new());
+        let policy = Arc::new(PolicyEngine::new());
+        let (_signal_tx, mut signal_rx) = signal_channel(16);
+
+        // The orchestrator may or may not settle depending on its recovery
+        // budget; the attribution is asserted on the log either way.
+        let _ = execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut thread,
+            &llm,
+            &effects,
+            &leases,
+            &policy,
+            &mut signal_rx,
+            &CancellationToken::new(),
+            None,
+            None,
+            None,
+            &serde_json::json!({}),
+        )
+        .await;
+
+        logs_assert(|lines: &[&str]| {
+            let matches: Vec<&&str> = lines
+                .iter()
+                .filter(|line| {
+                    line.contains(" WARN ")
+                        && line.contains("model request failed after provider recovery")
+                        && line.contains(&format!("thread_id={thread_id}"))
+                        && line.contains(&format!("mission_id={mission_id}"))
+                })
+                .collect();
+            if matches.is_empty() {
+                return Err(format!(
+                    "no model-failure WARN carried thread_id={thread_id} and \
+                     mission_id={mission_id}; lines: {lines:?}"
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    /// A non-mission thread has no owning mission: the field must still be
+    /// present and say `none`, so "no mission" is distinguishable from a
+    /// missing field on an older build.
+    #[tokio::test]
+    #[traced_test]
+    async fn model_failure_warn_reports_no_mission_for_foreground_threads() {
+        let mut thread = Thread::new(
+            "chat",
+            ThreadType::Foreground,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig::default(),
+        );
+        thread.transition_to(ThreadState::Running, None).unwrap();
+        let thread_id = thread.id.to_string();
+
+        let llm: Arc<dyn LlmBackend> = Arc::new(CorruptionFailingLlm);
+        let effects: Arc<dyn EffectExecutor> = Arc::new(EmptyEffects);
+        let leases = Arc::new(LeaseManager::new());
+        let policy = Arc::new(PolicyEngine::new());
+        let (_signal_tx, mut signal_rx) = signal_channel(16);
+
+        let _ = execute_orchestrator(
+            DEFAULT_ORCHESTRATOR,
+            &mut thread,
+            &llm,
+            &effects,
+            &leases,
+            &policy,
+            &mut signal_rx,
+            &CancellationToken::new(),
+            None,
+            None,
+            None,
+            &serde_json::json!({}),
+        )
+        .await;
+
+        logs_assert(|lines: &[&str]| {
+            let matches: Vec<&&str> = lines
+                .iter()
+                .filter(|line| {
+                    line.contains(" WARN ")
+                        && line.contains("model request failed after provider recovery")
+                        && line.contains(&format!("thread_id={thread_id}"))
+                        && line.contains("mission_id=none")
+                })
+                .collect();
+            if matches.is_empty() {
+                return Err(format!(
+                    "no model-failure WARN carried thread_id={thread_id} and mission_id=none; \
+                     lines: {lines:?}"
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    /// The attribution metadata handed to the provider must name this thread
+    /// and its mission — that is what the host-side rejection log reads.
+    #[test]
+    fn attribution_metadata_names_thread_and_mission() {
+        let metadata = thread_attribution_metadata("thread-1", Some("mission-1"));
+        assert_eq!(
+            metadata.get(THREAD_ID_METADATA_KEY).map(String::as_str),
+            Some("thread-1")
+        );
+        assert_eq!(
+            metadata.get(MISSION_ID_METADATA_KEY).map(String::as_str),
+            Some("mission-1")
+        );
+
+        let no_mission = thread_attribution_metadata("thread-1", None);
+        assert_eq!(
+            no_mission.get(THREAD_ID_METADATA_KEY).map(String::as_str),
+            Some("thread-1")
+        );
+        assert!(
+            !no_mission.contains_key(MISSION_ID_METADATA_KEY),
+            "a thread with no mission must not invent one"
+        );
+
+        let blank_mission = thread_attribution_metadata("thread-1", Some(""));
+        assert!(
+            !blank_mission.contains_key(MISSION_ID_METADATA_KEY),
+            "an empty mission id is no attribution"
+        );
+    }
+
+    /// The mission id comes only from the thread record's own reserved key.
+    #[test]
+    fn thread_mission_id_reads_only_the_reserved_key() {
+        let mut thread = Thread::new(
+            "goal",
+            ThreadType::Mission,
+            ProjectId::new(),
+            "test-user",
+            ThreadConfig::default(),
+        );
+        assert_eq!(thread_mission_id(&thread), None);
+
+        thread.metadata = serde_json::json!({ "mission": "not-the-reserved-key" });
+        assert_eq!(thread_mission_id(&thread), None);
+
+        thread.metadata = serde_json::json!({
+            crate::runtime::mission::MISSION_ID_THREAD_METADATA_KEY: 42,
+        });
+        assert_eq!(
+            thread_mission_id(&thread),
+            None,
+            "a non-string value is no attribution"
+        );
+
+        thread.metadata = serde_json::json!({
+            crate::runtime::mission::MISSION_ID_THREAD_METADATA_KEY: "mission-1",
+        });
+        assert_eq!(thread_mission_id(&thread).as_deref(), Some("mission-1"));
     }
 }

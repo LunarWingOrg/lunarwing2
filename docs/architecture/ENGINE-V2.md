@@ -1305,10 +1305,9 @@ input state and the `settled_stop_abort_heal_*` tests pin the recovery.
 Markers written in the opposite order by older builds can still pair a live
 marker with a recorded key; the sweep releases that stale key before
 re-arming.
-The shutdown-time "retry scheduled" broadcast has no live consumer, so the
-marker records the notice as undelivered and the boot sweep emits it once
-when re-arming, acknowledging the delivery on the marker itself (the same
-pattern as the WI#301 acknowledgement). A non-retry outcome settling in the
+During shutdown, a retry with configured channels carries `notified: false`
+on its marker. The boot sweep attempts the broadcast when re-arming and
+acknowledges that attempt on the marker. A non-retry outcome settling in the
 same window — a completion, MaxIterations, budget exhaustion, or an
 exhausted retry chain — has no marker to carry that flag, so the owed
 notice is stamped on the mission row as `pending_outcome_notification`
@@ -1323,6 +1322,75 @@ rejects it, the notice is handed back via
 recorded as delivered. `Channel::broadcast`'s trait default is an explicit
 `MissingRoutingTarget` error, so a channel with no override never reports
 silent acceptance.
+
+**With `notify_channels=[]` (the default), check the logs or mission history
+for failures (WI#1343).** The engine skips both the outcome broadcast and
+the `pending_outcome_notification` stamp, even during shutdown. A restart
+cannot produce a notice for that fire. Configure at least one channel to
+receive outcome notices. Any digest or other message the mission sends
+itself is a separate action.
+
+The outcome watcher logs a settlement after the initial mission save:
+
+| Condition | Level | Message |
+|---|---|---|
+| Failure, active stop or max iterations with an error notice, no retry planned, no channel | `ERROR` | `mission fire failed with no retry planned and no notification channel; outcome notice skipped` |
+| Final notice with configured channels, shutdown or no subscriber | `WARN` | `mission fire settled without enqueueing its outcome notice; deferring to the boot sweep` |
+| Successful response, no channel configured | `WARN` | `mission fire settled with no notification channel; outcome notice skipped` |
+| Anything else | `INFO` | `mission fire settled` |
+
+Each line carries `mission_id`, `thread_id`, `terminal`, `retry_scheduled`,
+`max_retries`, `channels_configured`, `notice_enqueued` and, when known,
+`attempts_spent`. The `terminal` spelling is stable: `completed`,
+`completed_silent`, `stopped`, `max_iterations`, `gate_paused`, or
+`failed_<kind>` (`failed_model`, `failed_no_progress`,
+`failed_consecutive_errors`, `failed_budget_exhausted`, `failed_interrupted`,
+`failed_orchestrator`, `failed_unknown`).
+
+`notice_enqueued=true` means the in-process broadcast bus accepted the
+outcome notice at settlement. A lagging subscriber can miss the notice;
+the bridge logs a `skipped` count at WARN. If every channel rejects the
+notice, the bridge can leave a pending notice for the same thread.
+Rejection and boot-time rebroadcast leave the original `notice_enqueued`
+value unchanged. Channel acceptance and receipt of a mission's own output
+remain unknown from this record.
+
+If the mission cannot be loaded or the initial save fails, the watcher logs
+`mission_id`, `thread_id`, `terminal` and `stage` (`load_mission` or
+`save_mission`). A lost join reports `stage=join_thread` and
+`terminal=outcome_unknown`: even a subsequent successful lookup of the
+retry counter cannot recover the outcome. The watcher logs a lost join at
+WARN if it plans a retry, otherwise at ERROR. These diagnostics omit store
+errors and model output. A failed initial save produces an immediate ERROR
+and stops processing before a broadcast or retry marker write. A lost
+join or failed initial save leaves no new settlement record.
+
+`mission fired` carries `attempt`. `mission retry scheduled` reports the
+retry plan after the mission save; check `mission retry fired` or
+`mission retry bypassed` for what happened next. The default cap permits
+the initial fire plus three retries. Three fires alone cannot establish
+exhaustion or retrospectively attribute an earlier warning to a thread.
+
+`mission_history` and the Engine V2 fallback of `routine_history` expose
+`runs[].settlement` for the corresponding thread of the visible mission.
+The mission row's `fire_settlements` map holds up to 50 records, each with
+`terminal`, `retry_scheduled`, `attempts_spent`, `max_retries`,
+`channels_configured`, `notice_enqueued` and `settled_at`. An unreadable
+attempt count is `null`. The settlement is `null` when no usable record
+exists, including older runs and evicted entries. Recording is best-effort:
+a failed history save leaves the earlier mission update intact.
+
+Host-side LLM failures name their victim as well. The
+`Rejected corrupted REPL arguments before execution` WARN
+(`llm/stream_integrity.rs`) and the orchestrator's
+`model request failed after provider recovery` WARN both carry `thread_id`
+and `mission_id`, read from the observational attribution the engine stamps
+into `LlmCallConfig::metadata` (`lunarwing_thread_id`,
+`lunarwing_mission_id`). A request built outside the engine's executor logs
+`none` for both rather than omitting the fields. The attribution never
+reaches a provider wire payload and never joins a response-cache key, so it
+cannot fragment the cache per thread.
+
 A run that finished during the shutdown window has its real outcome
 recorded too. A run that does not settle within the grace cannot have its
 thread row written (its own final save lands during teardown), so the
@@ -1567,10 +1635,10 @@ ownership (own or shared-owner) after the store load, returning
 the newest fires from the mission's `thread_history`
 (default 10, clamp 1-50) in the `routine_history` result shape: per-run
 status, `started_at`/`completed_at`, `duration_secs`, a char-safe
-200-character result summary from the last assistant message, and
-`tokens_used`, plus `total_runs`, `last_fired_at`, and `never_fired` at the
-top level. `routine_history` itself is now in the bridge's v1-only tool
-list, so a v2 thread that asks for a name which shadows both registries
+200-character result summary from the last assistant message, `tokens_used`
+and `settlement` (WI#1343), plus `total_runs`, `last_fired_at`, and
+`never_fired` at the top level. `routine_history` itself is now in the
+bridge's v1-only tool list, so a v2 thread that asks for a name which shadows both registries
 gets an honest "use mission_history" error instead of silently returning
 the v1 object's history for a same-named routine.
 

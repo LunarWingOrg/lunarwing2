@@ -505,7 +505,7 @@ impl EffectBridgeAdapter {
                 break;
             }
             if let Ok(Some(thread)) = mgr.load_thread(*tid).await {
-                runs.push(Self::mission_run_entry(&thread));
+                runs.push(Self::mission_run_entry(&mission, &thread));
             }
         }
 
@@ -569,7 +569,10 @@ impl EffectBridgeAdapter {
     }
 
     /// Render one mission fire as a `routine_history`-shaped run entry.
-    fn mission_run_entry(thread: &lunarwing_engine::Thread) -> serde_json::Value {
+    fn mission_run_entry(
+        mission: &lunarwing_engine::Mission,
+        thread: &lunarwing_engine::Thread,
+    ) -> serde_json::Value {
         let duration_secs = thread.completed_at.map(|completed| {
             completed
                 .signed_duration_since(thread.created_at)
@@ -583,6 +586,7 @@ impl EffectBridgeAdapter {
             "completed_at": thread.completed_at.map(|dt| dt.to_rfc3339()),
             "duration_secs": duration_secs,
             "status": format!("{:?}", thread.state),
+            "settlement": mission.fire_settlement(thread.id),
             "result_summary": thread
                 .messages
                 .iter()
@@ -2451,7 +2455,7 @@ fn mission_update_def() -> ActionDef {
 fn mission_history_def() -> ActionDef {
     ActionDef {
         name: "mission_history".into(),
-        description: "View the execution history of a mission or routine: recent fires with status, duration, and result summaries. Resolves Engine V2 mission names (as shown by mission_list).".into(),
+        description: "View the execution history of a mission or routine: recent fires with status, duration, result summaries and available settlement details. Resolves Engine V2 mission names (as shown by mission_list). notice_enqueued records bus acceptance; channel delivery is unconfirmed.".into(),
         parameters_schema: serde_json::json!({
             "type": "object",
             "properties": {
@@ -8216,6 +8220,17 @@ FINAL(("callable" if info["callable"] else "not-callable") + "|" + missions[0]["
             fired_at += chrono::Duration::hours(1);
         }
         mission.last_fired_at = Some(fired_at);
+        mission.metadata = serde_json::json!({
+            "fire_settlements": {
+                (mission.thread_history[1].0.to_string()): {
+                    "terminal": "completed", "retry_scheduled": false,
+                    "attempts_spent": 2, "max_retries": 3,
+                    "channels_configured": true, "notice_enqueued": true,
+                    "settled_at": "2027-01-01T15:19:00Z",
+                    "response": "private notice body"
+                }
+            }
+        });
         store.save_mission(&mission).await.expect("save mission");
 
         let result = adapter
@@ -8247,6 +8262,11 @@ FINAL(("callable" if info["callable"] else "not-callable") + "|" + missions[0]["
             .expect("runs array");
         assert_eq!(runs.len(), 2);
         // Newest first.
+        assert_eq!(runs[0]["settlement"]["terminal"], "completed");
+        assert_eq!(runs[0]["settlement"]["attempts_spent"], 2);
+        assert_eq!(runs[0]["settlement"]["notice_enqueued"], true);
+        assert!(runs[0]["settlement"].get("response").is_none());
+        assert!(runs[1]["settlement"].is_null());
         assert_eq!(
             runs[0].get("result_summary").and_then(|v| v.as_str()),
             Some("second run summary")

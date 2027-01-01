@@ -366,6 +366,61 @@ impl MissionRetryPolicy {
     }
 }
 
+pub(crate) const FIRE_SETTLEMENT_KEY: &str = "fire_settlements";
+
+/// Stable, content-free classifications shared by logs and mission history.
+/// A gate pause is resumable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionFireTerminal {
+    Completed,
+    CompletedSilent,
+    Stopped,
+    MaxIterations,
+    FailedModel,
+    FailedNoProgress,
+    FailedConsecutiveErrors,
+    FailedBudgetExhausted,
+    FailedInterrupted,
+    FailedOrchestrator,
+    FailedUnknown,
+    GatePaused,
+}
+
+impl MissionFireTerminal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::CompletedSilent => "completed_silent",
+            Self::Stopped => "stopped",
+            Self::MaxIterations => "max_iterations",
+            Self::FailedModel => "failed_model",
+            Self::FailedNoProgress => "failed_no_progress",
+            Self::FailedConsecutiveErrors => "failed_consecutive_errors",
+            Self::FailedBudgetExhausted => "failed_budget_exhausted",
+            Self::FailedInterrupted => "failed_interrupted",
+            Self::FailedOrchestrator => "failed_orchestrator",
+            Self::FailedUnknown => "failed_unknown",
+            Self::GatePaused => "gate_paused",
+        }
+    }
+}
+
+/// Snapshot at settlement. Only these fields may appear in run history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionFireSettlement {
+    pub terminal: MissionFireTerminal,
+    /// A retry was planned; its eventual firing is a separate event.
+    pub retry_scheduled: bool,
+    /// Unknown if the thread record could not be read.
+    pub attempts_spent: Option<u32>,
+    pub max_retries: u32,
+    pub channels_configured: bool,
+    /// The bus accepted the outcome notice. Channel acceptance is unknown.
+    pub notice_enqueued: bool,
+    pub settled_at: DateTime<Utc>,
+}
+
 /// Persisted retry state riding the failing mission thread's metadata
 /// (work item #188). The outcome processor writes it onto the failed
 /// thread; the in-memory retry sleep and the post-restart sweep read it
@@ -383,13 +438,9 @@ pub struct RetryState {
     /// persisted so the sweep and diagnostics can tell attempts apart.
     #[serde(default)]
     pub lineage: Vec<u32>,
-    /// Whether the "retry scheduled" notice for this marker was delivered to
-    /// a notification receiver (WI#276 review): a marker persisted during
-    /// daemon shutdown is written with `false` because the broadcast
-    /// consumer is already gone, so the post-restart sweep re-arms the retry
-    /// AND emits the notice itself, then acknowledges the flag. Markers
-    /// written by older builds deserialize as `false` and get one truthful
-    /// boot-time notice.
+    /// Boot bookkeeping (WI#276): false when the sweep still owes a retry
+    /// notice. True includes an empty channel list and a best-effort broadcast
+    /// attempt; it cannot establish receipt. Older markers default to false.
     #[serde(default)]
     pub notified: bool,
 }
@@ -458,6 +509,16 @@ pub fn trigger_dedup_key(payload: &serde_json::Value) -> Option<String> {
 }
 
 impl Mission {
+    /// Look up just this run's typed settlement. Missing, older or malformed
+    /// records leave the run visible with no settlement details.
+    pub fn fire_settlement(&self, thread_id: ThreadId) -> Option<MissionFireSettlement> {
+        let record = self
+            .metadata
+            .get(FIRE_SETTLEMENT_KEY)?
+            .get(thread_id.0.to_string())?;
+        MissionFireSettlement::deserialize(record).ok()
+    }
+
     /// Old persisted missions predate `last_fired_at`; history is also evidence
     /// of a fire. A missing timestamp alone must not be reported as never fired.
     pub fn has_fired(&self) -> bool {
@@ -596,6 +657,39 @@ impl Mission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_reads_only_typed_settlement_fields_for_the_requested_thread() {
+        let mut mission = Mission::new(
+            ProjectId::new(),
+            "owner",
+            "digest",
+            "goal",
+            MissionCadence::Manual,
+        );
+        let thread = ThreadId::new();
+        let key = thread.0.to_string();
+        assert!(mission.fire_settlement(thread).is_none());
+        let record = serde_json::json!({
+            "terminal": "failed_model", "retry_scheduled": false, "attempts_spent": null,
+            "max_retries": 3, "channels_configured": true, "notice_enqueued": true,
+            "settled_at": "2027-01-01T15:19:00Z"
+        });
+        mission.metadata[FIRE_SETTLEMENT_KEY][&key] = record.clone();
+        mission.metadata[FIRE_SETTLEMENT_KEY][&key]["response"] = "private body".into();
+        assert_eq!(serde_json::json!(mission.fire_settlement(thread)), record);
+        assert!(mission.fire_settlement(ThreadId::new()).is_none());
+
+        // Neither an untrusted terminal value nor the old, ambiguous delivery
+        // field may become a claim about this run.
+        mission.metadata[FIRE_SETTLEMENT_KEY][&key]["terminal"] = "private body".into();
+        assert!(mission.fire_settlement(thread).is_none());
+        let mut legacy = record;
+        legacy.as_object_mut().unwrap().remove("notice_enqueued");
+        legacy["notice_delivered"] = true.into();
+        mission.metadata[FIRE_SETTLEMENT_KEY][&key] = legacy;
+        assert!(mission.fire_settlement(thread).is_none());
+    }
 
     #[test]
     fn usable_webhook_secret_rejects_unpresentable_values() {
