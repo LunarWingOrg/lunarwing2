@@ -1295,6 +1295,11 @@ impl HybridStore {
             error_kind: diagnosis.error_kind.to_owned(),
             field: diagnosis.field.to_owned(),
             missing_field: diagnosis.missing_field.to_owned(),
+            absent_required_fields: diagnosis
+                .absent_required_fields
+                .iter()
+                .map(|field| (*field).to_owned())
+                .collect(),
             line: diagnosis.position.0,
             column: diagnosis.position.1,
             content_bytes: content.len(),
@@ -1508,6 +1513,7 @@ impl HybridStore {
                                 error_kind: parse_error_kind(&e),
                                 field: mission_parse_field(&raw, &e).unwrap_or("unknown"),
                                 missing_field: mission_missing_field(&e).unwrap_or("unknown"),
+                                absent_required_fields: mission_absent_required_fields(&raw),
                                 position: (e.line(), e.column()),
                                 quarantine_path: quarantine,
                             };
@@ -1517,6 +1523,7 @@ impl HybridStore {
                                 error_kind = %diagnosis.error_kind,
                                 field = diagnosis.field,
                                 missing_field = diagnosis.missing_field,
+                                absent_required_fields = ?diagnosis.absent_required_fields,
                                 content_bytes = doc.content.len(),
                                 quarantine = ?diagnosis.quarantine_path,
                                 line = e.line(),
@@ -1547,6 +1554,7 @@ impl HybridStore {
                             error_kind: parse_error_kind(&e),
                             field: "unknown",
                             missing_field: "unknown",
+                            absent_required_fields: Vec::new(),
                             position: (e.line(), e.column()),
                             quarantine_path: quarantine,
                         };
@@ -2000,6 +2008,9 @@ struct MissionQuarantineDiagnosis {
     error_kind: &'static str,
     field: &'static str,
     missing_field: &'static str,
+    /// Required top-level fields the document omits, so a repair of `field`
+    /// alone is known up front to be insufficient.
+    absent_required_fields: Vec<&'static str>,
     position: (usize, usize),
     quarantine_path: Option<String>,
 }
@@ -2038,6 +2049,10 @@ struct MissionQuarantineAlert {
     error_kind: String,
     field: String,
     missing_field: String,
+    /// Required top-level fields the quarantined document omits. Empty when
+    /// the document carries every one of them; a non-empty list means
+    /// repairing `field` alone leaves the record unparseable.
+    absent_required_fields: Vec<String>,
     line: usize,
     column: usize,
     content_bytes: usize,
@@ -2137,6 +2152,42 @@ const MISSION_SCHEMA_FIELDS: &[&str] = &[
     "backoff_multiplier",
     "max_delay_secs",
 ];
+
+/// Top-level `Mission` fields with no `#[serde(default)]` (WI#1185).
+///
+/// A stored record that omits one of these cannot deserialize whatever else an
+/// operator repairs, so the boot scan reports the whole set instead of only the
+/// first one serde happens to stop at. The list mirrors the type; the
+/// `mission_required_fields_are_allowlisted_and_match_the_schema` test pins it
+/// against a serialized mission, so a field that gains or loses a default
+/// fails at review time rather than silently changing this diagnosis.
+const MISSION_REQUIRED_FIELDS: &[&str] = &[
+    "id",
+    "project_id",
+    "name",
+    "goal",
+    "status",
+    "cadence",
+    "created_at",
+    "updated_at",
+];
+
+/// Required top-level `Mission` fields the stored document does not carry.
+///
+/// [`mission_missing_field`] names only the first field serde stops at, and
+/// [`mission_parse_field`] skips absent fields entirely, so neither tells an
+/// operator whether repairing the reported field is enough to make the record
+/// load. Only schema names are returned — never stored content.
+fn mission_absent_required_fields(raw: &serde_json::Value) -> Vec<&'static str> {
+    let Some(stored) = raw.as_object() else {
+        return Vec::new();
+    };
+    MISSION_REQUIRED_FIELDS
+        .iter()
+        .copied()
+        .filter(|field| !stored.contains_key(*field))
+        .collect()
+}
 
 /// An allowlisted missing-field name from a data error, safe to expose.
 ///
@@ -3374,6 +3425,64 @@ mod tests {
     }
 
     #[test]
+    fn mission_absent_required_fields_matches_the_schema() {
+        // WI#1185: the absent-field diagnosis is only worth acting on if it
+        // agrees with the type. Pin every required name against a serialized
+        // mission (a required field always serializes; one that gained a
+        // default is still serialized here, so the list is checked from the
+        // other side by the deserialization below) and against a document
+        // that omits them.
+        let mut complete = baseline_mission_value();
+        assert!(
+            mission_absent_required_fields(&complete).is_empty(),
+            "a complete mission document omits no required field"
+        );
+        for field in MISSION_REQUIRED_FIELDS {
+            assert!(
+                complete.get(*field).is_some(),
+                "required field {field} must exist on a serialized mission"
+            );
+        }
+
+        let object = complete
+            .as_object_mut()
+            .expect("mission should be an object");
+        for field in ["id", "cadence", "created_at"] {
+            object.remove(field);
+        }
+        assert_eq!(
+            mission_absent_required_fields(&complete),
+            vec!["id", "cadence", "created_at"],
+            "every omitted required field is reported, not just the first"
+        );
+
+        // The list must stay a subset of the schema allowlist, so nothing it
+        // prints can name stored content.
+        for field in MISSION_REQUIRED_FIELDS {
+            assert!(
+                MISSION_SCHEMA_FIELDS.contains(field),
+                "required field {field} must be allowlisted"
+            );
+        }
+
+        // A document that is not an object has no top-level fields to report.
+        assert!(mission_absent_required_fields(&serde_json::json!([1, 2, 3])).is_empty());
+
+        // Pin against the type: a document carrying only the required fields
+        // must deserialize, so a field added without a default breaks this
+        // test instead of silently changing what the diagnosis reports.
+        let mut required_only = baseline_mission_value();
+        let object = required_only
+            .as_object_mut()
+            .expect("mission should be an object");
+        object.retain(|key, _| MISSION_REQUIRED_FIELDS.contains(&key.as_str()));
+        assert!(
+            serde_json::from_value::<Mission>(required_only).is_ok(),
+            "a document with only the required fields must still load"
+        );
+    }
+
+    #[test]
     fn parse_error_kind_is_static_and_never_quotes_the_value() {
         // NY-18: the Display text of a serde error quotes the stored value on
         // a data mismatch. The classify() class does not, which is why it is
@@ -4099,6 +4208,11 @@ mod tests {
             alert["line"].as_u64().is_some_and(|line| line > 0),
             "the alert must carry a real source position: {alert}"
         );
+        assert_eq!(
+            alert["absent_required_fields"],
+            serde_json::json!([]),
+            "a complete document reports no absent required field"
+        );
 
         logs_assert(|lines: &[&str]| {
             assert_logged_at(
@@ -4109,6 +4223,113 @@ mod tests {
                     &path,
                     &alert_path,
                     "boots_quarantined=1",
+                ],
+            )?;
+            assert_no_log_carries_at_or_above(lines, "not-a-cadence", "WARN")?;
+            assert_no_log_carries_at_or_above(lines, "private goal text", "WARN")
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn quarantined_mission_without_an_id_names_every_absent_required_field() {
+        // WI#1185: a record whose `id` is absent reports `mission_id=unknown`
+        // and `field="cadence"`, which reads like a cadence-only repair. The
+        // alert must say up front that `id` is missing too, so an operator
+        // does not repair the cadence and get a second quarantined record.
+        let (db, _temp_dir) = crate::testing::test_db().await;
+        let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-absent", db));
+        let store = HybridStore::new(Some(Arc::clone(&workspace)));
+        let project = Project::new("test-user", "absent project", "test");
+        let mission = Mission::new(
+            project.id,
+            "test-user",
+            "safetylayer-watch",
+            "private goal text",
+            lunarwing_engine::MissionCadence::Manual,
+        );
+        store.save_project(&project).await.expect("save project");
+        store.save_mission(&mission).await.expect("save mission");
+
+        let path = mission_path(
+            &store.project_slug(project.id).await,
+            &mission.name,
+            mission.id,
+        );
+        let mut raw: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&path)
+                .await
+                .expect("read mission")
+                .content,
+        )
+        .expect("mission json");
+        raw.as_object_mut()
+            .expect("mission should be an object")
+            .remove("id");
+        raw["cadence"] = serde_json::json!("not-a-cadence");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("corrupt mission");
+
+        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
+        reloaded
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+
+        let alert: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&mission_quarantine_alert_path(&path))
+                .await
+                .expect("read quarantine alert")
+                .content,
+        )
+        .expect("alert json");
+        assert_eq!(alert["mission_id"], "unknown");
+        assert_eq!(alert["field"], "cadence");
+        assert_eq!(alert["absent_required_fields"], serde_json::json!(["id"]));
+
+        // Repairing the reported field alone must not load the record: the
+        // alert has to keep standing with the remaining absent field.
+        raw["cadence"] = serde_json::json!("Manual");
+        workspace
+            .write(&path, &raw.to_string())
+            .await
+            .expect("repair cadence only");
+        let repaired_cadence = HybridStore::new(Some(Arc::clone(&workspace)));
+        repaired_cadence
+            .load_state_from_workspace()
+            .await
+            .expect("reload engine state");
+        assert!(
+            repaired_cadence
+                .load_mission(mission.id)
+                .await
+                .expect("load mission")
+                .is_none(),
+            "a record without an id must not load"
+        );
+        let second: serde_json::Value = serde_json::from_str(
+            &workspace
+                .read_primary(&mission_quarantine_alert_path(&path))
+                .await
+                .expect("read quarantine alert")
+                .content,
+        )
+        .expect("alert json");
+        assert_eq!(second["kind"], "mission.quarantined");
+        assert_eq!(second["absent_required_fields"], serde_json::json!(["id"]));
+
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "dropping mission: failed to parse",
+                    "absent_required_fields=[\"id\"]",
                 ],
             )?;
             assert_no_log_carries_at_or_above(lines, "not-a-cadence", "WARN")?;
