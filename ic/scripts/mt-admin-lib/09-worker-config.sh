@@ -4401,23 +4401,25 @@ worker_runtime_smoke() {  # <tenant> [opencode2]
 
 # ── WI#1336: worker image identity audit ─────────────────────────────────────
 #
-# #1336 asks whether a promoted worker image is actually the one a tenant's
-# lane serves. Nothing answered that read-only: `status` reports the revision
-# of the image in the tenant STORE, and `worker-listeners` reports binds, so a
-# container still created from a pre-promotion image read as healthy. Every
-# identity field this audit prints is the one the review notes asked for
-# (running task image ID, its source revision and toolchain profile, the
-# upstream pin where the lane records one) plus the effective model, which is
-# reported separately because an override-only model edit can recreate the
-# same pair on its own (WI#1321 F1) and would otherwise leave two explanations
-# for a recovery.
+# #1336 asks whether a promoted worker image is the one a tenant's lane
+# actually serves. Nothing answered that read-only: `status` reports the
+# revision of the image in the tenant STORE and `worker-listeners` reports
+# binds, so a container still created from a pre-promotion image read as
+# healthy.
+#
+# Identity is read from the RUNNING container's image ID, not from the store
+# tag: a tag is what is available, an image ID is what ran, and only the second
+# answers the question. The effective model is printed next to the image but
+# never folded into the verdict, because an override-only model edit recreates
+# the same pair on its own (WI#1321 F1) and would otherwise leave two
+# explanations for a recovery.
 #
 # Read-only by construction: it inspects and prints, and never tags, removes,
 # starts or stops anything. Promotion stays an explicit operator step.
 
-# One label of a tenant-store image, sanitized; "unknown" when absent. Never a
-# credential: these labels are commit ids, pins and profile flags.
-_worker_image_label() {  # <tenant> <image ref> <label>
+# One label of a tenant-store image (ref or ID), sanitized; "unknown" when
+# absent. Never a credential: these labels are commit ids, pins and flags.
+_worker_image_label() {  # <tenant> <image ref or id> <label>
   local name="$1" image="$2" label="$3" value
   value="$(_ctr "$name" image inspect \
     --format "{{index .Labels \"$label\"}}" "$image" 2>/dev/null || true)"
@@ -4429,8 +4431,8 @@ _worker_image_label() {  # <tenant> <image ref> <label>
 }
 
 # The image ID a tenant container was actually created from. An inspect failure
-# prints nothing and returns non-zero, so a caller can tell "no container" from
-# "cannot read the container" instead of reading an empty string as a match.
+# returns non-zero so a caller can tell "no container" from "cannot read the
+# container" instead of reading an empty string as a match.
 _worker_container_image_id() {  # <tenant> <container>
   local name="$1" container="$2" image_id
   image_id="$(_ctr_inspect "$name" -f '{{.Image}}' "$container" 2>/dev/null)" || return 1
@@ -4438,31 +4440,8 @@ _worker_container_image_id() {  # <tenant> <container>
   printf '%s' "$image_id"
 }
 
-# The lane's effective model, read tenant-side from the override file
-# (WI#390: root never opens the tenant-writable path). Reported next to the
-# image identity and never folded into a verdict.
-#
-# Only pebble's override is read: configure-pebble is the one lane whose model
-# lives in its own override file (PEBBLE_MODEL in pebble.env), and it is the
-# lane #1336 tracks. Every other lane is reported as "not read", so an absent
-# value is never printed as a confirmed default.
-_worker_effective_model() {  # <tenant> <lane>
-  local name="$1" lane="$2" override_env env_snapshot="" model
-  [[ "$lane" == pebble ]] || { printf 'not read (lane %s)' "$lane"; return 0; }
-  override_env="$(tenant_env_dir "$name")/pebble.env"
-  [[ -f "$override_env" ]] || { printf 'unset (no pebble.env override)'; return 0; }
-  if ! _snapshot_tenant_env "$name" "$override_env" env_snapshot 2>/dev/null; then
-    printf 'unreadable (tenant-side read failed)'
-    return 0
-  fi
-  model="$(_read_env_value "$env_snapshot" PEBBLE_MODEL)"
-  rm -f -- "$env_snapshot"
-  [[ -n "$model" ]] || { printf 'unset (no PEBBLE_MODEL in pebble.env)'; return 0; }
-  printf '%s' "$(sanitize_display_value "$model" 64)"
-}
-
 # The upstream source pin a lane's image records, where its Dockerfile sets
-# one. Prints nothing for a lane without such a label.
+# one. Returns non-zero for a lane with no such label.
 _worker_image_pin_label() {  # <lane>
   case "$1" in
     pebble) printf 'org.lunarwing.pebble.revision' ;;
@@ -4472,17 +4451,78 @@ _worker_image_pin_label() {  # <lane>
   esac
 }
 
-# One lane's image identity, printed as a block. Findings are counted through
-# the nameref so the caller owns the exit status.
-_worker_image_audit_lane() {  # <tenant> <lane> <findings_out>
-  local name="$1" lane="$2" image
-  local -n _findings="$3"
-  local task_container bridge_container task_id bridge_id store_id running_id
-  local pin_label rc=0 selection_rc=0
+# The lane's effective model, read tenant-side (WI#390: the value never comes
+# from a root open of the tenant-writable path). Only pebble's override is
+# read: configure-pebble is the one lane whose model lives in its own override
+# file (PEBBLE_MODEL in pebble.env), and it is the lane #1336 tracks. Every
+# other lane says so rather than printing an absent value as a confirmed
+# default.
+#
+# The tenant-side read runs inside the command substitution with its errexit
+# cleared: the snapshot helper dies on an unreadable file, and `raw=` would
+# otherwise abort the whole audit under `set -e` instead of degrading this one
+# line. The substitution's status is deliberately ignored.
+_worker_effective_model() {  # <tenant> <lane>
+  local name="$1" lane="$2" override_env raw=""
+  [[ "$lane" == pebble ]] \
+    || { printf 'not read (lane %s has no override model file)' "$lane"; return 0; }
+  override_env="$(tenant_env_dir "$name")/pebble.env"
+  raw="$(set +e
+    env_snapshot=""
+    _snapshot_tenant_env "$name" "$override_env" env_snapshot 2>/dev/null || exit 0
+    model="$(_read_env_value "$env_snapshot" PEBBLE_MODEL)"
+    rm -f -- "$env_snapshot"
+    if [[ -n "$model" ]]; then
+      printf 'v=%s' "$(sanitize_display_value "$model" 64)"
+    else
+      printf 'unset'
+    fi
+  )" || true
+  case "$raw" in
+    v=*) printf 'set: %s' "${raw#v=}" ;;
+    unset) printf 'unset (no PEBBLE_MODEL in pebble.env)' ;;
+    *) printf 'unreadable (tenant-side read of pebble.env failed)' ;;
+  esac
+}
 
+# Print the identity labels of one image. Findings are never touched here: this
+# only reports, so a caller cannot lose an earlier lane's count to it.
+_worker_image_report_identity() {  # <tenant> <lane> <image ref or id> <indent>
+  local name="$1" lane="$2" image="$3" indent="$4" pin_label
+  say "${indent}revision: $(_worker_image_label "$name" "$image" org.opencontainers.image.revision)"
+  say "${indent}toolchain-profile: $(_worker_image_label "$name" "$image" org.opencontainers.image.toolchain-profile)"
+  if pin_label="$(_worker_image_pin_label "$lane")"; then
+    say "${indent}upstream pin ($pin_label): $(_worker_image_label "$name" "$image" "$pin_label")"
+  fi
+}
+
+# One role's running image identity, compared with the store image ID. Prints
+# its own findings count and returns 1 when the role is stale or unreadable.
+_worker_image_report_role() {  # <tenant> <lane> <role> <container> <store_id>
+  local name="$1" lane="$2" role="$3" container="$4" store_id="$5"
+  local running_id rc=0
+  running_id="$(_worker_container_image_id "$name" "$container")" || rc=$?
+  if ((rc != 0)) || [[ -z "$running_id" ]]; then
+    say "  $role: no readable container image (not created, or the store cannot be read)"
+    return 1
+  fi
+  say "  $role image id: $running_id"
+  _worker_image_report_identity "$name" "$lane" "$running_id" "    "
+  if [[ -z "$store_id" ]]; then
+    return 0
+  fi
+  if [[ "$running_id" == "$store_id" ]]; then
+    say "    matches the tenant store image"
+    return 0
+  fi
+  say "    STALE: runs a different image than the tenant store image"
+  return 1
+}
+
+# One lane's image identity block. Returns the number of findings it added.
+_worker_image_audit_lane() {  # <tenant> <lane>
+  local name="$1" lane="$2" image store_id selection_rc=0 lane_findings=0
   image="$(worker_image_ref "$lane" latest)"
-  task_container="$(worker_task_container_name "$lane" "$name")"
-  bridge_container="lunarwing-${lane}-${name}"
 
   # WI#1300: a lane the registry cannot confirm is not a deliberate
   # deselection, so it is reported as unconfirmable rather than skipped.
@@ -4493,52 +4533,30 @@ _worker_image_audit_lane() {  # <tenant> <lane> <findings_out>
   fi
   if ((selection_rc != 0)); then
     say "$lane: UNCONFIRMED: cannot confirm whether this lane is selected (ports registry read failed)"
-    _findings=$((_findings + 1))
-    return 0
+    return 1
   fi
 
   say "$lane: image $image"
   store_id="$(_ctr "$name" image inspect -f '{{.Id}}' "$image" 2>/dev/null || true)"
   if [[ -z "$store_id" ]]; then
     say "  store: MISSING — $image is absent from the tenant store, so this lane cannot start on it"
-    _findings=$((_findings + 1))
+    lane_findings=$((lane_findings + 1))
   else
     say "  store image id: $store_id"
-    say "  store revision: $(_worker_image_label "$name" "$image" org.opencontainers.image.revision)"
-    say "  store toolchain-profile: $(_worker_image_label "$name" "$image" org.opencontainers.image.toolchain-profile)"
-    if pin_label="$(_worker_image_pin_label "$lane")"; then
-      say "  store upstream pin ($pin_label): $(_worker_image_label "$name" "$image" "$pin_label")"
-    fi
+    _worker_image_report_identity "$name" "$lane" "$image" "  "
   fi
 
-  # The task container is the one that runs jobs; the bridge is reported
-  # alongside it because a promotion can leave the pair on different images.
-  for role in task bridge; do
-    running_id=""
-    rc=0
-    if [[ "$role" == task ]]; then
-      running_id="$(_worker_container_image_id "$name" "$task_container")" || rc=$?
-    else
-      running_id="$(_worker_container_image_id "$name" "$bridge_container")" || rc=$?
-    fi
-    if ((rc != 0)) || [[ -z "$running_id" ]]; then
-      say "  $role: no readable container image (not created, or the store cannot be read)"
-      _findings=$((_findings + 1))
-      continue
-    fi
-    say "  $role image id: $running_id"
-    if [[ -z "$store_id" ]]; then
-      continue
-    fi
-    if [[ "$running_id" == "$store_id" ]]; then
-      say "  $role: matches the tenant store image"
-    else
-      say "  $role: STALE — runs a different image than $image in the tenant store"
-      _findings=$((_findings + 1))
-    fi
-  done
+  # The task container runs the jobs; the bridge is reported alongside it
+  # because a promotion can leave the pair on different images.
+  _worker_image_report_role "$name" "$lane" task \
+    "$(worker_task_container_name "$lane" "$name")" "$store_id" \
+    || lane_findings=$((lane_findings + 1))
+  _worker_image_report_role "$name" "$lane" bridge \
+    "lunarwing-${lane}-${name}" "$store_id" \
+    || lane_findings=$((lane_findings + 1))
 
   say "  effective model: $(_worker_effective_model "$name" "$lane") (reported separately from the image; an override-only model edit can recreate the pair on its own)"
+  return "$lane_findings"
 }
 
 # WI#1336: report, per selected lane, which image the tenant's worker
@@ -4546,7 +4564,7 @@ _worker_image_audit_lane() {  # <tenant> <lane> <findings_out>
 # Read-only. Exit 0 when every selected lane's pair matches the store image,
 # 1 when a lane is stale, unconfirmable or unreadable.
 worker_image_audit() {  # <tenant> [lane]
-  local name lane findings=0
+  local name lane findings=0 lane_rc=0
   name="$(sanitize_name "$1")"
   if [[ -n "${2:-}" ]]; then
     require_worker_name "$2"
@@ -4556,10 +4574,13 @@ worker_image_audit() {  # <tenant> [lane]
   ensure_container_runtime
 
   if [[ -n "${lane:-}" ]]; then
-    _worker_image_audit_lane "$name" "$lane" findings
+    _worker_image_audit_lane "$name" "$lane" || lane_rc=$?
+    findings=$((findings + lane_rc))
   else
     for lane in "${LUNARWING_MANAGED_WORKER_LANES[@]}"; do
-      _worker_image_audit_lane "$name" "$lane" findings
+      lane_rc=0
+      _worker_image_audit_lane "$name" "$lane" || lane_rc=$?
+      findings=$((findings + lane_rc))
     done
   fi
 
