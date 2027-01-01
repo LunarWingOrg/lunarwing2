@@ -1,9 +1,10 @@
 # hermes_kawarimi
 
 A **Kawarimi adapter**: import a Hermes agent into a LunarWing
-tenant. Hermes keeps its state mostly in markdown under `$HERMES_HOME`; LunarWing
-stores an agent as PostgreSQL rows + encrypted secrets + a state dir. This package
-reads the former and writes the latter via **provision-then-populate**.
+tenant. Hermes keeps its state mostly in markdown under `$HERMES_HOME`. The
+adapter provisions a LunarWing tenant, then imports rows, encrypted secrets
+and files. PostgreSQL is the default; `--database-backend libsql-local`
+selects an embedded database.
 
 It is the Hermes analogue of `lunarwing_mt_onboard`'s Kawarimi machine migration
 (`ic/scripts/export-tenant.sh` / `import-tenant.sh`), and reuses that package's
@@ -21,22 +22,21 @@ HermesAgentSnapshot            neutral in-memory IR
 MappedAgent                    owner-agnostic LunarWing rows
    │  loader.py    (--apply only)
    ▼
-mt-admin add/build/start → schema → stop-writers → stop → start-pg → populate live DB + secrets
+mt-admin add/build/start → schema → stop-writers → stop-tenant
+   ├─ PostgreSQL   → start-pg → populate rows and secrets
+   └─ libsql-local → populate rows and secrets in the tenant file
 ```
 
-**Why start-then-stop for schema:** LunarWing creates its schema via the daemon's
-refinery runner at first boot (`ic/src/app.rs`), and `V1__initial.sql` uses bare
-`CREATE TABLE`, so hand-applying SQL would collide. The loader boots the tenant
-once to create the schema, quiesces the writers, stops the daemon, then re-ups
-PostgreSQL only (`mt-admin start-pg` — `stop-tenant` stops PG too) and populates
-with no daemon racing.
+**Why start-then-stop for schema:** the daemon runs the selected backend's
+migrations at first boot. The loader waits for the schema, quiesces the
+writers and stops the tenant. Only PostgreSQL needs a separate service
+running during population.
 
 **Why stop-writers before stop-tenant:** on OpenRC, writer containers with a
 restart policy (or a `-sup` babysitter still registered) can be respawned by the
-runtime right after `stop-tenant`'s stop calls. `stop-writers` is the only
-mt-admin path that additionally verifies quiescence (`tenant_writers_active`)
-and fails if any writer survived, so populate can never race a live writer
-(WI#133/#134).
+runtime during shutdown. `stop-writers` checks for surviving writers
+(`tenant_writers_active`). `stop-tenant` repeats that check before the
+loader proceeds to population (WI#133/#134/#137).
 
 **Owner-scope safety:** every row is written under the freshly-provisioned
 tenant's `LUNARWING_OWNER_ID`, so the `KAWARIMI-OWNER-SCOPE-CONTINUITY`
@@ -132,7 +132,7 @@ any previous separate result row untouched. After correcting the source, a
 subsequent import can associate the output and retire that separate row.
 
 When timestamps tie, Hermes orders messages by source id. PostgreSQL uses
-`write_order` (migration V29) and local libSQL uses `rowid`. Before writing
+`write_order` (migration V29) and libSQL uses `rowid`. Before writing
 tied calls or results, the loader records the existing order, including native
 messages. A repaired call stays with its exchange, even when a later native
 question has the same timestamp. If an earlier repair displaced the answer, re-import
@@ -267,8 +267,7 @@ documents. It commits the chunks and `indexed_at` together. Full-text search
 works immediately, even with NULL embeddings. An identical indexed re-import
 keeps the existing chunks. Internal engine runtime and mission paths are excluded.
 
-**Managed default:** mt-admin renders a PostgreSQL tenant without embedding
-settings. The importer reads only the provisioned tenant environment. It
+**Managed default:** mt-admin renders a tenant without embedding settings. The importer reads only the provisioned tenant environment. It
 enables embeddings for `true`, `1`, `yes` or `on`, ignoring case and surrounding
 whitespace. Otherwise it makes no embedding requests. Configure the
 tenant's embedding provider and model for runtime backfill, including when
@@ -286,50 +285,64 @@ produce warnings and leave NULL vectors for backfill.
 
 ## libSQL tenants
 
-**Still refused for managed imports, with the reason traced.** The managed
-`--apply` path requires PostgreSQL. The loader refuses `libsql`, `turso`,
-`sqlite`, any non-canonical `DATABASE_BACKEND` and remote replicas
-(`LIBSQL_URL`), even with `--force`. `hermes_kawarimi/libsql_path.py`
-classifies the tenant environment, lists missing prerequisites and reports
-differences in embedding settings. `libsql_path_tests.py` checks PostgreSQL
-acceptance and refusal of unsupported configurations.
+**Local imports.** A managed `--apply` import uses PostgreSQL by default.
+`--database-backend libsql-local` tells mt-admin to provision an embedded
+database. The importer accepts `DATABASE_BACKEND=libsql` and the runtime
+aliases `turso` and `sqlite` only with the `libsql-local` provisioning marker.
+A nonempty `LIBSQL_URL` always refuses population, even with `--force`.
+`hermes_kawarimi/libsql_path.py` classifies the tenant
+environment, lists missing prerequisites and reports differences in embedding
+settings. `libsql_path_tests.py` checks PostgreSQL acceptance, acceptance of a
+provisioned local tenant and refusal of everything else.
 
-The **writer** prerequisite is closed: `hermes_kawarimi/libsql_store.py`
-populates a libSQL tenant through the `libsql` driver, which maintains the
-runtime's `libsql_vector_idx()` index. What remains open is **provisioning**
-(mt-admin cannot create a libSQL tenant) and **live verification** (no managed
-libSQL tenant, remote replica or rehearsal host exists to run acceptance 2
-against), so the managed refusal stays in place.
+The local path has fixture coverage. [Live verification](#remaining-verification-for-1318)
+on a dedicated tenant and remote replica support remain open under #1318.
 
-### 1. Provisioning — mt-admin cannot create a libSQL tenant
+### 1. Provisioning — `add-tenant --database-backend libsql-local`
 
-`ic/scripts/mt-admin-lib/06-env-generation.sh:1641` renders
-`DATABASE_BACKEND=postgres` and a PostgreSQL `DATABASE_URL` into every tenant
-env, unconditionally. There is no backend option on `add-tenant`
-(`ic/scripts/lunarwing-mt-admin.sh:330`) and no libSQL env render at all, so
-`LIBSQL_PATH` / `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` never reach a managed tenant.
-The only database lifecycle verbs are `start-pg` / `stop-pg`
-(`ic/scripts/lunarwing-mt-admin.sh:574`), so the populate window the loader needs
-(`stop-writers` → `stop-tenant` → `start-pg`) has no libSQL equivalent.
+`ic/scripts/lunarwing-mt-admin.sh` accepts `--database-backend
+{postgres,libsql-local}` on `add-tenant` and `add-tenants`, and refuses anything
+else before any tenant state exists. The choice is recorded in the port
+registry (`database_backend`), which is what every later read uses:
 
-To provision the intended backend, mt-admin would need:
-
-- a backend choice on `add-tenant` (or an explicit `LUNARWING_MT_DATABASE_BACKEND`)
-  that renders `DATABASE_BACKEND=libsql`, `LIBSQL_PATH=<state dir>/lunarwing.db`
+- `ic/scripts/mt-admin-lib/06-env-generation.sh` renders
+  `DATABASE_BACKEND=libsql`, `LIBSQL_PATH=<state dir>/lunarwing.db`
   (`ic/src/config/database.rs::default_libsql_path` uses
-  `LUNARWING_BASE_DIR/lunarwing.db`) and, for a replica, `LIBSQL_URL` plus a
-  `LIBSQL_AUTH_TOKEN` delivered through the existing secret-bearing env path —
-  never argv;
-- a libSQL quiesce verb, because the daemon owns the database file and a writer
-  must not race populate. `start-pg` / `stop-pg` are PostgreSQL-only today.
+  `LUNARWING_BASE_DIR/lunarwing.db`), no `DATABASE_URL`, no PostgreSQL password
+  and no `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN`;
+- the same file writes `LUNARWING_MT_DATABASE_BACKEND=libsql-local`. That marker
+  is the importer's only proof that the tenant was provisioned for libSQL: a
+  libSQL env without it is classified `unknown` and stays refused, so an
+  unexpected backend is never populated;
+- OpenRC omits the PostgreSQL init script, supervisor, daemon dependencies and
+  boot registration. The systemd user unit omits PostgreSQL from `Requires=`
+  and `After=` even on a host with Quadlet support;
+- `ic/scripts/mt-admin-lib/11-postgres.sh` short-circuits every PostgreSQL
+  lifecycle verb for such a tenant (`start-pg`, `stop-pg`, reset, image status)
+  and refuses the ones that would otherwise report a result they cannot
+  produce (`rotate-pg-password`, `backup`, `restore`, `tenant psql`, image
+  refresh). `status` prints the backend and whether the database file exists;
+- `mt-admin database-backend <name>` prints the recorded choice.
+
+**No libSQL quiesce verb is needed.** The daemon owns the database file, so the
+populate window is `stop-writers` → `stop-tenant` and nothing else: with the
+tenant stopped nothing can write to the file, and there is no separate service
+to bring back up. `loader.py` therefore issues no `start-pg` for a libSQL tenant
+and never owns a database it would have to stop.
+
+A tenant's backend cannot be changed after allocation. Pass the same backend
+when resuming `add-tenant`. A different choice stops provisioning before
+changes to channel, proxy or worker selection, account creation or env writes.
+Existing tenants without a `database_backend` field continue to use PostgreSQL.
 
 For `--force` reuse, `loader.preflight` checks the existing environment and
-refuses libSQL **before** provisioning. The loader also checks the rendered
-environment after provisioning, before starting the daemon.
+refuses an unprovisioned libSQL env **before** provisioning. The loader also
+checks the rendered environment after provisioning, before starting the daemon,
+and requires the `libsql` driver up front for a libSQL plan.
 
 ### 2. Writes — the vector-index-compatible writer (`libsql_store.py`)
 
-`LibSqlBackend::run_migrations` (`ic/src/db/libsql/mod.rs:402–407`) calls
+`LibSqlBackend::run_migrations` (`ic/src/db/libsql/mod.rs`) calls
 `workspace::resolve_embedding_dimension` before persisted settings are available.
 The migration reads the raw environment values without trimming whitespace:
 
@@ -353,7 +366,10 @@ When the stored dimension changes, `ensure_vector_index` rebuilds
 Vector search uses this index via `vector_top_k`; when the index is absent,
 search falls back to full text.
 
-`libsql_store.py` keeps that index valid:
+On a fresh managed tenant, embeddings are disabled. The importer writes
+searchable full-text chunks with NULL embeddings. When embeddings are enabled
+the managed import requires the daemon's vector index, even if the provider
+is temporarily unavailable. `libsql_store.py` keeps that index valid:
 
 - every non-NULL embedding is bound as `N * 4` little-endian f32 bytes
   (`f32_blob`), matching `insert_chunk` and `replace_chunks`. A vector whose
@@ -454,27 +470,45 @@ verification step. The required sequence is:
    content, owner and agent scope. Run scoped full-text and vector queries
    on both, checking that other owners and agents cannot see the import.
 
-`libsql_store.compare_replica(primary, replica)` is a partial comparison of
-two quiescent **local files**. `report.matches` covers table counts, selected
-ownership and parent IDs, document text and index markers, chunk positions,
-text and embeddings, and vector index presence and recorded dimension.
-Differences identify tables and rows without printing memory text. Matching
-files cannot prove a primary commit, synchronization or working search.
+`libsql_store.compare_replica(primary, replica)` compares two quiescent
+**local files**. `report.matches` covers table counts, every column of
+`memory_documents`, `memory_chunks`, `conversations`,
+`conversation_messages`, `settings` and `job_events` (so a message-text-only
+change under an unchanged id is a difference), the selected `agent_jobs`
+columns, and vector index presence and recorded dimension. Differences
+identify tables and rows without printing memory text. Matching files still
+cannot prove a primary commit, synchronization or working search: those need
+independent scoped reads on the real primary and a fresh replica, after commit
+and after a restart.
 
-### What lands the support
+### Remaining verification for #1318
 
-1. mt-admin backend option + libSQL env render + a libSQL quiesce verb, and a
-   `loader.py` branch that reaches `libsql_store` instead of refusing.
-2. `libsql-remote-replica` builds for the rehearsal host and delegated writes
-   through the primary, so a replica tenant stops being refused.
-3. Live acceptance 2 on a real managed tenant and replica: search, identical
-   re-import, rollback, tenant isolation, and a primary/replica comparison after
-   commit and after restart.
+Keep #1318 open. The following work requires an authorized rehearsal host
+and a dedicated throwaway tenant. Never use an existing tenant.
 
-The local writer tests cover indexed vector writes, full-text projection,
-re-import, owner conflicts, tied history repair, rollback, the wrong-dimension
-case and local snapshot differences. `loader_tests.py::BackendSelectionTest`
-checks that managed imports still require PostgreSQL.
+1. Implement remote provisioning and delegated primary writes with
+   `libsql-remote-replica`. Until then, record the remote case as unsupported.
+2. Record the revision and backend. Exercise managed import, scoped full-text
+   and vector search, identical re-import, rollback and tenant isolation.
+   Repeat the independent primary and fresh replica checks above after commit
+   and after a daemon restart. Record any missing or failed checks.
+3. With separate approval, stage on the same tenant without `--start`.
+   Reconcile workspace and provider warnings, then supervise a benign skill
+   invocation. Record expected and observed selection and the execution result.
+4. Verify the throwaway tenant name before using `mt-admin remove-tenant
+   <name> --purge` to delete its account and home. Remove remaining test data,
+   restore any shared state and link sanitized results and cleanup evidence
+   on #1318.
+
+The writer tests cover indexed vector writes, full-text projection, re-import,
+owner conflicts, tied history repair, rollback, the wrong-dimension case and
+local snapshot differences. `loader_tests.py::BackendSelectionTest` checks that
+an unprovisioned libSQL env is still refused, and
+`loader_tests.py::LibSqlImportTest` that a provisioned one is populated with no
+PostgreSQL verb at all. `libsql_store_tests.py::ManagedImportTest` stages
+an import against the daemon schema with simulated service calls.
+`ic/scripts/tests/test-mt-admin-libsql-backend.sh` covers provisioning,
+env generation, OpenRC and systemd rendering, and simulated lifecycle calls.
 
 ## Workspace files
 
@@ -823,15 +857,13 @@ suite `ic/tests/kawarimi_import_index_consistency_postgres.rs` runs the Python
 transaction and checks immediate search, unchanged re-import, rollback,
 isolation and boot repair of genuinely stale rows.
 
-For a live `--apply` rehearsal, use a disposable tenant on a LunarWing host
-with root and a container runtime. Verify that the imported rows belong to
-`LUNARWING_OWNER_ID` and that a stored secret decrypts. To remove the test
-tenant, run `sudo lunarwing-mt-admin.sh remove-tenant <tenant>`. When reusing
-an existing tenant with `--force`, take a backup first and restore it if needed.
+For a live `--apply` rehearsal, follow the [throwaway tenant checklist](#remaining-verification-for-1318)
+on a LunarWing host with root and a container runtime. Verify that the imported
+rows belong to `LUNARWING_OWNER_ID` and that a stored secret decrypts.
 
-`--apply` needs `psycopg2` + `cryptography` importable by **root's** python.
-Keep them out of the system interpreter: create an isolated venv and invoke it
-with sudo from the repo root (CWD puts both packages on `sys.path`):
+`--apply` requires `psycopg2` and `cryptography`. A `libsql-local` import also
+requires `libsql`. Create an isolated venv and invoke its interpreter with
+sudo from the repo root:
 
 ```bash
 python3 -m venv .venv-kawarimi
@@ -997,11 +1029,11 @@ with a source-vs-installed selection check).
 **Phase 2 (kanban — DONE):** `kanban.db` cards → `agent_jobs`
 (`source='hermes'`), child tables → `job_events`.
 
-**Phase 2 (#1318, partial):** PostgreSQL full-text chunks are ready on commit.
+**Phase 2 (#1318, partial):** PostgreSQL and local libSQL full-text chunks are ready on commit.
 Embedding generation depends on tenant configuration. Workspace copy and
 guided import support previews, and scoped Mem0 reads report incomplete
-results. Managed libSQL provisioning, replica support and supervised testing
-of skill execution on a tenant remain open.
+results. Live libSQL verification, replica support and supervised skill
+execution remain open.
 
 **Still out of scope:** Hermes executable skills → LunarWing wasm tools;
 secret decrypt-verify in the loader. See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
@@ -1022,7 +1054,7 @@ Everything the importer reads from it is treated accordingly:
 | Workspace files | skip links, special files, row-owned names and known credentials; refuse link traversal and conflicting destinations |
 | Mem0 API endpoint | operator-supplied only (`--mem0-api-base`); a host in the home is never dialled, plaintext HTTP is refused off loopback, and the key never reaches a warning, a log line or the report |
 | `kanban.db` | opened `mode=ro` through a percent-encoded URI; a card becomes an inert `source='hermes'` job, never a `direct` job the scheduler would try to run |
-| libSQL tenant | local and remote backends refused before population |
+| libSQL tenant | requires the mt-admin provisioning marker; remote replicas are refused before population |
 | Embedding providers | the tenant's own provider settings; a failure degrades to NULL vectors for the runtime backfill, and the API key never appears in a warning |
 
 A refused path or an unreadable point is always a **warning in the report**, never
@@ -1037,11 +1069,8 @@ a silent skip and never an executed payload.
 - **A Mem0 API read needs an operator-named endpoint.** Without
   `--mem0-api-base` a `platform` / self-hosted store is still reported as not
   carried; the home's own `MEM0_HOST` is deliberately not used.
-- **Managed imports are PostgreSQL-only.** The refusal is fail-closed: mt-admin
-  cannot provision a libSQL tenant and a replica tenant cannot be written
-  through its primary. The writer itself exists and maintains the vector index
-  (`libsql_store.py`); the open prerequisites are traced in
-  [libSQL tenants](#libsql-tenants).
+- **Managed libSQL imports are local only.** The importer cannot yet delegate
+  writes to a primary or verify a fresh replica. See [libSQL tenants](#libsql-tenants).
 - **Imported jobs are inert.** A card is history: cancelling or restarting it
   through the job API will not find a scheduler runtime, because the work was
   never LunarWing's.
@@ -1049,11 +1078,8 @@ a silent skip and never an executed payload.
   compares the original Hermes manifest with the installed one, and the
   budget check models discovery and the two selectors separately. Neither
   proves a live tenant selected a skill; that still needs a tenant rehearsal.
-- **The supervised skill rehearsal has not run.** It needs a disposable tenant
-  and separate approval, and this run had neither: the only registered tenant
-  is `dash`. Staging without `--start`, reconciling workspace and provider
-  warnings and invoking a benign skill under supervision remain open under
-  #1318.
+- **The supervised skill rehearsal has not run.** It requires a disposable
+  tenant and separate approval under #1318.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
   linear in the collection (about 8s for 7,000 points on the reference host),
   and a Mem0 API read is linear in the store's page count.

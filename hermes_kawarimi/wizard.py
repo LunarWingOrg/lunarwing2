@@ -43,6 +43,9 @@ WORKERS = (
     ("with_kimi", "Kimi worker"),
 )
 
+# Database backends mt-admin can provision, in the order the wizard offers them.
+DATABASE_BACKENDS = ("postgres", "libsql-local")
+
 
 # --------------------------------------------------------------------------- #
 # Prompt helpers (questionary with an input() fallback)
@@ -96,6 +99,29 @@ def _q_confirm(label: str, *, default: bool = False) -> bool:
         suffix = " [Y/n]" if default else " [y/N]"
         raw = input(f"{label}{suffix}: ").strip().lower()
         return default if not raw else raw in ("y", "yes")
+
+
+def _q_select(label: str, choices: list[str], default: str) -> str:
+    """One of *choices*, defaulting to *default* on a bare Enter."""
+    try:
+        import questionary
+
+        if not _interactive():
+            raise RuntimeError("not a terminal")
+        result = questionary.select(label, choices=choices, default=default).ask()
+        if result is None:
+            raise KeyboardInterrupt
+        return str(result)
+    except (ImportError, RuntimeError, OSError):
+        print(f"{label}:")
+        for index, choice in enumerate(choices, 1):
+            print(f"   {index}) {choice}{' *' if choice == default else ''}")
+        raw = input("> ").strip()
+        if not raw:
+            return default
+        if raw.isdigit() and 1 <= int(raw) <= len(choices):
+            return choices[int(raw) - 1]
+        return raw if raw in choices else default
 
 
 def _q_checkbox(label: str, choices: list[str], defaults: tuple[str, ...] = ()) -> list[str]:
@@ -166,6 +192,11 @@ def validate_plan(plan: ImportPlan, existing_tenants: list[str] | None = None) -
         url = urlsplit(plan.tensorzero_url)
         if url.username is not None or url.query or url.fragment:
             errors.append("TensorZero URL must not include credentials, query or fragment")
+    if plan.database_backend.strip() not in ("", *DATABASE_BACKENDS):
+        errors.append(
+            f"unsupported database backend {plan.database_backend!r}; choose one of: "
+            f"{', '.join(DATABASE_BACKENDS)}"
+        )
     known = existing_tenants if existing_tenants is not None else _known_tenants()
     if plan.tenant in known and not plan.force:
         errors.append(
@@ -240,6 +271,8 @@ def run_wizard(
 
     _ask_tenant(plan, out)
     _ask_force(plan, out)
+    if plan.tenant not in _known_tenants():
+        _ask_database_backend(plan, out)
     _ask_workers(plan, out)
     _ask_copy_dirs(plan, out)
     _ask_start(plan, out)
@@ -321,6 +354,25 @@ def _ask_force(plan: ImportPlan, out) -> None:
         f"tenant '{plan.tenant}' already exists — reuse it?", default=plan.force
     )
     out(f"reuse existing tenant: {plan.force}")
+
+
+def _ask_database_backend(plan: ImportPlan, out) -> None:
+    """Pick the backend mt-admin provisions for the tenant.
+
+    Reusing an existing tenant (``--force``) never changes its backend: the
+    registry refuses a switch, so the question is only asked for a new tenant.
+    """
+    current = plan.database_backend.strip() or "postgres"
+    if current not in DATABASE_BACKENDS:
+        current = "postgres"
+    answer = _q_select(
+        "Database backend for the tenant (libsql-local = embedded file the "
+        "daemon owns; no remote replica)",
+        list(DATABASE_BACKENDS),
+        current,
+    )
+    plan.database_backend = answer
+    out(f"database backend: {plan.database_backend}")
 
 
 def _ask_workers(plan: ImportPlan, out) -> None:

@@ -1,14 +1,12 @@
 """The ``--apply`` path: provision a fresh tenant and populate it.
 
-Sequence (race-free, mirrors the export model where the daemon is stopped but
-PostgreSQL stays up):
+Sequence (the daemon stays down during population):
 
     1. add-tenant --no-health  + build-tenant + install-wasm   (empty tenant)
     2. start-tenant            -> daemon runs migrations + onboard = SCHEMA
     3. stop-writers            -> verified writer quiescence (WI#133/#134)
-    4. stop-tenant             -> daemon down (mt-admin stop-tenant also stops
-       start-pg                PostgreSQL, so bring PG back up PG-only; the
-                                  daemon stays down)
+    4. stop-tenant             -> daemon down, libSQL file ready for population
+       start-pg                -> PostgreSQL tenants only (stop-tenant stops PG)
     5. populate                -> INSERT rows + encrypt secrets, no daemon racing
     6. start-tenant (if --start) else leave STAGED (daemon stopped, data in
        place; PG left running, mirroring import-tenant.sh's staged state)
@@ -22,11 +20,9 @@ stop-tenant performs the same verification itself (WI#133/#134); since WI#137
 both paths poll the check over a bounded window because supervise-daemon
 teardown is asynchronous.
 
-Why start-then-stop for the schema: LunarWing creates its schema via the
-daemon's refinery runner at first boot (``ic/src/app.rs`` run_migrations +
-auto-onboard). ``V1__initial.sql`` uses bare ``CREATE TABLE`` (not
-``IF NOT EXISTS``), so hand-applying SQL would collide with refinery's own run.
-Letting the daemon create the schema is the only safe path.
+Why start-then-stop for the schema: the daemon runs the selected backend's
+migrations at first boot, including PostgreSQL's refinery migrations and
+libSQL's vector index setup when embeddings are enabled.
 
 Every row is written under the tenant's ``LUNARWING_OWNER_ID`` (read from its
 env after provisioning), so owner-scope continuity is inherent — no pg_restore,
@@ -45,7 +41,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from hermes_kawarimi import extract, libsql_path, workspace_files
+from hermes_kawarimi import extract, libsql_path, libsql_store, workspace_files
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.embeddings import (
     EmbeddingError,
@@ -136,6 +132,11 @@ def preflight(plan: ImportPlan) -> None:
         raise ImportError_(
             "missing dependencies: pip install cryptography psycopg2-binary"
         )
+    if plan.database_backend.strip() == "libsql-local" and not libsql_store.driver_available():
+        raise ImportError_(
+            "the libsql driver is not installed; it is the only writer that can "
+            "maintain libsql_vector_idx() (pip install -r hermes_kawarimi/requirements.txt)"
+        )
     err = plan.validate()
     if err:
         raise ImportError_(err)
@@ -191,7 +192,7 @@ def run_import(
         result.error = "install-wasm failed"
         return result
 
-    # Env (DATABASE_URL / SECRETS_MASTER_KEY / LUNARWING_OWNER_ID) exists now.
+    # The tenant env now supplies the database location, key and owner.
     try:
         env = secrets_ops.parse_tenant_env(plan.tenant)
     except OSError as exc:
@@ -202,14 +203,16 @@ def run_import(
         result.error = env_error
         return result
     # 2. create the schema by booting the daemon once, then 3. quiesce writers,
-    # 4. stop the tenant and bring the database back alone.
-    quiesce_error = _quiesce_for_populate(mt, plan, env["DATABASE_URL"], phase)
+    # 4. stop the tenant and bring back PostgreSQL alone if needed.
+    backend = libsql_path.classify(env)
+    quiesce_error = _quiesce_for_populate(mt, plan, env, phase)
     if quiesce_error:
         result.error = quiesce_error
         return result
     # This import owns the PG-only start until a successful result deliberately
-    # leaves the tenant staged or hands over to start-tenant.
-    postgres_owned = True
+    # leaves the tenant staged or hands over to start-tenant. A libSQL tenant
+    # never starts a database, so nothing is owned there.
+    postgres_owned = backend == libsql_path.POSTGRES
     try:
         populate_error = _populate_and_install(env, plan, mapped, result)
         if populate_error:
@@ -234,7 +237,7 @@ def run_import(
 def _quiesce_for_populate(
     mt: str,
     plan: ImportPlan,
-    db_url: str,
+    env: dict[str, str],
     phase,
 ) -> str | None:
     """Reach the populate window; return why it could not be reached, or None.
@@ -247,34 +250,56 @@ def _quiesce_for_populate(
 
     mt-admin's stop-tenant also stops PostgreSQL, so a PostgreSQL tenant needs
     PG brought back up alone (daemon stays down) for populate to connect with
-    nothing racing.
+    nothing racing. A libSQL tenant needs no such step: the daemon owns the
+    database file, so once the tenant is stopped nothing can write to it and
+    there is no separate service to bring back.
     """
     if not phase([mt, "start-tenant", plan.tenant]):
         return "start-tenant failed (needed to create the DB schema)"
     try:
-        _wait_for_schema(db_url)
-    except (TimeoutError, ValueError) as exc:
+        _await_schema(env)
+    except (TimeoutError, ValueError, libsql_store.LibSqlStoreError) as exc:
         return str(exc)
     if not phase([mt, "stop-writers", plan.tenant]):
         return "stop-writers failed (writers must be quiesced before populate)"
     if not phase([mt, "stop-tenant", plan.tenant]):
         return "stop-tenant failed (before populate)"
-    if not phase([mt, "start-pg", plan.tenant]):
-        return "start-pg failed (populate needs PostgreSQL up, daemon down)"
+    if libsql_path.classify(env) == libsql_path.POSTGRES:
+        if not phase([mt, "start-pg", plan.tenant]):
+            return "start-pg failed (populate needs PostgreSQL up, daemon down)"
     return None
 
 
-def _check_tenant_env(env: dict[str, str]) -> str | None:
-    """mt-admin provisions PostgreSQL. SQLite cannot maintain libSQL vector indexes.
+def _await_schema(env: dict[str, str]) -> None:
+    """Wait until the daemon's first boot has created the schema."""
+    if libsql_path.classify(env) == libsql_path.POSTGRES:
+        _wait_for_schema(env["DATABASE_URL"])
+        return
+    libsql_store.wait_for_schema(
+        libsql_store.resolve_path(env), _schema_wait_seconds()
+    )
 
-    The reason comes from ``libsql_path`` so the refusal names the open
-    prerequisites instead of a bare backend string; the accepted PostgreSQL
-    behaviour is unchanged.
+
+def _check_tenant_env(env: dict[str, str]) -> str | None:
+    """Refuse a tenant the importer must not populate, and name what is missing.
+
+    The backend decision comes from ``libsql_path`` so the refusal names the
+    open prerequisites instead of a bare backend string. A libSQL tenant has no
+    ``DATABASE_URL`` at all (mt-admin renders none), so the connection key it
+    does need is ``LIBSQL_PATH`` (or ``LUNARWING_BASE_DIR``, from which the
+    runtime derives the same default file).
     """
     problem = libsql_path.refusal(env)
     if problem:
         return problem
-    for key in ("SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID", "DATABASE_URL"):
+    required = ["SECRETS_MASTER_KEY", "LUNARWING_OWNER_ID"]
+    if libsql_path.classify(env) == libsql_path.POSTGRES:
+        required.append("DATABASE_URL")
+    elif not (env.get("LIBSQL_PATH") or "").strip() and not (
+        env.get("LUNARWING_BASE_DIR") or ""
+    ).strip():
+        return "tenant env missing LIBSQL_PATH and LUNARWING_BASE_DIR after provisioning"
+    for key in required:
         if not env.get(key):
             return f"tenant env missing {key} after provisioning"
     return None
@@ -292,18 +317,51 @@ def _populate_and_install(
         result.warnings.append(f"embeddings not regenerated at import: {embeddings.unsupported}")
     try:
         owner_id = env["LUNARWING_OWNER_ID"]
-        result.counts = _populate(
-            env["DATABASE_URL"], owner_id, mapped,
-            embeddings=embeddings, warnings=result.warnings,
-        )
-        _insert_secrets(env["DATABASE_URL"], env["SECRETS_MASTER_KEY"], owner_id, mapped, result)
-    except Exception as exc:  # psycopg2 / crypto errors
+        if libsql_path.classify(env) == libsql_path.POSTGRES:
+            result.counts = _populate(
+                env["DATABASE_URL"], owner_id, mapped,
+                embeddings=embeddings, warnings=result.warnings,
+            )
+            _insert_secrets(
+                env["DATABASE_URL"], env["SECRETS_MASTER_KEY"], owner_id, mapped, result
+            )
+        else:
+            _populate_libsql(env, owner_id, mapped, embeddings, result)
+    except Exception as exc:  # psycopg2 / libsql / crypto errors
         return f"populate failed: {exc}"
 
     # Still daemon-down, so discovery cannot race a half-written skill tree.
     _install_skills(env, plan, mapped, result)
     _copy_workspace_files(env, plan, result)
     return None
+
+
+def _populate_libsql(
+    env: dict[str, str],
+    owner_id: str,
+    mapped: MappedAgent,
+    embeddings: EmbeddingSettings,
+    result: ImportResult,
+) -> None:
+    """Populate a provisioned libSQL tenant through the index-maintaining driver.
+
+    The daemon creates the vector index only when embeddings are enabled.
+    Fresh mt-admin tenants use full-text search and leave embeddings NULL.
+    """
+    path = libsql_store.resolve_path(env)
+    result.counts = libsql_store.populate(
+        path,
+        owner_id,
+        mapped,
+        embeddings=embeddings,
+        warnings=result.warnings,
+        require_indexed_vectors=embeddings.enabled,
+    )
+    stored, secret_warnings = libsql_store.insert_secrets(
+        path, env["SECRETS_MASTER_KEY"], owner_id, mapped
+    )
+    result.counts["secrets"] = stored
+    result.warnings.extend(secret_warnings)
 
 
 def _copy_workspace_files(
@@ -551,6 +609,8 @@ def _add_tenant_args(mt: str, plan: ImportPlan) -> list[str]:
     args = [mt, "add-tenant", plan.tenant, "--no-health"]
     if plan.docker_group:
         args.append("--docker-group")
+    if plan.database_backend.strip():
+        args.extend(["--database-backend", plan.database_backend.strip()])
     if plan.tensorzero_url:
         args.extend(["--tensorzero-url", plan.tensorzero_url])
     if plan.llm_model:

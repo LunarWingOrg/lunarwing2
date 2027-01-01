@@ -332,6 +332,14 @@ Commands:
     --docker-group                 Add user to docker/podman group (opt-in:
                                    not needed for rootless podman; only to
                                    reach a shared rootful daemon socket)
+    --database-backend <backend>   Database backend for this tenant:
+                                   postgres (default) or libsql-local (an
+                                   embedded file the daemon owns under the
+                                   tenant state dir; no PostgreSQL container,
+                                   port or password). Remote libSQL replicas
+                                   are NOT provisionable. A tenant's backend
+                                   cannot be changed after it is allocated —
+                                   remove and re-add it instead.
     --xmpp-jid <jid>              XMPP JID for this tenant
     --xmpp-password <pass>        XMPP password (generated if omitted)
     --llm-api-key <key>            API key for the LLM backend provider
@@ -585,6 +593,12 @@ Commands:
                                   No-op when the podman probe is healthy.
   start-pg <name>                 Start only the tenant's PostgreSQL (daemon stays down)
   stop-pg <name>                  Stop only the tenant's PostgreSQL
+  database-backend <name>         Print the tenant's database backend
+                                  (postgres | libsql-local). On a libSQL
+                                  tenant the PostgreSQL verbs above are
+                                  no-ops; the offline populate window is
+                                  stop-writers + stop-tenant with no
+                                  start-pg, because the daemon owns the file
   refresh-pg-image <name>         Pull the configured image, recreate PostgreSQL on its
                                   existing named volume, health-gate, and restore daemon state.
                                   Refuses a Debian base change under the datadir (collation
@@ -992,10 +1006,11 @@ main() {
       # WI#762: own the root lock tree before this command creates the first
       # tenant account, so no local account can ever pre-create a lock path.
       lw_lock_tree_init
-      local name="" docker_group="false" xmpp_jid="" xmpp_password="" tz_url="$DEFAULT_TENSORZERO_URL" gotify_url="$DEFAULT_GOTIFY_URL" gotify_title="$DEFAULT_GOTIFY_TITLE" llm_api_key="" llm_base_url="$DEFAULT_LLM_BASE_URL" enable_darkirc="false" enable_proxy="false" llm_model="" gateway_host="" xmpp_allow_from="" opencode_model="" opencode_base_url="" opencode2_model="" opencode2_base_url="" kimi_model="" kimi_base_url="" kimi_api_key="" with_pebble="false" with_opencode="false" with_kimi="false" with_opencode2="false" darkirc_scope_override="" with_study_mcp="false" study_mcp_home="" with_lunardepth="false" lunardepth_model="" lunardepth_base_url="" lunardepth_api_key="" lunardepth_allow_insecure="false" lunardepth_allow_placeholder="false"
+      local name="" database_backend="" docker_group="false" xmpp_jid="" xmpp_password="" tz_url="$DEFAULT_TENSORZERO_URL" gotify_url="$DEFAULT_GOTIFY_URL" gotify_title="$DEFAULT_GOTIFY_TITLE" llm_api_key="" llm_base_url="$DEFAULT_LLM_BASE_URL" enable_darkirc="false" enable_proxy="false" llm_model="" gateway_host="" xmpp_allow_from="" opencode_model="" opencode_base_url="" opencode2_model="" opencode2_base_url="" kimi_model="" kimi_base_url="" kimi_api_key="" with_pebble="false" with_opencode="false" with_kimi="false" with_opencode2="false" darkirc_scope_override="" with_study_mcp="false" study_mcp_home="" with_lunardepth="false" lunardepth_model="" lunardepth_base_url="" lunardepth_api_key="" lunardepth_allow_insecure="false" lunardepth_allow_placeholder="false"
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --docker-group)    docker_group="true"; shift ;;
+          --database-backend) need_value "$@"; database_backend="$2"; shift 2 ;;
           --xmpp-jid)        need_value "$@"; xmpp_jid="$2"; shift 2 ;;
           --no-health)       HEALTH_OPT_OUT=true; shift ;;
           --no-ssh)          SSH_OPT_OUT=true; shift ;;
@@ -1045,6 +1060,10 @@ main() {
       # Leave empty when --xmpp-jid is absent: add_tenant preserves the tenant's
       # existing JID and only defaults to <name>@xmpp.localhost on a first write.
       name="$(sanitize_name "$name")"
+      # WI#1318: refuse an unprovisionable backend before any tenant state exists.
+      [[ -z "$database_backend" ]] \
+        || database_backend="$(mt_database_backend_canonical "$database_backend")" \
+        || die "unsupported --database-backend '$database_backend'; choose one of: ${MT_DATABASE_BACKENDS[*]}"
       # WI#330: fail loudly here (before any tenant state exists) rather than
       # rendering an unreachable built-in endpoint.
       require_tenant_llm_endpoint "$tz_url" "$llm_base_url" "$enable_proxy"
@@ -1059,20 +1078,21 @@ main() {
         _lunardepth_validate_route "$lunardepth_base_url" "$lunardepth_model" "$lunardepth_allow_insecure" \
           || die "--with-lunardepth: the route is not valid"
       fi
-      with_tenant_lifecycle_lock "$name" add_tenant "$name" "$docker_group" "$xmpp_jid" "$xmpp_password" "$tz_url" "$gotify_url" "$gotify_title" "$llm_api_key" "$llm_base_url" "$enable_darkirc" "$enable_proxy" "$llm_model" "$gateway_host" "$xmpp_allow_from" "$opencode_model" "$opencode_base_url" "$with_pebble" "$with_opencode" "$with_kimi" "$kimi_model" "$kimi_base_url" "$kimi_api_key" "$darkirc_scope_override" "$with_study_mcp" "$study_mcp_home" "$with_opencode2" "$opencode2_model" "$opencode2_base_url" "$with_lunardepth" "$lunardepth_model" "$lunardepth_base_url" "$lunardepth_api_key" "$lunardepth_allow_insecure" "$lunardepth_allow_placeholder"
+      with_tenant_lifecycle_lock "$name" add_tenant "$name" "$docker_group" "$xmpp_jid" "$xmpp_password" "$tz_url" "$gotify_url" "$gotify_title" "$llm_api_key" "$llm_base_url" "$enable_darkirc" "$enable_proxy" "$llm_model" "$gateway_host" "$xmpp_allow_from" "$opencode_model" "$opencode_base_url" "$with_pebble" "$with_opencode" "$with_kimi" "$kimi_model" "$kimi_base_url" "$kimi_api_key" "$darkirc_scope_override" "$with_study_mcp" "$study_mcp_home" "$with_opencode2" "$opencode2_model" "$opencode2_base_url" "$with_lunardepth" "$lunardepth_model" "$lunardepth_base_url" "$lunardepth_api_key" "$lunardepth_allow_insecure" "$lunardepth_allow_placeholder" "$database_backend"
       ;;
 
     add-tenants)
       require_root
       # WI#762: own the root lock tree before the first tenant account exists.
       lw_lock_tree_init
-      local names_csv="" docker_group="false" xmpp_domain="" tz_url="$DEFAULT_TENSORZERO_URL" gotify_url="$DEFAULT_GOTIFY_URL" gotify_title="$DEFAULT_GOTIFY_TITLE" llm_api_key="" llm_base_url="$DEFAULT_LLM_BASE_URL" enable_darkirc="false" enable_proxy="false" llm_model="" gateway_host="" xmpp_allow_from="" opencode_model="" opencode_base_url="" opencode2_model="" opencode2_base_url="" kimi_model="" kimi_base_url="" kimi_api_key="" with_pebble="false" with_opencode="false" with_kimi="false" with_opencode2="false" with_study_mcp="false" study_mcp_home="" with_lunardepth="false" lunardepth_model="" lunardepth_base_url="" lunardepth_api_key="" lunardepth_allow_insecure="false" lunardepth_allow_placeholder="false"
+      local names_csv="" database_backend="" docker_group="false" xmpp_domain="" tz_url="$DEFAULT_TENSORZERO_URL" gotify_url="$DEFAULT_GOTIFY_URL" gotify_title="$DEFAULT_GOTIFY_TITLE" llm_api_key="" llm_base_url="$DEFAULT_LLM_BASE_URL" enable_darkirc="false" enable_proxy="false" llm_model="" gateway_host="" xmpp_allow_from="" opencode_model="" opencode_base_url="" opencode2_model="" opencode2_base_url="" kimi_model="" kimi_base_url="" kimi_api_key="" with_pebble="false" with_opencode="false" with_kimi="false" with_opencode2="false" with_study_mcp="false" study_mcp_home="" with_lunardepth="false" lunardepth_model="" lunardepth_base_url="" lunardepth_api_key="" lunardepth_allow_insecure="false" lunardepth_allow_placeholder="false"
       # On its own line: next to the variable above, the secret scanner reads the
       # pair as an assigned API key.
       local lunardepth_api_key_dir=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --docker-group)    docker_group="true"; shift ;;
+          --database-backend) need_value "$@"; database_backend="$2"; shift 2 ;;
           --xmpp-domain)     need_value "$@"; xmpp_domain="$2"; shift 2 ;;
           --no-health)       HEALTH_OPT_OUT=true; shift ;;
           --no-ssh)          SSH_OPT_OUT=true; shift ;;
@@ -1118,6 +1138,11 @@ main() {
         esac
       done
       [[ -n "$names_csv" ]] || die "usage: add-tenants <name1,name2,...> [--docker-group]"
+      # WI#1318: one backend choice for the whole list, validated before the
+      # first tenant is created so a bad value cannot leave half-made tenants.
+      [[ -z "$database_backend" ]] \
+        || database_backend="$(mt_database_backend_canonical "$database_backend")" \
+        || die "unsupported --database-backend '$database_backend'; choose one of: ${MT_DATABASE_BACKENDS[*]}"
       # WI#330: same endpoint requirement as add-tenant, checked once up front.
       require_tenant_llm_endpoint "$tz_url" "$llm_base_url" "$enable_proxy"
       if [[ "$with_lunardepth" == "true" ]]; then
@@ -1158,7 +1183,7 @@ main() {
         # Empty --xmpp-domain -> empty JID, so add_tenant preserves an existing one.
         local sjid=""
         if [[ -n "$xmpp_domain" ]]; then sjid="${sname}@${xmpp_domain}"; fi
-        with_tenant_lifecycle_lock "$sname" add_tenant "$sname" "$docker_group" "$sjid" "" "$tz_url" "$gotify_url" "$gotify_title" "$llm_api_key" "$llm_base_url" "$enable_darkirc" "$enable_proxy" "$llm_model" "$gateway_host" "$xmpp_allow_from" "$opencode_model" "$opencode_base_url" "$with_pebble" "$with_opencode" "$with_kimi" "$kimi_model" "$kimi_base_url" "$kimi_api_key" "" "$with_study_mcp" "$study_mcp_home" "$with_opencode2" "$opencode2_model" "$opencode2_base_url" "$with_lunardepth" "$lunardepth_model" "$lunardepth_base_url" "$tenant_lunardepth_key" "$lunardepth_allow_insecure" "$lunardepth_allow_placeholder"
+        with_tenant_lifecycle_lock "$sname" add_tenant "$sname" "$docker_group" "$sjid" "" "$tz_url" "$gotify_url" "$gotify_title" "$llm_api_key" "$llm_base_url" "$enable_darkirc" "$enable_proxy" "$llm_model" "$gateway_host" "$xmpp_allow_from" "$opencode_model" "$opencode_base_url" "$with_pebble" "$with_opencode" "$with_kimi" "$kimi_model" "$kimi_base_url" "$kimi_api_key" "" "$with_study_mcp" "$study_mcp_home" "$with_opencode2" "$opencode2_model" "$opencode2_base_url" "$with_lunardepth" "$lunardepth_model" "$lunardepth_base_url" "$tenant_lunardepth_key" "$lunardepth_allow_insecure" "$lunardepth_allow_placeholder" "$database_backend"
       done
       ;;
 
@@ -1781,6 +1806,14 @@ main() {
       _pg_only_name="$(sanitize_name "$1")"
       tenant_exists_in_registry "$_pg_only_name" || die "tenant '$1' not found in registry"
       stop_tenant_postgres "$_pg_only_name"
+      ;;
+
+    database-backend)
+      require_root
+      [[ -n "${1:-}" ]] || die "usage: database-backend <name>"
+      _db_backend_name="$(sanitize_name "$1")"
+      tenant_exists_in_registry "$_db_backend_name" || die "tenant '$1' not found in registry"
+      say "$(tenant_database_backend "$_db_backend_name")"
       ;;
 
     refresh-pg-image)

@@ -11,6 +11,7 @@ use crate::bootstrap::lunarwing_base_dir;
 use crate::channels::{ChannelManager, OutgoingResponse};
 use crate::context::JobContext;
 use crate::extensions::ExtensionManager;
+use crate::hooks::coordination_task::TaskPublishError;
 use crate::tools::tool::{
     ApprovalRequirement, Tool, ToolError, ToolOutput, ToolRateLimitConfig, require_str,
 };
@@ -336,6 +337,16 @@ impl Tool for MessageTool {
                     .to_string(),
             ));
         }
+        if let Some(config) = &self.coordination_config {
+            config
+                .check_task_publish(&target, content)
+                .map_err(|error| match error {
+                    TaskPublishError::Disabled => ToolError::NotAuthorized(error.to_string()),
+                    TaskPublishError::InvalidLine(_) => {
+                        ToolError::ContentRejected(error.to_string())
+                    }
+                })?;
+        }
 
         let attachments: Vec<String> = match params.get("attachments") {
             Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
@@ -497,6 +508,7 @@ mod tests {
             agent_id: "agent-1".to_string(),
             coordination_channels: vec!["coord@conference.example".to_string()],
             knowledge_publish_enabled: publish,
+            task_publish_enabled: publish,
             ..crate::hooks::CoordinationHookConfig::default()
         }
     }
@@ -563,6 +575,48 @@ mod tests {
             .await
             .expect("enabled KNOW publish reaches the channel");
         assert_eq!(xmpp.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_task_send_requires_publish_opt_in() {
+        let (disabled, _gateway, xmpp) = message_tool_with_recording_channels().await;
+        let disabled = disabled.with_coordination_config(coordination_config(false));
+        let params = |content: &str| {
+            serde_json::json!({
+                "content": content,
+                "channel": "xmpp",
+                "target": "COORD@conference.example"
+            })
+        };
+        let ctx = crate::context::JobContext::new("test", "coordination send");
+        let prefix = "  tAsK: NEW | rarity-a2c3d4 | @coord@conference.example/applejack | ";
+        for record in [format!("{prefix}review"), format!("{prefix:x<421}")] {
+            assert!(matches!(
+                disabled.execute(params(&record), &ctx).await,
+                Err(ToolError::NotAuthorized(_))
+            ));
+        }
+        assert!(xmpp.lock().await.is_empty());
+
+        let (enabled, gateway, xmpp) = message_tool_with_recording_channels().await;
+        let enabled = enabled.with_coordination_config(coordination_config(true));
+        for invalid in [
+            format!("{prefix:x<421}"),
+            format!("{prefix:界<421}"),
+            format!("{prefix}one\ntwo"),
+            format!("{prefix}one\rtwo"),
+        ] {
+            assert!(matches!(
+                enabled.execute(params(&invalid), &ctx).await,
+                Err(ToolError::ContentRejected(_))
+            ));
+        }
+        assert!(xmpp.lock().await.is_empty());
+        assert!(gateway.lock().await.is_empty());
+        for record in [format!("{prefix:x<420}"), format!("{prefix:界<420}")] {
+            enabled.execute(params(&record), &ctx).await.unwrap();
+            assert_eq!(xmpp.lock().await.pop().unwrap().1.content, record);
+        }
     }
 
     #[tokio::test]

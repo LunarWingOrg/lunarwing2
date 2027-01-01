@@ -1064,12 +1064,10 @@ NoNewPrivileges=true
 WantedBy=default.target
 EOF
 
-  # Postgres dependency — only when the pg Quadlet is rendered (systemd + rootless
-  # podman with Quadlet support). Mirrors the OpenRC `need lunarwing-pg-<t>`.
-  # Rootful docker has no pg unit (the container survives via --restart), so the
-  # dependency is omitted there to avoid a Requires on a non-existent unit.
+  # Only start_tenant_postgres renders a database Quadlet. Embedded libSQL
+  # and PostgreSQL managed directly by the runtime have no such unit.
   local pg_dep_after="" pg_dep_requires=""
-  if [[ "$MT_ROOTLESS" == "true" ]] && podman_supports_quadlet; then
+  if [[ "$MT_ROOTLESS" == "true" ]] && ! tenant_uses_libsql "$name" && podman_supports_quadlet; then
     pg_dep_after="lunarwing-pg-${name}.service "
     pg_dep_requires="Requires=lunarwing-pg-${name}.service"
   fi

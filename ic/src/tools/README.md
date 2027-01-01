@@ -65,6 +65,15 @@ updating history. It makes up to three background attempts to cancel the
 original pending row. A newer status is preserved. If storage stays unavailable
 through all attempts, history can still show `pending` for a job that never ran.
 
+A dispatch can also expire while the save is still in flight, so the first
+guarded update can run before the insert commits and match no row (WI#1332).
+That result is not final: each attempt re-reads the original job ID, and the
+next attempt cancels a row that became visible in the meantime. Recovery stops
+as soon as the row it finds is one the guard would refuse anyway — a newer
+state, or a start or completion timestamp — so a replacement job that reused the
+slot and the replay key is never touched. A row that never appears costs the
+whole three-attempt budget and nothing more.
+
 ### Sandbox cancellation and deferred results (WI#1262, WI#1268)
 
 `cancel_job`, `/cancel`, and the web cancel route share `JobCanceller` for

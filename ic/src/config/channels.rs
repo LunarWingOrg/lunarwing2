@@ -25,6 +25,13 @@ pub struct ChannelsConfig {
     pub wasm_channel_owner_ids: HashMap<String, i64>,
     /// Per-channel string actor IDs. Takes precedence over the legacy numeric map.
     pub wasm_channel_owner_actor_ids: HashMap<String, String>,
+    /// Per-channel explicit delivery targets for owner-scoped autonomous push.
+    ///
+    /// Escape hatch for channels whose owner actor ID is unconfigured: without
+    /// an explicit target, no inbound message can qualify as the owner, so the
+    /// learned routing target is never stamped and push stays dark (WI#1333).
+    /// Key: channel name (e.g., "xmpp"), Value: channel-specific target.
+    pub wasm_channel_owner_routing_targets: HashMap<String, String>,
     /// Route tool-activity status updates (ToolStarted/ToolCompleted/ToolResult)
     /// to WASM channels. Resolved from `TOOL_ACTIVITY` env or the
     /// `channels.tool_activity` setting; default false.
@@ -346,6 +353,7 @@ impl ChannelsConfig {
             )?,
             wasm_channel_owner_ids: cs.wasm_channel_owner_ids.clone(),
             wasm_channel_owner_actor_ids: cs.wasm_channel_owner_actor_ids.clone(),
+            wasm_channel_owner_routing_targets: cs.wasm_channel_owner_routing_targets.clone(),
             tool_activity: parse_bool_env("TOOL_ACTIVITY", cs.tool_activity)?,
         })
     }
@@ -360,6 +368,17 @@ impl ChannelsConfig {
                     .get(channel_name)
                     .map(ToString::to_string)
             })
+    }
+
+    /// Resolve the explicitly configured owner-scoped push target for a channel.
+    ///
+    /// Blank values are treated as unset so an operator can clear the escape
+    /// hatch without deleting the key.
+    pub fn wasm_channel_owner_routing_target(&self, channel_name: &str) -> Option<String> {
+        self.wasm_channel_owner_routing_targets
+            .get(channel_name)
+            .map(|target| target.trim().to_string())
+            .filter(|target| !target.is_empty())
     }
 }
 
@@ -518,6 +537,7 @@ mod tests {
             wasm_channels_enabled: true,
             wasm_channel_owner_ids: HashMap::new(),
             wasm_channel_owner_actor_ids: HashMap::new(),
+            wasm_channel_owner_routing_targets: HashMap::new(),
             tool_activity: false,
         };
         assert!(cfg.cli.enabled);
@@ -545,6 +565,7 @@ mod tests {
             wasm_channels_enabled: false,
             wasm_channel_owner_ids: ids,
             wasm_channel_owner_actor_ids: HashMap::new(),
+            wasm_channel_owner_routing_targets: HashMap::new(),
             tool_activity: false,
         };
         assert_eq!(cfg.wasm_channel_owner_ids.get("xmpp"), Some(&12345));
@@ -567,6 +588,7 @@ mod tests {
                 "weechat".to_string(),
                 "id:alice!user@example".to_string(),
             )]),
+            wasm_channel_owner_routing_targets: HashMap::new(),
             tool_activity: false,
         };
 
@@ -574,6 +596,36 @@ mod tests {
             cfg.wasm_channel_owner_actor_id("weechat").as_deref(),
             Some("id:alice!user@example")
         );
+    }
+
+    #[test]
+    fn owner_routing_target_resolves_and_treats_blank_as_unset() {
+        let cfg = ChannelsConfig {
+            cli: CliConfig { enabled: false },
+            http: None,
+            gateway: None,
+            signal: None,
+            xmpp: None,
+            wasm_channels_dir: PathBuf::from("/opt/channels"),
+            wasm_channels_enabled: true,
+            wasm_channel_owner_ids: HashMap::new(),
+            wasm_channel_owner_actor_ids: HashMap::new(),
+            wasm_channel_owner_routing_targets: HashMap::from([
+                (
+                    "xmpp".to_string(),
+                    "  room@conference.example  ".to_string(),
+                ),
+                ("weechat".to_string(), "   ".to_string()),
+            ]),
+            tool_activity: false,
+        };
+
+        assert_eq!(
+            cfg.wasm_channel_owner_routing_target("xmpp").as_deref(),
+            Some("room@conference.example")
+        );
+        assert_eq!(cfg.wasm_channel_owner_routing_target("weechat"), None);
+        assert_eq!(cfg.wasm_channel_owner_routing_target("darkirc"), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "zbus_macros"
-version = "6.11.0"
+version = "6.12.0"
 authors = [
     "Marc-André Lureau <marcandre.lureau@redhat.com>",
     "Zeeshan Ali Khan <zeenix@z-gala.xyz>",
@@ -97,7 +97,7 @@ features = [
 ]
 
 [dependencies.zbus_utils]
-version = "6.2.1"
+version = "6.3.0"
 
 [dev-dependencies.futures-util]
 version = "0.3.31"

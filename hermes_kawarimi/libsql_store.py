@@ -67,11 +67,9 @@ COMPARED_TABLES = (
     "settings",
     "secrets",
 )
+# Only the tables whose rows are deliberately compared by a subset of columns
+# are listed here; everything in ``_FULL_ROW_TABLES`` compares every column.
 _COMPARED_FIELDS = {
-    "memory_documents": "id, user_id, agent_id, path, content, indexed_at",
-    "memory_chunks": "id, document_id, chunk_index, content, embedding",
-    "conversations": "id, user_id",
-    "conversation_messages": "id, conversation_id",
     "agent_jobs": "id, user_id, source",
 }
 
@@ -658,6 +656,21 @@ def compare_replica(primary: Path, replica: Path) -> ReplicaReport:
     return report
 
 
+# A message-text-only change must not compare equal, so every column of the
+# tables that carry imported content is compared. Secrets stay out of row
+# comparisons; their counts and the settings key/value pairs are enough.
+_FULL_ROW_TABLES = frozenset(
+    {
+        "memory_documents",
+        "memory_chunks",
+        "conversations",
+        "conversation_messages",
+        "settings",
+        "job_events",
+    }
+)
+
+
 def _compare_table(left, right, table: str, report: ReplicaReport) -> None:
     """Stream selected columns in id order and report the first mismatch per table."""
     try:
@@ -665,6 +678,9 @@ def _compare_table(left, right, table: str, report: ReplicaReport) -> None:
         actual = right.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         if expected != actual:
             report.differences.append(f"{table}: primary has {expected} rows, replica has {actual}")
+            return
+        if table in _FULL_ROW_TABLES:
+            _compare_full_rows(left, right, table, report)
             return
         fields = _COMPARED_FIELDS.get(table)
         if fields is None:
@@ -681,6 +697,35 @@ def _compare_table(left, right, table: str, report: ReplicaReport) -> None:
     except Exception:
         # Even driver errors can contain values from a failed query.
         report.differences.append(f"{table}: cannot compare")
+
+
+def _compare_full_rows(left, right, table: str, report: ReplicaReport) -> None:
+    """Compare every column of *table*, so a text-only change is a difference.
+
+    Only identifiers are reported: the compared values can be memory text, and
+    the report is operator-facing output.
+    """
+    columns = [
+        row[0]
+        for row in left.execute(f"SELECT name FROM pragma_table_info('{table}')").fetchall()
+    ]
+    if not columns:
+        report.differences.append(f"{table}: cannot compare")
+        return
+    selected = ", ".join(columns)
+    # ``settings`` has a composite primary key and no ``id`` column, so order
+    # it by its own key columns; every other full-row table has ``id``.
+    order = "id" if "id" in columns else ", ".join(columns[:2])
+    query = f"SELECT {selected} FROM {table} ORDER BY {order}"
+    primary_rows = iter(left.execute(query).fetchone, None)
+    replica_rows = iter(right.execute(query).fetchone, None)
+    for want, got in zip(primary_rows, replica_rows, strict=True):
+        if want != got:
+            identifier = want[columns.index("id")] if "id" in columns else want[0]
+            report.differences.append(
+                f"{table}: mismatch at primary id {identifier} (compared {len(columns)} columns)"
+            )
+            return
 
 
 def _fmt_ts(value: datetime) -> str:

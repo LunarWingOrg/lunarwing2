@@ -94,7 +94,8 @@ def check_tenant_status(
     """Check the daemon and required containers from one mt-admin status call.
 
     An active init unit is not proof that Podman can see its container. Require
-    the runtime-backed PostgreSQL and selected-worker lines as well.
+    the runtime-backed PostgreSQL and selected-worker lines as well. Only
+    an explicit libsql-local status exempts a tenant from the PostgreSQL check.
 
     *script* overrides the resolved mt-admin path (tests). *runner* is an
     optional ``(argv) -> CompletedProcess-like`` hook for unit tests.
@@ -143,6 +144,8 @@ def check_tenant_status(
     for container_label in labels:
         match = re.search(rf"^[ \t]*{re.escape(container_label)}:[ \t]*(.+)$", text, re.MULTILINE)
         state = match.group(1).strip() if match else "container line not found in mt-admin status"
+        if container_label == "PostgreSQL" and state.startswith("n/a (database_backend=libsql-local;"):
+            continue
         running = bool(match and state.split() and state.split()[0] == "running")
         if running and _WSS_NOT_READY_RE.search(state):
             running = False

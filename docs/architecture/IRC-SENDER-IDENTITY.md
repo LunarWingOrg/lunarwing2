@@ -110,6 +110,37 @@ mission, and message-tool fallbacks address the LunarWing owner scope; they do
 not pass the actor principal as a protocol target. The channel wrapper
 translates the owner scope through the stored protocol metadata.
 
+### Autonomous push requires an owner binding (WI#1333)
+
+A channel with **no** owner actor configured can never stamp a learned owner
+routing target: `resolve_message_scope` classifies every inbound message as
+`is_owner_sender = false` in that state, so autonomous owner-scoped broadcasts
+(routine notifications, heartbeat alerts, mission notices) fail with
+`MissingRoutingTarget`. No amount of direct messages from the actual owner
+changes this — the identification gate is disabled by configuration, not by
+behavior.
+
+A chat turn's deferred worker reply is a separate path: it is delivered with
+`respond` and the original message's adapter metadata, so it reaches the thread
+it came from without resolving an owner broadcast target.
+
+Two settings make owner-scoped push deliverable:
+
+| Setting | Effect |
+| --- | --- |
+| `channels.wasm_channel_owner_actor_ids.<channel>` | Learn-by-contact: the routing target is stamped from the next message sent by that exact principal. |
+| `channels.wasm_channel_owner_routing_targets.<channel>` | Explicit target: used as-is for owner-scoped push, with no inbound detection required. |
+
+An explicit target takes precedence over learned metadata and is validated with
+the same per-channel rules (an ambiguous DarkIRC target or a malformed WeeChat
+buffer is rejected rather than silently replaced by learned metadata). Blank
+values are treated as unset, and a blank value in `config.toml` clears a target
+saved in the database for both startup and hot activation. The channel logs a
+`warn` at `start()` when no target is available — a stored route that survives
+the restart counts as available — and the broadcast error names the actual
+blocker: "owner identification is unconfigured" instead of advising an inbound
+message the code cannot recognize.
+
 ## Migration And Retention
 
 The v2 principal format intentionally changes IRC DM conversation keys. Existing

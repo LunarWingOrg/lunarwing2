@@ -1119,6 +1119,14 @@ pub struct WasmChannel {
     /// Channel-specific actor ID that maps to the instance owner on this channel.
     owner_actor_id: Option<String>,
 
+    /// Operator-configured delivery target for owner-scoped autonomous push.
+    ///
+    /// Set from `channels.wasm_channel_owner_routing_targets.<channel>`. This is
+    /// the escape hatch for channels whose `owner_actor_id` is unconfigured:
+    /// without it, no inbound message can ever qualify as the owner, so the
+    /// routing target is never stamped and push stays dark (WI#1333).
+    owner_routing_target: Option<String>,
+
     /// Secrets store for host-based credential injection.
     /// Used to pre-resolve credentials before each WASM callback.
     secrets_store: Option<Arc<dyn SecretsStore + Send + Sync>>,
@@ -1166,6 +1174,13 @@ async fn do_update_broadcast_metadata(
     }
 }
 
+/// Decide the execution scope for an inbound message and whether the sender is
+/// the configured channel owner.
+///
+/// The `None` arm deliberately reports `is_owner_sender = false`: without an
+/// `owner_actor_id` no sender can be *identified* as the owner, so the owner
+/// routing target is never stamped from inbound traffic. Owner-scoped push on
+/// such a channel needs an explicit `owner_routing_target` (WI#1333).
 fn resolve_message_scope(
     owner_scope_id: &str,
     owner_actor_id: Option<&str>,
@@ -1183,6 +1198,94 @@ fn resolve_message_scope(
 
 fn uses_owner_broadcast_target(user_id: &str, owner_scope_id: &str) -> bool {
     user_id == owner_scope_id
+}
+
+/// Why an owner-scoped autonomous push has no deliverable target.
+///
+/// The two arms need different operator advice: an unidentified owner can still
+/// be learned from an inbound message, while an unconfigured owner can never be
+/// identified at all (WI#1333).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerPushBlocker {
+    /// `owner_actor_id` is configured, but no message from it has been seen yet.
+    OwnerNotYetIdentified,
+    /// Neither `owner_actor_id` nor `owner_routing_target` is configured, so no
+    /// inbound message can ever qualify as the owner.
+    OwnerIdentificationUnconfigured,
+}
+
+impl OwnerPushBlocker {
+    /// Classify the channel's current owner-identification configuration.
+    fn classify(owner_actor_id: Option<&str>, owner_routing_target: Option<&str>) -> Option<Self> {
+        if owner_routing_target.is_some() {
+            // An explicit target makes owner identification irrelevant for push.
+            return None;
+        }
+        if owner_actor_id.is_some() {
+            Some(Self::OwnerNotYetIdentified)
+        } else {
+            Some(Self::OwnerIdentificationUnconfigured)
+        }
+    }
+
+    /// Actionable operator guidance for a blocked owner-scoped push.
+    fn advice(self, channel_name: &str) -> String {
+        match self {
+            Self::OwnerNotYetIdentified => format!(
+                "No stored owner routing target for channel '{channel_name}'. Send a message from the configured owner on this channel first."
+            ),
+            Self::OwnerIdentificationUnconfigured => format!(
+                "Owner identification is unconfigured for channel '{channel_name}', so no inbound message can ever be recognized as the owner and autonomous push stays dark. Set channels.wasm_channel_owner_actor_ids.{channel_name} to the owner's actor ID on this channel, or set channels.wasm_channel_owner_routing_targets.{channel_name} to a delivery target (e.g. a chat id, JID or buffer) to enable push without inbound detection."
+            ),
+        }
+    }
+}
+
+/// Warn once at startup when owner-scoped push has no deliverable target.
+///
+/// This is the "fail loudly" half of WI#1333: a channel that cannot deliver
+/// must not sit silently dark until a routine broadcast fails weeks later.
+/// Stored metadata is restored before this runs, so a route that survived the
+/// restart never prompts another direct message.
+fn warn_if_owner_push_blocked(
+    channel_name: &str,
+    owner_actor_id: Option<&str>,
+    owner_routing_target: Option<&str>,
+    has_learned_target: bool,
+) {
+    if has_learned_target {
+        return;
+    }
+    if let Some(blocker) = OwnerPushBlocker::classify(owner_actor_id, owner_routing_target) {
+        tracing::warn!(
+            channel = %channel_name,
+            blocker = ?blocker,
+            "{}",
+            blocker.advice(channel_name)
+        );
+    }
+}
+
+/// Best-effort owner-scoped broadcast target, preferring the explicit operator
+/// config over the metadata learned from an inbound owner message.
+///
+/// `Err` means the configured value is unusable, so falling back to learned
+/// metadata would silently push to the wrong place; `Ok(None)` means no
+/// explicit target is configured and the caller should use learned metadata.
+fn configured_owner_routing_target(
+    channel_name: &str,
+    owner_routing_target: Option<&str>,
+) -> Result<Option<String>, ChannelError> {
+    let Some(target) = owner_routing_target else {
+        return Ok(None);
+    };
+    let target = target.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    validate_owner_routing_target(channel_name, target)
+        .map(|()| Some(target.to_string()))
+        .map_err(|reason| missing_routing_target_error(channel_name, reason))
 }
 
 fn missing_routing_target_error(name: &str, reason: String) -> ChannelError {
@@ -1349,6 +1452,7 @@ impl WasmChannel {
             settings_store,
             owner_scope_id: owner_scope_id.into(),
             owner_actor_id: None,
+            owner_routing_target: None,
             secrets_store: None,
             tool_activity: false,
         }
@@ -1367,6 +1471,17 @@ impl WasmChannel {
     /// Bind this channel to the external actor that maps to the configured owner.
     pub fn with_owner_actor_id(mut self, owner_actor_id: Option<String>) -> Self {
         self.owner_actor_id = owner_actor_id;
+        self
+    }
+
+    /// Pin an explicit delivery target for owner-scoped autonomous push.
+    ///
+    /// Escape hatch for channels with no `owner_actor_id`: the target is used
+    /// as-is, without waiting for (or requiring) an inbound owner message.
+    pub fn with_owner_routing_target(mut self, owner_routing_target: Option<String>) -> Self {
+        self.owner_routing_target = owner_routing_target
+            .map(|target| target.trim().to_string())
+            .filter(|target| !target.is_empty());
         self
     }
 
@@ -1633,6 +1748,36 @@ impl WasmChannel {
                 }
             }
         }
+    }
+
+    /// Resolve the delivery target for an owner-scoped autonomous push.
+    ///
+    /// Preference order: an explicit operator-configured target, then the
+    /// routing metadata stamped by the last inbound owner message. When neither
+    /// exists, the error names the actual blocker instead of advising an action
+    /// the code cannot recognize (WI#1333).
+    async fn resolve_owner_push_target(&self) -> Result<String, ChannelError> {
+        if let Some(target) =
+            configured_owner_routing_target(&self.name, self.owner_routing_target.as_deref())?
+        {
+            return Ok(target);
+        }
+
+        let metadata = self
+            .last_broadcast_metadata
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| {
+                let blocker = OwnerPushBlocker::classify(
+                    self.owner_actor_id.as_deref(),
+                    self.owner_routing_target.as_deref(),
+                )
+                .unwrap_or(OwnerPushBlocker::OwnerNotYetIdentified);
+                missing_routing_target_error(&self.name, blocker.advice(&self.name))
+            })?;
+
+        resolve_owner_broadcast_target(&self.name, &metadata)
     }
 
     /// Get the channel capabilities.
@@ -3595,6 +3740,21 @@ impl Channel for WasmChannel {
         // Restore broadcast metadata from settings (survives restarts)
         self.load_broadcast_metadata().await;
 
+        // Stored metadata can keep an older route working after a restart, so
+        // only advise a direct message when the target is actually unavailable.
+        let has_learned_target = {
+            let metadata = self.last_broadcast_metadata.read().await;
+            metadata.as_deref().is_some_and(|metadata| {
+                resolve_owner_broadcast_target(&self.name, metadata).is_ok()
+            })
+        };
+        warn_if_owner_push_blocked(
+            &self.name,
+            self.owner_actor_id.as_deref(),
+            self.owner_routing_target.as_deref(),
+            has_learned_target,
+        );
+
         // Create message channel
         let (tx, rx) = mpsc::channel(256);
         *self.message_tx.write().await = Some(tx);
@@ -3725,17 +3885,7 @@ impl Channel for WasmChannel {
     ) -> Result<(), ChannelError> {
         self.cancel_typing_task().await;
         let resolved_target = if uses_owner_broadcast_target(user_id, &self.owner_scope_id) {
-            let metadata = self.last_broadcast_metadata.read().await.clone().ok_or_else(|| {
-                missing_routing_target_error(
-                    &self.name,
-                    format!(
-                        "No stored owner routing target for channel '{}'. Send a message from the owner on this channel first.",
-                        self.name
-                    ),
-                )
-            })?;
-
-            resolve_owner_broadcast_target(&self.name, &metadata)?
+            self.resolve_owner_push_target().await?
         } else {
             user_id.to_string()
         };
@@ -4541,11 +4691,12 @@ mod tests {
     };
     use crate::channels::wasm::schema::ChannelCapabilitiesFile;
     use crate::channels::wasm::wrapper::{
-        ChannelStoreData, EmitDispatchContext, HttpResponse, POLL_FAILURE_HEALTH_THRESHOLD,
-        PollExecution, PollingContext, WasmChannel, WasmChannelHealthState,
-        is_weechat_wait_endpoint, resolve_owner_broadcast_target, run_poll_tick, status_to_wit,
-        uses_owner_broadcast_target,
+        ChannelStoreData, EmitDispatchContext, HttpResponse, OwnerPushBlocker,
+        POLL_FAILURE_HEALTH_THRESHOLD, PollExecution, PollingContext, WasmChannel,
+        WasmChannelHealthState, configured_owner_routing_target, is_weechat_wait_endpoint,
+        resolve_owner_broadcast_target, run_poll_tick, status_to_wit, uses_owner_broadcast_target,
     };
+    use crate::error::ChannelError;
     use crate::pairing::PairingStore;
     use crate::testing::credentials::TEST_COLON_FORMAT_TOKEN;
     use crate::tools::wasm::{ResourceLimits, WorkspaceReader};
@@ -7977,6 +8128,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unconfigured_owner_push_reports_identification_not_learn_by_contact() {
+        let channel = create_test_channel_with_owner_scope("owner-scope");
+
+        let error = channel
+            .resolve_owner_push_target()
+            .await
+            .expect_err("unconfigured owner push must not resolve"); // safety: test-only assertion
+
+        let ChannelError::MissingRoutingTarget { name, reason } = error else {
+            panic!("expected MissingRoutingTarget"); // safety: test-only assertion
+        };
+        assert_eq!(name, "test"); // safety: test-only assertion
+        // The advice must name the unreachable-action blocker, not "DM first".
+        assert!(reason.contains("Owner identification is unconfigured")); // safety: test-only assertion
+        assert!(reason.contains("channels.wasm_channel_owner_actor_ids.test")); // safety: test-only assertion
+        assert!(reason.contains("channels.wasm_channel_owner_routing_targets.test")); // safety: test-only assertion
+        assert!(!reason.contains("Send a message from the configured owner")); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn configured_owner_actor_without_contact_keeps_learn_by_contact_advice() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_actor_id(Some("xmpp-owner".to_string()));
+
+        let error = channel
+            .resolve_owner_push_target()
+            .await
+            .expect_err("no owner contact seen yet"); // safety: test-only assertion
+
+        let ChannelError::MissingRoutingTarget { reason, .. } = error else {
+            panic!("expected MissingRoutingTarget"); // safety: test-only assertion
+        };
+        assert!(reason.contains("Send a message from the configured owner")); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn explicit_owner_routing_target_enables_push_without_owner_contact() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_routing_target(Some("  room@conference.example  ".to_string()));
+
+        let target = channel
+            .resolve_owner_push_target()
+            .await
+            .expect("explicit target resolves"); // safety: test-only assertion
+
+        assert_eq!(target, "room@conference.example"); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn explicit_owner_routing_target_wins_over_learned_metadata() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_actor_id(Some("xmpp-owner".to_string()))
+            .with_owner_routing_target(Some("configured-target".to_string()));
+        *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
+
+        let target = channel
+            .resolve_owner_push_target()
+            .await
+            .expect("configured target resolves"); // safety: test-only assertion
+
+        assert_eq!(target, "configured-target"); // safety: test-only assertion
+    }
+
+    #[tokio::test]
+    async fn blank_owner_routing_target_is_ignored() {
+        let channel = create_test_channel_with_owner_scope("owner-scope")
+            .with_owner_routing_target(Some("   ".to_string()));
+        *channel.last_broadcast_metadata.write().await = Some(r#"{"chat_id":12345}"#.to_string());
+
+        let target = channel
+            .resolve_owner_push_target()
+            .await
+            .expect("falls back to learned metadata"); // safety: test-only assertion
+
+        assert_eq!(target, "12345"); // safety: test-only assertion
+    }
+
+    #[test]
+    fn invalid_explicit_owner_routing_target_is_rejected_not_silently_replaced() {
+        // An unusable configured target must error rather than silently fall
+        // back to learned metadata, which could push to the wrong place.
+        let error = configured_owner_routing_target("darkirc", Some("#chan"))
+            .expect_err("a channel target must not pass darkirc DM validation"); // safety: test-only assertion
+        assert!(matches!(error, ChannelError::MissingRoutingTarget { .. })); // safety: test-only assertion
+
+        assert_eq!(
+            configured_owner_routing_target("darkirc", Some("  alice  "))
+                .expect("a DM nick is a valid darkirc target") // safety: test-only assertion
+                .as_deref(),
+            Some("alice")
+        ); // safety: test-only assertion
+        assert_eq!(
+            configured_owner_routing_target("darkirc", Some("   "))
+                .expect("blank is unset, not an error") // safety: test-only assertion
+                .as_deref(),
+            None
+        ); // safety: test-only assertion
+    }
+
+    #[test]
+    fn owner_push_blocker_classification_matches_configuration_state() {
+        assert_eq!(
+            OwnerPushBlocker::classify(None, None),
+            Some(OwnerPushBlocker::OwnerIdentificationUnconfigured)
+        ); // safety: test-only assertion
+        assert_eq!(
+            OwnerPushBlocker::classify(Some("xmpp-owner"), None),
+            Some(OwnerPushBlocker::OwnerNotYetIdentified)
+        ); // safety: test-only assertion
+        assert_eq!(OwnerPushBlocker::classify(None, Some("target")), None); // safety: test-only assertion
+        assert_eq!(
+            OwnerPushBlocker::classify(Some("xmpp-owner"), Some("target")),
+            None
+        ); // safety: test-only assertion
+    }
+
+    #[tokio::test]
     async fn test_broadcast_owner_scope_uses_stored_owner_metadata() {
         let channel = create_test_channel_with_owner_scope("owner-scope")
             .with_owner_actor_id(Some("xmpp-owner".to_string()));
@@ -8076,6 +8344,64 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn restart_with_a_usable_route_does_not_advise_another_direct_message() {
+        use crate::db::SettingsStore;
+
+        for owner_actor_id in [Some("account:libera:alice"), None] {
+            // Each restart scenario gets its own migrated database, and the
+            // `_dir` guard stays alive for the whole iteration so the database
+            // file outlives every assertion below.
+            let (db, _dir) = crate::testing::test_db().await;
+            let settings_store: Arc<dyn SettingsStore> = db;
+
+            let mut first = create_test_channel_with_owner_scope("owner-scope");
+            first.name = "weechat".to_string();
+            first.settings_store = Some(Arc::clone(&settings_store));
+            first
+                .update_broadcast_metadata(
+                    r#"{"buffer":"irc.libera.alice","network":"libera","target":"alice"}"#,
+                )
+                .await;
+
+            // Whether or not the actor is still configured, the stored route
+            // works: starting must not tell the operator to send a message.
+            let mut restarted = create_test_channel_with_owner_scope("owner-scope")
+                .with_owner_actor_id(owner_actor_id.map(|actor| actor.to_string()));
+            restarted.name = "weechat".to_string();
+            restarted.settings_store = Some(settings_store);
+            let _stream = restarted.start().await.expect("channel should start"); // safety: test-only assertion
+
+            let target = restarted
+                .resolve_owner_push_target()
+                .await
+                .expect("the restored route still resolves"); // safety: test-only assertion
+            assert_eq!(target, "irc.libera.alice"); // safety: test-only assertion
+        }
+
+        assert!(!logs_contain("Send a message from the configured owner")); // safety: test-only assertion
+        assert!(!logs_contain("Owner identification is unconfigured")); // safety: test-only assertion
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn restart_without_a_usable_route_keeps_the_startup_advice() {
+        use crate::db::SettingsStore;
+
+        let (db, _dir) = crate::testing::test_db().await;
+        let settings_store: Arc<dyn SettingsStore> = db;
+
+        let mut channel = create_test_channel_with_owner_scope("owner-scope");
+        channel.name = "weechat".to_string();
+        channel.settings_store = Some(settings_store);
+        let _stream = channel.start().await.expect("channel should start"); // safety: test-only assertion
+
+        assert!(logs_contain("Owner identification is unconfigured")); // safety: test-only assertion
+    }
+
     #[test]
     fn test_default_target_is_not_treated_as_owner_scope() {
         assert!(!uses_owner_broadcast_target("default", "owner-scope")); // safety: test-only assertion
@@ -8096,8 +8422,10 @@ mod tests {
 
         assert!(result.is_err()); // safety: test-only assertion
         let err = result.unwrap_err().to_string();
+        // With an owner actor configured but never seen, the advice stays
+        // "learn by contact" (WI#1333 keeps this arm reachable).
         let mentions_missing_owner_route =
-            err.contains("Send a message from the owner on this channel first");
+            err.contains("Send a message from the configured owner on this channel first");
         assert!(mentions_missing_owner_route); // safety: test-only assertion
     }
 

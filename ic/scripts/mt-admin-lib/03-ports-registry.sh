@@ -921,8 +921,9 @@ ports_explain_no_capacity() {  # <tenant>
 }
 
 # Write the first complete free allocation to stdout, or nothing on exhaustion.
-_ports_stage_allocation() {  # <name> <darkirc> <proxy> <workers-json> <scope>
+_ports_stage_allocation() {  # <name> <darkirc> <proxy> <workers-json> <scope> [backend]
   local name="$1" enable_darkirc="$2" enable_proxy="$3" workers_json="$4" requested_darkirc_scope="$5"
+  local database_backend="${6:-postgres}"
   local darkirc_json="false" proxy_json="false" darkirc_scope=""
   if [[ "$enable_darkirc" == true ]]; then
     darkirc_json="true"
@@ -952,6 +953,7 @@ _ports_stage_allocation() {  # <name> <darkirc> <proxy> <workers-json> <scope>
     | .tenants[$name] = ($candidate + {
         user: $name,
         created_at: $ts,
+        database_backend: $backend,
         enable_darkirc: $darkirc,
         darkirc_scope_id: (if $darkirc then $scope else null end),
         enable_proxy: $proxy,
@@ -961,7 +963,8 @@ _ports_stage_allocation() {  # <name> <darkirc> <proxy> <workers-json> <scope>
       })
   ' --arg name "$name" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --argjson darkirc "$darkirc_json" --arg scope "$darkirc_scope" \
-    --argjson proxy "$proxy_json" --argjson workers "$workers_norm"
+    --argjson proxy "$proxy_json" --argjson workers "$workers_norm" \
+    --arg backend "$database_backend"
 }
 
 ports_allocate() {
@@ -975,9 +978,18 @@ ports_allocate() {
   # corrupting the JSON), so default explicitly instead.
   local workers_json="${4:-}"
   local requested_darkirc_scope="${5:-}"
+  # WI#1318: the tenant's database backend, persisted so the env writer, the
+  # lifecycle verbs and the importer all read ONE deliberate choice. An empty
+  # value means PostgreSQL (see ports_set_database_backend).
+  local database_backend="${6:-}"
   [[ -n "$workers_json" ]] || workers_json='{}'
   require_cmd jq
   acquire_ports_lock
+  # Reject an unprovisionable backend before the registry is touched at all.
+  local backend_canonical
+  backend_canonical="$(mt_database_backend_canonical "$database_backend")" \
+    || die "unsupported database backend '${database_backend}'; choose one of: ${MT_DATABASE_BACKENDS[*]}"
+  database_backend="$backend_canonical"
   if [[ -n "$requested_darkirc_scope" ]]; then
     [[ "$enable_darkirc" == "true" ]] \
       || die "DarkIRC import scope requires --enable-darkirc"
@@ -1001,6 +1013,8 @@ ports_allocate() {
       [[ "$existing_scope" == "$requested_darkirc_scope" ]] \
         || die "existing tenant has a different DarkIRC scope"
     fi
+    # Refuse a backend switch before enabling any channels, proxy or workers.
+    ports_set_database_backend "$name" "$database_backend"
     say "tenant '$name' already has ports allocated (base $existing); reusing for resume" >&2
     # Reconcile the darkirc flag on resume (H2): add_tenant()'s env/unit writers
     # (write_tenant_lunarwing_env, render_tenant_*_units, start_tenant_*) gate on
@@ -1027,7 +1041,7 @@ ports_allocate() {
 
   local tmp base
   tmp="$(mktemp "$PORTS_REGISTRY.tmp.XXXXXX")"
-  if ! _ports_stage_allocation "$name" "$enable_darkirc" "$enable_proxy" "$workers_json" "$requested_darkirc_scope" >"$tmp"; then
+  if ! _ports_stage_allocation "$name" "$enable_darkirc" "$enable_proxy" "$workers_json" "$requested_darkirc_scope" "$database_backend" >"$tmp"; then
     rm -f -- "$tmp"
     die "could not allocate ports for '$name': check the ranges and reservations in $PORTS_REGISTRY; the registry is unchanged"
   fi
@@ -1429,6 +1443,69 @@ ports_set_worker_desired_running() {
   chmod 0644 "$tmp"
   mv "$tmp" "$PORTS_REGISTRY"
   release_ports_lock
+}
+
+# WI#1318: the database backends mt-admin can provision. "postgres" is the
+# default and the only one the Hermes importer populated until now;
+# "libsql-local" is an embedded libSQL file the daemon itself owns, with no
+# container, no port and no separate lifecycle. Remote replicas are NOT here:
+# they need the non-default libsql-remote-replica cargo feature (WI#331) and
+# an out-of-band primary/replica comparison, so mt-admin refuses them instead
+# of rendering an env no default build can use.
+MT_DATABASE_BACKENDS=(postgres libsql-local)
+
+# Canonical backend name, or empty when *raw* is not provisionable.
+mt_database_backend_canonical() {  # <raw>
+  case "${1:-}" in
+    ""|postgres) printf 'postgres' ;;
+    libsql-local) printf 'libsql-local' ;;
+    *) return 1 ;;
+  esac
+}
+
+# The tenant's provisioned database backend. An absent field (every tenant
+# created before WI#1318) reads as PostgreSQL, so existing tenants keep their
+# behaviour and only a deliberate add-tenant --database-backend marks a tenant
+# as libSQL. An unreadable registry answers the same default rather than
+# failing a lifecycle verb that only wants to skip a PostgreSQL container.
+tenant_database_backend() {  # <tenant>
+  local val
+  val="$(jq -r --arg name "$1" \
+    '.tenants[$name].database_backend // "postgres"' "$PORTS_REGISTRY" 2>/dev/null)"
+  case "$val" in
+    postgres|libsql-local) printf '%s' "$val" ;;
+    *) printf 'postgres' ;;
+  esac
+}
+
+tenant_uses_libsql() {  # <tenant>
+  [[ "$(tenant_database_backend "$1")" == "libsql-local" ]]
+}
+
+# Record the tenant's backend choice. Called from ports_allocate's resume path
+# (which already holds the ports lock) so a re-run of add-tenant cannot silently
+# move a populated tenant to the other backend: recording the same choice is a
+# no-op and any other one is refused. A tenant allocated before WI#1318 has no
+# field and therefore already owns PostgreSQL data, which must never be orphaned
+# by a resume that happens to pass --database-backend libsql-local; removing and
+# re-adding the tenant is the only way to change its backend.
+ports_set_database_backend() {  # <tenant> <backend>
+  local name="$1" backend="$2" had_lock current
+  require_cmd jq
+  had_lock="$PORTS_LOCK_HELD"
+  acquire_ports_lock
+  if ! jq -e --arg name "$name" '.tenants[$name]' "$PORTS_REGISTRY" >/dev/null 2>&1; then
+    [[ "$had_lock" == "true" ]] || release_ports_lock
+    die "tenant '$name' not in port registry"
+  fi
+  current="$(jq -r --arg name "$name" \
+    '.tenants[$name].database_backend // "postgres"' "$PORTS_REGISTRY")"
+  if [[ "$current" == "$backend" ]]; then
+    [[ "$had_lock" == "true" ]] || release_ports_lock
+    return 0
+  fi
+  [[ "$had_lock" == "true" ]] || release_ports_lock
+  die "tenant '$name' is already provisioned with database_backend='$current'; remove it and re-add to use '$backend'"
 }
 
 # Preserve the legacy registry field while making retirement explicit. This runs

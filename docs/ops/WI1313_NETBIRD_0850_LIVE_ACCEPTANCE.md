@@ -103,6 +103,17 @@ same image and key (`ic/tests/podman_sandbox_tunnel_integration.rs`,
 lines 2483–2497 and 2541–2544). Case 3 still needs a separate mixed-version
 pair. No setup key was available, so the lane did not run.
 
+**A closed gate is counted as a pass, so `ok` is not evidence.**
+`tunnel_sidecar_netbird_live` returns at line 2489 — before any setup — when
+the lane gates are closed, and the test harness records that as `ok`. In
+[job 294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
+(pipeline 10917, `d2c630de1`) the whole `podman_sandbox_tunnel_integration`
+suite printed `tunnel_sidecar_netbird_live ... ok` and `14 passed; 0 failed;
+0 ignored` in 0.01 seconds, with no `LUNARWING_E2E_*` variable set in the job.
+That run exercised no sidecar, resolver or uplink. Case 5 stays open until an
+authorized run records the actual resolver, public-lookup and uplink DNS
+results.
+
 **Source comparison:** the first three rows compare `netbirdio/netbird`
 at `v0.85.0` with the locally held `v0.82.0` tree.
 
@@ -132,8 +143,11 @@ rejects the known 0.82.0 pin before startup (`tunnel_sidecar.rs:370–376`).
 [CI job 292146](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/292146)
 at `cf879f440` passed `netbird_rollback_pin_requires_mlkem_opt_out` for that
 check. A separate test, `netbird_mlkem_custom_image_must_confirm_the_requested_local_mode`,
-passed with a simulated runtime. The 0.82.0 client observation provides no
-evidence of a live LunarWing refusal.
+passed with a simulated runtime. Both passed again in
+[jobs 294882](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294882)
+and [294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
+(pipeline 10917, `d2c630de1`), the libsql and lib test jobs. The 0.82.0 client
+observation provides no evidence of a live LunarWing refusal.
 
 **Blocked:** no test tenant had authorization to opt out. No rollback,
 connectivity check or restoration was performed.
@@ -169,8 +183,8 @@ this check grants no test, rollback or rollout authorization.
 
 | Prerequisite | State at check | Evidence |
 |---|---|---|
-| Authorized disposable tenant opted into NetBird | missing | `/etc/lunarwing/ports.json` lists four tenants (`antelope`, `kawarimi-rehearsal`, `kawarimi-rehearsal2`, `scootaloo`). Their `SANDBOX_NETWORK` values are `proxy-enforced` (three) and `none` (one); none has any `SANDBOX_TUNNEL_*` setting. No tenant is authorized as a disposable NetBird test tenant. |
-| Isolated NetBird management service | missing | No `netbird-server` image, no management, signal or relay listener (nothing on 443, 33073, 33080 or 3478; the only 10000 listener belongs to a LunarWing process), and no management containers in the rootless test store or the root store. The host's one enrolled peer (client 0.83.1) uses the production management server and stays outside the test. |
+| Authorized disposable tenant opted into NetBird | missing | The ports registry lists four tenants, none of them authorized for this exercise and none configured for it. None sets any `SANDBOX_TUNNEL_*` value. |
+| Isolated NetBird management service | missing | No management, signal or relay listener, no `netbird-server` image and no management containers in the rootless test store or the root store. The host's one enrolled peer (client 0.83.1) uses the production management server and stays outside the test. |
 | Enrollment access (reusable setup key) | missing | No mode-0600 setup-key file (`~/.nbtest-setup-key` absent), no `LUNARWING_E2E_*` variable set, and no `SANDBOX_TUNNEL_NETBIRD_SETUP_KEY` in any tenant env. No admin token is available to mint one. |
 | Compatible 0.85.0 peer | missing | Only the local unenrolled 0.85.0 image exists. No enrolled compatible peer is available. The gated lane starts its own plain peer with the same image and setup key, so it shares this prerequisite. |
 | Mixed-version 0.82.0 peer | missing | The 0.82.0 upstream image exists locally, unenrolled. No enrolled 0.82.0 peer or `nft`-capable 0.82.0 derivative is available. |
@@ -193,7 +207,7 @@ until the operator supplies the prerequisites above. The case 6 configuration
 refusal and cases 1 and 4's unenrolled local observations remain the only
 evidence recorded so far.
 
-## Prerequisite recheck — 2026-12-31T18:10Z
+## Prerequisite recheck — 2026-12-31T18:08Z
 
 Read-only recheck by SweetieBot before the next live attempt. Nothing was
 changed: no tenant configuration, service, container or image was modified, and
@@ -201,10 +215,15 @@ this recheck grants no test, rollback or rollout authorization. The state is
 unchanged from the 03:10Z check; only the registry tenant set and the host
 peer's restart differ.
 
+**Timestamp.** The record was committed at 18:08:41Z and pushed at 18:09:06Z;
+18:10Z was a rounded label, not an observed interval. The observations
+themselves were taken in the minutes immediately before 18:08:41Z. This
+section previously said 18:10Z.
+
 | Prerequisite | State at recheck | Evidence |
 |---|---|---|
-| Authorized disposable tenant opted into NetBird | missing | `/etc/lunarwing/ports.json` now lists three tenants (`kawarimi-rehearsal`, `kawarimi-rehearsal2`, `scootaloo`); `antelope` is no longer present. Their `SANDBOX_NETWORK` is `none` (one) or `proxy-enforced` (two), and none sets any `SANDBOX_TUNNEL_*` value. No tenant is authorized as a disposable NetBird test tenant. |
-| Isolated NetBird management service | missing | No management, signal or relay listener on 443, 33073, 33080 or 3478 (TCP or UDP; no process on 10000 either), no `netbird-server` image in the rootless, root or tenant stores, and no management container. The host's one enrolled peer (client 0.83.1, state refreshed 14:24Z) stays outside the test. |
+| Authorized disposable tenant opted into NetBird | missing | The ports registry lists three tenants, none of them authorized for this exercise and none configured for it. None sets any `SANDBOX_TUNNEL_*` value. |
+| Isolated NetBird management service | missing | No management, signal or relay listener and no `netbird-server` image in the rootless, root or tenant stores, and no management container. The host's one enrolled peer (client 0.83.1) stays outside the test. |
 | Enrollment access (reusable setup key) | missing | No reusable setup-key file is present and no `LUNARWING_E2E_*` or `SANDBOX_TUNNEL_NETBIRD_SETUP_KEY` value is set. No admin token is available to mint one. |
 | Compatible 0.85.0 peer | missing | Only the local unenrolled 0.85.0 image exists; no enrolled compatible peer is available. |
 | Mixed-version 0.82.0 peer | missing | Only the unenrolled 0.82.0 upstream image exists; no enrolled 0.82.0 peer or `nft`-capable derivative is available. |
@@ -215,6 +234,17 @@ The per-case blocking table above is unchanged: cases 1–5 and the live rollbac
 portion of case 6 remain blocked on the same operator prerequisites, and
 rollout stays on hold. The two short-lived inspection containers exited with
 `--rm`; nothing was left running.
+
+## Cadence: do not re-probe without an operator change
+
+The 03:10Z check and the 18:08Z recheck found the same seven prerequisites
+missing, and neither could proceed. Another read-only sweep of this host would
+add nothing. **Recheck only when an operator confirms a change** — a named
+authorized tenant, an isolated management deployment, a reusable setup key, a
+controlled compatible or mixed-version peer, an `nft`-capable digest-pinned
+derivative (base and derivative digests recorded separately), or the written
+case 6 opt-out approval. Until then, the per-case blocking table above is the
+current answer and all six cases stay open.
 
 ## Rollout recommendation (separate from any deployment decision)
 

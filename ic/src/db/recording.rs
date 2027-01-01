@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use tokio::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -493,6 +494,14 @@ pub struct FaultingJobStoreDb {
     read_delay_ms: AtomicU64,
     cancellation_delay_ms: AtomicU64,
     cancellation_attempts: AtomicU32,
+    /// Row template standing in for an insert that commits late (WI#1332).
+    late_insert: Mutex<Option<JobContext>>,
+    /// The ID the armed late insert is waiting to be cancelled for.
+    late_insert_id: Mutex<Option<Uuid>>,
+    /// `get_job` calls that reached this decorator.
+    read_attempts: AtomicU32,
+    /// One-shot: make the next `get_job` fail outright.
+    fail_next_read: AtomicBool,
 }
 
 impl FaultingJobStoreDb {
@@ -510,6 +519,10 @@ impl FaultingJobStoreDb {
             read_delay_ms: AtomicU64::new(0),
             cancellation_delay_ms: AtomicU64::new(0),
             cancellation_attempts: AtomicU32::new(0),
+            late_insert: Mutex::new(None),
+            late_insert_id: Mutex::new(None),
+            read_attempts: AtomicU32::new(0),
+            fail_next_read: AtomicBool::new(false),
         }
     }
 
@@ -570,6 +583,34 @@ impl FaultingJobStoreDb {
     pub fn save_attempts(&self) -> u32 {
         self.save_attempts.load(Ordering::Relaxed)
     }
+
+    /// `get_job` calls that reached this decorator.
+    pub fn read_attempts(&self) -> u32 {
+        self.read_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Reject the next `get_job` without touching the store.
+    pub fn fail_next_read(&self) {
+        self.fail_next_read.store(true, Ordering::Relaxed);
+    }
+
+    /// Let the next `cancel_pending_dispatch` match no row, and insert a row
+    /// built from `template` once the recheck that follows asks for it
+    /// (WI#1332).
+    ///
+    /// This models the timing the fix exists for: a dispatch expires while
+    /// `save_job` is still in flight, the guarded update runs before the insert
+    /// commits, and the row becomes visible between the two. The row takes the
+    /// ID being cancelled, so `template` only has to describe the original
+    /// never-started `direct` `pending` job.
+    ///
+    /// Reads that are not a recheck for the cancelled ID — the save read-back,
+    /// for one — leave the row unpublished, so the insert still lands after the
+    /// guarded update.
+    pub async fn arm_late_insert(&self, template: JobContext) {
+        *self.late_insert.lock().await = Some(template);
+        *self.late_insert_id.lock().await = None;
+    }
 }
 
 #[async_trait]
@@ -612,9 +653,24 @@ impl JobStore for FaultingJobStoreDb {
     }
 
     async fn get_job(&self, id: Uuid) -> Result<Option<JobContext>, DatabaseError> {
+        self.read_attempts.fetch_add(1, Ordering::Relaxed);
+        if self.fail_next_read.swap(false, Ordering::Relaxed) {
+            return Err(DatabaseError::Query("injected get_job failure".to_string()));
+        }
         let delay = self.read_delay_ms.swap(0, Ordering::Relaxed);
         if delay != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        // The late insert commits between the guarded update and its recheck.
+        let waiting_for = *self.late_insert_id.lock().await;
+        if waiting_for == Some(id)
+            && let Some(mut ctx) = self.late_insert.lock().await.take()
+        {
+            // The recheck for the cancelled ID: the insert commits now.
+            ctx.job_id = id;
+            *self.late_insert_id.lock().await = None;
+            self.inner.save_job(&ctx).await?;
+            return Ok(Some(ctx));
         }
         self.inner.get_job(id).await
     }
@@ -640,6 +696,14 @@ impl JobStore for FaultingJobStoreDb {
         let delay = self.cancellation_delay_ms.swap(0, Ordering::Relaxed);
         if delay != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        // An armed late insert means the guarded update runs before the insert
+        // commits, so it matches no row. Record the cancelled ID and hold the
+        // template for the recheck that follows.
+        let armed = self.late_insert.lock().await.is_some();
+        if armed {
+            *self.late_insert_id.lock().await = Some(id);
+            return Ok(false);
         }
         self.inner
             .cancel_pending_dispatch(id, reason, completed_at)

@@ -174,6 +174,19 @@ pub struct StaleBuildReport {
     pub scan_failures: usize,
 }
 
+/// Owner identification for a WASM channel being activated.
+///
+/// Groups the three owner settings so activation stays within the argument
+/// budget and the binding is passed as one value (WI#1333).
+struct ChannelOwnerBinding {
+    /// External actor that maps to the instance owner on this channel.
+    actor_id: Option<String>,
+    /// Legacy numeric owner ID injected into the guest runtime config.
+    numeric_id: Option<i64>,
+    /// Explicit delivery target for owner-scoped autonomous push.
+    routing_target: Option<String>,
+}
+
 /// Runtime infrastructure needed for hot-activating WASM channels.
 ///
 /// Set after construction via [`ExtensionManager::set_channel_runtime`] once the
@@ -185,6 +198,8 @@ struct ChannelRuntimeState {
     wasm_channel_router: Arc<WasmChannelRouter>,
     wasm_channel_owner_ids: std::collections::HashMap<String, i64>,
     wasm_channel_owner_actor_ids: std::collections::HashMap<String, String>,
+    /// Per-channel explicit owner push targets (WI#1333 escape hatch).
+    wasm_channel_owner_routing_targets: std::collections::HashMap<String, String>,
     /// Global `tool_activity` flag forwarded to hot-activated WASM channels.
     tool_activity: bool,
 }
@@ -797,18 +812,32 @@ impl ExtensionManager {
         wasm_channel_runtime: Arc<WasmChannelRuntime>,
         pairing_store: Arc<PairingStore>,
         wasm_channel_router: Arc<WasmChannelRouter>,
-        wasm_channel_owner_ids: std::collections::HashMap<String, i64>,
-        wasm_channel_owner_actor_ids: std::collections::HashMap<String, String>,
+        owner_ids: std::collections::HashMap<String, i64>,
+        owner_actor_ids: std::collections::HashMap<String, String>,
     ) {
         *self.channel_runtime.write().await = Some(ChannelRuntimeState {
             channel_manager,
             wasm_channel_runtime,
             pairing_store,
             wasm_channel_router,
-            wasm_channel_owner_ids,
-            wasm_channel_owner_actor_ids,
+            wasm_channel_owner_ids: owner_ids,
+            wasm_channel_owner_actor_ids: owner_actor_ids,
+            wasm_channel_owner_routing_targets: std::collections::HashMap::new(),
             tool_activity: false,
         });
+    }
+
+    /// Set the per-channel explicit owner push targets (WI#1333).
+    ///
+    /// Call after [`Self::set_channel_runtime`]; before runtime state exists
+    /// this is a no-op (hot activation is impossible then anyway).
+    pub async fn set_channel_owner_routing_targets(
+        &self,
+        targets: std::collections::HashMap<String, String>,
+    ) {
+        if let Some(rt) = self.channel_runtime.write().await.as_mut() {
+            rt.wasm_channel_owner_routing_targets = targets;
+        }
     }
 
     async fn running_channel_manager(&self) -> Option<Arc<ChannelManager>> {
@@ -874,6 +903,51 @@ impl ExtensionManager {
         self.current_channel_owner_id(name)
             .await
             .map(|owner_id| owner_id.to_string())
+    }
+
+    /// Resolve the explicit owner push target for a channel (WI#1333).
+    ///
+    /// The runtime map is the effective configuration: startup already merged
+    /// the TOML overlay over the persisted settings. A key that is present
+    /// therefore decides on its own — a trimmed value, or `None` when blank, so
+    /// a cleared destination stays cleared instead of falling back to the
+    /// database. Only an absent key consults the persisted setting.
+    async fn current_channel_owner_routing_target(&self, name: &str) -> Option<String> {
+        {
+            let rt_guard = self.channel_runtime.read().await;
+            if let Some(configured) = rt_guard
+                .as_ref()
+                .and_then(|rt| rt.wasm_channel_owner_routing_targets.get(name))
+            {
+                let target = configured.trim();
+                return (!target.is_empty()).then(|| target.to_string());
+            }
+        }
+
+        let store = self.store.as_ref()?;
+        let key = format!("channels.wasm_channel_owner_routing_targets.{name}");
+        match store.get_setting(&self.user_id, &key).await {
+            Ok(Some(value)) => {
+                // `config set` can store a numeric-looking chat ID as a JSON
+                // number; startup reads the same row as text.
+                let text = match value {
+                    serde_json::Value::String(target) => target,
+                    serde_json::Value::Number(number) => number.to_string(),
+                    _ => return None,
+                };
+                let target = text.trim();
+                (!target.is_empty()).then(|| target.to_string())
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(
+                    channel = %name,
+                    %error,
+                    "Failed to read persisted WASM channel owner routing target"
+                );
+                None
+            }
+        }
     }
 
     async fn current_channel_owner_id(&self, name: &str) -> Option<i64> {
@@ -5507,11 +5581,14 @@ impl ExtensionManager {
             loaded,
             &channel_manager,
             &wasm_channel_router,
-            wasm_channel_owner_actor_ids
-                .get(name)
-                .cloned()
-                .or_else(|| wasm_channel_owner_ids.get(name).map(ToString::to_string)),
-            wasm_channel_owner_ids.get(name).copied(),
+            ChannelOwnerBinding {
+                actor_id: wasm_channel_owner_actor_ids
+                    .get(name)
+                    .cloned()
+                    .or_else(|| wasm_channel_owner_ids.get(name).map(ToString::to_string)),
+                numeric_id: wasm_channel_owner_ids.get(name).copied(),
+                routing_target: self.current_channel_owner_routing_target(name).await,
+            },
         )
         .await
     }
@@ -5522,9 +5599,13 @@ impl ExtensionManager {
         loaded: LoadedChannel,
         channel_manager: &Arc<ChannelManager>,
         wasm_channel_router: &Arc<WasmChannelRouter>,
-        owner_actor_id: Option<String>,
-        owner_id: Option<i64>,
+        owner_binding: ChannelOwnerBinding,
     ) -> Result<ActivateResult, ExtensionError> {
+        let ChannelOwnerBinding {
+            actor_id: owner_actor_id,
+            numeric_id: owner_id,
+            routing_target: owner_routing_target,
+        } = owner_binding;
         let channel_name = loaded.name().to_string();
         let webhook_secret_name = loaded.webhook_secret_name();
         let secret_header = loaded.webhook_secret_header().map(|s| s.to_string());
@@ -5539,7 +5620,12 @@ impl ExtensionManager {
             .ok()
             .map(|s| s.expose().to_string());
 
-        let channel_arc = Arc::new(loaded.channel.with_owner_actor_id(owner_actor_id));
+        let channel_arc = Arc::new(
+            loaded
+                .channel
+                .with_owner_actor_id(owner_actor_id)
+                .with_owner_routing_target(owner_routing_target),
+        );
 
         // Inject runtime config (tunnel_url, webhook_secret, owner_id)
         {
@@ -11353,6 +11439,102 @@ done
             != Some("account:libera:alice")
         {
             return Err("expected persisted string owner actor ID".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn test_owner_routing_target_key_presence_decides_over_store() -> Result<(), String> {
+        // Migrated temporary database; the `dir` guard stays alive for the rest
+        // of the test so the tools/channels dirs and the database file persist.
+        let (db, dir) = crate::testing::test_db().await;
+        let manager = make_manager_custom_dirs_and_db(
+            dir.path().join("tools"),
+            dir.path().join("channels"),
+            Some(Arc::clone(&db)),
+        );
+
+        db.set_setting(
+            "test",
+            "channels.wasm_channel_owner_routing_targets.xmpp",
+            &serde_json::json!("prior@example.test"),
+        )
+        .await
+        .map_err(|error| format!("persist owner routing target failed: {error}"))?;
+        db.set_setting(
+            "test",
+            "channels.wasm_channel_owner_routing_targets.weechat",
+            &serde_json::json!(12345),
+        )
+        .await
+        .map_err(|error| format!("persist numeric owner routing target failed: {error}"))?;
+
+        let channels = Arc::new(crate::channels::ChannelManager::new());
+        let runtime = Arc::new(
+            crate::channels::wasm::WasmChannelRuntime::new(
+                crate::channels::wasm::WasmChannelRuntimeConfig::default(),
+            )
+            .map_err(|error| format!("runtime init failed: {error}"))?,
+        );
+        manager
+            .set_channel_runtime(
+                channels,
+                runtime,
+                Arc::new(crate::pairing::PairingStore::new()),
+                Arc::new(crate::channels::wasm::WasmChannelRouter::new()),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .await;
+
+        // Absent key: the persisted setting is the only source.
+        if manager
+            .current_channel_owner_routing_target("xmpp")
+            .await
+            .as_deref()
+            != Some("prior@example.test")
+        {
+            return Err("an absent key should fall back to the persisted target".to_string());
+        }
+        if manager
+            .current_channel_owner_routing_target("weechat")
+            .await
+            .as_deref()
+            != Some("12345")
+        {
+            return Err("a numeric persisted target should read back as text".to_string());
+        }
+
+        // Blank override: a cleared destination stays cleared.
+        manager
+            .set_channel_owner_routing_targets(HashMap::from([(
+                "xmpp".to_string(),
+                "  ".to_string(),
+            )]))
+            .await;
+        if manager
+            .current_channel_owner_routing_target("xmpp")
+            .await
+            .is_some()
+        {
+            return Err("a blank override must not fall back to the persisted target".to_string());
+        }
+
+        // Nonblank override wins and is trimmed.
+        manager
+            .set_channel_owner_routing_targets(HashMap::from([(
+                "xmpp".to_string(),
+                "  new@example.test  ".to_string(),
+            )]))
+            .await;
+        if manager
+            .current_channel_owner_routing_target("xmpp")
+            .await
+            .as_deref()
+            != Some("new@example.test")
+        {
+            return Err("a nonblank override should win over the persisted target".to_string());
         }
         Ok(())
     }

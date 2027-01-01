@@ -30,7 +30,8 @@ pub mod ws;
 // Coordination admin API (Phase 3): localhost-only server started from main.
 pub use handlers::coord::{
     coord_admin_port_from_env, coord_admin_router, coord_admin_router_with_knowledge,
-    coord_admin_token_from_env, start_coord_admin_server, start_coord_admin_server_with_knowledge,
+    coord_admin_router_with_tasks, coord_admin_token_from_env, start_coord_admin_server,
+    start_coord_admin_server_with_knowledge, start_coord_admin_server_with_tasks,
 };
 
 /// Test helpers for gateway integration tests.
