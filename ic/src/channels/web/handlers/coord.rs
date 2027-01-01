@@ -19,7 +19,8 @@
 //! - `GET  /coord/knowledge`       — knowledge-share ingest drop counters
 //! - `GET  /coord/tasks`           — every ledgered coordination task
 //! - `GET  /coord/tasks/{id}`      — a single ledgered task
-//! - `GET  /coord/tasks/diagnostics` — task applied/drop counters
+//! - `GET  /coord/tasks/diagnostics` — task applied/drop counters and the
+//!   refused-ledger-load counter (WI#1341)
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -112,6 +113,8 @@ struct TaskCountView {
 #[derive(Serialize)]
 struct TaskDiagnosticsView {
     counts: Vec<TaskCountView>,
+    /// Body-free pause reason when the ledger file was refused on load.
+    ledger_paused: Option<&'static str>,
 }
 
 async fn get_knowledge_diagnostics(
@@ -183,7 +186,9 @@ async fn get_task(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
-/// `GET /coord/tasks/diagnostics` — bounded, body-free applied/drop counters.
+/// `GET /coord/tasks/diagnostics` — bounded, body-free applied/drop counters,
+/// plus the refused ledger-load count and the pause reason (WI#1341). Counts
+/// and the reason label only; never task content or file contents.
 async fn get_task_diagnostics(State(state): State<CoordAdminState>) -> Json<TaskDiagnosticsView> {
     let counts = state
         .task_diagnostics
@@ -193,7 +198,15 @@ async fn get_task_diagnostics(State(state): State<CoordAdminState>) -> Json<Task
         .into_iter()
         .map(|(label, count)| TaskCountView { label, count })
         .collect();
-    Json(TaskDiagnosticsView { counts })
+    let ledger_paused = state
+        .tasks
+        .as_ref()
+        .and_then(|ledger| ledger.paused_reason())
+        .map(|reason| reason.label());
+    Json(TaskDiagnosticsView {
+        counts,
+        ledger_paused,
+    })
 }
 
 fn status_label(status: &ViolationStatus) -> String {
@@ -923,5 +936,77 @@ mod tests {
             .send()
             .await;
         assert!(!store.is_disabled("agent-y"));
+    }
+
+    #[tokio::test]
+    async fn task_diagnostics_route_reports_a_refused_ledger_load() {
+        use crate::hooks::coordination_task::{LOAD_FAILURE_LABEL, TaskApply, parse_task_op};
+
+        let store = test_store();
+        let ledger = test_task_ledger("paused-diagnostics");
+        let path = ledger.path().to_path_buf();
+        std::fs::write(&path, "{\"tasks\": {\"a\": ").expect("test fixture writes");
+        let paused = Arc::new(crate::hooks::coordination_task::CoordTaskLedger::new(
+            path.clone(),
+        ));
+        let diagnostics = Arc::new(crate::hooks::coordination_task::TaskDiagnostics::default());
+        diagnostics.record_load_failure();
+        let op = parse_task_op(
+            "TASK: NEW | rarity-a2c3d4 | @applejack | ship WI#1341",
+            crate::hooks::coordination::DEFAULT_MAX_MESSAGE_LENGTH,
+        )
+        .expect("test fixture parses");
+        assert_eq!(
+            paused.apply("coord@conference.example", "rarity", &op, false),
+            TaskApply::Ignored(crate::hooks::coordination_task::TaskDropReason::LedgerUnavailable)
+        );
+
+        let addr = match start_coord_admin_server_with_tasks(
+            Arc::clone(&store),
+            SecretString::from(TEST_TOKEN.to_string()),
+            0,
+            None,
+            Some(Arc::clone(&paused)),
+            Some(Arc::clone(&diagnostics)),
+        )
+        .await
+        {
+            Ok(addr) => addr,
+            Err(err) => panic!("failed to start admin server: {err}"),
+        };
+        let client = reqwest::Client::new();
+        let resp = match authed(
+            &client,
+            client.get(format!("http://{addr}/coord/tasks/diagnostics")),
+        )
+        .send()
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!("authorized GET /coord/tasks/diagnostics failed: {err}"),
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = match resp.json().await {
+            Ok(value) => value,
+            Err(err) => panic!("invalid JSON from /coord/tasks/diagnostics: {err}"),
+        };
+        // Body-free: the pause reason and the counter, never file contents.
+        assert_eq!(body["ledger_paused"].as_str(), Some("ledger_corrupt"));
+        let counts = body["counts"].as_array().cloned().unwrap_or_default();
+        let load_failures = counts
+            .iter()
+            .find(|entry| entry["label"].as_str() == Some(LOAD_FAILURE_LABEL))
+            .and_then(|entry| entry["count"].as_u64());
+        assert_eq!(load_failures, Some(1));
+        let unavailable = counts
+            .iter()
+            .find(|entry| entry["label"].as_str() == Some("ledger_unavailable"))
+            .and_then(|entry| entry["count"].as_u64());
+        assert_eq!(unavailable, Some(0));
+        // The refused file is still exactly what the operator needs to recover.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("refused file is readable"),
+            "{\"tasks\": {\"a\": "
+        );
     }
 }

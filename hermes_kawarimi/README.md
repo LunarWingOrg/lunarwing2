@@ -53,12 +53,13 @@ structurally cannot occur here — there is no restore and no rekey.
 | `state.db` `sessions` / `messages` | `conversations` / `conversation_messages` (deterministic `uuid5` ids) |
 | `state.db` assistant row with `tool_calls` + matched `tool` rows | one `conversation_messages` row with `role="tool_calls"` (see below) |
 | `.env` + `auth.json` (credentials) | `secrets` (AES-256-GCM via `secrets_ops.insert_secret`) |
-| `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
+| Flat or categorised `SKILL.md` + collected nonempty UTF-8 sidecars | `skills/<name>/` (flattened, frontmatter translated) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` |
 | `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` |
 | Mem0 platform / self-hosted API (`--mem0-api-base`) | `memory_documents` `imported/hermes-memory/mem0/<id>` |
 | `kanban.db` `tasks` | `agent_jobs` (`source='hermes'`, deterministic `uuid5`) |
 | `kanban.db` comments / runs / events / attachments / notify subs / links | `job_events` (one row per source row) |
+| `cron/jobs.json`, `config.yaml` `mcp_servers:`, `pastes/`, `image_cache/`, `audio_cache/`, `hooks/`, `plugin-data/` | [What stays behind](#what-stays-behind-wi1324) lists counts and manual steps |
 | imported documents | `memory_chunks` for immediate full-text search; vectors when configured |
 | `<home>/workspace/**`, `--copy-dir` | `<LUNARWING_BASE_DIR>/workspace/**` (plain files) |
 
@@ -288,12 +289,20 @@ produce warnings and leave NULL vectors for backfill.
 **Local imports.** A managed `--apply` import uses PostgreSQL by default.
 `--database-backend libsql-local` tells mt-admin to provision an embedded
 database. The importer accepts `DATABASE_BACKEND=libsql` and the runtime
-aliases `turso` and `sqlite` only with the `libsql-local` provisioning marker.
+aliases `turso` and `sqlite` (case-insensitively, like the runtime) only with
+the `libsql-local` provisioning marker: the marker decides, not the spelling.
 A nonempty `LIBSQL_URL` always refuses population, even with `--force`.
 `hermes_kawarimi/libsql_path.py` classifies the tenant
 environment, lists missing prerequisites and reports differences in embedding
 settings. `libsql_path_tests.py` checks PostgreSQL acceptance, acceptance of a
 provisioned local tenant and refusal of everything else.
+
+The env-level assessment never decides a dimension outcome for a provisioned
+tenant — the writer does. A **configured** mismatch (the importer's usable
+settings disagree with the dimension the migration resolves) refuses the tenant
+before its first write; an individual mis-sized vector returned by a provider
+is left NULL with a warning for the runtime backfill. PostgreSQL stays strict
+in the other direction: only the canonical `postgres` spelling is populated.
 
 The local path has fixture coverage. [Live verification](#remaining-verification-for-1318)
 on a dedicated tenant and remote replica support remain open under #1318.
@@ -502,7 +511,12 @@ and a dedicated throwaway tenant. Never use an existing tenant.
 
 The writer tests cover indexed vector writes, full-text projection, re-import,
 owner conflicts, tied history repair, rollback, the wrong-dimension case and
-local snapshot differences. `loader_tests.py::BackendSelectionTest` checks that
+local snapshot differences. `libsql_store_tests.py::IsolationTest` imports two
+owners into one file and reads them back through the runtime's own scoped
+full-text and `vector_top_k` query shapes, so an import for one owner never
+becomes another owner's hit. That is the writer's half of tenant isolation only:
+a live primary/replica isolation check still belongs to the rehearsal below.
+`loader_tests.py::BackendSelectionTest` checks that
 an unprovisioned libSQL env is still refused, and
 `loader_tests.py::LibSqlImportTest` that a provisioned one is populated with no
 PostgreSQL verb at all. `libsql_store_tests.py::ManagedImportTest` stages
@@ -575,11 +589,12 @@ the same ID appears in both sources.
 
 ## Skills (Phase 2 — implemented)
 
-Hermes nests skills under category directories
-(`skills/creative/volta-rp-ideas/SKILL.md`). LunarWing discovers skills with a
-**single-level `read_dir`** (`ic/src/skills/registry.rs`): a directory is a skill
-only when `SKILL.md` sits directly inside it. The importer therefore **flattens**
-to `skills/<name>/` and drops the category level.
+**Discovery.** `skills_extract.py` checks `skills/<name>/SKILL.md` first.
+If the top-level directory has no manifest, it checks one more level for
+`skills/<category>/<name>/SKILL.md`. A deeper manifest below a child with
+no direct `SKILL.md` triggers a warning and is not discovered as a skill.
+LunarWing discovers only `skills/<name>/SKILL.md`, so the mapper drops the
+category and retains the original path for reporting.
 
 Frontmatter is translated between two different contracts:
 
@@ -645,17 +660,40 @@ resolved numeric value both at the top level and inside `activation`, so
 retired skills and are **skipped by default** — importing them would resurrect
 everything the agent ever retired. Pass `--include-archived` to take them too.
 
+**File collection.** Once it finds a skill, the extractor reads `SKILL.md`
+as UTF-8 into `raw` and parses it **before** collecting files. It then sorts
+the recursive file listing for that skill. `scripts/`, `references/`,
+`templates/` and `assets/` are conventions. The collector enforces neither
+`KNOWN_SIDECAR_DIRS` nor `MAX_SKILL_DEPTH`: other directories and deeply
+nested files can be collected without a path warning.
+
+- The collector skips symlinks and non-files. It considers the first 200
+  regular files per skill (`MAX_SKILL_FILES`), counting `SKILL.md` and files
+  whose content is skipped. It warns and stops at the 201st file.
+- For files larger than 2 MiB (`MAX_FILE_BYTES`), the collector warns and
+  records only the path and size. An oversized `SKILL.md` can still be
+  mapped because the separate manifest read has no such limit.
+- `skills_mapper.py` keeps only sidecars with nonempty UTF-8 text. Empty
+  files, non-UTF-8 assets and files that fail the text read can disappear
+  without a warning. Text reads normalize CRLF and CR to LF.
+
 **Discovery cap.** LunarWing stops discovering after
 `MAX_DISCOVERED_SKILLS = 100` per directory. The report flags an overflow
 prominently, since the excess would otherwise vanish silently.
 
 ### Installation (the write path)
 
-`--apply` writes each mapped skill to `<skills dir>/<name>/SKILL.md` plus every
-sidecar — exactly the single-level layout discovery reads. The destination is
+`--apply` writes the translated `<skills dir>/<name>/SKILL.md` and the
+mapped text sidecars at their relative paths. The destination is
 resolved the way the daemon resolves it: `SKILLS_DIR`, else
 `<LUNARWING_BASE_DIR>/skills` (mt-admin sets `LUNARWING_BASE_DIR` to the tenant
 state dir).
+
+**Check required files before using the skill.** The selection check reads
+the installed `SKILL.md` only. It can pass even when an asset is missing.
+Compare required scripts, templates, references and assets with the source,
+including contents and permissions. Keep the source until you reconcile
+any differences.
 
 **Collisions are resolved before anything is written.** Flattening drops the
 category level, so `creative/demo` and `devops/demo` can both map to
@@ -789,6 +827,8 @@ hermes_kawarimi/
 ├── memory_providers.py  # Mem0 / Enfold stores -> ProviderFact (read-only)
 ├── mem0_api.py     # Mem0 platform / self-hosted API -> ProviderFact
 ├── kanban.py       # <home>/kanban.db -> HermesKanbanTask IR (read-only)
+├── leftovers_scan.py  # inventory of schedules, MCP, media, hooks and plugin data
+├── leftovers.py    # shared "What stays behind" renderer (WI#1324)
 ├── embeddings.py   # runtime chunker port + openai/ollama embedding calls
 ├── provider_http.py # bounded JSON requests without redirects
 ├── workspace_files.py  # <home>/workspace -> <base>/workspace (plain files)
@@ -812,6 +852,7 @@ hermes_kawarimi/
 ├── config_tests.py / loader_tests.py / loader_populate_tests.py
 ├── loader_skills_tests.py / cli_tests.py
 ├── libsql_path_tests.py / libsql_store_tests.py
+├── leftovers_tests.py
 └── requirements.txt
 ```
 
@@ -852,8 +893,11 @@ Rust loop across 13 word counts and exercises both provider response shapes
 against a real loopback server; `workspace_files_tests` covers the symlink, row-owned, credential
 and idempotency rules; `mem0_api_tests` proves the home can never choose the
 endpoint and the key never reaches a warning; `wizard_tests` covers every
-pre-write refusal and the non-TTY prompt fallback. The PostgreSQL integration
-suite `ic/tests/kawarimi_import_index_consistency_postgres.rs` runs the Python
+pre-write refusal and the non-TTY prompt fallback; `leftovers_tests` covers
+six schedules including prompt-derived names, the supported `jobs.json`
+layouts, unreadable sources and media copy plans across all three previews.
+The PostgreSQL integration suite
+`ic/tests/kawarimi_import_index_consistency_postgres.rs` runs the Python
 transaction and checks immediate search, unchanged re-import, rollback,
 isolation and boot repair of genuinely stale rows.
 
@@ -1020,7 +1064,7 @@ snapshot.
 settings; PostgreSQL only (fails closed on libsql, matching Kawarimi).
 
 **Phase 2 (skill installation):** Hermes `skills/` → LunarWing `skills/<name>/`
-(flattened, frontmatter translated, sidecars carried, installed on `--apply`
+(flattened, frontmatter translated, collected nonempty text sidecars installed on `--apply`
 with a source-vs-installed selection check).
 
 **Phase 2 (memory providers — DONE):** Mem0 OSS (local Qdrant) and Enfold
@@ -1037,6 +1081,52 @@ execution remain open.
 
 **Still out of scope:** Hermes executable skills → LunarWing wasm tools;
 secret decrypt-verify in the loader. See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
+
+**Manual follow-up (#1324):** every preview inventories cron schedules, MCP
+server declarations, attachment media, hooks and plugin data. See
+[What stays behind](#what-stays-behind-wi1324).
+
+## What stays behind (WI#1324)
+
+`inspect`, dry-run `import` and the wizard show the same inventory. For
+example, six schedules in `cron/jobs.json` appear as:
+
+```
+What stays behind: 6 cron schedules
+  6 cron schedules found · 0 activated · 6 need review
+      no LunarWing routine is created; re-create each job in the tenant
+      - job 1
+      - job 2
+      - job 3
+      - job 4
+      - job 5
+      - job 6
+```
+
+| Source | Reported as | What the importer does |
+|---|---|---|
+| `cron/jobs.json` | count and job numbers | Creates no routines. Review the timing, time zone and recipient for each job. |
+| `config.yaml` `mcp_servers:` | count and server names | Preserves the parsed block in `imported/hermes-config.json`. Register each server manually. |
+| `pastes/`, `image_cache/`, `audio_cache/` | file count and `0 references relinked` | Leaves message references unchanged, including when `--copy-dir` copies files. |
+| `hooks/` | count and entry names | Lists the top-level entries without executing scripts. |
+| `plugin-data/` | count and entry names | Lists the top-level entries without opening plugin stores. |
+
+**Job numbers** start at 1 and follow the order of the list or mapping in
+the source file. They can change if the file is reordered. Hermes can use the
+first 50 characters of a prompt as a job name, so the scanner omits all job
+fields and mapping keys, including when it reports a malformed entry. It
+accepts UTF-8 with or without a byte order mark. The summary also omits
+delivery targets, headers, credentials, hook bodies and media filenames.
+
+Each category shows up to **25 labels** and reports how many more it counted.
+The CLI's separate 20-warning limit does not affect these totals. Counts cover
+readable entries only. When a source cannot be read at all, the preview shows
+`count unknown`. An empty inventory refers only to the categories scanned.
+
+A missing `cron/jobs.json` produces no warning. If the account running the
+preview cannot traverse `cron/` or read `jobs.json`, the preview warns and
+shows `cron schedules: count unknown`. Malformed `config.yaml` or missing
+PyYAML leaves the MCP count unknown.
 
 ## Security model
 
@@ -1083,7 +1173,23 @@ a silent skip and never an executed payload.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
   linear in the collection (about 8s for 7,000 points on the reference host),
   and a Mem0 API read is linear in the store's page count.
-- **The workspace copy is not a full home copy.** Only `<home>/workspace` and
-  explicit `--copy-dir` roots are copied; anything else in the home (logs,
-  caches, plugins) is left behind by design.
+- **Workspace copy is selective.** It covers `<home>/workspace` and explicit
+  `--copy-dir` roots, subject to the [workspace file rules](#workspace-files).
+  Review [What stays behind](#what-stays-behind-wi1324) for manual steps.
+- **Schedules need manual setup.** Use the source file to re-create one job at
+  a time. Pause its Hermes counterpart before enabling the LunarWing routine
+  to avoid duplicate deliveries.
+- **MCP servers need manual registration.** The tenant keeps a reference copy
+  of the parsed declarations in `imported/hermes-config.json`.
+- **Imported messages can have broken media links.** By default the workspace
+  copy excludes `pastes/`, `image_cache/` and `audio_cache/`. For example,
+  `--copy-dir pastes` can copy eligible files into the workspace, but it leaves
+  paths in messages unchanged. The inventory counts files. It does not count
+  broken links: several messages can reference one file, and some files may
+  have no references.
+- **Shared memory across bodies is undecided.** Two Hermes bodies that share
+  one Mem0/Qdrant store import as two independent tenant copies, which then
+  diverge; matching point ids never grant another tenant access. Designate one
+  authoritative store and agree on access and deletion rules before migrating
+  a second body.
 

@@ -475,6 +475,33 @@ incoming operations. XMPP drops a tenant's own groupchat messages. A local
 send confirms queueing only, so it does not update the ledger or trigger
 model engagement. Use the room transcript to check what was delivered.
 
+**Ledger load failures fail closed (WI#1341).** A missing
+`coordination-tasks.json` initializes a genuinely new ledger. Any other file
+the daemon cannot fully trust — larger than 8 MiB, not parseable ledger JSON,
+unreadable, or holding more than `MAX_LEDGER_TASKS` (1024) records — is
+refused on load instead of being reset: task ingestion pauses, the original
+bytes stay in place, and no flush ever overwrites them. The pause survives
+restarts until an operator recovers the file, so a replayed `TASK:` line
+cannot be re-applied against a lost history. Refused lines are rejected
+without a strike and counted as `ledger_unavailable`; the refusal is logged at
+`error!` with the path and byte size and counted as `ledger_load_failures`.
+`GET /coord/tasks` then lists nothing because nothing was loaded — read
+`GET /coord/tasks/diagnostics`, which also carries the body-free reason in
+`ledger_paused`, before treating an empty list as a clean ledger:
+
+```bash
+curl -sS -H "Authorization: Bearer ${COORD_ADMIN_TOKEN:?}" \
+  "http://127.0.0.1:${COORD_ADMIN_PORT:?}/coord/tasks/diagnostics"
+```
+
+To recover, stop the tenant, repair or move the file (an over-cap file must be
+pruned to 1024 records or fewer; a corrupt file can be restored from a backup,
+or removed to accept a genuinely new ledger), then start the tenant and confirm
+`ledger_paused` is absent. A tenant with `COORD_TASK_SHARE=false` never opens
+the ledger, so the file stays dormant there. A file at exactly 1024 records
+still loads and keeps duplicate detection; only genuinely new offers are
+refused with `ledger_full`.
+
 **Verifying a live XMPP hand-off:** Use a third tenant in the room as an
 observer. Set `COORD_TASK_SHARE=true` on the observer and include the
 offerer's occupant JID in `COORD_TASK_PUBLISHERS`. The observer can leave

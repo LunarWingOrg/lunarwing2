@@ -230,11 +230,26 @@ _ensure_tenant_image() {
 # contract gains the egress network even when the image cannot be inspected, so
 # pre-WI#424 containers always recreate; an inspect failure alone forces no extra
 # recreate beyond that migration.
+#
+# WI#1321 F1: configure-pebble --model changes pebble.env without changing
+# lunarwing.env or the image. Derive the lane from its worker image ref so
+# both task and bridge pick up override-only edits on the next start.
 # Usage: _worker_launch_contract <tenant> <image-ref> [<base-contract>]
 _worker_launch_contract() {
-  local name="$1" image="$2" base="${3:-}" image_id
+  local name="$1" image="$2" base="${3:-}" image_id worker override
   base="${base:+$base;}egress=$(worker_egress_network_name "$name")"
   [[ "${MT_ROOTLESS:-true}" == true ]] || base="$base;workspace-inode-v1"
+  worker=""
+  case "$image" in
+    lunarwing-worker-*)
+      worker="${image#lunarwing-worker-}"
+      worker="${worker%%:*}"
+      ;;
+  esac
+  if [[ -n "$worker" ]] && declare -F _worker_override_env_digest >/dev/null; then
+    override="$(_worker_override_env_digest "$name" "$worker" || true)"
+    [[ -z "$override" ]] || base="$base;$override"
+  fi
   image_id="$(_ctr "$name" image inspect -f '{{.Id}}' "$image" 2>/dev/null)" || image_id=""
   if [[ -z "$image_id" ]]; then
     printf '%s' "$base"

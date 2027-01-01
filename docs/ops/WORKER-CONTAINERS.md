@@ -394,6 +394,8 @@ performs the descriptor-relative, no-symlink mkdir walk as the task uid and
 passes the prepared absolute path to the executor. Kimi and Pebble also
 prepare task workspaces on the task side.
 
+#### Task deadlines and cancellation
+
 Kimi/OpenCode handshakes are bounded by
 `LUNARWING_TASK_RUNNER_TIMEOUT_MS` (default 15 s); their accepted-run deadline
 is the task timeout plus 60 s. OpenCode cancellation drains for its
@@ -407,7 +409,9 @@ task end, bounds stderr drain, and the image uses Tini to reap orphans.
 Across separate PID namespaces the bridge cannot kill task processes;
 runner/container shutdown is responsible for them.
 
-**Health, lifecycle and audits.** Task health connects to the socket and
+#### Health, lifecycle and audits
+
+Task health connects to the socket and
 requires a JSON pong within 2 s and a 1024-byte newline-terminated response;
 `test -S` or a heartbeat file alone is insufficient. Bridge HTTP health
 remains distinct; Python readiness also checks runner heartbeat freshness.
@@ -932,6 +936,15 @@ the worker's `WS_MAX_PAYLOAD_BYTES` at or above the hub cap when tuning it.
 
 ## LLM request latency, heartbeats and timeouts (WI#477)
 
+Where each part of this topic lives, so a reader does not have to scan the
+page. Everything below is maintained here.
+
+| Question | Section |
+|---|---|
+| How do Kimi and Pebble emit heartbeat and progress events, and what do the request index and elapsed seconds mean? | [Heartbeat and progress events](#heartbeat-and-progress-events) |
+| How is the LLM request timeout configured, what is its default, and how are timeout and cancellation reported? | [Per-attempt request timeouts](#per-attempt-request-timeouts), then [Stop reasons: timeout, silence and cancellation](#stop-reasons-timeout-silence-and-cancellation) |
+| What bounds the whole task, and how do task deadlines differ from the per-attempt limits? | [Task deadlines and cancellation](#task-deadlines-and-cancellation) |
+
 Large coding turns are not expected to finish at ordinary chat latency. A small
 direct request can answer in under a minute, while a large request with a long
 context and many tool results can spend several minutes queued before its first
@@ -939,6 +952,8 @@ token; the silverzoom evidence recorded **508.8 s** to first token and about
 8.5 s of subsequent streaming. Treat a multi-minute request as possible, not as
 proof of a dead worker. The heartbeat and deadline below make that wait visible
 without turning it into an ETA.
+
+### Heartbeat and progress events
 
 Both workers default to a **120 s** progress heartbeat. While an LLM request is
 outstanding, the persisted `task_progress` / `job_events` text carries its
@@ -953,6 +968,28 @@ around each runtime API call through the reviewed
 `pebble4lunarwing/patches/wi477-request-events.patch`; those markers are enabled
 only by the bridge, so ordinary Pebble CLI JSON output is unchanged. Native
 retries stay on the same logical request index.
+
+`KIMI_PROGRESS_HEARTBEAT_MS` and `PEBBLE_PROGRESS_HEARTBEAT_MS` both default
+to `120000` and are clamped to `0..300000`. Setting either to `0` disables
+that worker's heartbeats. Other progress events and deadlines still apply.
+
+- **Kimi** skips a tick if it emitted progress within the interval
+  (`lastProgressAt`). The heartbeat names the current phase: `response`
+  while awaiting the model or `tool results` while calls are outstanding.
+  `elapsed` counts seconds in that phase. The clock resets when Kimi starts
+  waiting for tools, even though the request index stays the same.
+- **Pebble** emits on each tick while the request is marked `awaiting`,
+  even after recent progress. A request start marker sets the index and
+  resets `elapsed`. A matching finish marker suspends heartbeats until
+  the next request starts.
+
+For example, Kimi can report a long tool wait for request 2:
+
+```
+[worker] Still waiting for Kimi Code tool results; request 2 elapsed 240s; task remains active.
+```
+
+### Per-attempt request timeouts
 
 - **Kimi:** `KIMI_CODE_LLM_HEADERS_TIMEOUT_MS` defaults to **900000 ms**
   (15 minutes, clamped to 1000..86400000). This is the CLI's native per-attempt
@@ -977,9 +1014,42 @@ retries stay on the same logical request index.
 
 These are **per-attempt** limits, not a promise for a whole turn: retries can
 multiply the wait (Pebble defaults to two retries after the initial attempt),
-and each task's existing `timeout_ms` remains the outer bound. Choose values
+and each task's existing `timeout_ms` remains the outer bound — see
+[Task deadlines and cancellation](#task-deadlines-and-cancellation). Choose values
 that accommodate the expected large-request envelope, and inspect the visible
 retry/failure event rather than waiting silently for the outer task deadline.
+
+### Stop reasons: timeout, silence and cancellation
+
+The Kimi executor (`kimicode4lunarwing/scripts/kimi_task_executor.ts`)
+distinguishes three stop reasons. Each terminal `task_result` retains
+partial output up to the configured output limit.
+
+| Stop reason | Trigger | Terminal status | `error` field |
+|---|---|---|---|
+| `timeout` | The task's own `timeout_ms` elapses | `timed_out` | `Task timed out after {timeoutMs}ms` |
+| `silence` | `KIMI_SILENCE_TIMEOUT_MS` (default 900000 ms, clamped to `0..86400000`; `0` disables) elapses without CLI stdout | `timed_out` | `kimi produced no stream output for {budget}ms (wedged after {N}ms of runtime); partial output preserved` |
+| `cancelled` | The hub cancels the task (`abortSignal` fires) | `cancelled` | `null` |
+
+The executor caps the silence budget at the task timeout. Any byte on CLI
+stdout resets the silence clock; executor heartbeats leave it running.
+`KIMI_CODE_LLM_HEADERS_TIMEOUT_MS` independently limits each attempt to
+receive response headers. Either timer can fire first. For example, a
+shorter silence budget can stop a quiet CLI while it is still waiting for
+headers. Check the terminal error and retry events to identify what fired.
+
+On any stop the executor signals the CLI's **process group** with `SIGTERM`,
+then escalates to `SIGKILL` after `KIMI_KILL_GRACE_MS` (default 7000 ms,
+clamped to `100..30000`). A cancellation that arrives before the CLI spawns
+resolves immediately as `cancelled` without starting a process.
+
+So a Kimi task the hub cancels reports status `cancelled` with `error: null`
+and the partial output intact — the same wire value every lane uses for hub
+cancellation (see the terminal `task_result` status list below). A task the
+executor stopped on its own deadline or on silence reports `timed_out` with a
+non-null `error` naming which of the two fired. Pebble distinguishes the same
+two classes: `timed_out` for executor/bridge deadlines and `cancelled` for hub
+cancel.
 
 ## Worker-side tool proxy bridge (WI#324)
 
@@ -1495,6 +1565,24 @@ Enforced controls (opencode2 lane unless noted):
    as the image runtime uid. It checks service configuration, tunnel identity
    directories, all visible listener rows, sharing, the effective LLM baseURL
    and the wrapper refusal.
+   **Role-scoped identity probe (WI#1339):** the tunnel identity check reads
+   only the home the running role owns (`/home/opencode2` for the task uid,
+   `/home/opencode2-bridge` for the bridge uid) plus the XDG locations that
+   role's own environment names. The split roles have separate homes on
+   separate filesystems, so one role's answer is never evidence about the
+   other, and the bridge uid cannot read the task's 0700 home. Both profiles
+   use `os.stat` in the worker. A missing path component or a non-directory
+   ancestor establishes absence for that candidate. Permission errors, failed
+   remote commands and unexpected replies make the check `INCONCLUSIVE` and
+   keep the exit status nonzero. A detected identity takes precedence over
+   any unreadable candidate and produces `FAIL`.
+   The text summary names the role (`runtime-smoke[bridge]: …`); JSON reports
+   it in the top-level `role` field. `--role` changes only the label. The
+   effective uid determines which homes to check. `mt-admin worker-smoke`
+   runs both roles, reports each separately and exits nonzero if either fails.
+   `ic/scripts/tests/test-mt-admin-worker-smoke.sh` pins the mt-admin half;
+   `runtime_smoke_test.py` pins the suite half, including the
+   task-pass/bridge-inconclusive shape.
    The Dockerfile must use exactly
    `RUN --network=none bash /app/scripts/runtime_smoke_entrypoint.sh`: only
    loopback is needed, and this keeps host listeners out of the check even
@@ -4610,6 +4698,76 @@ The daemon's periodic re-probe now also names the workers still unreachable on
 every pass (WI#1288), so continued refusal is visible in `daemon.log` instead of
 going silent after the boot ERROR.
 
+#### Verifying preserved worker configuration after an upgrade
+
+`upgrade-tenant`, `add-tenant` and `patch-env` preserve worker entries they
+cannot identify unambiguously as generated. A custom route can therefore
+remain in `config.toml` after its lane is disabled. Use `status` to spot
+possible differences, then compare the registry with the actual TOML tables
+before changing anything. Keep all inspection private to the intended tenant.
+
+**1. Read the registry selection.** Set `TENANT` to the verified tenant
+name. This example shows only the five managed worker flags in the default
+ports registry:
+
+```bash
+sudo jq -es --arg t "$TENANT" '
+  select(length == 1) | .[0].tenants[$t] | select(type == "object")
+  | if has("workers") then .workers else {} end | select(type == "object")
+  | with_entries(select(.key | IN("pebble", "opencode", "opencode2", "kimi", "lunardepth")))
+  | select(all(.[]; type == "boolean"))
+' /etc/lunarwing/ports.json
+```
+
+On a successful read, a missing `workers` map yields `{}` and any absent
+flag means off. A failed command or no output means selection is unconfirmed.
+Check the tenant, registry and boolean types before continuing.
+
+**2. Read the `Worker config:` lines.** Run:
+
+```bash
+sudo ic/scripts/lunarwing-mt-admin.sh status "$TENANT"
+```
+
+`worker_config_consistency` in `ic/scripts/mt-admin-lib/09-worker-config.sh`
+is an **advisory text scan**. `status` ignores its return code. The scan
+matches `^name = "[^"]+"` anywhere in the file, without parsing TOML or
+checking the surrounding table. `name = "kimi"` matches at column one;
+an indented line or `name="kimi"` can configure the same worker and be
+missed. A matching name in an unrelated table can also produce a false match.
+
+| Message after `Worker config:` (abbreviated) | What the scan established |
+|---|---|
+| `<lane> enabled in registry and configured for the daemon` | The flag is on and the name matched. The route still needs verification. |
+| `<lane> enabled in registry but MISSING` | The flag is on and the name did not match. Check formatting and the actual table. |
+| `<lane> disabled in registry but still configured` | The flag is off and the name matched. Check for a preserved entry. |
+| `cannot confirm <lane> selection` | The registry read or flag validation failed. |
+| `<path> is missing, is not a regular file, or is unreadable` | The bounded read failed. No lane comparison ran. |
+| `no external workers in <path> — cannot confirm` | No name matched the pattern. No lane comparison ran. |
+
+When at least one name matches, a disabled lane with no match is silent.
+For example, a single selected and matched Kimi lane can produce one
+success line and no lines for the other four lanes.
+
+The reader (`tenant_read_regular_file_bounded`, WI#390) runs as the tenant,
+rejects symlinks and non-regular files, and has a five-second read timeout.
+The scan searches a private temporary copy of at most the first 1 MiB.
+A successful read can therefore miss entries beyond that limit.
+
+**3. Verify the preserved tables.** As the tenant account, use a trusted
+TOML reader to inspect `sandbox.external_workers` in the tenant's own
+`/home/<tenant>/lunarwing/state/config.toml`. Compare every worker name
+and intended route with the registry selection and operator configuration.
+Keep credentials, endpoints and raw configuration out of reports. If the
+file cannot be read or parsed, stop and resolve that first.
+
+Automatic removal requires an unambiguous generated entry with the lane's
+reserved loopback endpoint and only generated fields. Even `endpoints = []`,
+`tool_allowlist = []` or a `prompt_context` table can cause preservation.
+Confirm whether a difference is intentional before editing or running
+`patch-env`. After an approved change, use `restart-tenant <name>` through
+mt-admin and repeat the comparison.
+
 ### Shared startup isolation (WI#469 / goal 113; WI#552)
 
 `start-tenant` and `restart-tenant` attempt selected workers in the existing
@@ -5338,6 +5496,28 @@ sudo ic/scripts/lunarwing-mt-admin.sh restart-tenant <tenant>  # logs "config ch
 ```
 
 Rollout note: the first `start-tenant` after upgrading mt-admin to this version recreates every worker container once, because the stored contract hash gains the image segment. The replaced image stays in the tenant store until the next rebuild's prune. `ic/scripts/tests/test-mt-admin-worker-image-contract.sh` pins the behaviour for all five lanes on both paths.
+
+**Override env files are part of the contract (#1321 F1).** All five lanes
+(`pebble`, `opencode`, `opencode2`, `kimi` and `lunardepth`) use a digest of
+the optional `<tenant>/env/<worker>.env` file to decide whether to reuse
+the task and bridge. On OpenRC and systemd, adding, changing or removing a
+readable override causes mt-admin to recreate both containers on the next
+worker start. On the first start after this upgrade, mt-admin also recreates
+an existing pair with a readable override as the stored contract gains the
+digest. Rewriting identical bytes leaves the digest unchanged.
+
+For example, `configure-pebble --model` writes `PEBBLE_MODEL` to `pebble.env`.
+When the bridge container exists, the command prints `stop-tenant <tenant>`
+followed by `start-tenant <tenant>`. The `restart-worker <tenant> pebble`
+used in the fleetfoot rehearsal also checks the contract on start. A model
+change alone now triggers replacement, even with the same image.
+
+`_worker_override_env_digest` reads a snapshot as the tenant (WI#390).
+If the file is absent or the read fails, `_worker_launch_contract` omits
+the override digest. That fallback applies only to the digest calculation:
+`prepare_worker_task_launch` still needs a readable snapshot of a configured
+override to stage the task environment. A failed read there can stop setup.
+See `ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh`.
 
 **Upgrade rebuilds the containers (WI#796).** The image-ID contract only fires
 when a lane's starter reaches its recreate path, so a lane that soft-skipped or

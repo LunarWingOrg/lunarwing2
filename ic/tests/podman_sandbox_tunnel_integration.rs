@@ -1834,6 +1834,21 @@ fn status_has_connected_peer(status: &str, ip: IpAddr) -> bool {
     })
 }
 
+/// Reject a recovery check whose kill failed. The original sidecar is still
+/// running in that case, so a healthy lookup afterwards does not demonstrate
+/// that `container_for_run` replaced anything.
+fn recovery_replacement_error(kill_error: &str, lookup_error: Option<String>) -> String {
+    let mut error = format!(
+        "the sidecar kill failed, so a healthy lookup cannot prove replacement: {kill_error}"
+    );
+    if let Some(lookup_error) = lookup_error {
+        error.push('\n');
+        error.push_str("the replacement lookup also failed: ");
+        error.push_str(&lookup_error);
+    }
+    error
+}
+
 #[test]
 fn netbird_peer_status_requires_the_same_peer_block() {
     let ip: IpAddr = "100.64.0.2".parse().unwrap();
@@ -1845,6 +1860,22 @@ fn netbird_peer_status_requires_the_same_peer_block() {
         "Peers:\n  IP: 100.64.0.2\n\nManagement:\n  Status: Connected\n",
         ip
     ));
+}
+
+#[test]
+fn a_failed_kill_cannot_credit_recovery_replacement() {
+    let healthy = recovery_replacement_error("podman kill failed: no such container", None);
+    assert!(healthy.contains("cannot prove replacement"));
+    assert!(healthy.contains("no such container"));
+    assert!(!healthy.contains("replacement lookup also failed"));
+
+    let both = recovery_replacement_error(
+        "podman kill failed: no such container",
+        Some("sidecar unavailable".to_string()),
+    );
+    assert!(both.contains("cannot prove replacement"));
+    assert!(both.contains("replacement lookup also failed"));
+    assert!(both.contains("sidecar unavailable"));
 }
 
 #[test]
@@ -2566,7 +2597,17 @@ async fn tunnel_sidecar_netbird_live() {
             recovered.is_ok(),
             killed.is_ok()
         );
-        recovered.map(|_| ()).map_err(|error| error.to_string())
+        // A failed kill leaves the original sidecar healthy, so a healthy
+        // lookup then proves nothing about replacement. Credit recovery only
+        // when the kill succeeded and the replacement came back.
+        match (killed, recovered) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(error), recovered) => Err(recovery_replacement_error(
+                &error,
+                recovered.err().map(|error| error.to_string()),
+            )),
+            (Ok(()), Err(error)) => Err(error.to_string()),
+        }
     };
     with_lane_cleanup(exercise, async {
         primary.stop().await;

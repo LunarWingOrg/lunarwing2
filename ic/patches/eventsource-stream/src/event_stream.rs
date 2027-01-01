@@ -67,7 +67,7 @@ impl EventBuilder {
                     _ => {}
                 }
             }
-            RawEventLine::Comment(_) => {}
+            RawEventLine::Comment => {}
             RawEventLine::Empty => self.is_complete = true,
         }
     }
@@ -669,6 +669,53 @@ data: test
                     ..Default::default()
                 },
             ]
+        );
+    }
+
+    // WI#1334: `RawEventLine::Comment` no longer carries its payload, so the
+    // comment line must still be consumed in full — text after the colon,
+    // a trailing field and a following event all parse as before.
+    #[tokio::test]
+    async fn comments_are_consumed_and_ignored() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![Ok::<_, ()>(
+                ": this is a comment\ndata: first event\n\n:another comment\n\ndata: second event\n\n"
+            )]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![
+                Event {
+                    event: "message".to_string(),
+                    data: "first event".to_string(),
+                    ..Default::default()
+                },
+                Event {
+                    event: "message".to_string(),
+                    data: "second event".to_string(),
+                    ..Default::default()
+                },
+            ]
+        );
+    }
+
+    // A comment whose text contains a colon and field-like text must not leak
+    // into the event, and the payload must not end up in the data buffer.
+    #[tokio::test]
+    async fn comment_text_never_reaches_the_event() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![Ok::<_, ()>(
+                ":data: not an event\nid: 7\n\ndata: real\n\n"
+            )]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![Event {
+                event: "message".to_string(),
+                id: "7".to_string(),
+                data: "real".to_string(),
+                ..Default::default()
+            }]
         );
     }
 }

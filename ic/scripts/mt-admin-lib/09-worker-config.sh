@@ -638,6 +638,25 @@ write_worker_task_runtime_env() {
   printf '%s\n' "$target"
 }
 
+# Hash the optional override for the task and bridge launch contracts (#1321 F1).
+# Read as the tenant (WI#390). The command substitution contains the snapshot
+# helper's fatal exit so a failed read omits only the digest. Staging the task
+# environment still requires a readable snapshot of any configured override.
+# Usage: _worker_override_env_digest <tenant> <worker>
+_worker_override_env_digest() {
+  local name="$1" worker="$2" override_env
+  override_env="$(tenant_env_dir "$name")/${worker}.env"
+  [[ -f "$override_env" ]] || return 0
+  printf '%s' "$(
+    env_snapshot=""
+    _snapshot_tenant_env "$name" "$override_env" env_snapshot 2>/dev/null || exit 0
+    digest="$(sha256sum "$env_snapshot" 2>/dev/null | cut -d' ' -f1 || true)"
+    rm -f -- "$env_snapshot"
+    [[ -n "$digest" ]] || exit 0
+    printf 'override-env=%s' "$digest"
+  )"
+}
+
 prepare_worker_task_study_mounts() {
   local name="$1" worker="$2"
   [[ "$worker" == "opencode" || "$worker" == "opencode2" ]] || return 0
@@ -4329,7 +4348,8 @@ worker_listeners() {  # <tenant>
 # container's own /proc/net and the installed wrapper, so it needs no host
 # privileges beyond `podman exec` on the tenant store.
 worker_runtime_smoke() {  # <tenant> [opencode2]
-  local name worker container role failed=0
+  local name worker container role failed=0 role_rc
+  local -a role_failures=()
   name="$(sanitize_name "$1")"
   worker="${2:-opencode2}"
   require_worker_name "$worker"
@@ -4337,17 +4357,44 @@ worker_runtime_smoke() {  # <tenant> [opencode2]
   ensure_container_runtime
   [[ "$worker" == "opencode2" ]] \
     || die "runtime smoke is implemented for the opencode2 lane only (WI#424 control 6)"
+  # WI#1339: each role runs separately and gets its own verdict line. The
+  # roles have separate homes, so one role's clean result is not evidence about
+  # the other, and a task pass must never override a bridge failure — every
+  # role runs even after an earlier one fails, and the combined status is the
+  # failure of any role.
   for role in bridge task; do
     container="lunarwing-${worker}-${name}"
     [[ "$role" != "task" ]] || container="$(worker_task_container_name "$worker" "$name")"
     if ! _ctr_inspect "$name" "$container" >/dev/null 2>&1; then
-      say "container $container is not running; start the $worker worker first" >&2
+      say "worker-smoke[$role]: container $container is not running; start the $worker worker first" >&2
+      role_failures+=("$role:not-running")
       failed=1
       continue
     fi
+    # WI#1339: `--role` only exists in the fixed suite. A tenant still running
+    # an older image would fail on an unknown flag (a usage error, not a
+    # finding), so pass it only when the suite in the container advertises it.
+    # The per-role lines below are printed either way.
+    local -a role_args=() help_text
+    help_text="$(_ctr "$name" exec "$container" \
+      python3 /app/scripts/runtime_smoke.py --help 2>/dev/null || true)"
+    if [[ "$help_text" == *--role* ]]; then
+      role_args=(--role "$role")
+    fi
+    role_rc=0
     _ctr "$name" exec "$container" \
       python3 /app/scripts/runtime_smoke.py --profile container \
-        --container "$container" --runtime "$CONTAINER_RT" || failed=1
+        --container "$container" --runtime "$CONTAINER_RT" "${role_args[@]}" || role_rc=$?
+    if ((role_rc == 0)); then
+      say "worker-smoke[$role]: PASS"
+    else
+      say "worker-smoke[$role]: FAIL (exit $role_rc)" >&2
+      role_failures+=("$role:exit-$role_rc")
+      failed=1
+    fi
   done
+  if ((failed != 0)); then
+    say "worker-smoke: FAILED roles: ${role_failures[*]} — a pass in one role never clears another" >&2
+  fi
   return "$failed"
 }

@@ -787,6 +787,113 @@ class HistoryTest(_LibSqlTestCase):
 @unittest.skipUnless(
     libsql_store.driver_available(), "the libsql driver is not installed"
 )
+class IsolationTest(_LibSqlTestCase):
+    """Two owners in one file, read through the runtime's own scoped queries.
+
+    The queries below are the ones ``ic/src/db/libsql/workspace.rs::search``
+    runs: full text through ``memory_chunks_fts`` and vector through
+    ``vector_top_k('idx_memory_chunks_embedding', …)``, both joined to
+    ``memory_documents`` and filtered by ``user_id`` and ``agent_id``. Live
+    primary/replica isolation stays a #1318 rehearsal check; this pins the
+    writer's half — an import for one owner never becomes another owner's hit.
+    """
+
+    OTHER_OWNER = "owner2"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._real_embed = libsql_store.embed_batch
+        libsql_store.embed_batch = lambda _settings, texts: [_vector(DIMENSION) for _ in texts]
+        self.addCleanup(setattr, libsql_store, "embed_batch", self._real_embed)
+        self.populate(_agent())
+        other = _agent()
+        other.memory_docs[0].path = "notes/b.md"
+        other.memory_docs[0].content = "hello other " * 200
+        libsql_store.populate(
+            self.primary,
+            self.OTHER_OWNER,
+            other,
+            embeddings=_embeddings(),
+            require_indexed_vectors=True,
+        )
+
+    def _fts_hits(self, owner: str) -> list[tuple]:
+        return self.rows(
+            "SELECT d.user_id, d.path FROM memory_chunks_fts fts "
+            "JOIN memory_chunks c ON c._rowid = fts.rowid "
+            "JOIN memory_documents d ON d.id = c.document_id "
+            "WHERE d.user_id = ? AND d.agent_id IS NULL AND memory_chunks_fts MATCH 'hello' "
+            "ORDER BY rank",
+            (owner,),
+        )
+
+    def _vector_hits(self, owner: str) -> list[tuple]:
+        return self.rows(
+            "SELECT d.user_id, d.path FROM "
+            "vector_top_k('idx_memory_chunks_embedding', vector(?), 10) AS top_k "
+            "JOIN memory_chunks c ON c._rowid = top_k.id "
+            "JOIN memory_documents d ON d.id = c.document_id "
+            "WHERE d.user_id = ? AND d.agent_id IS NULL",
+            (libsql_store.f32_blob(_vector(DIMENSION)), owner),
+        )
+
+    def test_scoped_full_text_search_never_crosses_owners(self) -> None:
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(
+            self._fts_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+        )
+        self.assertEqual(self._fts_hits("owner3"), [])
+
+    def test_scoped_vector_search_never_crosses_owners(self) -> None:
+        self.assertEqual(self._vector_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(
+            self._vector_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+        )
+        self.assertEqual(self._vector_hits("owner3"), [])
+
+    def test_a_second_owner_import_leaves_the_first_owners_rows_intact(self) -> None:
+        self.assertEqual(
+            self.rows("SELECT user_id, path FROM memory_documents ORDER BY user_id, path"),
+            [(OWNER, "notes/a.md"), (OWNER, "notes/empty.md"),
+             (self.OTHER_OWNER, "notes/b.md"), (self.OTHER_OWNER, "notes/empty.md")],
+        )
+        self.assertEqual(
+            self.rows("SELECT DISTINCT user_id FROM conversations ORDER BY user_id"),
+            [(OWNER,), (self.OTHER_OWNER,)],
+        )
+        self.assertEqual(
+            self.rows("SELECT DISTINCT user_id FROM agent_jobs ORDER BY user_id"),
+            [(OWNER,), (self.OTHER_OWNER,)],
+        )
+
+    def test_an_owner_scoped_reimport_cannot_rewrite_another_owners_document(self) -> None:
+        before = self.rows(
+            "SELECT content FROM memory_documents WHERE user_id = ? AND path = 'notes/a.md'",
+            (OWNER,),
+        )
+        thief = _agent()
+        thief.memory_docs[0].path = "notes/a.md"
+        thief.memory_docs[0].content = "hello stolen " * 200
+        libsql_store.populate(
+            self.primary,
+            self.OTHER_OWNER,
+            thief,
+            embeddings=_embeddings(),
+            require_indexed_vectors=True,
+        )
+        self.assertEqual(
+            self.rows(
+                "SELECT content FROM memory_documents WHERE user_id = ? AND path = 'notes/a.md'",
+                (OWNER,),
+            ),
+            before,
+        )
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
+
+
+@unittest.skipUnless(
+    libsql_store.driver_available(), "the libsql driver is not installed"
+)
 class ReplicaTest(_LibSqlTestCase):
     def setUp(self) -> None:
         super().setUp()

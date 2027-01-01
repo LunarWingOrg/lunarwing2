@@ -27,15 +27,20 @@ to run the import (dry-run by default) or save it.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from hermes_kawarimi import mem0_api, workspace_files
+from hermes_kawarimi import leftovers, mem0_api, workspace_files
 from hermes_kawarimi.config import ImportPlan
 from hermes_kawarimi.extract import extract, resolve_source
 from hermes_kawarimi.mapper import map_agent
 from hermes_kawarimi.model import MappedAgent
+
+# The shared leftovers renderer emits rich markup; this printer takes plain
+# text, so strip it the way cli.out's no-rich fallback does.
+_PLAIN_MARKUP = re.compile(r"\[/?[a-zA-Z0-9 _#=]+\]")
 
 WORKERS = (
     ("with_pebble", "Pebble worker"),
@@ -238,7 +243,28 @@ def review(mapped: MappedAgent) -> Validation:
             f"{counts['skills']} skills exceeds LunarWing's 100-skill discovery cap; "
             "some would be silently dropped"
         )
+    result.decisions.extend(_leftover_decisions(mapped))
     return result
+
+
+def _leftover_decisions(mapped: MappedAgent) -> list[str]:
+    """What the import leaves behind is a decision, never a silent omission.
+
+    A home whose schedules were dropped used to produce the same wizard
+    counts and the same validation as a home that never had any (WI#1324).
+    """
+    inventory = mapped.leftovers
+    if inventory is None:
+        return []
+    decisions = []
+    for item in inventory.present:
+        decisions.append(f"{item.count_line} — {item.reason}")
+    if inventory.unreadable:
+        decisions.append(
+            f"Unreadable sources or entries: {inventory.unreadable}. "
+            "Check the warnings before relying on these counts."
+        )
+    return decisions
 
 
 # --------------------------------------------------------------------------- #
@@ -296,6 +322,7 @@ def run_wizard(
         return WizardResult(plan, source, mapped, validation)
 
     _render_counts(source, mapped, out)
+    _render_leftovers(mapped, out)
     for report in copy.reports:
         out(f"  workspace: {report.source} ({report.files_planned} files, {len(report.skipped)} skipped)")
     out("Plan (PostgreSQL):")
@@ -454,6 +481,16 @@ def _render_counts(source_path: str, mapped: MappedAgent, out) -> None:
     out("  settings         : " + str(counts["settings"]))
     out("  skills           : " + str(counts["skills"]))
     out("  provider facts   : " + str(counts["provider_facts"]))
+
+
+def _render_leftovers(mapped: MappedAgent, out) -> None:
+    """The same "What stays behind" summary the CLI prints (WI#1324).
+
+    The wizard's ``out`` is a plain printer, so the renderer's markup is
+    stripped here exactly as ``cli.out``'s fallback strips it.
+    """
+    for line in leftovers.leftover_lines(mapped.leftovers):
+        out(_PLAIN_MARKUP.sub("", line))
 
 
 def _render_validation(validation: Validation, out) -> None:

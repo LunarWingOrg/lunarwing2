@@ -15,6 +15,10 @@ Hermes layout (all under ``$HERMES_HOME``, confirmed against hermes-agent):
     .env                    credentials                 (hermes_constants.py:1203)
     auth.json               oauth tokens / grants
     skills/**/SKILL.md      prompt skills + sidecars   (ic/src/skills/)
+
+Everything else in the home (cron schedules, MCP declarations, attachment
+media, hooks, plugin data) is counted by ``leftovers_scan`` and reported as
+left behind rather than silently dropped (WI#1324).
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from pathlib import Path
 
 from hermes_kawarimi import mem0_api
 from hermes_kawarimi.kanban import read_kanban
+from hermes_kawarimi.leftovers_scan import read_leftovers
 from hermes_kawarimi.memory_providers import read_providers
 from hermes_kawarimi.model import (
     HermesAgentSnapshot,
@@ -69,12 +74,13 @@ def extract(
 
     _read_markdown(home, snap)
     _read_state_db(home / "state.db", snap)
-    _read_config(home / "config.yaml", snap)
+    config_readable = _read_config(home / "config.yaml", snap)
     snap.env = _parse_env_file(home / ".env", snap)
     _read_auth(home / "auth.json", snap)
     extract_skills(home, snap, include_archived=include_archived)
     _read_memory_providers(home, snap, mem0_api_base)
     _read_kanban(home, snap)
+    snap.leftovers = read_leftovers(home, snap.config, config_readable=config_readable)
     return snap
 
 
@@ -261,23 +267,27 @@ def _read_messages(
 # --------------------------------------------------------------------------- #
 
 
-def _read_config(path: Path, snap: HermesAgentSnapshot) -> None:
+def _read_config(path: Path, snap: HermesAgentSnapshot) -> bool:
+    """Return whether MCP declarations could be checked, including absent config."""
     if not path.is_file():
-        return
+        return True
     try:
         import yaml
     except ImportError:
         snap.warnings.append("pyyaml not installed — config.yaml not parsed")
-        return
+        return False
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        snap.warnings.append(f"could not parse config.yaml: {exc}")
-        return
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        # YAML diagnostics can quote source lines containing credentials.
+        snap.warnings.append(f"could not parse config.yaml: {type(exc).__name__}")
+        return False
     if isinstance(data, dict):
         snap.config = data
     elif data is not None:
         snap.warnings.append("config.yaml is not a mapping — ignored")
+        return False
+    return True
 
 
 def _read_auth(path: Path, snap: HermesAgentSnapshot) -> None:
