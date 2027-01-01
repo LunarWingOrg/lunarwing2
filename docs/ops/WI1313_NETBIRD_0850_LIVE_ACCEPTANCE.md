@@ -100,11 +100,11 @@ requires the tunnel and NetBird gates, one runtime gate, a suitable image, an
 isolated management URL and a reusable test setup-key file. The test
 `tunnel_sidecar_netbird_live` **starts its own plain second peer** with the
 same image and key (`ic/tests/podman_sandbox_tunnel_integration.rs`,
-lines 2483–2497 and 2541–2544). Case 3 still needs a separate mixed-version
+lines 2514–2528 and 2572–2574). Case 3 still needs a separate mixed-version
 pair. No setup key was available, so the lane did not run.
 
 **A closed gate is counted as a pass, so `ok` is not evidence.**
-`tunnel_sidecar_netbird_live` returns at line 2489 — before any setup — when
+`tunnel_sidecar_netbird_live` returns at line 2520 — before any setup — when
 the lane gates are closed, and the test harness records that as `ok`. In
 [job 294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
 (pipeline 10917, `d2c630de1`) the whole `podman_sandbox_tunnel_integration`
