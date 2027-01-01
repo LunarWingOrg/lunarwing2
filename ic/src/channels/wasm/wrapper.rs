@@ -8348,23 +8348,14 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn restart_with_a_usable_route_does_not_advise_another_direct_message() {
-        use crate::db::{Database, SettingsStore};
+        use crate::db::SettingsStore;
 
-        for (index, owner_actor_id) in [Some("account:libera:alice"), None].into_iter().enumerate()
-        {
-            let dir = tempfile::tempdir().expect("owner route tempdir should be created"); // safety: test-only assertion
-            let backend = Arc::new(
-                crate::db::libsql::LibSqlBackend::new_local(
-                    &dir.path().join(format!("owner-route-start-{index}.db")),
-                )
-                .await
-                .expect("owner route database should initialize"), // safety: test-only assertion
-            );
-            backend
-                .run_migrations()
-                .await
-                .expect("owner route migrations should run"); // safety: test-only assertion
-            let settings_store: Arc<dyn SettingsStore> = backend;
+        for owner_actor_id in [Some("account:libera:alice"), None] {
+            // Each restart scenario gets its own migrated database, and the
+            // `_dir` guard stays alive for the whole iteration so the database
+            // file outlives every assertion below.
+            let (db, _dir) = crate::testing::test_db().await;
+            let settings_store: Arc<dyn SettingsStore> = db;
 
             let mut first = create_test_channel_with_owner_scope("owner-scope");
             first.name = "weechat".to_string();
@@ -8398,19 +8389,10 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     async fn restart_without_a_usable_route_keeps_the_startup_advice() {
-        use crate::db::{Database, SettingsStore};
+        use crate::db::SettingsStore;
 
-        let dir = tempfile::tempdir().expect("owner route tempdir should be created"); // safety: test-only assertion
-        let backend = Arc::new(
-            crate::db::libsql::LibSqlBackend::new_local(&dir.path().join("owner-route-empty.db"))
-                .await
-                .expect("owner route database should initialize"), // safety: test-only assertion
-        );
-        backend
-            .run_migrations()
-            .await
-            .expect("owner route migrations should run"); // safety: test-only assertion
-        let settings_store: Arc<dyn SettingsStore> = backend;
+        let (db, _dir) = crate::testing::test_db().await;
+        let settings_store: Arc<dyn SettingsStore> = db;
 
         let mut channel = create_test_channel_with_owner_scope("owner-scope");
         channel.name = "weechat".to_string();
