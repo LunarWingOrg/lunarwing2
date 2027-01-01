@@ -63,4 +63,69 @@ would consume on its next restart. Containment for this run:
 
 ## Provisioning
 
-(filled in as the run proceeds)
+`add-tenant fleetfoot` exited **0**. Registry entry created, block
+**10030-10039**, all five worker lanes selected:
+
+| Slot | Port |
+|---|---|
+| gateway | 10030 |
+| http | 10031 |
+| bridge | 10032 |
+| postgres | 10033 |
+| orchestrator | 10036 |
+| pebble_wss | 10038 |
+| opencode_wss | 20037 |
+| opencode2_wss | 51030 |
+| lunardepth_wss | 52030 |
+| kimi_wss | 30030 |
+
+Not selected: darkirc, proxy, ssh, weechat bootstrap, study mcp, voice
+(`--no-health --no-ssh --no-weechat-bootstrap`, matching the WI#1279
+disposable-tenant shape).
+
+Tenant checkout is at `b94291f73`, whose tree is identical to release
+`f39c8dfa32b5e286eab2dbbe6c8fc0a0b732f3ef` apart from this ops record.
+
+### Worker routes
+
+- **Pebble** — `configure-pebble --base-url https://nano-gpt.com/api`, using
+  the same NanoGPT key the host already provisions to `scootaloo` and
+  `antelope` (identical key fingerprint on both). This is the WI#1327 lane:
+  the backend is pinned into `pebble.env`, and the worker egress allowlist is
+  derived from that same key so the dialled and admitted addresses cannot drift.
+- **LunarDepth** — explicit route `http://100.88.232.146:3000/openai/v1`,
+  model `tensorzero::function_name::lunarwing`, with
+  `--lunardepth-allow-insecure-http` and
+  `--lunardepth-allow-unauthenticated-gateway` as separate opt-ins (the
+  gateway accepts unauthenticated requests, as the WI#1279 tenant also found).
+- **OpenCode v1 / v2 / Kimi** — inherit `LLM_BASE_URL` from the tenant env.
+
+## Build
+
+`build-tenant fleetfoot --with-pebble --with-opencode --with-kimi
+--with-opencode2 --with-lunardepth --with-toolchains`
+
+Per lane, `toolchain-profile=true` must be readable on the built image before
+any dispatch is attempted:
+
+| Lane | Toolchain scope (`--with-toolchains`) |
+|---|---|
+| pebble | Rust / Go / C++ |
+| opencode (v1) | Rust / Go / C++ |
+| opencode2 (v2) | Rust / Go / C++ |
+| kimi | Rust / Go / C++ |
+| lunardepth | `python3-dev` + `build-essential` only (no Rust/Go) |
+
+## Dispatch method
+
+Real end-to-end path per lane, following the WI#1279 recipe: gateway chat →
+agent LLM loop → `create_job` → external worker → live provider → daemon
+result. One `create_job` per fresh thread with `wait=false`; each gate is
+approved **once** with `action=approve` (never `always`). The harness records
+`job_id` and `worker` from that dispatch's own `create_job` result, confirms
+`GET /api/jobs/{id}` reports the same id with `job_mode=external:<lane>`, then
+judges only the highest-`id` `event_type=result` row.
+
+Readiness, dispatch and post-smoke results are recorded separately; a launch or
+setup failure is recorded as unsuccessful and unmeasured, never as a verdict.
+
