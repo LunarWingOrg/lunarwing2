@@ -4329,7 +4329,8 @@ worker_listeners() {  # <tenant>
 # container's own /proc/net and the installed wrapper, so it needs no host
 # privileges beyond `podman exec` on the tenant store.
 worker_runtime_smoke() {  # <tenant> [opencode2]
-  local name worker container role failed=0
+  local name worker container role failed=0 role_rc
+  local -a role_failures=()
   name="$(sanitize_name "$1")"
   worker="${2:-opencode2}"
   require_worker_name "$worker"
@@ -4337,17 +4338,34 @@ worker_runtime_smoke() {  # <tenant> [opencode2]
   ensure_container_runtime
   [[ "$worker" == "opencode2" ]] \
     || die "runtime smoke is implemented for the opencode2 lane only (WI#424 control 6)"
+  # WI#1339: each role runs separately and gets its own verdict line. The
+  # roles have separate homes, so one role's clean result is not evidence about
+  # the other, and a task pass must never override a bridge failure — every
+  # role runs even after an earlier one fails, and the combined status is the
+  # failure of any role.
   for role in bridge task; do
     container="lunarwing-${worker}-${name}"
     [[ "$role" != "task" ]] || container="$(worker_task_container_name "$worker" "$name")"
     if ! _ctr_inspect "$name" "$container" >/dev/null 2>&1; then
-      say "container $container is not running; start the $worker worker first" >&2
+      say "worker-smoke[$role]: container $container is not running; start the $worker worker first" >&2
+      role_failures+=("$role:not-running")
       failed=1
       continue
     fi
+    role_rc=0
     _ctr "$name" exec "$container" \
       python3 /app/scripts/runtime_smoke.py --profile container \
-        --container "$container" --runtime "$CONTAINER_RT" || failed=1
+        --container "$container" --runtime "$CONTAINER_RT" --role "$role" || role_rc=$?
+    if ((role_rc == 0)); then
+      say "worker-smoke[$role]: PASS"
+    else
+      say "worker-smoke[$role]: FAIL (exit $role_rc)" >&2
+      role_failures+=("$role:exit-$role_rc")
+      failed=1
+    fi
   done
+  if ((failed != 0)); then
+    say "worker-smoke: FAILED roles: ${role_failures[*]} — a pass in one role never clears another" >&2
+  fi
   return "$failed"
 }
