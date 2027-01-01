@@ -24,6 +24,31 @@ to `none`, and `tunnel` remains an explicit opt-in. Existing `none` /
 `proxy-enforced` / `proxy` behavior and all per-command sandbox hardening are
 unchanged, and mt-admin preserves every operator-set tier on re-render.
 
+### Where to find each WI#592 topic
+
+Direct links, so a reader looking for one of these does not have to scan the
+page. Every topic below is maintained here; do not duplicate it elsewhere.
+
+| Topic | Section |
+|---|---|
+| Per-instance sidecar isolation — naming, labels, adoption and removal rules | [Per-instance sidecar isolation (WI#592)](#per-instance-sidecar-isolation-wi592) |
+| Image identity — digest pinning, image-ID in the config hash, `SANDBOX_TUNNEL_IMAGE` defaults and rollback pin | [Image identity](#image-identity) |
+| Custom DNS — `SANDBOX_TUNNEL_DNS`, resolver allowlisting, why NetBird rejects it | [Custom DNS](#custom-dns) |
+| WireGuard handshake health — handshake gate, canary, failure reporting | [Handshake health](#handshake-health) |
+| End-to-end NetBird live validation for WI#592 | [NetBird live validation (WI#592)](#netbird-live-validation-wi592) |
+| Configuration variables, defaults and accepted values | [Settings reference](#settings-reference) |
+| Upgrading from the pre-WI#592 fixed sidecar name | [Upgrade from the pre-WI#592 fixed name](#upgrade-from-the-pre-wi592-fixed-name) |
+
+The live-acceptance runbook for WI#1313 (NetBird 0.85.0, ML-KEM, DNS
+isolation) is a separate document,
+[`docs/ops/WI1313_NETBIRD_0850_LIVE_ACCEPTANCE.md`](../ops/WI1313_NETBIRD_0850_LIVE_ACCEPTANCE.md);
+its six live cases are not a substitute for the guide coverage above.
+
+> A lane gate that is **closed** still reports `ok` on the gated lane: the
+> gate records that it ran and refused, not that the capability is available.
+> Read the gate's own result line, not the lane status, when a live check
+> depends on a capability being usable.
+
 ## Tier selection
 
 | `SANDBOX_NETWORK` | Intended use | Boundary |
