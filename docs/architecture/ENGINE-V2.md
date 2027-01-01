@@ -1000,6 +1000,7 @@ daemon's primary workspace:
 | Quarantine copy | `backups/<mission path>.unparseable-<SHA-256 of the bytes>` | Preserves the exact bytes. Unchanged content reuses the same copy across boots. Different content gets its own copy. The original stays in place. |
 | Operator alert | `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json` | `kind` (`mission.quarantined`), `mission_id`, `mission_path`, `quarantine_path` (null if the copy failed), `error_kind`, `field`, `missing_field`, `absent_required_fields` when available, `line`, `column`, `content_bytes`, `content_sha256`, `boots_quarantined`, `first_seen`, `unchanged_since_first_quarantine`. |
 | Boot tally | `engine/.runtime/mission-quarantine/tally-<digest16 of the record path>.json` | Carries the boot count forward so the alert is deduplicated by content. |
+| Retirement marker | `engine/.runtime/mission-quarantine/retired-<digest16 of the record path>.json` | Operator decision to stop escalating a record that will not be repaired. Only `mission_path` is read; the file name is the alert's with `alert-` replaced by `retired-`. |
 
 The alert carries diagnostic metadata, including allowlisted field names
 and validated identifiers. The record contents stay in the original and
@@ -1018,6 +1019,30 @@ The engine withdraws the alert and tally only after the record at the
 **original path** is selected among duplicates, successfully hydrated and
 loaded. A successful parse alone is insufficient. Moving or deleting the
 original leaves the alert and tally in place. Recovery retains the backup.
+
+**Retiring a record instead of repairing it.** A record whose identity, owner
+or intended cadence cannot be confirmed from trusted history cannot be
+repaired, and it used to have no way to stop escalating: only a path that
+loads withdraws its own alert and tally. An operator retires such a record by
+writing `retired-<digest16>.json` next to its alert, with at least
+`{"mission_path": "<the record path from the alert>"}`. Any other field is
+ignored, and nothing in the marker is logged, so the decision can carry its
+own notes. On the next boot the engine:
+
+- keeps dropping the record — retirement is a decision about the record, never
+  a licence to invent one — and never deletes the quarantine copy;
+- withdraws the standing alert and tally for that path and publishes no new
+  one, so the tally stops advancing and the escalation line stops repeating;
+- withdraws the marker itself if the record at that path later loads, so a
+  later breakage of the same path is not silently suppressed.
+
+Only a path the boot scan really reads is honoured —
+`engine/projects/{project}/missions/{mission}/mission.json` after path
+normalization. A marker naming anything else, or one that cannot be read or
+parsed, is reported and ignored: the record keeps its quarantine. Retirement
+does not silence the boot-level "mission records were dropped" WARN, which
+still counts the record. See
+[retiring a record](#retiring-a-quarantined-mission-record-operator-procedure).
 
 The alert is deduplicated by content through the tally: a record whose bytes
 change restarts at one boot, and unchanged bytes advance. Once unchanged bytes
@@ -1175,6 +1200,43 @@ for cron missions.
    cadence, no repeat drop for that path, removal of both runtime documents
    and retention of the backup. A `mission.recovery_pending` alert means
    selection or hydration failed despite a clean parse.
+
+### Retiring a quarantined mission record (operator procedure)
+
+Use this when the record will not be repaired: its identity, owner or intended
+cadence cannot be confirmed from trusted history, or the mission is no longer
+wanted. Do not guess a `cadence` to make the warning stop — a record that
+loads as `Manual` still leaves scheduled work stopped, it just stops reporting
+that it is stopped.
+
+1. **Verify the workspace** exactly as in step 1 of the repair procedure. The
+   same wrong-owner hazard applies: a write under `default` while the daemon
+   owns a named workspace creates a second document and retires nothing.
+2. **Record the decision outside the workspace** — who decided, when, and why
+   the mission is not being repaired. The marker is not a substitute for that
+   record.
+3. **Preserve the evidence.** Verify that the copy at `quarantine_path` matches
+   the original and retain it. Retirement never deletes it. Leave the original
+   record in place unless its removal is separately approved: a retired record
+   that is deleted stops being counted, and the engine cannot distinguish that
+   from an accidental loss.
+4. **Write the marker** at
+   `engine/.runtime/mission-quarantine/retired-<digest16>.json` in the daemon's
+   primary workspace, where `<digest16>` is the alert file name's suffix, with
+   at least `{"mission_path": "<the alert's mission_path>"}`. Copy `mission_path`
+   from the alert rather than retyping it. The value must name exactly
+   `engine/projects/{project}/missions/{mission}/mission.json`; anything else is
+   reported and ignored. Only `mission_path` is read, so extra fields are safe.
+   This path is under `engine/**`, so the web memory write route and agent tools
+   cannot write it: use the memory CLI after the step-1 owner check, or an
+   authorized operator path for a named owner.
+5. **Verify on a controlled reload.** The boot must log `mission record is
+   retired` naming the path, the alert and tally must be gone, the retirement
+   marker must remain, the quarantine copy must remain, and the record must
+   still be dropped. A `mission.quarantined` alert that survives means the
+   marker was ignored — check `mission_path` and the workspace owner.
+6. **Undo a retirement** by deleting the marker. If the record at that path
+   loads again, the engine deletes the marker itself.
 
 ### What a restart may safely resume (WI#1215)
 
