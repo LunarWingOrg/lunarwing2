@@ -114,6 +114,15 @@ That run exercised no sidecar, resolver or uplink. Case 5 stays open until an
 authorized run records the actual resolver, public-lookup and uplink DNS
 results.
 
+**A run that reports `kill_ok=false` is not a recovery demonstration.** The
+lane prints `LUNARWING-NETBIRD-RUN-RECOVERY-SECONDS=… ok=… kill_ok=…`. A
+failed kill leaves the original sidecar running, so the healthy lookup that
+follows proves nothing about replacement. Earlier revisions returned success
+in that case; the lane now fails when the kill fails, and an authorized run
+must show `kill_ok=true`, `ok=true` and a successful final result including
+cleanup before replacement is credited. Case 5's separate resolver,
+public-lookup and zero-uplink observations are unaffected.
+
 **Source comparison:** the first three rows compare `netbirdio/netbird`
 at `v0.85.0` with the locally held `v0.82.0` tree.
 
