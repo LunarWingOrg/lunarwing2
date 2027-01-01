@@ -164,7 +164,15 @@ class LocalTransport(Transport):
         return _safe_read(self._resolve(path))
 
     def exists(self, path: str) -> bool:
-        return self._resolve(path).exists()
+        # WI#1339: Path.exists() reports EACCES as False, which would score a
+        # permission denial on a home this role cannot traverse as a clean
+        # absence. stat() lets the denial through so the check can call it
+        # inconclusive.
+        try:
+            os.stat(self._resolve(path))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True
 
     def is_dir(self, path: str) -> bool:
         return self._resolve(path).is_dir()
@@ -237,8 +245,26 @@ class ContainerTransport(Transport):
         raise OSError(f"{path} exists but is unreadable: {out.strip()}")
 
     def exists(self, path: str) -> bool:
-        rc, _ = self._exec(["test", "-e", path])
-        return rc == 0
+        # WI#1339: `test -e` exits 1 for an absent path AND for one whose
+        # parent this role may not traverse, so it cannot tell absence from a
+        # permission denial. The shell classifier distinguishes them: the
+        # parent has to be both present and searchable for "absent" to be a
+        # reading at all.
+        parent = os.path.dirname(path) or ("/" if path.startswith("/") else ".")
+        script = (
+            'if [ -e "$1" ]; then printf present; '
+            'elif [ -d "$2" ] && [ -x "$2" ]; then printf absent; '
+            "else printf unreadable; fi"
+        )
+        rc, out = self._exec(["sh", "-c", script, "sh", path, parent])
+        if rc != 0:
+            raise OSError(f"cannot classify {path}: {out.strip()}")
+        verdict = out.strip()
+        if verdict == "present":
+            return True
+        if verdict == "absent":
+            return False
+        raise PermissionError(13, "Permission denied", path)
 
     def is_dir(self, path: str) -> bool:
         rc, _ = self._exec(["test", "-d", path])
@@ -409,6 +435,9 @@ def check_opentunnel_identity(
     role does not own) establishes neither presence nor absence, so it is
     INCONCLUSIVE rather than a detected identity — and it still fails, because
     a required check that cannot prove absence must not pass.
+
+    A detected identity wins over an unreadable sibling: presence is a
+    finding whatever else could not be read.
     """
     unreadable: list[str] = []
     found: list[str] = []
@@ -416,7 +445,7 @@ def check_opentunnel_identity(
         try:
             present = transport.exists(path)
         except OSError as exc:
-            unreadable.append(f"{path} ({exc})")
+            unreadable.append(f"{path} ({exc.strerror or exc})")
             continue
         if present:
             found.append(path)
@@ -431,7 +460,7 @@ def check_opentunnel_identity(
         return CheckResult(
             "opentunnel_identity",
             False,
-            "INCONCLUSIVE: opentunnel identity check could not read "
+            "INCONCLUSIVE: identity check could not read "
             f"{unreadable}; absence is not established",
             INCONCLUSIVE,
         )
