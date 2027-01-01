@@ -122,8 +122,7 @@ class HermesAgentSnapshot:
     memory_providers: list[ProviderStore] = field(default_factory=list)
     # The agent's kanban board (``kanban.db``), or None when it has none.
     kanban: HermesKanbanBoard | None = None
-    # What the home holds that no stage of this import carries (schedules,
-    # MCP declarations, media, hooks, plugin data). Counted, never copied.
+    # Inventory for manual review, independent of any --copy-dir plan.
     leftovers: LeftoverInventory | None = None
     # Non-fatal problems encountered while reading (surfaced in reports).
     warnings: list[str] = field(default_factory=list)

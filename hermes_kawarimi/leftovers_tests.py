@@ -13,16 +13,19 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from hermes_kawarimi import leftovers
+from hermes_kawarimi import cli, leftovers, wizard
 from hermes_kawarimi.extract import extract
 from hermes_kawarimi.leftovers_scan import LeftoverInventory, read_leftovers
 from hermes_kawarimi.mapper import map_agent
-from hermes_kawarimi.wizard import review
 
 # Values that must never appear in a report line.
 SECRETS = (
     "SECRET PROMPT",
+    "LONG PROMPT",
+    "private job name",
+    "private-id-",
     "Bearer LEAK",
     "https://mcp.example",
     "chat-123",
@@ -38,21 +41,25 @@ def _home(tmp: str) -> Path:
     return home
 
 
-def _six_jobs(home: Path) -> None:
+def _six_jobs(home: Path, *, encoding: str = "utf-8") -> None:
     (home / "cron").mkdir()
+    jobs = []
+    for index in range(6):
+        prompt = "  SECRET PROMPT  " if index == 0 else "LONG PROMPT " * 8
+        # Hermes derives the default name from the first 50 characters of
+        # the trimmed prompt. Several distinct jobs can have the same name.
+        name = "private job name" if index == 5 else prompt.strip()[:50].strip()
+        jobs.append(
+            {
+                "id": f"private-id-{index}",
+                "name": name,
+                "prompt": prompt,
+                "delivery": {"chat": "chat-123"},
+                "headers": {"Authorization": "Bearer LEAK"},
+            }
+        )
     (home / "cron" / "jobs.json").write_text(
-        json.dumps(
-            [
-                {
-                    "name": f"job-{index}",
-                    "prompt": "SECRET PROMPT",
-                    "delivery": {"chat": "chat-123"},
-                    "headers": {"Authorization": "Bearer LEAK"},
-                }
-                for index in range(6)
-            ]
-        ),
-        encoding="utf-8",
+        json.dumps({"jobs": jobs}), encoding=encoding
     )
 
 
@@ -68,6 +75,7 @@ class ScheduleCountTest(unittest.TestCase):
             inventory = read_leftovers(home)
         self.assertEqual(inventory.schedules.items, 6)
         self.assertEqual(inventory.schedules.unreadable, 0)
+        self.assertEqual(inventory.schedules.entries, [f"job {n}" for n in range(1, 7)])
         self.assertIn(
             "6 cron schedules found · 0 activated · 6 need review",
             _report(inventory),
@@ -83,18 +91,47 @@ class ScheduleCountTest(unittest.TestCase):
             )
             inventory = read_leftovers(home)
         self.assertEqual(inventory.schedules.items, 2)
-        self.assertEqual(inventory.schedules.entries, ["one", "two"])
+        self.assertEqual(inventory.schedules.entries, ["job 1", "job 2"])
 
-    def test_a_wrapped_job_list_is_accepted(self) -> None:
+    def test_job_keys_and_fallback_fields_never_reach_labels_or_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = _home(tmp)
             (home / "cron").mkdir()
+            jobs = {
+                "private-key": {},
+                "private-invalid-key": None,
+                "a": {"slug": "private-slug"},
+                "b": {"title": "private-title"},
+            }
             (home / "cron" / "jobs.json").write_text(
-                json.dumps({"jobs": [{"name": "one"}, {"name": "two"}]}),
-                encoding="utf-8",
+                json.dumps({"jobs": jobs}), encoding="utf-8"
             )
             inventory = read_leftovers(home)
-        self.assertEqual(inventory.schedules.items, 2)
+        self.assertEqual(inventory.schedules.entries, ["job 1", "job 3", "job 4"])
+        self.assertEqual(inventory.schedules.unreadable, 1)
+        self.assertIn("entry 2 is not an object", _report(inventory))
+        self.assertNotIn("private", _report(inventory))
+
+    def test_wrapped_jobs_with_a_utf8_bom_are_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = _home(tmp)
+            _six_jobs(home, encoding="utf-8-sig")
+            inventory = read_leftovers(home)
+        self.assertEqual(inventory.schedules.items, 6)
+        self.assertEqual(inventory.schedules.unreadable, 0)
+        self.assertEqual(inventory.warnings, [])
+
+    def test_listing_limit_preserves_the_full_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = _home(tmp)
+            (home / "cron").mkdir()
+            (home / "cron" / "jobs.json").write_text(json.dumps([{}] * 28))
+            inventory = read_leftovers(home)
+        expected = [f"job {n}" for n in range(1, 26)]
+        self.assertEqual(inventory.schedules.entries, expected)
+        report = _report(inventory)
+        self.assertIn("28 cron schedules found · 0 activated · 28 need review", report)
+        self.assertIn("… and 3 more", report)
 
     def test_an_unreadable_store_is_not_an_empty_one(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,12 +142,13 @@ class ScheduleCountTest(unittest.TestCase):
         self.assertEqual(inventory.schedules.items, 0)
         self.assertEqual(inventory.schedules.unreadable, 1)
         self.assertIn("could not be read", _report(inventory))
+        self.assertNotIn("0 cron schedules", _report(inventory))
 
     def test_an_absent_store_reports_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             inventory = read_leftovers(_home(tmp))
         self.assertEqual(inventory.present, ())
-        self.assertIn("nothing found", _report(inventory))
+        self.assertIn("nothing found in the categories scanned", _report(inventory))
 
 
 class McpServerTest(unittest.TestCase):
@@ -149,7 +187,8 @@ class MediaTest(unittest.TestCase):
             inventory = read_leftovers(home)
         self.assertEqual(inventory.media.items, 2)
         report = _report(inventory)
-        self.assertIn("2 attachment media files found · 0 copied · 2 need re-linking", report)
+        self.assertIn("2 attachment media files found · 0 references relinked", report)
+        self.assertNotIn("2 need re-linking", report)
         self.assertIn("file names are not shown", report)
         for secret in ("secret-file-name", "photo-of-user"):
             self.assertNotIn(secret, report)
@@ -203,13 +242,9 @@ class LeakTest(unittest.TestCase):
             self.assertNotIn(secret, report)
 
     def test_a_markup_name_cannot_inject_console_styling(self) -> None:
+        config = {"mcp_servers": {"[bold red]pwned[/bold red]": {}}}
         with tempfile.TemporaryDirectory() as tmp:
-            home = _home(tmp)
-            (home / "cron").mkdir()
-            (home / "cron" / "jobs.json").write_text(
-                json.dumps([{"name": "[bold red]pwned[/bold red]"}]), encoding="utf-8"
-            )
-            report = _report(read_leftovers(home))
+            report = _report(read_leftovers(_home(tmp), config))
         self.assertIn(r"\[bold red\]pwned\[/bold red\]", report)
         self.assertNotIn("- [bold red]pwned", report)
 
@@ -220,7 +255,7 @@ class WizardDecisionTest(unittest.TestCase):
             home = _home(tmp)
             _six_jobs(home)
             mapped = map_agent(extract(str(home)))
-        result = review(mapped)
+        result = wizard.review(mapped)
         self.assertTrue(result.ok)
         self.assertTrue(
             any("6 cron schedules found · 0 activated · 6 need review" in d
@@ -230,7 +265,7 @@ class WizardDecisionTest(unittest.TestCase):
     def test_a_home_without_leftovers_adds_no_decision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             mapped = map_agent(extract(str(_home(tmp))))
-        self.assertEqual(review(mapped).decisions, [])
+        self.assertEqual(wizard.review(mapped).decisions, [])
 
     def test_the_inventory_survives_the_map(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -244,40 +279,83 @@ class WizardDecisionTest(unittest.TestCase):
 class CliPreviewTest(unittest.TestCase):
     """inspect and the dry run must show the same summary as the wizard."""
 
-    def _run(self, argv: list[str]) -> str:
-        from unittest import mock
-
-        from hermes_kawarimi import cli
-
+    def _run(self, command: str, home: Path, *extra: str) -> str:
+        argv = [command, "--source", str(home)]
+        if command != "inspect":
+            argv.extend(["--tenant", "kageho", *extra])
         lines: list[str] = []
-        with mock.patch.object(cli, "out", side_effect=lambda msg="": lines.append(str(msg))):
+        with (
+            mock.patch.object(cli, "out", side_effect=lines.append),
+            mock.patch.object(wizard, "_known_tenants", return_value=[]),
+            mock.patch.object(wizard, "_interactive", return_value=False),
+            mock.patch("builtins.input", return_value=""),
+            mock.patch("builtins.print"),
+        ):
             code = cli.main(argv)
         self.assertEqual(code, 0)
         return "\n".join(lines)
 
-    def _six_job_home(self) -> str:
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        home = _home(tmp)
+    def test_every_preview_numbers_jobs_and_omits_prompt_derived_names(self) -> None:
+        home = _home(self.enterContext(tempfile.TemporaryDirectory()))
         _six_jobs(home)
-        return str(home)
+        for command in ("inspect", "import", "wizard"):
+            with self.subTest(command=command):
+                report = self._run(command, home)
+                self.assertIn("What stays behind", report)
+                self.assertIn(
+                    "6 cron schedules found · 0 activated · 6 need review", report
+                )
+                for secret in SECRETS:
+                    self.assertNotIn(secret, report)
+                labels = [
+                    line.strip() for line in report.splitlines() if "- job " in line
+                ]
+                self.assertEqual(labels, [f"- job {n}" for n in range(1, 7)])
+                if command != "inspect":
+                    self.assertIn("DRY RUN", report)
 
-    def test_inspect_reports_every_job(self) -> None:
-        report = self._run(["inspect", "--source", self._six_job_home()])
-        self.assertIn("What stays behind", report)
-        self.assertIn("6 cron schedules found · 0 activated · 6 need review", report)
-        for index in range(6):
-            self.assertIn(f"job-{index}", report)
+    def test_unparsed_config_leaves_mcp_count_unknown_in_every_preview(self) -> None:
+        home = _home(self.enterContext(tempfile.TemporaryDirectory()))
+        config = home / "config.yaml"
+        for command in ("inspect", "import", "wizard"):
+            with self.subTest(command=command, reason="invalid YAML"):
+                config.write_text("mcp_servers: [private-value\n")
+                report = self._run(command, home)
+                self.assertIn("MCP servers: count unknown", report)
+                self.assertNotIn("private-value", report)
+                self.assertNotIn("every source store", report)
+            with self.subTest(command=command, reason="missing PyYAML"):
+                config.write_text("mcp_servers:\n  study-notes: {}\n")
+                with mock.patch.dict("sys.modules", {"yaml": None}):
+                    report = self._run(command, home)
+                self.assertIn("pyyaml not installed", report)
+                self.assertIn("MCP servers: count unknown", report)
+                self.assertNotIn("every source store", report)
 
-    def test_dry_run_import_reports_every_job(self) -> None:
-        report = self._run(
-            ["import", "--source", self._six_job_home(), "--tenant", "kageho"]
-        )
-        self.assertIn("6 cron schedules found · 0 activated · 6 need review", report)
-        self.assertIn("DRY RUN", report)
+    def test_copy_dir_plans_a_file_without_relinking_messages(self) -> None:
+        home = _home(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / "pastes").mkdir()
+        (home / "pastes" / "secret-file-name.txt").write_text("fixture")
+        for command in ("import", "wizard"):
+            with self.subTest(command=command):
+                report = self._run(command, home, "--copy-dir", "pastes")
+                self.assertIn(f"{home}/pastes (1 file", report)
+                self.assertIn(
+                    "1 attachment media files found · 0 references relinked", report
+                )
+                self.assertNotIn("0 copied", report)
+                self.assertNotIn("secret-file-name", report)
 
     def test_the_counts_are_not_buried_in_the_warning_list(self) -> None:
-        report = self._run(["inspect", "--source", self._six_job_home()])
-        self.assertNotIn("Warnings", report)
+        home = _home(self.enterContext(tempfile.TemporaryDirectory()))
+        _six_jobs(home)
+        snapshot = extract(str(home))
+        snapshot.warnings.extend(f"warning {n}" for n in range(22))
+        with mock.patch.object(cli, "extract", return_value=snapshot):
+            report = self._run("inspect", home)
+        self.assertIn("Warnings (22)", report)
+        self.assertIn("… and 2 more", report)
+        self.assertIn("6 cron schedules found · 0 activated · 6 need review", report)
 
 
 if __name__ == "__main__":

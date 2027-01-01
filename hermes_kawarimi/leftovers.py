@@ -7,10 +7,9 @@ counted the data the importer does not carry at all (WI#1324). A home whose
 schedules were silently dropped looked exactly like a home that never had
 any, and a warning in position 21 vanished from the CLI entirely.
 
-One renderer fixes that. It prints a headline, one counted line per category
-that has something in it, and — where names are safe — the names themselves,
-so every job and every server is accounted for without the operator opening
-the source home.
+One renderer prints a headline, counts by category and a bounded list of
+labels. Jobs use their positions in the source because Hermes can derive
+display names from prompts.
 
 What it never prints: prompts, delivery targets, headers, credentials, hook
 bodies and media filenames. The scanner
@@ -30,9 +29,8 @@ import re
 from hermes_kawarimi.leftovers_scan import Leftover, LeftoverInventory
 
 HEADLINE = "What stays behind"
-EMPTY_LINE = "  nothing found — every source store this adapter knows about is carried"
 
-# rich treats [foo] as markup; a schedule or server name must not be able to
+# rich treats [foo] as markup; a server or plugin name must not be able to
 # inject styling, swallow a line, or make the printer raise.
 _MARKUP = re.compile(r"[\[\]]")
 
@@ -48,8 +46,8 @@ def summary_line(inventory: LeftoverInventory | None) -> str:
         return "not scanned"
     present = inventory.present
     if not present:
-        return "nothing found"
-    return " · ".join(f"{item.items} {item.label}" for item in present)
+        return "nothing found in the categories scanned"
+    return " · ".join(item.headcount for item in present)
 
 
 def leftover_lines(inventory: LeftoverInventory | None) -> list[str]:
@@ -59,14 +57,12 @@ def leftover_lines(inventory: LeftoverInventory | None) -> list[str]:
     markup-aware ``out`` and the wizard's plain printer produce the same
     summary.
     """
-    if inventory is None:
-        return [f"[bold]{HEADLINE}:[/bold] not scanned"]
     lines = [f"[bold]{HEADLINE}:[/bold] {summary_line(inventory)}"]
-    if not inventory.present:
-        lines.append(EMPTY_LINE)
+    if inventory is None:
         return lines
     for item in inventory.present:
-        lines.extend(_category_lines(item))
+        if item.items:
+            lines.extend(_category_lines(item))
     lines.extend(_unreadable_lines(inventory))
     return lines
 
@@ -76,7 +72,7 @@ def _category_lines(item: Leftover) -> list[str]:
     lines = [f"  {item.count_line}", f"      {item.reason}"]
     for name in item.entries:
         lines.append(f"      - {escape(name)}")
-    if not item.entries:
+    if item.key == "media":
         # Media is counted, never named: the file names are message text.
         lines.append("      (file names are not shown)")
     elif item.items > len(item.entries):
@@ -90,9 +86,7 @@ def _unreadable_lines(inventory: LeftoverInventory) -> list[str]:
     for item in inventory.all:
         if not item.unreadable:
             continue
-        lines.append(
-            f"  ! {item.label}: {item.unreadable} entr(y/ies) could not be read "
-            "and are not counted above"
-        )
+        unit = "source or entry" if item.unreadable == 1 else "sources or entries"
+        lines.append(f"  ! {item.label}: {item.unreadable} {unit} could not be read")
     lines.extend(f"  ! {escape(warning)}" for warning in inventory.warnings)
     return lines

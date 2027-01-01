@@ -261,9 +261,8 @@ def _leftover_decisions(mapped: MappedAgent) -> list[str]:
         decisions.append(f"{item.count_line} — {item.reason}")
     if inventory.unreadable:
         decisions.append(
-            f"{inventory.unreadable} leftover entr(y/ies) could not be read and are "
-            "not counted; check the source home's permissions before relying on "
-            "these counts"
+            f"Unreadable sources or entries: {inventory.unreadable}. "
+            "Check the warnings before relying on these counts."
         )
     return decisions
 

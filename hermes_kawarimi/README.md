@@ -59,7 +59,7 @@ structurally cannot occur here — there is no restore and no rekey.
 | Mem0 platform / self-hosted API (`--mem0-api-base`) | `memory_documents` `imported/hermes-memory/mem0/<id>` |
 | `kanban.db` `tasks` | `agent_jobs` (`source='hermes'`, deterministic `uuid5`) |
 | `kanban.db` comments / runs / events / attachments / notify subs / links | `job_events` (one row per source row) |
-| `cron/jobs.json`, `config.yaml` `mcp_servers:`, `pastes/`, `image_cache/`, `audio_cache/`, `hooks/`, `plugin-data/` | nothing — counted and named in [What stays behind](#what-stays-behind-wi1324) |
+| `cron/jobs.json`, `config.yaml` `mcp_servers:`, `pastes/`, `image_cache/`, `audio_cache/`, `hooks/`, `plugin-data/` | [What stays behind](#what-stays-behind-wi1324) lists counts and manual steps |
 | imported documents | `memory_chunks` for immediate full-text search; vectors when configured |
 | `<home>/workspace/**`, `--copy-dir` | `<LUNARWING_BASE_DIR>/workspace/**` (plain files) |
 
@@ -790,7 +790,7 @@ hermes_kawarimi/
 ├── memory_providers.py  # Mem0 / Enfold stores -> ProviderFact (read-only)
 ├── mem0_api.py     # Mem0 platform / self-hosted API -> ProviderFact
 ├── kanban.py       # <home>/kanban.db -> HermesKanbanTask IR (read-only)
-├── leftovers_scan.py  # what the home holds that no stage carries (read-only)
+├── leftovers_scan.py  # inventory of schedules, MCP, media, hooks and plugin data
 ├── leftovers.py    # shared "What stays behind" renderer (WI#1324)
 ├── embeddings.py   # runtime chunker port + openai/ollama embedding calls
 ├── provider_http.py # bounded JSON requests without redirects
@@ -857,9 +857,10 @@ against a real loopback server; `workspace_files_tests` covers the symlink, row-
 and idempotency rules; `mem0_api_tests` proves the home can never choose the
 endpoint and the key never reaches a warning; `wizard_tests` covers every
 pre-write refusal and the non-TTY prompt fallback; `leftovers_tests` covers
-the six-job accounting, every `jobs.json` shape, unreadable-is-not-empty, the
-no-source-content rule and both previews. The PostgreSQL integration
-suite `ic/tests/kawarimi_import_index_consistency_postgres.rs` runs the Python
+six schedules including prompt-derived names, the supported `jobs.json`
+layouts, unreadable sources and media copy plans across all three previews.
+The PostgreSQL integration suite
+`ic/tests/kawarimi_import_index_consistency_postgres.rs` runs the Python
 transaction and checks immediate search, unchanged re-import, rollback,
 isolation and boot repair of genuinely stale rows.
 
@@ -1044,42 +1045,47 @@ execution remain open.
 **Still out of scope:** Hermes executable skills → LunarWing wasm tools;
 secret decrypt-verify in the loader. See `docs/proposals/HERMES-KAWARIMI-ADAPTER.md`.
 
-**Reported, not carried (#1324):** cron schedules, MCP server declarations,
-attachment media, hooks and plugin data. Every preview counts and names them
-(see [What stays behind](#what-stays-behind-wi1324)); none of them is
-imported, registered or executed.
+**Manual follow-up (#1324):** every preview inventories cron schedules, MCP
+server declarations, attachment media, hooks and plugin data. See
+[What stays behind](#what-stays-behind-wi1324).
 
 ## What stays behind (WI#1324)
 
-A Hermes home holds more than this adapter carries. `inspect`, a dry-run
-`import` and the wizard all print the same **What stays behind** section so a
-migration cannot look complete while the agent stops doing its daily work:
+`inspect`, dry-run `import` and the wizard show the same inventory. For
+example, six schedules in `cron/jobs.json` appear as:
 
 ```
-What stays behind: 6 cron schedules · 1 MCP servers · 2 attachment media files · 1 hooks · 1 plugin data entries
+What stays behind: 6 cron schedules
   6 cron schedules found · 0 activated · 6 need review
       no LunarWing routine is created; re-create each job in the tenant
-      - morning-ideas
-      …
+      - job 1
+      - job 2
+      - job 3
+      - job 4
+      - job 5
+      - job 6
 ```
 
-| Source | Reported as | Why it is not carried |
+| Source | Reported as | What the importer does |
 |---|---|---|
-| `cron/jobs.json` | counted, each job named | no LunarWing routine is created; a schedule needs an operator decision on timing, recipient and timezone, and both schedulers must never run at once |
-| `config.yaml` `mcp_servers:` | counted, each server named | no server is registered; the block survives only as reference data in `imported/hermes-config.json` |
-| `pastes/`, `image_cache/`, `audio_cache/` | counted, never named | not copied, so a reference in an imported message will not resolve |
-| `hooks/` | counted, each entry named | inventoried only; no imported script is executed, least of all as root |
-| `plugin-data/` | counted, each entry named | per-plugin stores are not read |
+| `cron/jobs.json` | count and job numbers | Creates no routines. Review the timing, time zone and recipient for each job. |
+| `config.yaml` `mcp_servers:` | count and server names | Preserves the parsed block in `imported/hermes-config.json`. Register each server manually. |
+| `pastes/`, `image_cache/`, `audio_cache/` | file count and `0 references relinked` | Leaves message references unchanged, including when `--copy-dir` copies files. |
+| `hooks/` | count and entry names | Lists the top-level entries without executing scripts. |
+| `plugin-data/` | count and entry names | Lists the top-level entries without opening plugin stores. |
 
-The counts live in their own section rather than in the warning list, which
-the CLI truncates at 20 lines — a warning in position 21 used to disappear
-from the report entirely. An **unreadable** store is reported as a gap, never
-as a zero.
+**Job numbers** start at 1 and follow the order of the list or mapping in
+the source file. They can change if the file is reordered. Hermes can use the
+first 50 characters of a prompt as a job name, so the scanner omits all job
+fields and mapping keys, including when it reports a malformed entry. It
+accepts UTF-8 with or without a byte order mark. The summary also omits
+delivery targets, headers, credentials, hook bodies and media filenames.
 
-The summary carries counts and names only. Prompts, delivery targets, headers,
-credentials, hook bodies and media file names never reach a report line: the
-scanner does not collect them, and source names are escaped before they are
-printed so an untrusted home cannot inject console markup.
+Each category shows up to **25 labels** and reports how many more it counted.
+The CLI's separate 20-warning limit does not affect these totals. Counts cover
+readable entries only. When a source cannot be read at all, the preview shows
+`count unknown`. For example, malformed `config.yaml` or missing PyYAML leaves
+the MCP count unknown. An empty inventory refers only to the categories scanned.
 
 ## Security model
 
@@ -1126,25 +1132,20 @@ a silent skip and never an executed payload.
 - **Provider reads are slow on large stores.** Decoding every Qdrant point is
   linear in the collection (about 8s for 7,000 points on the reference host),
   and a Mem0 API read is linear in the store's page count.
-- **The workspace copy is not a full home copy.** Only `<home>/workspace` and
-  explicit `--copy-dir` roots are copied; anything else in the home (logs,
-  caches, plugins) is left behind by design. Cron schedules, MCP server
-  declarations, attachment media, hooks and plugin data are now counted and
-  named in the [What stays behind](#what-stays-behind-wi1324) section of every
-  preview, but nothing in those categories is carried, registered or executed.
-- **Schedules are not imported.** A Hermes cron job becomes no LunarWing
-  routine: the report lists every job so an operator can re-create it one at a
-  time, pausing its Hermes counterpart first. Enabling both schedulers would
-  deliver the same work twice.
-- **MCP servers need a manual step.** Declarations are counted and named, and
-  the block is preserved in `imported/hermes-config.json`, but no server is
-  registered in the tenant.
-- **Imported messages can point at media that is not there.** `pastes/`,
-  `image_cache/` and `audio_cache/` are not copied, and `--copy-dir` cannot
-  restore the references: a path copied relative to a new root leaves the
-  original reference in the message unchanged. Proving that an imported
-  message resolves the right file — including two files with the same
-  basename — is a later media pass.
+- **Workspace copy is selective.** It covers `<home>/workspace` and explicit
+  `--copy-dir` roots, subject to the [workspace file rules](#workspace-files).
+  Review [What stays behind](#what-stays-behind-wi1324) for manual steps.
+- **Schedules need manual setup.** Use the source file to re-create one job at
+  a time. Pause its Hermes counterpart before enabling the LunarWing routine
+  to avoid duplicate deliveries.
+- **MCP servers need manual registration.** The tenant keeps a reference copy
+  of the parsed declarations in `imported/hermes-config.json`.
+- **Imported messages can have broken media links.** By default the workspace
+  copy excludes `pastes/`, `image_cache/` and `audio_cache/`. For example,
+  `--copy-dir pastes` can copy eligible files into the workspace, but it leaves
+  paths in messages unchanged. The inventory counts files. It does not count
+  broken links: several messages can reference one file, and some files may
+  have no references.
 - **Shared memory across bodies is undecided.** Two Hermes bodies that share
   one Mem0/Qdrant store import as two independent tenant copies, which then
   diverge; matching point ids never grant another tenant access. Designate one
