@@ -5339,6 +5339,28 @@ sudo ic/scripts/lunarwing-mt-admin.sh restart-tenant <tenant>  # logs "config ch
 
 Rollout note: the first `start-tenant` after upgrading mt-admin to this version recreates every worker container once, because the stored contract hash gains the image segment. The replaced image stays in the tenant store until the next rebuild's prune. `ic/scripts/tests/test-mt-admin-worker-image-contract.sh` pins the behaviour for all five lanes on both paths.
 
+**Override env files are part of the contract (WI#1336).** Every lane hands
+its optional operator override file `<tenant>/env/<worker>.env` to the
+containers (`--env-file` on the task side via `prepare_worker_task_launch`,
+`EnvironmentFile=` on the bridge side via `render_worker_quadlet` and the
+imperative create paths), but the reuse decision used to hash only
+`lunarwing.env`. An override-only edit therefore recreated neither container,
+so `configure-pebble --model` — which writes `PEBBLE_MODEL` into `pebble.env` —
+never took effect through the `restart-worker` / `restart-tenant` recovery the
+command itself prints, and the bridge kept serving the entrypoint default
+(fleetfoot run 889, finding F1; that run had to `podman rm -f` both containers
+by hand). `_worker_launch_contract` now folds the override file's digest into
+the contract, read tenant-side (`_worker_override_env_digest`, never a root open
+of the tenant-writable path — WI#390), so `start-tenant` and `restart-tenant`
+force-recreate the pair and the new value actually reaches the containers.
+Because all six lanes resolve their contract through that one function, the fix
+covers `pebble`, `opencode`, `opencode2`, `kimi` and `lunardepth` at once. An
+absent override file contributes nothing (pre-existing tenants keep their old
+contract shape), and an unreadable one degrades to no digest rather than
+refusing the lane. The digest is over content, not mtime, so rewriting
+byte-identical content does not churn the containers.
+`ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh` pins this.
+
 **Upgrade rebuilds the containers (WI#796).** The image-ID contract only fires
 when a lane's starter reaches its recreate path, so a lane that soft-skipped or
 failed before it kept serving the pre-upgrade container while `upgrade-tenant`

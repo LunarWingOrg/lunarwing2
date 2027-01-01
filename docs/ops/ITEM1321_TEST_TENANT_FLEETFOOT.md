@@ -342,6 +342,15 @@ each completed a real end-to-end prompt job through the daemon.
 1. **F1** — `configure-pebble --model` does not take effect through the
    documented `restart-worker` recovery; `_container_config_changed` hashes
    `lunarwing.env` only, so `pebble.env` edits never recreate the containers.
+   **Fixed in WI#1336**: `_worker_launch_contract` now folds the override env
+   digest into the container contract, so the documented restart recreates both
+   containers and `PEBBLE_MODEL` reaches them. This run's manual
+   `stop-worker` → `podman rm -f` → `start-worker` workaround is no longer
+   needed. The containers on this tenant were created before the fix, so the
+   first `restart-tenant` after upgrading mt-admin recreates them once. See
+   `docs/ops/WORKER-CONTAINERS.md` → "Override env files are part of the
+   contract (WI#1336)" and
+   `ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh`.
 2. **F2** — `worker-smoke <tenant> opencode2` exits 1 because the bridge
    cannot read the task-owned `/home/opencode2` home; `PermissionError` should
    not score as a failed security check.
