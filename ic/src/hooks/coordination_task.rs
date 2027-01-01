@@ -648,6 +648,11 @@ impl CoordTaskLedger {
         self.lock().paused
     }
 
+    /// Path of the persisted ledger file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The bytes of the refused file, when the size could be read.
     pub fn paused_byte_len(&self) -> Option<u64> {
         let guard = self.lock();
