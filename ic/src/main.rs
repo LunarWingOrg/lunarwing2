@@ -761,15 +761,36 @@ async fn async_main() -> anyhow::Result<()> {
     let coordination_knowledge_diagnostics = coordination_config.is_actionable().then(|| {
         std::sync::Arc::new(lunarwing::hooks::coordination_knowledge::IngestDiagnostics::default())
     });
-    let coordination_summary =
-        lunarwing::hooks::coordination::register_coordination_hooks_with_knowledge_diagnostics(
-            &components.hooks,
-            coordination_config.clone(),
-            coordination_store.clone(),
-            coordination_knowledge_workspace,
-            coordination_knowledge_diagnostics.clone(),
-        )
-        .await;
+    // WI#1081 design 1: the task hand-off ledger is a local index of what this
+    // tenant saw in the room; the room transcript stays the shared truth.
+    let coordination_task_ledger = (coordination_config.is_actionable()
+        && coordination_config.task_share_enabled)
+        .then(|| std::sync::Arc::new(lunarwing::hooks::CoordTaskLedger::with_default_path()));
+    let coordination_task_diagnostics = coordination_config
+        .is_actionable()
+        .then(|| std::sync::Arc::new(lunarwing::hooks::TaskDiagnostics::default()));
+    // WI#1081 design 2: room presence is an advisory local snapshot. The
+    // daemon's live coordination transport is the installable XMPP channel,
+    // which exposes no presence surface, so this source never reports a room
+    // and election falls back to the v1 hash ranking until an adapter feeds it.
+    let coordination_presence = coordination_config
+        .is_actionable()
+        .then(|| std::sync::Arc::new(lunarwing::hooks::CoordinationPresence::new()));
+    let coordination_presence_source: Option<std::sync::Arc<dyn lunarwing::hooks::PresenceSource>> =
+        coordination_presence
+            .clone()
+            .map(|presence| presence as std::sync::Arc<dyn lunarwing::hooks::PresenceSource>);
+    let coordination_summary = lunarwing::hooks::register_coordination_hooks_with_tasks(
+        &components.hooks,
+        coordination_config.clone(),
+        coordination_store.clone(),
+        coordination_knowledge_workspace,
+        coordination_knowledge_diagnostics.clone(),
+        coordination_task_ledger.clone(),
+        coordination_task_diagnostics.clone(),
+        coordination_presence_source,
+    )
+    .await;
     if coordination_summary.hooks > 0 {
         tracing::info!(
             hooks = coordination_summary.hooks,
@@ -784,11 +805,13 @@ async fn async_main() -> anyhow::Result<()> {
         match lunarwing::channels::web::coord_admin_token_from_env() {
             Some(token) => {
                 let port = lunarwing::channels::web::coord_admin_port_from_env();
-                match lunarwing::channels::web::start_coord_admin_server_with_knowledge(
+                match lunarwing::channels::web::start_coord_admin_server_with_tasks(
                     store,
                     token,
                     port,
                     coordination_knowledge_diagnostics.clone(),
+                    coordination_task_ledger.clone(),
+                    coordination_task_diagnostics.clone(),
                 )
                 .await
                 {

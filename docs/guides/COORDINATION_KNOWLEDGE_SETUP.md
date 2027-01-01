@@ -107,6 +107,13 @@ COORD_KNOWLEDGE_PUBLISH=true
 - `COORD_KNOWLEDGE_PUBLISH=true` enables emitting `KNOW:` shares; enable it only when every daemon in the room understands the format (mixed-version fleets should hold off).
 - Optional tuning: `COORD_KNOWLEDGE_MAX_PER_HOUR` (default 30, max 1000), `COORD_KNOWLEDGE_MIN_CHARS` (default 12), `COORD_KNOWLEDGE_GLOBAL_MAX_PER_HOUR` (default 300, max 10000).
 
+Task hand-off has separate `COORD_TASK_SHARE` and `COORD_TASK_PUBLISH`
+switches. `COORD_TASK_PUBLISHERS` follows the same allowlist rules as
+`COORD_KNOWLEDGE_PUBLISHERS`: a bare room JID permits every occupant to
+offer tasks. Prefer full occupant JIDs. Task hand-off and availability-aware
+`QUERY:` election (`COORD_PRESENCE_ELECTION`) default off; see
+[Multi-Agent Coordination](../ops/TENANT-CONFIGURATION.md#multi-agent-coordination).
+
 ### 4. Restart both engines and re-test
 
 Room membership is established at startup. After editing the env files, restart both tenant services (see [MT-ADMIN-QUICKSTART.md](MT-ADMIN-QUICKSTART.md) for the supported lifecycle commands), then run the doctor below.

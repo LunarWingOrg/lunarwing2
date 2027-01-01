@@ -152,14 +152,7 @@ impl KnowledgeShareLimits {
     /// trust decision; listing the full occupant JID pins the publisher to
     /// that exact nick.
     pub fn is_allowed_publisher(&self, sender: &str) -> bool {
-        self.publishers
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(sender))
-            || sender.split_once('/').is_some_and(|(room, _nick)| {
-                self.publishers
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(room))
-            })
+        sender_on_allowlist(&self.publishers, sender)
     }
 }
 
@@ -204,7 +197,7 @@ pub struct KnowledgeShareMessage {
 }
 
 /// Truncate on a UTF-8 character boundary.
-fn truncate_char_boundary(value: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_char_boundary(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
         return value;
     }
@@ -254,12 +247,32 @@ pub fn parse_knowledge_share(content: &str, min_chars: usize) -> Option<Knowledg
     parse_knowledge_share_with_limit(content, min_chars, DEFAULT_MAX_MESSAGE_LENGTH)
 }
 
-fn usable_sender(sender: &str) -> Option<&str> {
+/// Validate a wire sender identity: non-empty, bounded, and free of control or
+/// whitespace bytes. Shared by knowledge-share and task-hand-off ingestion.
+pub(crate) fn usable_sender(sender: &str) -> Option<&str> {
     let sender = sender.trim();
     (!sender.is_empty()
         && sender.len() <= MAX_COORD_AGENT_ID_LEN
         && sender.bytes().all(|byte| byte.is_ascii_graphic()))
     .then_some(sender)
+}
+
+/// Whether `sender` matches an allowlist entry, either as the full inbound
+/// sender ID or, when the sender carries an XMPP MUC occupant nick
+/// (`room@server/nick`), as the room bare JID with the nick stripped.
+///
+/// The room-level form admits every occupant the room forwards, so listing a
+/// room bare JID is an explicit room-wide trust decision; listing the full
+/// occupant JID pins the publisher to that exact nick.
+pub(crate) fn sender_on_allowlist(publishers: &[String], sender: &str) -> bool {
+    publishers
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(sender))
+        || sender.split_once('/').is_some_and(|(room, _nick)| {
+            publishers
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(room))
+        })
 }
 
 /// Map a bounded wire sender identity to a collision-resistant knowledge-agent

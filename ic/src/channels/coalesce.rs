@@ -8,8 +8,8 @@
 //!
 //! - Only active on configured coordination channels (`COORD_CHANNELS`).
 //! - `ALERT:` messages bypass the window entirely (priority flush).
-//! - `KNOW:` messages also bypass it: each wire record has one topic and body,
-//!   so merging two records would corrupt the knowledge-share grammar.
+//! - `KNOW:` and `TASK:` messages also bypass it: each record has a fixed
+//!   field count, so merging two records would corrupt their grammar.
 //! - Merging: same tag prefix → concatenate with `" | "`; different tags →
 //!   keep the first message's tag; exact duplicates stripped; merges that
 //!   would exceed the length cap flush the pending message first and start
@@ -454,10 +454,10 @@ impl CoalesceActor {
     }
 }
 
-/// `ALERT:` and `KNOW:` records bypass the coalesce window.
+/// Deliver priority alerts and structured records individually.
 fn bypasses_coalescing(content: &str) -> bool {
     let trimmed = content.trim_start();
-    ["ALERT", "KNOW"].iter().any(|tag| {
+    ["ALERT", "KNOW", "TASK"].iter().any(|tag| {
         trimmed
             .get(..tag.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))
@@ -577,11 +577,13 @@ mod tests {
     }
 
     #[test]
-    fn alert_and_knowledge_records_bypass_coalescing() {
+    fn alerts_and_structured_records_bypass_coalescing() {
         assert!(bypasses_coalescing("ALERT: disk full"));
         assert!(bypasses_coalescing("  alert: disk full"));
         assert!(bypasses_coalescing("KNOW: topic | durable finding"));
         assert!(bypasses_coalescing("  know: topic | durable finding"));
+        assert!(bypasses_coalescing("  tAsK: ACCEPT | ops-a2c3d4 | @peer"));
+        assert!(!bypasses_coalescing("TASKS: ordinary message"));
         assert!(!bypasses_coalescing("KNOWLEDGE: ordinary message"));
         assert!(!bypasses_coalescing("STATUS: all good"));
     }
@@ -636,6 +638,28 @@ mod tests {
         let decision = buffer.submit(key(), content.clone(), flush).await;
         assert_eq!(decision, CoalesceDecision::SendNow(content));
         assert_eq!(buffer.pending_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn task_records_stay_separate_from_each_other_and_pending_status() {
+        let buffer = CoalesceBuffer::new(test_config());
+        let (flush, sent) = collector();
+        let status = "STATUS: working";
+        assert_eq!(
+            buffer.submit(key(), status.into(), flush.clone()).await,
+            CoalesceDecision::Buffered
+        );
+        for content in [
+            "TASK: ACCEPT | ops-a2c3d4 | @peer",
+            "TASK: DONE | ops-a2c3d4 | reviewed",
+        ] {
+            assert_eq!(
+                buffer.submit(key(), content.into(), flush.clone()).await,
+                CoalesceDecision::SendNow(content.into())
+            );
+        }
+        buffer.flush_all().await;
+        assert_eq!(*sent.lock().await, [status]);
     }
 
     #[tokio::test]
