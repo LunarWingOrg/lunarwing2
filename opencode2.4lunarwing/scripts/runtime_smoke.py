@@ -164,11 +164,8 @@ class LocalTransport(Transport):
         return _safe_read(self._resolve(path))
 
     def exists(self, path: str) -> bool:
-        # WI#1339: whether Path.exists() reports EACCES as False or raises
-        # depends on the Python version (it raised on the image's 3.11, which
-        # is what the release run scored as a generic failed check, and returns
-        # False on 3.12+). stat() makes the denial surface on every version, so
-        # a home this role cannot traverse can never read as a clean absence.
+        # WI#1339: Path.exists() can suppress access errors. Only a missing
+        # path or a non-directory ancestor establishes absence.
         try:
             os.stat(self._resolve(path))
         except (FileNotFoundError, NotADirectoryError):
@@ -218,6 +215,23 @@ class LocalTransport(Transport):
         return os.geteuid()
 
 
+# Run in the worker as its own uid. A shell `test -e` cannot distinguish a
+# missing ancestor from one the role cannot traverse. Match LocalTransport.
+_REMOTE_STAT = """\
+import os
+import sys
+
+try:
+    os.stat(sys.argv[1])
+except (FileNotFoundError, NotADirectoryError):
+    print("absent")
+except PermissionError:
+    print("denied")
+else:
+    print("present")
+"""
+
+
 class ContainerTransport(Transport):
     def __init__(self, runtime: str, container: str) -> None:
         self.runtime = runtime
@@ -246,26 +260,20 @@ class ContainerTransport(Transport):
         raise OSError(f"{path} exists but is unreadable: {out.strip()}")
 
     def exists(self, path: str) -> bool:
-        # WI#1339: `test -e` exits 1 for an absent path AND for one whose
-        # parent this role may not traverse, so it cannot tell absence from a
-        # permission denial. The shell classifier distinguishes them: the
-        # parent has to be both present and searchable for "absent" to be a
-        # reading at all.
-        parent = os.path.dirname(path) or ("/" if path.startswith("/") else ".")
-        script = (
-            'if [ -e "$1" ]; then printf present; '
-            'elif [ -d "$2" ] && [ -x "$2" ]; then printf absent; '
-            "else printf unreadable; fi"
+        # Avoid worker-controlled PATH and Python imports. Pass the candidate
+        # as a separate argument and accept only the probe's exact response.
+        rc, out = self._exec(
+            ["/usr/bin/python3", "-I", "-S", "-c", _REMOTE_STAT, path]
         )
-        rc, out = self._exec(["sh", "-c", script, "sh", path, parent])
         if rc != 0:
-            raise OSError(f"cannot classify {path}: {out.strip()}")
-        verdict = out.strip()
-        if verdict == "present":
+            raise OSError(f"container stat failed (exit {rc})")
+        if out == "present\n":
             return True
-        if verdict == "absent":
+        if out == "absent\n":
             return False
-        raise PermissionError(13, "Permission denied", path)
+        if out == "denied\n":
+            raise PermissionError(13, "Permission denied", path)
+        raise OSError("unexpected container stat response")
 
     def is_dir(self, path: str) -> bool:
         rc, _ = self._exec(["test", "-d", path])
@@ -557,7 +565,7 @@ def check_base_url_pinned(transport: Transport, env: dict[str, str]) -> CheckRes
                 return False
 
         def exists(self, path: str) -> bool:
-            # `test -e` needs only to traverse the parent, so a 0600 document
+            # `stat` needs only to traverse the parent, so a 0600 document
             # the bridge uid cannot open is still seen and reported (WI#1071).
             try:
                 return transport.exists(path)
@@ -691,13 +699,7 @@ def summary_line(results: Sequence[CheckResult]) -> str:
 
 
 def role_label(transport: Transport) -> str:
-    """Name the role this run inspects, so a report cannot be read as the other's.
-
-    WI#1339: the suite runs separately in the bridge and the task container,
-    which have separate homes. Every report line therefore says which role it
-    describes; an unlabeled "5/6" was what let a bridge result be cleared by a
-    task-container observation.
-    """
+    """Default role for the text summary and the top-level JSON role field."""
     uid = transport.effective_uid()
     if uid == DEFAULT_BRIDGE_UID:
         return "bridge"

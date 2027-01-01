@@ -1500,16 +1500,16 @@ Enforced controls (opencode2 lane unless noted):
    `/home/opencode2-bridge` for the bridge uid) plus the XDG locations that
    role's own environment names. The split roles have separate homes on
    separate filesystems, so one role's answer is never evidence about the
-   other, and the bridge uid cannot read the task's 0700 home. A probe that
-   cannot be read is reported `INCONCLUSIVE` — it establishes neither presence
-   nor absence — and still fails the suite, because a required check that
-   cannot prove absence must not pass. Neither transport may report a
-   permission denial as absence: `Path.exists()` (EACCES → `False`) and
-   `test -e` (exit 1 for both absent and denied) both did, so the local
-   transport stats and the container transport classifies present / absent /
-   unreadable. Every report line names the role (`runtime-smoke[bridge]: …`),
-   and `mt-admin worker-smoke` runs both roles, reports each separately and
-   keeps a nonzero combined status — a task pass never clears a bridge result.
+   other, and the bridge uid cannot read the task's 0700 home. Both profiles
+   use `os.stat` in the worker. A missing path component or a non-directory
+   ancestor establishes absence for that candidate. Permission errors, failed
+   remote commands and unexpected replies make the check `INCONCLUSIVE` and
+   keep the exit status nonzero. A detected identity takes precedence over
+   any unreadable candidate and produces `FAIL`.
+   The text summary names the role (`runtime-smoke[bridge]: …`); JSON reports
+   it in the top-level `role` field. `--role` changes only the label. The
+   effective uid determines which homes to check. `mt-admin worker-smoke`
+   runs both roles, reports each separately and exits nonzero if either fails.
    `ic/scripts/tests/test-mt-admin-worker-smoke.sh` pins the mt-admin half;
    `runtime_smoke_test.py` pins the suite half, including the
    task-pass/bridge-inconclusive shape.

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -416,54 +418,85 @@ class RoleScopedIdentityTests(unittest.TestCase):
 
 
 class TransportDenialTests(unittest.TestCase):
-    """WI#1339: neither transport may report a permission denial as absence."""
+    """WI#1339: distinguish missing path components from traversal errors."""
 
-    def test_local_transport_raises_on_an_unsearchable_parent(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            closed = Path(directory) / "closed"
-            closed.mkdir()
-            (closed / "child").mkdir()
-            closed.chmod(0o000)
-            try:
-                transport = smoke.LocalTransport(directory)
-                with self.assertRaises(PermissionError):
-                    transport.exists("/closed/child")
-                # A searchable parent still reads as a genuine absence.
-                self.assertFalse(transport.exists("/absent"))
-                self.assertTrue(transport.exists("/closed"))
-            finally:
-                closed.chmod(0o755)
+    def setUp(self) -> None:
+        self.remote = smoke.ContainerTransport("unused", "fixture")
 
-    def test_container_transport_classifies_present_absent_and_denied(self) -> None:
-        class _Exec(smoke.ContainerTransport):
-            def __init__(self) -> None:
-                pass
+    def _run_probe(self, argv: Sequence[str]) -> tuple[int, str]:
+        # Run the actual image probe with the test runner's Python, which
+        # may live outside /usr/bin in CI.
+        self.assertEqual(argv[0], "/usr/bin/python3")
+        proc = subprocess.run(
+            [sys.executable, *argv[1:]], capture_output=True, text=True, timeout=10
+        )
+        return proc.returncode, proc.stdout + proc.stderr
 
-            def _exec(self, argv: Sequence[str]) -> tuple[int, str]:
-                import subprocess
+    def test_missing_parents_pass_for_both_roles(self) -> None:
+        for uid, home_key in (
+            (smoke.DEFAULT_TASK_UID, "TASK_HOME"),
+            (smoke.DEFAULT_BRIDGE_UID, "BRIDGE_HOME"),
+        ):
+            with (
+                self.subTest(uid=uid),
+                tempfile.TemporaryDirectory() as home,
+                mock.patch.object(smoke, home_key, home),
+                mock.patch.object(self.remote, "effective_uid", return_value=uid),
+                mock.patch.object(self.remote, "_exec", side_effect=self._run_probe),
+            ):
+                self.assertEqual(list(self.remote.home_dirs()), [home])
+                self.assertTrue(smoke.check_opentunnel_identity(self.remote, {}).ok)
+                # Only share exists. Both state and the custom XDG path are missing.
+                (Path(home) / ".local/share").mkdir(parents=True)
+                xdg = Path(home) / "role's data"
+                env = {"XDG_DATA_HOME": str(xdg)}
+                self.assertTrue(smoke.check_opentunnel_identity(self.remote, env).ok)
+                (xdg / "opentunnel").mkdir(parents=True)
+                result = smoke.check_opentunnel_identity(self.remote, env)
+                self.assertEqual(result.verdict, smoke.FAIL)
+                self.assertIn(str(xdg / "opentunnel"), result.detail)
 
-                proc = subprocess.run(
-                    list(argv), capture_output=True, text=True, check=False
-                )
-                return (proc.returncode, (proc.stdout or "") + (proc.stderr or ""))
+    def test_non_directory_ancestor_is_absent_in_both_transports(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.object(self.remote, "_exec", side_effect=self._run_probe),
+        ):
+            parent = Path(home) / ".local"
+            parent.touch()
+            for transport in (smoke.LocalTransport(), self.remote):
+                self.assertTrue(transport.exists(str(parent)))
+                self.assertFalse(transport.exists(str(parent / "share/opentunnel")))
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "open").mkdir()
-            (root / "open" / "child").mkdir()
-            (root / "closed").mkdir()
-            (root / "closed" / "child").mkdir()
-            (root / "closed").chmod(0o000)
-            try:
-                transport = _Exec()
-                self.assertTrue(transport.exists(f"{root}/open/child"))
-                self.assertFalse(transport.exists(f"{root}/open/missing"))
-                with self.assertRaises(PermissionError):
-                    transport.exists(f"{root}/closed/missing")
-                with self.assertRaises(PermissionError):
-                    transport.exists(f"{root}/closed/child")
-            finally:
-                (root / "closed").chmod(0o755)
+    def test_denial_propagates_even_when_the_runner_is_root(self) -> None:
+        # Mode 000 can still be traversed by the image build and CI users.
+        path = "/closed/opentunnel"
+        with mock.patch("runtime_smoke.os.stat", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                smoke.LocalTransport().exists(path)
+        with mock.patch.object(self.remote, "_exec", return_value=(0, "denied\n")):
+            with self.assertRaises(PermissionError):
+                self.remote.exists(path)
+
+    def test_remote_probe_failures_are_inconclusive(self) -> None:
+        cases = (
+            ((0, "denied\n"), "Permission denied"),
+            ((127, "absent\n"), "exit 127"),
+            ((0, ""), "unexpected"),
+            ((0, "absent\nnoise"), "unexpected"),
+        )
+        for reply, detail in cases:
+            with (
+                self.subTest(reply=reply),
+                mock.patch.object(
+                    self.remote, "effective_uid", return_value=smoke.DEFAULT_BRIDGE_UID
+                ),
+                mock.patch.object(self.remote, "_exec", return_value=reply),
+            ):
+                result = smoke.check_opentunnel_identity(self.remote, {})
+                self.assertFalse(result.ok)
+                self.assertEqual(result.verdict, smoke.INCONCLUSIVE)
+                self.assertIn(smoke.BRIDGE_HOME, result.detail)
+                self.assertIn(detail, result.detail)
 
 
 class PerRoleReportTests(unittest.TestCase):
