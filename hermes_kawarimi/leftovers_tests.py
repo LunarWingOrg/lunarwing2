@@ -10,6 +10,7 @@ file name out of the source home.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -148,6 +149,7 @@ class ScheduleCountTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             inventory = read_leftovers(_home(tmp))
         self.assertEqual(inventory.present, ())
+        self.assertEqual(inventory.warnings, [])
         self.assertIn("nothing found in the categories scanned", _report(inventory))
 
 
@@ -313,6 +315,26 @@ class CliPreviewTest(unittest.TestCase):
                 self.assertEqual(labels, [f"- job {n}" for n in range(1, 7)])
                 if command != "inspect":
                     self.assertIn("DRY RUN", report)
+
+    def test_every_preview_flags_an_inaccessible_cron_directory(self) -> None:
+        home = _home(self.enterContext(tempfile.TemporaryDirectory()))
+        _six_jobs(home)
+        jobs = home / "cron" / "jobs.json"
+        real_stat = Path.stat
+
+        # A privileged CI runner can still traverse a mode-000 directory.
+        def deny_jobs_lookup(path: Path, **kwargs: bool) -> os.stat_result:
+            if path == jobs:
+                raise PermissionError("cannot traverse cron/")
+            return real_stat(path, **kwargs)
+
+        with mock.patch.object(Path, "stat", deny_jobs_lookup):
+            for command in ("inspect", "import", "wizard"):
+                with self.subTest(command=command):
+                    report = self._run(command, home)
+                    self.assertIn("cron schedules: count unknown", report)
+                    self.assertIn("cron/jobs.json could not be read", report)
+                    self.assertNotIn("nothing found in the categories scanned", report)
 
     def test_unparsed_config_leaves_mcp_count_unknown_in_every_preview(self) -> None:
         home = _home(self.enterContext(tempfile.TemporaryDirectory()))

@@ -1084,8 +1084,12 @@ delivery targets, headers, credentials, hook bodies and media filenames.
 Each category shows up to **25 labels** and reports how many more it counted.
 The CLI's separate 20-warning limit does not affect these totals. Counts cover
 readable entries only. When a source cannot be read at all, the preview shows
-`count unknown`. For example, malformed `config.yaml` or missing PyYAML leaves
-the MCP count unknown. An empty inventory refers only to the categories scanned.
+`count unknown`. An empty inventory refers only to the categories scanned.
+
+A missing `cron/jobs.json` produces no warning. If the account running the
+preview cannot traverse `cron/` or read `jobs.json`, the preview warns and
+shows `cron schedules: count unknown`. Malformed `config.yaml` or missing
+PyYAML leaves the MCP count unknown.
 
 ## Security model
 

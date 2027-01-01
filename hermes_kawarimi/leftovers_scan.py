@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -180,10 +181,13 @@ def read_leftovers(
 def _read_schedules(home: Path, out: Leftover) -> None:
     """Read ``cron/jobs.json`` with the same optional UTF-8 BOM as Hermes."""
     path = home / "cron" / "jobs.json"
-    if not path.is_file():
-        return
     try:
+        # is_file() can hide a permission error traversing cron/.
+        if not stat.S_ISREG(path.stat().st_mode):
+            return
         raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return
     except (OSError, UnicodeDecodeError) as exc:
         out.unreadable += 1
         out.warnings.append(f"cron/jobs.json could not be read: {exc}")
