@@ -645,6 +645,22 @@ resolved numeric value both at the top level and inside `activation`, so
 retired skills and are **skipped by default** — importing them would resurrect
 everything the agent ever retired. Pass `--include-archived` to take them too.
 
+**Sidecar directories and guard rails.** A skill directory is recognised only
+when it holds `SKILL.md` directly; categorised skills sit one level deeper, so
+the walker descends one extra level from each top-level entry. A category
+directory that holds no skill is not an error, but a skill nested deeper than
+that is **invisible to LunarWing discovery** and is flagged as a warning
+naming the offending `SKILL.md` path. The four known sidecar directories —
+`scripts/`, `references/`, `templates/`, `assets/` — are copied verbatim;
+anything else inside a skill directory is still recorded but flagged as
+unexpected, so nothing is silently lost. Symlinks are skipped entirely
+(LunarWing rejects them outright). The walk is bounded by
+`MAX_SKILL_FILES = 200`, `MAX_FILE_BYTES = 2 MiB` per file, and
+`MAX_SKILL_DEPTH = 3` (skills root → `[category]` → name → files) — a skill is
+a prompt, not a dataset. The extractor records the true source path so the
+report can show what will be flattened; `skills_extract.py` is read-only and
+never writes to the source tree.
+
 **Discovery cap.** LunarWing stops discovering after
 `MAX_DISCOVERED_SKILLS = 100` per directory. The report flags an overflow
 prominently, since the excess would otherwise vanish silently.
