@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "zbus"
-version = "6.11.0"
+version = "6.12.0"
 authors = ["Zeeshan Ali Khan <zeenix@z-gala.xyz>"]
 build = false
 autolib = false
@@ -336,11 +336,11 @@ optional = true
 version = "1.0"
 
 [dependencies.zbus_macros]
-version = "6.11.0"
+version = "6.12.0"
 default-features = false
 
 [dependencies.zbus_utils]
-version = "6.2.1"
+version = "6.3.0"
 default-features = false
 
 [dependencies.zcheapstr]

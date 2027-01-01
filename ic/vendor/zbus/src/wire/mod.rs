@@ -30,7 +30,9 @@
 //!
 //! Encoding and decoding enforce the limits of the D-Bus specification. They return
 //! [`Error::MaxDepthExceeded`] if containers nest deeper than it allows, and [`Error::ExcessData`]
-//! if the elements of an array take more than 64 MiB.
+//! if the elements of an array take more than 64 MiB. Encoding also returns [`Error::ExcessData`]
+//! if it has to write a signature of more than 255 bytes, such as that of the value in a
+//! [`Variant`].
 //!
 //! # Example
 //!
@@ -165,9 +167,10 @@
 //! to, or deserialize from a D-Bus array, you'll need to use a [slice] (an array can easily be
 //! converted to a slice), a [`Vec`] or an [`arrayvec::ArrayVec`].
 //!
-//! D-Bus string types, including [`Signature`] and [`ObjectPath`], require one additional
-//! restriction that strings in Rust do not. They must not contain any interior null bytes
-//! (`'\0'`). Encoding or decoding strings that contain this character returns an error.
+//! D-Bus string types, including [`Signature`] and [`ObjectPath`], have a restriction that strings
+//! in Rust don't have: they must not contain any null bytes (`'\0'`). Decoding a string that
+//! contains one returns an error. Encoding doesn't check for them, so make sure that the strings
+//! you send don't contain any: a message bus disconnects a program that sends one.
 //!
 //! The generic D-Bus type `VARIANT` is represented by [`Variant`], an enum that holds exactly one
 //! value of any of the other types. Please refer to the [`Variant`] documentation for examples.

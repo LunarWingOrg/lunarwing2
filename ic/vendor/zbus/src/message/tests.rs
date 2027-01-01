@@ -8,8 +8,8 @@ use test_log::test;
 
 use super::{MAX_MESSAGE_SIZE, Message, Received, Sequence, Type, parser};
 use crate::{
-    Error,
-    wire::{Endian, serialized::Data},
+    Error, Structure,
+    wire::{Endian, StructureBuilder, serialized::Data},
 };
 
 #[test]
@@ -157,8 +157,11 @@ fn with_sender() {
                 .unwrap(),
         ];
         for msg in messages {
+            // A match rule finds the arguments of the new message, although they lie elsewhere.
+            let args = [0, 1].map(|index| msg.arg(index));
             #[allow(deprecated)]
             let new = msg.with_sender(&sender).unwrap();
+            assert_eq!([0, 1].map(|index| new.arg(index)), args);
             assert_eq!(new.header().sender(), Some(&sender));
             assert_eq!(new.body().data().bytes(), msg.body().data().bytes());
             assert_eq!(new.recv_position(), msg.recv_position());
@@ -423,6 +426,26 @@ fn from_parts() {
             assert_eq!(error, expected);
         }
     }
+}
+
+/// The specification limits the signature of a body to 255 bytes. So a body has 255 values at most.
+#[test]
+fn body_with_a_signature_longer_than_the_specification_allows() {
+    let build = |num_values| {
+        let body = (0..num_values)
+            .fold(StructureBuilder::new(), |builder, _| builder.add_field(0u8))
+            .build()
+            .unwrap();
+        Message::method_call("/", "Test").build(&body)
+    };
+
+    let msg = build(255).unwrap();
+    let body = msg.body();
+    assert_eq!(body.signature().to_string_no_parens(), "y".repeat(255));
+    let values: Structure<'_> = body.deserialize().unwrap();
+    assert_eq!(values.fields().len(), 255);
+
+    assert_eq!(build(256).unwrap_err(), Error::ExcessData);
 }
 
 /// Making a message of its bytes fails if they exceed the 128 MiB that the specification allows
@@ -698,9 +721,24 @@ fn nested_structures_keep_their_signatures() {
     assert_eq!(msg.body().deserialize::<(u32,)>().unwrap(), (7,));
 }
 
+/// An empty tuple struct (`struct Empty();`) is the body of a message without arguments.
+#[test]
+fn body_of_an_empty_tuple_struct() {
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, crate::Type)]
+    struct Empty();
+
+    let msg = with_body(&Empty());
+    assert_eq!(sent_signature(&msg), "");
+    assert_eq!(msg.body().deserialize::<Empty>().unwrap(), Empty());
+
+    // This message has an argument.
+    let msg = with_body(&7u32);
+    msg.body().deserialize::<Empty>().unwrap_err();
+}
+
 /// The structure of a body's arguments isn't a container on the wire: a body of the deepest
 /// structure that a signature can hold, alone or after another argument, deserializes as
-/// [`Body::validate`] takes it.
+/// [`Body::validate`] takes it, and a message can be built with it.
 #[test]
 fn deepest_structures_in_a_body() {
     let deepest = [vec![b'('; 32], vec![b'u'], vec![b')'; 32]].concat();
@@ -717,8 +755,14 @@ fn deepest_structures_in_a_body() {
         let name = String::from_utf8_lossy(&signature);
 
         body.validate().unwrap();
-        body.deserialize::<crate::Structure<'_>>()
+        let structure = body
+            .deserialize::<crate::Structure<'_>>()
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let built = Message::method_call("/", "m")
+            .endian(Endian::Little)
+            .build(&structure)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(built.body().data().bytes(), body.data().bytes(), "{name}");
     }
 }
 
@@ -728,11 +772,7 @@ fn deepest_structures_in_a_body() {
 #[test]
 fn deepest_variants_in_a_body_of_one_structure() {
     for (variants, valid) in [(63, true), (64, false)] {
-        let mut body = [1, b'v', 0].repeat(variants - 1);
-        body.extend([1, b'u', 0]);
-        body.resize(body.len().next_multiple_of(4), 0);
-        body.extend(7u32.to_le_bytes());
-        let msg = received(b"(v)", &body);
+        let msg = received(b"(v)", &variants_after(&[], variants));
         let body = msg.body();
 
         assert_eq!(body.validate().is_ok(), valid, "{variants}");
@@ -740,7 +780,86 @@ fn deepest_variants_in_a_body_of_one_structure() {
         assert_eq!(typed.is_ok(), valid, "{variants}: {typed:?}");
         let structure = body.deserialize::<crate::Structure<'_>>();
         assert_eq!(structure.is_ok(), valid, "{variants}: {structure:?}");
+
+        // The same body, built.
+        let built = Message::method_call("/", "m").build(&((in_variants(variants),),));
+        assert_eq!(built.is_ok(), valid, "{variants}: {built:?}");
     }
+}
+
+/// Ignoring the signature of a body, its values are in as many containers as [`Body::validate`]
+/// counts, too. That goes for the type of the arguments and for the type of a structure that comes
+/// first, even if either reads an object path as a string.
+#[test]
+fn deepest_variants_ignoring_the_signature() {
+    /// Check that `B` reads `deepest` nested variants between `start` and `end`, but no more.
+    fn check<B>(signature: &str, start: &[u8], end: &[u8], deepest: usize)
+    where
+        B: crate::Type + serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        for (variants, valid) in [(deepest, true), (deepest + 1, false)] {
+            let body = [&variants_after(start, variants), end].concat();
+            let msg = received(signature.as_bytes(), &body);
+            let body = msg.body();
+
+            assert_eq!(body.validate().is_ok(), valid, "{signature}: {variants}");
+            let value = body.deserialize_ignore_signature::<B>();
+            assert_eq!(value.is_ok(), valid, "{signature}: {variants}: {value:?}");
+        }
+    }
+    type V = crate::OwnedVariant;
+    let path = &[1, 0, 0, 0, b'/', 0];
+
+    // The arguments.
+    check::<(V,)>("v", &[], &[], 64);
+    check::<((V,),)>("(v)", &[], &[], 63);
+    check::<(String, V)>("ov", path, &[], 64);
+    check::<((String, V),)>("(ov)", path, &[], 63);
+    check::<(((String, V),),)>("((ov))", path, &[], 62);
+    // The structure that comes first.
+    check::<(V,)>("(v)", &[], &[], 63);
+    check::<(String, V)>("(ov)", path, &[], 63);
+    check::<(String, V)>("(ov)y", path, &[7], 63);
+    check::<((String, V),)>("((ov))", path, &[], 62);
+}
+
+/// An enum variant with named fields is in two structures: that of its index and its data, and that
+/// of its fields. So such a field can contain at most 62 nested variants.
+#[test]
+fn deepest_variants_in_an_enum() {
+    #[derive(serde::Serialize, serde::Deserialize, crate::Type)]
+    enum Op {
+        Set { value: crate::OwnedVariant },
+    }
+
+    for (variants, valid) in [(62, true), (63, false)] {
+        let value = in_variants(variants).try_into().unwrap();
+        let built = Message::method_call("/", "m").build(&(Op::Set { value },));
+        assert_eq!(built.is_ok(), valid, "{variants}: {built:?}");
+
+        if let Ok(msg) = built {
+            msg.body().validate().unwrap();
+            msg.body().deserialize::<(Op,)>().unwrap();
+            msg.body().deserialize_ignore_signature::<(Op,)>().unwrap();
+        }
+    }
+}
+
+/// The bytes of `start`, and then of the number 7 in `n` variants, each of which holds the one
+/// inside it.
+fn variants_after(start: &[u8], n: usize) -> Vec<u8> {
+    let mut bytes = [start, &[1, b'v', 0].repeat(n - 1), &[1, b'u', 0]].concat();
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    bytes.extend(7u32.to_le_bytes());
+
+    bytes
+}
+
+/// The number 7 in `n` variants, each of which holds the one inside it.
+fn in_variants(n: usize) -> crate::Variant<'static> {
+    (1..n).fold(7u32.into(), |value, _| {
+        crate::Variant::Variant(Box::new(value))
+    })
 }
 
 /// Two fields, as the body of a message or as a structure in it.
