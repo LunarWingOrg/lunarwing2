@@ -38,6 +38,9 @@ require_worker_name() { return 0; }
 # Role exit codes the fake suite returns; empty means "container not running".
 declare -A ROLE_RC=([bridge]=0 [task]=0)
 declare -A ROLE_PRESENT=([bridge]=true [task]=true)
+# Whether the suite in the container advertises --role (an older image does
+# not, and must still run rather than die on an unknown flag).
+SUITE_HAS_ROLE=true
 EXEC_LOG="$fixture/exec.log"
 
 _ctr_inspect() {  # <tenant> <container>
@@ -52,9 +55,13 @@ _ctr() {  # <tenant> <subcommand> <container> <argv...>
   if [[ "$subcommand" != "exec" ]]; then
     return 0
   fi
-  printf '%s %s\n' "$container" "$*" >> "$EXEC_LOG"
   local role="bridge"
   [[ "$container" != *-task-* ]] || role="task"
+  if [[ "$*" == *"--help"* ]]; then
+    [[ "$SUITE_HAS_ROLE" != "true" ]] || printf 'usage: runtime_smoke.py [--role ROLE]\n'
+    return 0
+  fi
+  printf '%s %s\n' "$container" "$*" >> "$EXEC_LOG"
   local rc="${ROLE_RC[$role]}"
   printf 'runtime-smoke[%s]: fake suite output\n' "$role"
   return "$rc"
@@ -94,6 +101,19 @@ if [[ "$(grep -c 'runtime_smoke.py' "$EXEC_LOG")" == 2 ]] \
 else
   fail "both roles run and each passes its own --role label"
 fi
+
+# ── 1b. An older image without --role still runs, still per-role ────────────
+reset_fixture
+SUITE_HAS_ROLE=false
+ROLE_RC=([bridge]=1 [task]=0)
+rc="$(run_smoke fleetfoot)"
+if [[ "$rc" != 0 ]] && ! grep -q -- '--role' "$EXEC_LOG" \
+    && [[ "$(grep -c 'runtime_smoke.py' "$EXEC_LOG")" == 2 ]]; then
+  pass "a suite without --role still runs both roles and keeps a nonzero status"
+else
+  fail "a suite without --role still runs both roles and keeps a nonzero status (got $rc)"
+fi
+SUITE_HAS_ROLE=true
 
 # ── 2. Task pass must never override a bridge failure ───────────────────────
 reset_fixture

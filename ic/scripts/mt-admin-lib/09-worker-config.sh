@@ -4352,10 +4352,20 @@ worker_runtime_smoke() {  # <tenant> [opencode2]
       failed=1
       continue
     fi
+    # WI#1339: `--role` only exists in the fixed suite. A tenant still running
+    # an older image would fail on an unknown flag (a usage error, not a
+    # finding), so pass it only when the suite in the container advertises it.
+    # The per-role lines below are printed either way.
+    local -a role_args=() help_text
+    help_text="$(_ctr "$name" exec "$container" \
+      python3 /app/scripts/runtime_smoke.py --help 2>/dev/null || true)"
+    if [[ "$help_text" == *--role* ]]; then
+      role_args=(--role "$role")
+    fi
     role_rc=0
     _ctr "$name" exec "$container" \
       python3 /app/scripts/runtime_smoke.py --profile container \
-        --container "$container" --runtime "$CONTAINER_RT" --role "$role" || role_rc=$?
+        --container "$container" --runtime "$CONTAINER_RT" "${role_args[@]}" || role_rc=$?
     if ((role_rc == 0)); then
       say "worker-smoke[$role]: PASS"
     else
