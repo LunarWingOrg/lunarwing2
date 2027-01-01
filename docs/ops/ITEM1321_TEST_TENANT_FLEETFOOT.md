@@ -129,3 +129,82 @@ judges only the highest-`id` `event_type=result` row.
 Readiness, dispatch and post-smoke results are recorded separately; a launch or
 setup failure is recorded as unsuccessful and unmeasured, never as a verdict.
 
+
+## Results — first dispatch round
+
+Four of five lanes completed real end-to-end jobs on the first attempt. Every
+job below went gateway chat → agent LLM loop → `create_job` → external worker →
+live provider → daemon result, and every lane was confirmed by
+`job_mode=external:<lane>` on the job id that dispatch itself returned.
+
+| Lane | Job ID | Terminal | Result | Toolchain proven in-image |
+|---|---|---|---|---|
+| kimi | `a147f0b3-9baa-40b9-9d64-6dafbc96b022` | `completed` | **PASS** — `WI1321-KIMI-1-OK` | not probed |
+| opencode2 (v2) | `302bb217-ec58-440d-adb0-c703c9b87324` | `completed` | **PASS** — `WI1321-OPENCODE2-1-OK` | `rustc 1.96.1`, `go 1.24.3`, `g++ 14.2.0` |
+| lunardepth | `5a7ed761-f74b-423a-b1ce-2f4909c36df1` | `completed` | **PASS** — `WI1321-LUNARDEPTH-1-OK` | `Python 3.11.2`, `gcc 12.2.0` |
+| opencode (v1) | `2421587c-86c5-4dde-acf2-422a64f6ee3c` | `completed` | **PASS** — `WI1321-OPENCODE-1-OK` | `rustc 1.96.1`, `go 1.24.3`, `g++ 14.2.0` |
+| pebble | `dc6ebbe7-…` / `a4bab42f-…` | `failed` | **FAIL** — see below | not reached |
+
+### OpenCode v2 is the #1312/#1331 upgrade, confirmed live
+
+The v2 lane is the reason this rehearsal was blocked. The image built at
+`b94291f73` ran builder STEP 21/22 as
+`bun run build -- --single --skip-web-ui` at v2.7.0 with **no** Rune Web bundle
+failure — the exact step that failed on protected master at `509b70d5d`. The
+lane then completed a real prompt job through the v2 bridge.
+
+### LunarDepth toolchain scope matches its documented profile
+
+LunarDepth reported Python and gcc but no Rust or Go, matching
+`lunardepth4lunarwing/Dockerfile:161-165` (`python3-dev` +
+`build-essential` only). The other four lanes carry the full Rust/Go/C++
+profile.
+
+### Pebble: two failures, two distinct causes
+
+**Attempt 1** (`dc6ebbe7-970e-4ef1-9742-5ea6e70ea669`) — the lane is **not**
+blocked by the WI#1327 egress gap. `nano-gpt.com` (216.150.1.1:443) is present
+in the live nftables allowlist and the worker reached the provider. The job
+events record the real refusal:
+
+> `api returned 400 Bad Request (invalid_request_error): Your credit balance is
+> too low. NanoGPT: GPT 5.2 is not included in your subscription, so it is
+> billed from your balance. … Insufficient USD balance. Available 1.278328 USD,
+> required 1.796468 USD.`
+
+This is an **account billing limit** on the shared NanoGPT key, not a code or
+egress defect: `openai/gpt-5.2` is outside the key's subscription and its
+reserve exceeds the remaining balance. The egress fix from #1327 is confirmed
+working — the request left the worker and was answered by the provider.
+
+**Attempt 2** (`a4bab42f-0e13-4845-bdfc-8691c0bed01b`) — after repointing to
+`deepseek/deepseek-v3.2` (subscription-included, HTTP 200 verified out of band)
+and `restart-worker fleetfoot pebble`, the job failed identically, still
+quoting `GPT 5.2`. **The model change never reached the worker.**
+
+### Finding F1 — `PEBBLE_MODEL` does not reach the pebble containers
+
+`configure-pebble --model` writes `PEBBLE_MODEL` into `env/pebble.env` and
+`env/pebble-task-overrides.env`, and `prepare_worker_task_launch` correctly
+appends `--env-file` for that overrides file. But `restart-worker` reuses the
+already-running containers, and `_container_config_changed`
+(`mt-admin-lib/00-common.sh:799-808`) decides recreation from the hash of
+`env_file_for_hash`, which for pebble is **`lunarwing.env` only**
+(`mt-admin-lib/09-worker-config.sh:771-772`). Editing `pebble.env` therefore
+does not change the hash, so neither container is recreated and neither
+receives the new `PEBBLE_MODEL`.
+
+Observed directly — neither container has the variable:
+
+```
+task container:   PEBLE_BASE_URL, NANOGPT_API_KEY, NANOGPT_BASE_URL   (no PEBBLE_MODEL)
+bridge container: PEBBLE_BASE_URL, NANOGPT_API_KEY, NANOGPT_BASE_URL   (no PEBBLE_MODEL)
+```
+
+The bridge still logged `model=openai/gpt-5.2`, the entrypoint default
+(`pebble4lunarwing/entrypoint.sh:113`).
+
+`configure-pebble` prints "restart the pebble worker to pick up new config",
+so the documented recovery does not work. `configure-opencode`,
+`configure-opencode2` and `configure-kimi` write their model into
+`lunarwing.env` and are unaffected; LunarDepth hashes its own task env.
