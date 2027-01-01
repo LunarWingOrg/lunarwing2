@@ -26,7 +26,7 @@
 #### Please check off item before the final commit/push. You may add a note to the item to say if it was completed 100%, failed, or other kind of status
 #### DONE-trail convention: record evidence as indented sub-bullets under the item — never inline on the checkbox line.
 
-### Roadmap themes for v2.2.0.0 (moved here from `docs/ops/ROADMAP_2026.md`)
+### Roadmap themes for v2.2.0.0 (moved here from `docs/ops/ROADMAP_2027.md`)
 
 | Feature | Target |
 |---------|--------|

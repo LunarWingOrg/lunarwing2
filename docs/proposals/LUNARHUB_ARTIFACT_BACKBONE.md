@@ -8,7 +8,7 @@
 > **fleet-private artifact backbone** rather than a public marketplace. This
 > document scopes Phase 0–1 of that research (release + artifact planes) for
 > the fleet and defers marketplace Phases 2–4 to the roadmap rows already
-> scheduled at v2.1.4.0 / v2.1.5.0 (see `../ops/ROADMAP_2026.md`).
+> scheduled at v2.1.4.0 / v2.1.5.0 (see `../ops/ROADMAP_2027.md`).
 > All code references below were verified against `lunarhub3/v2.0.9.0` on
 > 2026-08-24.
 
@@ -302,7 +302,7 @@ before Phase A is considered complete. Grouped, numbered for referral.
 ## References
 
 - [Marketplace research](../ops/history/LUNARHUB_IRONHUB_MARKETPLACE_RESEARCH.md) — historical architecture, phases, gates.
-- [`../ops/ROADMAP_2026.md`](../ops/ROADMAP_2026.md) — marketplace rows (v2.1.4.0, v2.1.5.0).
+- [`../ops/ROADMAP_2027.md`](../ops/ROADMAP_2027.md) — marketplace rows (v2.1.4.0, v2.1.5.0).
 - [Earlier analysis](../ops/history/Ic_IDEAS_TAKEAWAYS.md) — corrected by the research doc.
 - `ic/src/tools/mcp/marketplace.rs`, `ic/src/tools/mcp/config.rs` — trust stack to reuse.
 - `docs/ops/history/v2.0.8.0/ITEM8_MCP_TENANT_TEST.md` — ed25519 fixture generation precedent.
