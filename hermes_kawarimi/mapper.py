@@ -68,7 +68,7 @@ _SECRET_HINTS = (
 
 
 def map_agent(snap: HermesAgentSnapshot) -> MappedAgent:
-    out = MappedAgent(warnings=list(snap.warnings))
+    out = MappedAgent(warnings=list(snap.warnings), leftovers=snap.leftovers)
     _map_memory(snap, out)
     _map_provider_memory(snap, out)
     _map_conversations(snap, out)
