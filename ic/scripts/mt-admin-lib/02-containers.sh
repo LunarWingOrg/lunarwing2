@@ -230,11 +230,34 @@ _ensure_tenant_image() {
 # contract gains the egress network even when the image cannot be inspected, so
 # pre-WI#424 containers always recreate; an inspect failure alone forces no extra
 # recreate beyond that migration.
+#
+# WI#1336: the lane's optional operator override env file is part of the
+# contract too. Every lane hands <tenant>/env/<worker>.env to its containers
+# (--env-file on the task side, EnvironmentFile= on the bridge side) but the
+# reuse decision hashed only lunarwing.env, so an override-only edit —
+# configure-pebble --model writes PEBBLE_MODEL into pebble.env — recreated
+# neither container and the documented "restart the pebble worker to pick up
+# new config" recovery silently kept the old environment (F1, fleetfoot run
+# 889; the run had to `podman rm -f` both containers by hand). Folding the
+# override digest in here covers every lane at once, because they all resolve
+# their contract through this function; the worker name is derived from the
+# image ref, which is the lane's own identity in this contract.
 # Usage: _worker_launch_contract <tenant> <image-ref> [<base-contract>]
 _worker_launch_contract() {
-  local name="$1" image="$2" base="${3:-}" image_id
+  local name="$1" image="$2" base="${3:-}" image_id worker override
   base="${base:+$base;}egress=$(worker_egress_network_name "$name")"
   [[ "${MT_ROOTLESS:-true}" == true ]] || base="$base;workspace-inode-v1"
+  worker=""
+  case "$image" in
+    lunarwing-worker-*)
+      worker="${image#lunarwing-worker-}"
+      worker="${worker%%:*}"
+      ;;
+  esac
+  if [[ -n "$worker" ]] && declare -F _worker_override_env_digest >/dev/null; then
+    override="$(_worker_override_env_digest "$name" "$worker" || true)"
+    [[ -z "$override" ]] || base="$base;$override"
+  fi
   image_id="$(_ctr "$name" image inspect -f '{{.Id}}' "$image" 2>/dev/null)" || image_id=""
   if [[ -z "$image_id" ]]; then
     printf '%s' "$base"
