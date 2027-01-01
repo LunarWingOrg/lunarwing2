@@ -4324,14 +4324,9 @@ mod tests {
         assert_eq!(second["absent_required_fields"], serde_json::json!(["id"]));
 
         logs_assert(|lines: &[&str]| {
-            assert_logged_at(
-                lines,
-                "WARN",
-                &[
-                    "dropping mission: failed to parse",
-                    "absent_required_fields=[\"id\"]",
-                ],
-            )?;
+            // Both boots drop the record, so two lines carry the diagnosis.
+            assert_logged_count(lines, "WARN", "dropping mission: failed to parse", 2)?;
+            assert_logged_count(lines, "WARN", "absent_required_fields=[\"id\"]", 2)?;
             assert_no_log_carries_at_or_above(lines, "not-a-cadence", "WARN")?;
             assert_no_log_carries_at_or_above(lines, "private goal text", "WARN")
         });
