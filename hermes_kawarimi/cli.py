@@ -15,7 +15,7 @@ import argparse
 import json
 import re
 
-from hermes_kawarimi import __version__, workspace_files
+from hermes_kawarimi import __version__, leftovers, workspace_files
 from hermes_kawarimi.config import ImportPlan, ImportPlanFormatError
 from hermes_kawarimi.extract import extract
 from hermes_kawarimi.mapper import map_agent
@@ -67,7 +67,6 @@ def _render_report(source: str, mapped: MappedAgent, extra: list[str] | None = N
     out(f"  settings         : {counts['settings']}")
     out(f"  skills           : {counts['skills']}")
     out(f"  provider facts   : {counts['provider_facts']}")
-
     if mapped.provider_facts:
         out("")
         out("[bold]Memory providers[/bold] (facts -> memory_documents, one row each):")
@@ -95,13 +94,40 @@ def _render_report(source: str, mapped: MappedAgent, extra: list[str] | None = N
 
     _render_workspace_copy(source, extra)
 
-    if mapped.warnings:
-        out("")
-        out("[bold yellow]Warnings:[/bold yellow]")
-        for w in mapped.warnings[:20]:
-            out(f"  ! {w}")
-        if len(mapped.warnings) > 20:
-            out(f"  … and {len(mapped.warnings) - 20} more")
+    out("")
+    _render_leftovers(mapped)
+
+    _render_warnings(mapped.warnings)
+
+
+def _render_leftovers(mapped: MappedAgent) -> None:
+    """The shared "What stays behind" summary (WI#1324).
+
+    Counts live in their own section rather than in the warning list, which
+    the CLI truncates: a warning in position 21 used to disappear from the
+    report entirely, and the data that is never carried produced no warning
+    at all.
+    """
+    for line in leftovers.leftover_lines(mapped.leftovers):
+        out(line)
+
+
+# Warnings the CLI shows in full before it starts eliding.
+WARNING_PREVIEW = 20
+
+
+def _render_warnings(warnings: list[str]) -> None:
+    if not warnings:
+        return
+    out("")
+    out(f"[bold yellow]Warnings ({len(warnings)}):[/bold yellow]")
+    for warning in warnings[:WARNING_PREVIEW]:
+        out(f"  ! {warning}")
+    if len(warnings) > WARNING_PREVIEW:
+        out(
+            f"  … and {len(warnings) - WARNING_PREVIEW} more — the wizard prints "
+            "every warning"
+        )
 
 
 # LunarWing's registry stops discovering after this many skills per directory
