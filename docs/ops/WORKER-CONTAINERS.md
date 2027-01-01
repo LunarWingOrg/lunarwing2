@@ -394,7 +394,7 @@ performs the descriptor-relative, no-symlink mkdir walk as the task uid and
 passes the prepared absolute path to the executor. Kimi and Pebble also
 prepare task workspaces on the task side.
 
-Kimi/OpenCode handshakes are bounded by
+**Task deadlines and cancellation.** Kimi/OpenCode handshakes are bounded by
 `LUNARWING_TASK_RUNNER_TIMEOUT_MS` (default 15 s); their accepted-run deadline
 is the task timeout plus 60 s. OpenCode cancellation drains for its
 `OPENCODE_SESSION_ABORT_TIMEOUT_MS` (default 5 s, maximum 30 s) plus 5 s.
@@ -932,6 +932,15 @@ the worker's `WS_MAX_PAYLOAD_BYTES` at or above the hub cap when tuning it.
 
 ## LLM request latency, heartbeats and timeouts (WI#477)
 
+Where each part of this topic lives, so a reader does not have to scan the
+page. Everything below is maintained here.
+
+| Question | Section |
+|---|---|
+| How do Kimi and Pebble emit heartbeat and progress events, and what do the request index and elapsed seconds mean? | [Heartbeat and progress events](#heartbeat-and-progress-events) |
+| How is the LLM request timeout configured, what is its default, and how are timeout and cancellation reported? | [Per-attempt request timeouts](#per-attempt-request-timeouts), then [Stop reasons: timeout, silence and cancellation](#stop-reasons-timeout-silence-and-cancellation) |
+| What bounds the whole task, and how do task deadlines differ from the per-attempt limits? | [Task deadlines and cancellation](#task-deadlines-and-cancellation) (in [Non-root bridge and task pairs](#non-root-bridge-and-task-pairs-wi454-supersedes-wi400)) |
+
 Large coding turns are not expected to finish at ordinary chat latency. A small
 direct request can answer in under a minute, while a large request with a long
 context and many tool results can spend several minutes queued before its first
@@ -939,6 +948,8 @@ token; the silverzoom evidence recorded **508.8 s** to first token and about
 8.5 s of subsequent streaming. Treat a multi-minute request as possible, not as
 proof of a dead worker. The heartbeat and deadline below make that wait visible
 without turning it into an ETA.
+
+### Heartbeat and progress events
 
 Both workers default to a **120 s** progress heartbeat. While an LLM request is
 outstanding, the persisted `task_progress` / `job_events` text carries its
@@ -953,6 +964,25 @@ around each runtime API call through the reviewed
 `pebble4lunarwing/patches/wi477-request-events.patch`; those markers are enabled
 only by the bridge, so ordinary Pebble CLI JSON output is unchanged. Native
 retries stay on the same logical request index.
+
+A heartbeat is emitted only when no progress has arrived inside the interval,
+so it never duplicates a real event. `KIMI_PROGRESS_HEARTBEAT_MS` (default
+120000, clamped to `0..300000`) and `PEBBLE_PROGRESS_HEARTBEAT_MS` set the
+interval; `0` disables heartbeats — which silences the progress text but does
+**not** extend or disable the API deadline below. Kimi's heartbeat names its
+phase (`response` while awaiting the model, `tool results` while tool calls
+from the previous response are outstanding), for example:
+
+```
+[worker] Still waiting for Kimi Code tool results; request 2 elapsed 240s; task remains active.
+```
+
+`elapsed` counts from the start of the *current logical request*, not from
+task start, so it resets each time the request index advances. A rising
+`elapsed` with a stable `request` index is one long request; an advancing
+index with a low `elapsed` is normal multi-step progress.
+
+### Per-attempt request timeouts
 
 - **Kimi:** `KIMI_CODE_LLM_HEADERS_TIMEOUT_MS` defaults to **900000 ms**
   (15 minutes, clamped to 1000..86400000). This is the CLI's native per-attempt
