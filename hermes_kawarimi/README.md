@@ -510,7 +510,12 @@ and a dedicated throwaway tenant. Never use an existing tenant.
 
 The writer tests cover indexed vector writes, full-text projection, re-import,
 owner conflicts, tied history repair, rollback, the wrong-dimension case and
-local snapshot differences. `loader_tests.py::BackendSelectionTest` checks that
+local snapshot differences. `libsql_store_tests.py::IsolationTest` imports two
+owners into one file and reads them back through the runtime's own scoped
+full-text and `vector_top_k` query shapes, so an import for one owner never
+becomes another owner's hit. That is the writer's half of tenant isolation only:
+a live primary/replica isolation check still belongs to the rehearsal below.
+`loader_tests.py::BackendSelectionTest` checks that
 an unprovisioned libSQL env is still refused, and
 `loader_tests.py::LibSqlImportTest` that a provisioned one is populated with no
 PostgreSQL verb at all. `libsql_store_tests.py::ManagedImportTest` stages
