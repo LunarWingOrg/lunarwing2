@@ -287,3 +287,71 @@ as a failed security check. The five other bridge checks pass
 
 Note the earlier `worker-smoke … | tail` in this run reported exit 0 because
 the pipeline's status came from `tail`; the command's own exit is **1**.
+
+## Final state
+
+Tenant `fleetfoot` is **healthy and left running** for maintainer review:
+`postsmoke-probe` exit **0** (`HEALTHY` on the gateway and all five lanes),
+`worker-readiness` exit **0**, `status` exit **0**.
+
+### Shared image tags restored
+
+The fat build necessarily rewrote the host-wide
+`lunarwing-worker-<lane>:latest` tags. All pre-run image IDs survived the build,
+so every tag was re-pointed to its exact pre-run ID:
+
+| Tag | Pre-run ID | Restored |
+|---|---|---|
+| `lunarwing-worker-kimi:latest` | `47b0e7a9eaea` | yes |
+| `lunarwing-worker-opencode:latest` | `bb5261f003ab` | yes |
+| `lunarwing-worker-pebble:latest` | `6059e524cc44` | yes |
+| `lunarwing-sandbox:latest` | `6ecd02b6000e` | unchanged |
+
+`fleetfoot` keeps running on its own rootless-store copies
+(`28e237c67100`, `22645a2d9be9`, `784177c3bcad`, `61b0aaf902ea`,
+`cd3bafd3cb28`), verified after the restore.
+
+No other tenant was stopped, started, restarted or rebuilt. `scootaloo`'s
+containers are still up on their original images (12 days), and its rootless
+store was never touched.
+
+**Two tags are new to the admin store** and have no pre-run state to restore:
+`lunarwing-worker-opencode2:latest` (`784177c3bcad`) and
+`lunarwing-worker-lunardepth:latest` (`cd3bafd3cb28`). They did not exist
+before this run. `scootaloo` runs an `opencode2` lane from its own store on
+`7446efa417bd`, so its running containers are unaffected, but a future
+`start-tenant scootaloo` could pick up the new admin-store tag through
+`_ensure_tenant_image`'s save|load distribution. Removing them is an operator
+decision — this run leaves them in place and reports them.
+
+### Summary
+
+| Lane | Toolchain profile | Dispatches | Result |
+|---|---|---|---|
+| pebble | fat — Rust/Go/C++ | 6 (2 failed on billing/config, then 4) | **PASS** — 3 consecutive + parallel tool turn |
+| opencode (v1) | fat — Rust/Go/C++ | 1 | **PASS** |
+| opencode2 (v2) | fat — Rust/Go/C++ | 1 | **PASS** — the #1312/#1331 upgrade |
+| kimi | fat — Rust/Go/C++ | 1 | **PASS** |
+| lunardepth | `python3-dev` + `build-essential` | 1 | **PASS** |
+
+All five external worker types are enabled with toolchains on `fleetfoot` and
+each completed a real end-to-end prompt job through the daemon.
+
+### Open items for the maintainer
+
+1. **F1** — `configure-pebble --model` does not take effect through the
+   documented `restart-worker` recovery; `_container_config_changed` hashes
+   `lunarwing.env` only, so `pebble.env` edits never recreate the containers.
+2. **F2** — `worker-smoke <tenant> opencode2` exits 1 because the bridge
+   cannot read the task-owned `/home/opencode2` home; `PermissionError` should
+   not score as a failed security check.
+3. **Scope** — the v1/v2 single-tenant split the reviewer recommended was not
+   confirmed; this run covered all five lanes on one tenant per the work item
+   body. Every dispatch was lane-verified, and no routing confusion was
+   observed.
+4. **Pebble billing** — the shared NanoGPT key cannot fund `openai/gpt-5.2`
+   (1.28 USD available vs 1.80 USD required). This run repointed the lane to
+   `deepseek/deepseek-v3.2`; the default model in
+   `pebble4lunarwing/entrypoint.sh:113` remains `openai/gpt-5.2`.
+5. **New admin-store tags** — `opencode2` and `lunardepth` `:latest` did not
+   exist before this run (see above).
