@@ -690,7 +690,7 @@ def summary_line(results: Sequence[CheckResult]) -> str:
     return summary
 
 
-def role_label(transport: Transport, env: dict[str, str]) -> str:
+def role_label(transport: Transport) -> str:
     """Name the role this run inspects, so a report cannot be read as the other's.
 
     WI#1339: the suite runs separately in the bridge and the task container,
@@ -786,7 +786,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError as exc:
         print(f"runtime-smoke: {exc}", file=sys.stderr)
         return 2
-    role = args.role or role_label(transport, env)
+    role = args.role or role_label(transport)
     results = run_checks(transport, args.health_port, args.config, args.wrapper, env)
     failures = [result for result in results if not result.ok]
     inconclusive = [result for result in results if result.verdict == INCONCLUSIVE]

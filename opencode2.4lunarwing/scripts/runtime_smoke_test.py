@@ -510,7 +510,7 @@ class PerRoleReportTests(unittest.TestCase):
         for uid, expected in cases:
             with self.subTest(uid=uid):
                 transport = FixtureTransport(uid=uid)
-                self.assertEqual(smoke.role_label(transport, _env()), expected)
+                self.assertEqual(smoke.role_label(transport), expected)
 
     def test_json_report_carries_the_role_and_inconclusive_checks(self) -> None:
         import contextlib
