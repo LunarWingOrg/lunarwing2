@@ -20,8 +20,9 @@
 //!
 //! Trust boundary: room occupancy is not authentication. `TASK: NEW` is only
 //! ledgered from senders on `COORD_TASK_PUBLISHERS`; every other sender is a
-//! schema violation. Ledger state is local truth — each tenant indexes what it
-//! saw, and the room transcript stays the shared source of truth.
+//! schema violation. The ledger indexes inbound operations only. XMPP drops
+//! self-authored groupchat messages, so a participant's index can be incomplete.
+//! Queuing an outbound message does not confirm delivery to the room.
 //!
 //! The ledger is file-backed under `$LUNARWING_BASE_DIR` with atomic
 //! temp+rename persistence, the same store family as
@@ -321,6 +322,45 @@ pub fn is_task_record(content: &str) -> bool {
         && trimmed.as_bytes().get(TASK_TAG.len()) == Some(&b':')
 }
 
+/// Senders and receivers count the entire wire record, including leading space.
+fn check_task_line(content: &str, max_chars: usize) -> Result<(), TaskDropReason> {
+    if content.chars().nth(max_chars).is_some() {
+        return Err(TaskDropReason::TooLong);
+    }
+    if content.chars().any(char::is_control) {
+        return Err(TaskDropReason::MalformedFields);
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TaskPublishError {
+    #[error(
+        "TASK publishing is disabled; set COORD_TASK_PUBLISH=true only after confirming fleet compatibility"
+    )]
+    Disabled,
+    #[error(
+        "TASK records must fit on one line of at most {0} characters, with no control characters"
+    )]
+    InvalidLine(usize),
+}
+
+/// Enforce the publication switch before validating a configured room's record.
+/// Direct sends and broadcasts can skip the response transform entirely.
+pub(crate) fn check_task_publish(
+    content: &str,
+    enabled: bool,
+    max_chars: usize,
+) -> Result<(), TaskPublishError> {
+    if !is_task_record(content) {
+        return Ok(());
+    }
+    if !enabled {
+        return Err(TaskPublishError::Disabled);
+    }
+    check_task_line(content, max_chars).map_err(|_| TaskPublishError::InvalidLine(max_chars))
+}
+
 /// Whether an id is a well-formed `<agentslug>-<6-char-base32>` task id.
 pub fn valid_task_id(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_TASK_ID_BYTES {
@@ -365,12 +405,7 @@ fn required_text(field: &str) -> Result<String, TaskDropReason> {
 /// The grammar is closed: an unknown operation or a wrong field count is a
 /// schema violation, never a best-effort guess.
 pub fn parse_task_op(content: &str, max_chars: usize) -> Result<TaskOp, TaskDropReason> {
-    if content.chars().count() > max_chars {
-        return Err(TaskDropReason::TooLong);
-    }
-    if content.chars().any(char::is_control) {
-        return Err(TaskDropReason::MalformedFields);
-    }
+    check_task_line(content, max_chars)?;
     let trimmed = content.trim_start();
     let tag = trimmed
         .get(..TASK_TAG.len())
@@ -1290,6 +1325,45 @@ mod tests {
             Ok(HookOutcome::Reject { reason }) if reason.contains("duplicate")
         ));
         assert!(hook.ledger.flush());
+    }
+
+    #[tokio::test]
+    async fn xmpp_handoff_without_self_echoes_completes_on_the_observer() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = [
+            (PUBLISHER, OFFER),
+            (OWNER, ACCEPT),
+            (OWNER, "TASK: DONE | rarity-a2c3d4 | finished"),
+        ];
+        for (nick, expected) in [
+            ("rarity", None),
+            ("applejack", Some(TaskState::Offered)),
+            ("observer", Some(TaskState::Done)),
+        ] {
+            let ledger = Arc::new(CoordTaskLedger::new(
+                dir.path().join(format!("{nick}.json")),
+            ));
+            let hook = hook(Arc::clone(&ledger), &[PUBLISHER]);
+            let local = format!("{CHANNEL}/{nick}");
+            for (sender, line) in transcript {
+                // XMPP filters self-echoes. A queued outbound event must never
+                // stand in for a delivery confirmation on the sender's ledger.
+                let event = if sender == local {
+                    HookEvent::Outbound {
+                        user_id: local.clone(),
+                        channel: "xmpp".into(),
+                        content: line.into(),
+                        thread_id: None,
+                        policy_scope: Some(CHANNEL.into()),
+                    }
+                } else {
+                    inbound(sender, line)
+                };
+                hook.execute(&event, &HookContext::default()).await.unwrap();
+            }
+            assert_eq!(ledger.get("rarity-a2c3d4").map(|task| task.state), expected);
+            assert!(ledger.flush());
+        }
     }
 
     #[tokio::test]

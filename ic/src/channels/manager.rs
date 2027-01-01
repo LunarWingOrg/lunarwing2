@@ -13,6 +13,8 @@ use crate::channels::{
     routing_target_from_metadata,
 };
 use crate::error::ChannelError;
+use crate::hooks::coordination::DEFAULT_MAX_MESSAGE_LENGTH;
+use crate::hooks::coordination_task::check_task_publish;
 
 const COORD_ENABLED_ENV: &str = "COORD_ENABLED";
 const COORD_CHANNELS_ENV: &str = "COORD_CHANNELS";
@@ -75,8 +77,8 @@ impl CoordinationStatusPolicy {
             .any(|configured| configured.eq_ignore_ascii_case(target))
     }
 
-    /// Proactive sends can skip the response hooks. Enforce both opt-ins
-    /// before handing text to a channel.
+    /// Proactive sends can skip the response hooks. Enforce publication
+    /// switches and TASK line limits before handing text to a channel.
     fn check_publish(
         &self,
         channel: &str,
@@ -86,20 +88,22 @@ impl CoordinationStatusPolicy {
         if !self.enabled || !self.is_coordination_target(target) {
             return Ok(());
         }
-        let reason = if !self.knowledge_publish_enabled
+        if !self.knowledge_publish_enabled
             && crate::hooks::coordination::is_knowledge_share_record(content)
         {
-            "KNOW publishing is disabled; set COORD_KNOWLEDGE_PUBLISH=true only after confirming fleet compatibility"
-        } else if !self.task_publish_enabled
-            && crate::hooks::coordination_task::is_task_record(content)
-        {
-            "TASK publishing is disabled; set COORD_TASK_PUBLISH=true only after confirming fleet compatibility"
-        } else {
-            return Ok(());
-        };
-        Err(ChannelError::SendFailed {
+            return Err(ChannelError::SendFailed {
+                name: channel.to_string(),
+                reason: "KNOW publishing is disabled; set COORD_KNOWLEDGE_PUBLISH=true only after confirming fleet compatibility".into(),
+            });
+        }
+        check_task_publish(
+            content,
+            self.task_publish_enabled,
+            DEFAULT_MAX_MESSAGE_LENGTH,
+        )
+        .map_err(|error| ChannelError::SendFailed {
             name: channel.to_string(),
-            reason: reason.to_string(),
+            reason: error.to_string(),
         })
     }
 }
@@ -687,6 +691,66 @@ mod tests {
             );
             assert_eq!(replies.lock().unwrap().len(), usize::from(enabled));
         }
+    }
+
+    #[tokio::test]
+    async fn task_line_limits_apply_before_broadcast_and_reply_delivery() {
+        use crate::testing::RecordingBroadcastChannel;
+
+        let room = "OPS@conference.example";
+        let mut policy = coordination_policy(false);
+        policy.task_publish_enabled = true;
+        let manager = ChannelManager::with_coordination_status_policy(policy);
+        let (channel, captures) = RecordingBroadcastChannel::new("xmpp");
+        manager.add(Box::new(channel)).await;
+        let (stub, _) = StubChannel::new("other");
+        let replies = stub.captured_responses_handle();
+        manager.add(Box::new(stub)).await;
+        let message = IncomingMessage::new("other", "owner", "request")
+            .with_metadata(serde_json::json!({"xmpp_target": room}));
+
+        let prefix = "  tAsK: NEW | ops-a2c3d4 | @ops@conference.example/peer | ";
+        for invalid in [
+            format!("{prefix:x<421}"),
+            format!("{prefix:界<421}"),
+            format!("{prefix}one\r\ntwo"),
+        ] {
+            let record = OutgoingResponse::text(invalid);
+            let error = manager
+                .broadcast("xmpp", room, record.clone())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("420 characters"));
+            let results = manager.broadcast_all(room, record.clone()).await;
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|(_, result)| result.is_err()));
+            assert!(manager.respond(&message, record).await.is_err());
+        }
+        assert!(captures.lock().await.is_empty());
+        assert!(replies.lock().unwrap().is_empty());
+
+        for valid in [format!("{prefix:x<420}"), format!("{prefix:界<420}")] {
+            let record = OutgoingResponse::text(&valid);
+            manager
+                .broadcast("xmpp", room, record.clone())
+                .await
+                .unwrap();
+            assert_eq!(captures.lock().await.pop().unwrap().1.content, valid);
+            manager.respond(&message, record).await.unwrap();
+        }
+        assert_eq!(replies.lock().unwrap().len(), 2);
+
+        // The TASK wire limit is scoped to coordination rooms and TASK records.
+        for (target, text) in [
+            ("casual@conference.example", format!("{prefix:x<421}")),
+            (room, format!("STATUS: {}", "x".repeat(421))),
+        ] {
+            manager
+                .broadcast("xmpp", target, OutgoingResponse::text(text))
+                .await
+                .unwrap();
+        }
+        assert_eq!(captures.lock().await.len(), 2);
     }
 
     #[tokio::test]

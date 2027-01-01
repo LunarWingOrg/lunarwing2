@@ -429,7 +429,11 @@ trusted nicknames on the server. Listing `ops@conference.example` explicitly
 allows **every occupant** of that room to offer tasks. It does not let them
 accept tasks on another owner's behalf.
 
-Wire format (single line, subject to the 420-character cap):
+Each `TASK:` record must fit on one line of at most 420 characters,
+including the tag, fields, separators and spaces. Multibyte characters count
+once. Replies, direct sends and broadcasts reject overlong records and control
+characters before queueing them in a configured coordination room. For a
+longer goal, send a short description and a link to the full instructions.
 
 ```text
 TASK: NEW    | <task-id> | @<owner>    | <goal-or-pointer>
@@ -446,6 +450,7 @@ The bridge supplies `ops@conference.example/applejack` as the sender, so
 ```text
 TASK: NEW | rarity-a2c3d4 | @ops@conference.example/applejack | Review the release
 TASK: ACCEPT | rarity-a2c3d4 | @ops@conference.example/applejack
+TASK: DONE | rarity-a2c3d4 | Release reviewed
 ```
 
 Include `@ops@conference.example/applejack` in the receiving agent's
@@ -465,14 +470,25 @@ direct message tool sends and proactive broadcasts.
 `add-tenant` preserves these settings and the election settings below;
 `patch-env` fills in missing keys with the defaults shown.
 
-The ledger is file-backed at
-`$LUNARWING_BASE_DIR/coordination-tasks.json` and is local truth — each tenant
-indexes what it saw, and the room transcript stays the shared source of truth.
-Read it through the loopback admin server:
+The ledger at `$LUNARWING_BASE_DIR/coordination-tasks.json` indexes only
+incoming operations. XMPP drops a tenant's own groupchat messages. A local
+send confirms queueing only, so it does not update the ledger or trigger
+model engagement. Use the room transcript to check what was delivered.
+
+**Verifying a live XMPP hand-off:** Use a third tenant in the room as an
+observer. Set `COORD_TASK_SHARE=true` on the observer and include the
+offerer's occupant JID in `COORD_TASK_PUBLISHERS`. The observer can leave
+`COORD_TASK_PUBLISH=false`. In the example above, Rarity sends `NEW` and
+Applejack sends `ACCEPT` and `DONE`. Rarity may have no row and Applejack
+may still see `offered`. The observer that received all three records in
+order should show `done`. Check the observer's loopback admin server,
+substituting the task ID from your replay:
 
 ```bash
 curl -sS -H "Authorization: Bearer ${COORD_ADMIN_TOKEN:?}" \
   "http://127.0.0.1:${COORD_ADMIN_PORT:?}/coord/tasks"
+curl -sS -H "Authorization: Bearer ${COORD_ADMIN_TOKEN:?}" \
+  "http://127.0.0.1:${COORD_ADMIN_PORT:?}/coord/tasks/rarity-a2c3d4"
 curl -sS -H "Authorization: Bearer ${COORD_ADMIN_TOKEN:?}" \
   "http://127.0.0.1:${COORD_ADMIN_PORT:?}/coord/tasks/diagnostics"
 ```

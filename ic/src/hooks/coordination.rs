@@ -26,6 +26,7 @@ use tokio::sync::Mutex;
 
 use crate::gate::violation_store::{ViolationStatus, ViolationStore};
 use crate::hooks::HookRegistrationSummary;
+use crate::hooks::coordination_task::{TaskPublishError, check_task_publish};
 use crate::hooks::hook::{
     Hook, HookContext, HookError, HookEvent, HookFailureMode, HookOutcome, HookPoint,
 };
@@ -521,19 +522,29 @@ impl CoordinationHookConfig {
 
     /// Whether a direct channel send would bypass the disabled KNOW publish gate.
     pub fn blocks_knowledge_publish(&self, target: &str, content: &str) -> bool {
-        self.blocks_gated_publish(target, content, self.knowledge_publish_enabled)
+        !self.knowledge_publish_enabled
+            && self.applies_to_target(target)
             && is_knowledge_share_record(content)
     }
 
-    /// Whether a direct channel send would bypass the disabled TASK publish gate.
+    /// Whether a direct send violates the TASK opt-in or wire limits.
     pub fn blocks_task_publish(&self, target: &str, content: &str) -> bool {
-        self.blocks_gated_publish(target, content, self.task_publish_enabled)
-            && crate::hooks::coordination_task::is_task_record(content)
+        self.check_task_publish(target, content).is_err()
     }
 
-    fn blocks_gated_publish(&self, target: &str, _content: &str, publish_enabled: bool) -> bool {
+    pub(crate) fn check_task_publish(
+        &self,
+        target: &str,
+        content: &str,
+    ) -> Result<(), TaskPublishError> {
+        if !self.applies_to_target(target) {
+            return Ok(());
+        }
+        check_task_publish(content, self.task_publish_enabled, self.max_message_length)
+    }
+
+    fn applies_to_target(&self, target: &str) -> bool {
         self.is_actionable()
-            && !publish_enabled
             && self
                 .coordination_channels
                 .iter()
@@ -1439,8 +1450,8 @@ impl Hook for TagSchemaHook {
         // Inbound validation prevents malformed room traffic from waking the
         // model. Schema validation stays at TransformResponse so malformed
         // output consumes one local-agent strike (ISSUE-004). BeforeOutbound
-        // enforces the non-striking KNOW and TASK publish gates for callers
-        // that bypass response transforms.
+        // enforces the publish gates and TASK line limits without a second
+        // strike for callers that bypass response transforms.
         &[
             HookPoint::BeforeInbound,
             HookPoint::BeforeOutbound,
@@ -1474,17 +1485,18 @@ impl Hook for TagSchemaHook {
                     "coord: KNOW publishing is disabled; set COORD_KNOWLEDGE_PUBLISH=true only after confirming fleet compatibility",
                 ));
             }
-            if !self.task_publish_enabled
-                && crate::hooks::coordination_task::is_task_record(content)
+            if let Err(error) =
+                check_task_publish(content, self.task_publish_enabled, self.max_message_length)
             {
-                tracing::warn!(
-                    agent,
-                    channel,
-                    "outbound coordination task hand-off blocked: publishing is disabled"
-                );
-                return Ok(HookOutcome::reject(
-                    "coord: TASK publishing is disabled; set COORD_TASK_PUBLISH=true only after confirming fleet compatibility",
-                ));
+                if matches!(event, HookEvent::ResponseTransform { .. })
+                    && matches!(error, TaskPublishError::InvalidLine(_))
+                {
+                    self.state
+                        .record_violation(agent, "invalid task line", self.name(), channel)
+                        .await;
+                }
+                tracing::warn!(agent, channel, %error, "outbound coordination task blocked");
+                return Ok(HookOutcome::reject(format!("coord: {error}")));
             }
         }
         if matches!(event, HookEvent::Outbound { .. }) {
@@ -2369,7 +2381,7 @@ mod tests {
     fn test_tag_schema_enforces_inbound_transform_and_outbound_publish_gate() {
         // Inbound structure is checked before generation. Model output keeps
         // one schema-enforcement point so one malformed response costs one
-        // strike; BeforeOutbound only provides the hard KNOW publish gate.
+        // strike; BeforeOutbound rejects invalid publications without a strike.
         let config = test_config();
         let hook = TagSchemaHook::new(
             test_state(),
@@ -3212,6 +3224,55 @@ mod tests {
                 .await,
             Ok(HookOutcome::Continue { .. })
         ));
+    }
+
+    #[test]
+    fn direct_task_gate_counts_characters_and_respects_configured_room_limits() {
+        let mut config = test_config();
+        config.task_publish_enabled = true;
+        let room = "coord@conference.example";
+        let prefix = "TASK: NEW | rarity-a2c3d4 | @applejack | ";
+        let at_limit = format!("{prefix:界<420}");
+        let over_limit = format!("{at_limit}x");
+        assert!(!config.blocks_task_publish(room, &at_limit));
+        assert!(config.blocks_task_publish(room, &over_limit));
+        assert!(!config.blocks_task_publish("general", &over_limit));
+        assert!(config.blocks_task_publish(room, &format!("{prefix}a\nb")));
+        config.max_message_length = 419;
+        assert!(config.blocks_task_publish(room, &at_limit));
+        config.enabled = false;
+        assert!(!config.blocks_task_publish(room, &over_limit));
+    }
+
+    #[tokio::test]
+    async fn task_line_limits_block_outbound_without_a_second_strike() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ViolationStore::new(
+            dir.path().join("violations.json"),
+            Default::default(),
+        ));
+        let room = "coord@conference.example";
+        let state = CoordinationState::new(vec![room.into()], vec![], Some(Arc::clone(&store)));
+        let hook = TagSchemaHook::new(state, "local".into(), vec!["TASK".into()], 420)
+            .with_task_publish_enabled(true);
+        let prefix = "TASK: DONE | rarity-a2c3d4 | ";
+        let valid = format!("{prefix:界<420}");
+        assert!(matches!(
+            hook.execute(&outbound("peer", room, &valid), &ctx()).await,
+            Ok(HookOutcome::Continue { .. })
+        ));
+        let long = format!("{valid}x");
+        for event in [
+            transformed(room, &long),
+            outbound("peer", room, &long),
+            outbound("peer", room, &format!("{prefix}a\nb")),
+        ] {
+            assert!(matches!(
+                hook.execute(&event, &ctx()).await,
+                Ok(HookOutcome::Reject { .. })
+            ));
+            assert_eq!(store.status("local"), ViolationStatus::Warning);
+        }
     }
 
     #[test]
