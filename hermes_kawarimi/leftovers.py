@@ -15,7 +15,8 @@ the source home.
 What it never prints: prompts, delivery targets, headers, credentials, hook
 bodies and media filenames. The scanner
 (:mod:`hermes_kawarimi.leftovers_scan`) does not collect them, so this module
-cannot leak them by accident.
+cannot leak them by accident. Media is therefore counted but never named:
+a file name under ``pastes/`` or ``image_cache/`` is message text.
 
 Names come from an untrusted home, so they are escaped before they reach the
 markup-aware CLI printer; the wizard prints the same lines through a plain
@@ -77,6 +78,9 @@ def _category_lines(item: Leftover) -> list[str]:
         lines.append(f"      - {escape(name)}")
     if item.items > len(item.entries):
         lines.append(f"      … and {item.items - len(item.entries)} more")
+    elif not item.entries:
+        # Media is counted, never named: the file names are message text.
+        lines.append("      (file names are not shown)")
     return lines
 
 
