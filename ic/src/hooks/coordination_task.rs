@@ -29,6 +29,13 @@
 //! [`crate::gate::violation_store::ViolationStore`]. State transitions are
 //! idempotent by state, so a replay after claim-TTL expiry or a restart still
 //! yields one owner and one completion.
+//!
+//! Loading fails closed (WI#1341): a missing file is a genuinely new ledger,
+//! but a file this build cannot read — oversize, unparseable, unreadable, or
+//! holding more than [`MAX_LEDGER_TASKS`] records — is refused instead of
+//! reset. The original bytes stay in place, ingestion pauses until an operator
+//! recovers the file, and nothing is ever flushed over bytes that were not
+//! read.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -63,7 +70,8 @@ const MAX_TASK_TEXT_BYTES: usize = 512;
 const MAX_TASK_URL_BYTES: usize = 256;
 /// Maximum tasks retained in one tenant ledger. New offers are refused at the
 /// cap rather than evicting: terminal states are immutable and eviction would
-/// break replay idempotency.
+/// break replay idempotency. A file that already holds more than the cap is
+/// refused on load for the same reason, never trimmed.
 pub const MAX_LEDGER_TASKS: usize = 1_024;
 /// Maximum persisted ledger size accepted on load.
 const MAX_PERSISTED_BYTES: u64 = 8 * 1024 * 1024;
@@ -128,6 +136,9 @@ pub enum TaskOp {
 /// Labels for the four applied-operation counters, in index order.
 const OP_LABELS: [&str; 4] = ["task_new", "task_accept", "task_done", "task_drop"];
 
+/// Body-free label for the refused-load counter (WI#1341).
+pub const LOAD_FAILURE_LABEL: &str = "ledger_load_failures";
+
 impl TaskOp {
     fn index(&self) -> usize {
         match self {
@@ -177,10 +188,13 @@ pub enum TaskDropReason {
     StateConflict = 7,
     /// Sender does not own the task for this transition.
     NotOwner = 8,
+    /// The ledger could not be loaded from disk, so ingestion is paused
+    /// (WI#1341). The original file is untouched and nothing is flushed.
+    LedgerUnavailable = 9,
 }
 
 /// Number of [`TaskDropReason`] variants.
-const REASON_COUNT: usize = 9;
+const REASON_COUNT: usize = 10;
 
 /// Every drop reason, in declaration order.
 const ALL_REASONS: [TaskDropReason; REASON_COUNT] = [
@@ -193,6 +207,7 @@ const ALL_REASONS: [TaskDropReason; REASON_COUNT] = [
     TaskDropReason::LedgerFull,
     TaskDropReason::StateConflict,
     TaskDropReason::NotOwner,
+    TaskDropReason::LedgerUnavailable,
 ];
 
 impl TaskDropReason {
@@ -212,6 +227,44 @@ impl TaskDropReason {
             Self::LedgerFull => "ledger_full",
             Self::StateConflict => "state_conflict",
             Self::NotOwner => "not_owner",
+            Self::LedgerUnavailable => "ledger_unavailable",
+        }
+    }
+}
+
+/// Why a persisted ledger was refused on load (WI#1341). Body-free: every
+/// label is a fixed string, so a counter or log line never carries task
+/// content, only the failure class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerPauseReason {
+    /// The file is larger than the accepted persisted size.
+    Oversize,
+    /// The file is not a ledger this build can parse.
+    Corrupt,
+    /// The file exists but could not be read.
+    Unreadable,
+    /// The file holds more records than the ledger cap.
+    OverCap,
+}
+
+impl LedgerPauseReason {
+    /// Stable body-free label for counters and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Oversize => "ledger_oversize",
+            Self::Corrupt => "ledger_corrupt",
+            Self::Unreadable => "ledger_unreadable",
+            Self::OverCap => "ledger_over_cap",
+        }
+    }
+
+    /// One operator-facing sentence. Body-free and fixed per variant.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Oversize => "file exceeds the accepted persisted ledger size",
+            Self::Corrupt => "file is not parseable ledger JSON",
+            Self::Unreadable => "file exists but could not be read",
+            Self::OverCap => "file holds more records than the ledger cap",
         }
     }
 }
@@ -222,6 +275,7 @@ impl TaskDropReason {
 pub struct TaskDiagnostics {
     applied: [AtomicU64; 4],
     drops: [AtomicU64; REASON_COUNT],
+    load_failures: AtomicU64,
 }
 
 impl TaskDiagnostics {
@@ -235,7 +289,19 @@ impl TaskDiagnostics {
         self.drops[reason.index()].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Current `(label, count)` pairs: applied operations first, then drops.
+    /// Record one refused ledger load. A paused ledger records exactly one,
+    /// so a lost ledger is visible on the admin surface without any content.
+    pub fn record_load_failure(&self) {
+        self.load_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Refused ledger loads since this handle was created.
+    pub fn load_failures(&self) -> u64 {
+        self.load_failures.load(Ordering::Relaxed)
+    }
+
+    /// Current `(label, count)` pairs: applied operations first, then drops,
+    /// then the refused-load counter.
     pub fn counts(&self) -> Vec<(&'static str, u64)> {
         let mut counts: Vec<(&'static str, u64)> = OP_LABELS
             .iter()
@@ -248,6 +314,7 @@ impl TaskDiagnostics {
                 self.drops[reason.index()].load(Ordering::Relaxed),
             )
         }));
+        counts.push((LOAD_FAILURE_LABEL, self.load_failures()));
         counts
     }
 }
@@ -501,6 +568,11 @@ struct LedgerFile {
 struct LedgerState {
     tasks: BTreeMap<String, TaskRecord>,
     dirty: bool,
+    /// Set when the persisted file was refused on load. While set, no
+    /// operation mutates the ledger and no flush may overwrite the file.
+    paused: Option<LedgerPauseReason>,
+    /// Size of the refused file in bytes, when it could be read.
+    paused_byte_len: Option<u64>,
 }
 
 /// Outcome of applying one operation to the ledger.
@@ -542,19 +614,44 @@ impl CoordTaskLedger {
     }
 
     /// Open (or create) the ledger at an explicit path, loading existing state.
+    ///
+    /// A missing file initializes a new ledger. A file this build cannot read
+    /// is refused: ingestion pauses, the original bytes stay in place, and
+    /// nothing is flushed over them (WI#1341).
     pub fn new(path: PathBuf) -> Self {
-        let mut tasks = load_from_disk(&path);
-        while tasks.len() > MAX_LEDGER_TASKS {
-            tasks.pop_first();
+        let loaded = load_from_disk(&path);
+        let paused = loaded.pause_reason();
+        if let Some(reason) = paused {
+            tracing::error!(
+                path = %path.display(),
+                bytes = loaded.byte_len,
+                reason = reason.label(),
+                detail = reason.describe(),
+                "Coordination task ledger refused on load; task ingestion paused and the \
+                 file is left untouched until an operator recovers it"
+            );
         }
         Self {
             path,
             flush_lock: Mutex::new(()),
             inner: Mutex::new(LedgerState {
-                tasks,
+                tasks: loaded.tasks,
                 dirty: false,
+                paused,
+                paused_byte_len: loaded.byte_len,
             }),
         }
+    }
+
+    /// Why ingestion is paused, when the ledger file was refused on load.
+    pub fn paused_reason(&self) -> Option<LedgerPauseReason> {
+        self.lock().paused
+    }
+
+    /// The bytes of the refused file, when the size could be read.
+    pub fn paused_byte_len(&self) -> Option<u64> {
+        let guard = self.lock();
+        guard.paused.and(guard.paused_byte_len)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LedgerState> {
@@ -564,9 +661,12 @@ impl CoordTaskLedger {
     }
 
     /// Apply one operation. Mutations are marked dirty; call [`Self::flush`]
-    /// to persist them.
+    /// to persist them. A paused ledger refuses every operation.
     pub fn apply(&self, channel: &str, sender: &str, op: &TaskOp, is_admin: bool) -> TaskApply {
         let mut guard = self.lock();
+        if guard.paused.is_some() {
+            return TaskApply::Ignored(TaskDropReason::LedgerUnavailable);
+        }
         if let Some(record) = guard.tasks.get(op.task_id())
             && !record.channel.eq_ignore_ascii_case(channel)
         {
@@ -752,7 +852,9 @@ impl CoordTaskLedger {
             .unwrap_or_else(PoisonError::into_inner);
         let snapshot = {
             let mut guard = self.lock();
-            if !guard.dirty {
+            // A paused ledger never wrote anything, and writing now would
+            // replace the refused bytes with an empty map. Stay quiet instead.
+            if !guard.dirty || guard.paused.is_some() {
                 return true;
             }
             guard.dirty = false;
@@ -768,41 +870,93 @@ impl CoordTaskLedger {
     }
 }
 
-fn load_from_disk(path: &Path) -> BTreeMap<String, TaskRecord> {
-    let content = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.len() > MAX_PERSISTED_BYTES => {
-            tracing::warn!(
-                path = %path.display(),
-                max = MAX_PERSISTED_BYTES,
-                "Coordination task ledger exceeds size limit, starting empty"
-            );
-            return BTreeMap::new();
-        }
-        Ok(_) => std::fs::read_to_string(path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
-        Err(err) => Err(err),
-    };
-    match content {
-        Ok(content) => match serde_json::from_str::<LedgerFile>(&content) {
-            Ok(file) => file.tasks,
-            Err(err) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %err,
-                    "Coordination task ledger is invalid JSON, starting empty"
-                );
-                BTreeMap::new()
-            }
-        },
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "Failed to read coordination task ledger, starting empty"
-            );
-            BTreeMap::new()
+/// Outcome of reading one persisted ledger file.
+struct LoadedLedger {
+    /// Records that were read and accepted; empty whenever the file is refused.
+    tasks: BTreeMap<String, TaskRecord>,
+    /// Why the file was refused, when it was.
+    refused: Option<LedgerPauseReason>,
+    /// Size of the file in bytes, when the metadata could be read.
+    byte_len: Option<u64>,
+}
+
+impl LoadedLedger {
+    fn refused(reason: LedgerPauseReason, byte_len: Option<u64>) -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+            refused: Some(reason),
+            byte_len,
         }
     }
+
+    fn accepted(tasks: BTreeMap<String, TaskRecord>) -> Self {
+        Self {
+            tasks,
+            refused: None,
+            byte_len: None,
+        }
+    }
+
+    /// Why the file was refused, when it was.
+    fn pause_reason(&self) -> Option<LedgerPauseReason> {
+        self.refused
+    }
+}
+
+/// Read a persisted ledger, refusing anything this build cannot fully trust.
+///
+/// A missing file is a genuinely new ledger and loads empty. Every other
+/// failure — oversize, unparseable, unreadable, or over the record cap —
+/// returns no tasks and a refusal reason, so the caller can pause ingestion
+/// instead of silently resetting the ledger (WI#1341).
+fn load_from_disk(path: &Path) -> LoadedLedger {
+    let byte_len = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return LoadedLedger::accepted(BTreeMap::new());
+        }
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "Coordination task ledger metadata could not be read"
+            );
+            return LoadedLedger::refused(LedgerPauseReason::Unreadable, None);
+        }
+    };
+    if byte_len > MAX_PERSISTED_BYTES {
+        return LoadedLedger::refused(LedgerPauseReason::Oversize, Some(byte_len));
+    }
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                bytes = byte_len,
+                error = %err,
+                "Coordination task ledger could not be read"
+            );
+            return LoadedLedger::refused(LedgerPauseReason::Unreadable, Some(byte_len));
+        }
+    };
+    let tasks = match serde_json::from_str::<LedgerFile>(&content) {
+        Ok(file) => file.tasks,
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                bytes = byte_len,
+                error = %err,
+                "Coordination task ledger is not parseable ledger JSON"
+            );
+            return LoadedLedger::refused(LedgerPauseReason::Corrupt, Some(byte_len));
+        }
+    };
+    if tasks.len() > MAX_LEDGER_TASKS {
+        // Trimming would evict immutable terminal rows and break replay
+        // idempotency, so an over-cap file is refused rather than shortened.
+        return LoadedLedger::refused(LedgerPauseReason::OverCap, Some(byte_len));
+    }
+    LoadedLedger::accepted(tasks)
 }
 
 /// Atomic write: serialize to a temp file in the same directory, then rename.
@@ -853,12 +1007,22 @@ impl CoordTaskHook {
         ledger: Arc<CoordTaskLedger>,
         limits: TaskShareLimits,
     ) -> Self {
-        Self {
+        let hook = Self {
             state,
             ledger,
             limits,
             max_message_chars: DEFAULT_MAX_MESSAGE_LENGTH,
             diagnostics: Arc::new(TaskDiagnostics::default()),
+        };
+        hook.note_paused_ledger();
+        hook
+    }
+
+    /// Count one refused ledger load on the current diagnostics handle, so a
+    /// paused ledger is visible on the admin surface before any room traffic.
+    fn note_paused_ledger(&self) {
+        if self.ledger.paused_reason().is_some() {
+            self.diagnostics.record_load_failure();
         }
     }
 
@@ -872,6 +1036,7 @@ impl CoordTaskHook {
     /// hook and an operator surface observe the same counters.
     pub fn with_shared_diagnostics(mut self, shared: Arc<TaskDiagnostics>) -> Self {
         self.diagnostics = shared;
+        self.note_paused_ledger();
         self
     }
 
@@ -953,6 +1118,21 @@ impl Hook for CoordTaskHook {
         }
         if !is_task_record(content) {
             return Ok(HookOutcome::ok());
+        }
+        // A refused ledger file pauses ingestion before any attribution: the
+        // file on disk is the only copy of the history, so no line may mutate
+        // or overwrite it until an operator recovers it (WI#1341).
+        if let Some(reason) = self.ledger.paused_reason() {
+            self.diagnostics
+                .record_drop(TaskDropReason::LedgerUnavailable);
+            tracing::warn!(
+                reason = reason.label(),
+                detail = reason.describe(),
+                "coordination task line ignored: ledger paused after a refused load"
+            );
+            return Ok(HookOutcome::reject(
+                "coord: task ledger unavailable; ingestion paused",
+            ));
         }
         // An unusable actor cannot be attributed or allowlisted, so the line is
         // dropped without a strike rather than blamed on an unknown sender.
@@ -1465,8 +1645,9 @@ mod tests {
         let diagnostics = TaskDiagnostics::default();
         diagnostics.record_drop(TaskDropReason::UnknownOp);
         diagnostics.record_drop(TaskDropReason::UnknownOp);
+        diagnostics.record_load_failure();
         let counts = diagnostics.counts();
-        assert_eq!(counts.len(), OP_LABELS.len() + REASON_COUNT);
+        assert_eq!(counts.len(), OP_LABELS.len() + REASON_COUNT + 1);
         assert_eq!(
             counts
                 .iter()
@@ -1474,5 +1655,220 @@ mod tests {
                 .map(|(_, count)| *count),
             Some(2)
         );
+        assert_eq!(
+            counts
+                .iter()
+                .find(|(label, _)| *label == LOAD_FAILURE_LABEL)
+                .map(|(_, count)| *count),
+            Some(1)
+        );
+        assert_eq!(diagnostics.load_failures(), 1);
+    }
+
+    /// `LedgerFile` with `count` offered records, as the daemon would write it.
+    fn ledger_file_with(count: usize) -> LedgerFile {
+        let tasks = (0..count)
+            .map(|index| {
+                let task_id = format!("agent-{index:06}");
+                let record = TaskRecord {
+                    task_id: task_id.clone(),
+                    owner: "applejack".to_string(),
+                    accepter: None,
+                    goal: "goal".to_string(),
+                    created_by: "rarity".to_string(),
+                    channel: CHANNEL.to_string(),
+                    state: TaskState::Offered,
+                    created_at_secs: 1,
+                    updated_at_secs: 1,
+                    reference_url: None,
+                    outcome: None,
+                };
+                (task_id, record)
+            })
+            .collect();
+        LedgerFile { tasks }
+    }
+
+    /// `count` valid task ids, ascending so they match [`ledger_file_with`].
+    fn task_ids(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| format!("agent-{index:06}"))
+            .collect()
+    }
+
+    fn offer(task_id: &str) -> TaskOp {
+        parse_task_op(&format!("TASK: NEW | {task_id} | @applejack | goal"), 420)
+            .expect("test fixture parses")
+    }
+
+    /// Write `file` to `path` and reopen the ledger over those bytes.
+    fn ledger_over(path: &std::path::Path, file: &LedgerFile) -> CoordTaskLedger {
+        assert!(persist(path, file));
+        CoordTaskLedger::new(path.to_path_buf())
+    }
+
+    fn count_label(diagnostics: &TaskDiagnostics, label: &str) -> u64 {
+        diagnostics
+            .counts()
+            .into_iter()
+            .find(|(name, _)| *name == label)
+            .map(|(_, count)| count)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn corrupt_ledger_file_pauses_ingestion_and_keeps_the_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt.json");
+        let original = "{\"tasks\": {\"a\": ";
+        std::fs::write(&path, original).unwrap();
+
+        let ledger = CoordTaskLedger::new(path.clone());
+        assert_eq!(ledger.paused_reason(), Some(LedgerPauseReason::Corrupt));
+        assert_eq!(ledger.paused_byte_len(), Some(original.len() as u64));
+        assert!(ledger.list().is_empty());
+
+        // Every operation is refused, so no replay can be re-applied.
+        let op = offer("rarity-a2c3d4");
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &op, false),
+            TaskApply::Ignored(TaskDropReason::LedgerUnavailable)
+        );
+        // A flush reports success but must never write over the refused file.
+        assert!(ledger.flush());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // The pause survives a second restart with the file still in place.
+        let reopened = CoordTaskLedger::new(path.clone());
+        assert_eq!(reopened.paused_reason(), Some(LedgerPauseReason::Corrupt));
+        assert_eq!(
+            reopened.apply(CHANNEL, "rarity", &op, false),
+            TaskApply::Ignored(TaskDropReason::LedgerUnavailable)
+        );
+        assert!(reopened.flush());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn oversize_ledger_file_pauses_ingestion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversize.json");
+        // Valid ledger JSON padded past the accepted persisted size.
+        let mut json = serde_json::to_vec(&ledger_file_with(1)).unwrap();
+        json.resize(MAX_PERSISTED_BYTES as usize + 1, b' ');
+        std::fs::write(&path, &json).unwrap();
+
+        let ledger = CoordTaskLedger::new(path.clone());
+        assert_eq!(ledger.paused_reason(), Some(LedgerPauseReason::Oversize));
+        assert_eq!(ledger.paused_byte_len(), Some(json.len() as u64));
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &offer("rarity-a2c3d4"), false),
+            TaskApply::Ignored(TaskDropReason::LedgerUnavailable)
+        );
+        assert!(ledger.flush());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), json.len() as u64);
+    }
+
+    #[test]
+    fn over_cap_ledger_file_pauses_ingestion_without_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over-cap.json");
+        let file = ledger_file_with(MAX_LEDGER_TASKS + 1);
+        let ledger = ledger_over(&path, &file);
+
+        assert_eq!(ledger.paused_reason(), Some(LedgerPauseReason::OverCap));
+        // Not one record was silently evicted.
+        assert!(ledger.list().is_empty());
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &offer("rarity-a2c3d4"), false),
+            TaskApply::Ignored(TaskDropReason::LedgerUnavailable)
+        );
+        assert!(ledger.flush());
+        let reread = CoordTaskLedger::new(path);
+        assert_eq!(reread.paused_reason(), Some(LedgerPauseReason::OverCap));
+        assert_eq!(
+            reread.paused_byte_len(),
+            Some(std::fs::metadata(reread.path.clone()).unwrap().len())
+        );
+    }
+
+    #[test]
+    fn ledger_at_exactly_the_cap_still_loads_and_refuses_new_offers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("at-cap.json");
+        let ids = task_ids(MAX_LEDGER_TASKS);
+        let ledger = ledger_over(&path, &ledger_file_with(MAX_LEDGER_TASKS));
+
+        assert_eq!(ledger.paused_reason(), None);
+        assert_eq!(ledger.list().len(), MAX_LEDGER_TASKS);
+        // Duplicate detection is preserved at the cap.
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &offer(&ids[0]), false),
+            TaskApply::Duplicate
+        );
+        // A genuinely new offer is still refused with LedgerFull at the cap.
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &offer("rarity-a2c3d4"), false),
+            TaskApply::Ignored(TaskDropReason::LedgerFull)
+        );
+    }
+
+    #[test]
+    fn missing_file_still_initializes_a_new_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.json");
+        let ledger = CoordTaskLedger::new(path.clone());
+
+        assert_eq!(ledger.paused_reason(), None);
+        assert_eq!(ledger.paused_byte_len(), None);
+        assert_eq!(
+            ledger.apply(CHANNEL, "rarity", &offer("rarity-a2c3d4"), false),
+            TaskApply::Applied
+        );
+        assert!(ledger.flush());
+        assert_eq!(CoordTaskLedger::new(path).list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paused_ledger_rejects_lines_and_reports_the_load_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused-hook.json");
+        let original = "{\"tasks\": {\"a\": ";
+        std::fs::write(&path, original).unwrap();
+        let ledger = Arc::new(CoordTaskLedger::new(path.clone()));
+        let hook = hook(Arc::clone(&ledger), &["rarity"]);
+
+        assert_eq!(count_label(&hook.diagnostics, LOAD_FAILURE_LABEL), 1);
+        assert!(matches!(
+            hook.execute(&inbound("rarity", OFFER), &HookContext::default())
+                .await,
+            Ok(HookOutcome::Reject { .. })
+        ));
+        assert_eq!(
+            count_label(&hook.diagnostics, TaskDropReason::LedgerUnavailable.label()),
+            1
+        );
+        assert!(hook.ledger.list().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn shared_diagnostics_record_the_load_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.json");
+        std::fs::write(&path, "{\"tasks\": {\"a\": ").unwrap();
+        let ledger = Arc::new(CoordTaskLedger::new(path));
+        let shared = Arc::new(TaskDiagnostics::default());
+
+        let paused_hook =
+            hook(Arc::clone(&ledger), &["rarity"]).with_shared_diagnostics(Arc::clone(&shared));
+        assert_eq!(shared.load_failures(), 1);
+        assert_eq!(count_label(&shared, LOAD_FAILURE_LABEL), 1);
+        // A healthy ledger never trips the counter.
+        let (healthy, _dir) = temp_ledger("shared-healthy");
+        let _healthy_hook =
+            hook(Arc::new(healthy), &["rarity"]).with_shared_diagnostics(Arc::clone(&shared));
+        assert_eq!(shared.load_failures(), 1);
+        drop(paused_hook);
     }
 }
