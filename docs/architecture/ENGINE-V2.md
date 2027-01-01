@@ -985,11 +985,21 @@ repairs the stored file or deliberately moves it. What the boot scan adds is
 the escalation half. Each quarantined record publishes an operator alert at
 `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json`
 carrying `kind` (`mission.quarantined`), the validated mission id, the record
-path, its quarantine copy, `error_kind`, `field`, `missing_field`, `line`,
-`column`, `content_bytes`, the SHA-256 of the quarantined bytes,
-`boots_quarantined`, `first_seen`, and `unchanged_since_first_quarantine`.
+path, its quarantine copy, `error_kind`, `field`, `missing_field`,
+`absent_required_fields`, `line`, `column`, `content_bytes`, the SHA-256 of the
+quarantined bytes, `boots_quarantined`, `first_seen`, and
+`unchanged_since_first_quarantine`.
 Only allowlisted schema names, validated identifiers, counts and positions are
-written — never stored content. A sibling
+written — never stored content. `absent_required_fields` lists every top-level
+`Mission` field without a serde default that the quarantined document omits
+(`id`, `project_id`, `name`, `goal`, `status`, `cadence`, `created_at`,
+`updated_at`); it is empty when the document carries them all. Both `field` and
+`missing_field` name at most one field, and `mission_parse_field` skips absent
+fields entirely, so neither establishes that repairing the reported field is
+enough. A non-empty `absent_required_fields` says up front that it is not: a
+record with no `id` key reports `mission_id=unknown` and can still report
+`field="cadence"`, and repairing only that cadence leaves a second quarantined
+record for `missing field \`id\``. A sibling
 `tally-<digest16 of the record path>.json` carries the boot count forward, so
 the alert is deduplicated by content: a record whose bytes change restarts at
 one boot, and unchanged bytes advance. Once unchanged bytes reach eight
@@ -1007,6 +1017,38 @@ enters the loaded set has its alert and tally withdrawn. Deleting a broken
 file leaves its alert standing. Recovery preserves the quarantine copy.
 Every step is best-effort: a failed tally read or write, alert publish or
 withdrawal warns and never fails the boot.
+
+### Repairing a quarantined mission record (operator procedure)
+
+The engine never repairs a record on its own, so a quarantined mission needs an
+operator with workspace write access. The agent-facing memory tools and the web
+memory-write route both reserve `engine/**` and `backups/**`, so the repair runs
+through the workspace CLI (`lunarwing memory read` / `lunarwing memory write`),
+which writes the workspace directly; the web memory *read* route can be used to
+fetch the bytes first. Steps:
+
+1. Read the alert at
+   `engine/.runtime/mission-quarantine/alert-<digest16 of the record path>.json`
+   and note `mission_path`, `quarantine_path`, `field`, `missing_field` and
+   `absent_required_fields`.
+2. Read the quarantine copy at `quarantine_path` (and the original at
+   `mission_path`) — the copy holds the exact bytes that failed. Keep it: the
+   recovery check preserves it as evidence.
+3. Repair the **whole** document, not only the field named by `field`. Every
+   name in `absent_required_fields` has to be supplied as well, and the intended
+   mission id, owner/project binding and cadence must be confirmed against
+   trusted history first. A record that cannot be reconstructed must not be
+   guessed into `Manual`: that loads a mission whose scheduled work is still
+   stopped, which is the defect rather than a repair.
+4. Write the repaired document back to the **original** `mission_path`. The
+   alert and tally are keyed by that path, so a rename or a new directory leaves
+   the old alert standing.
+5. Reload the daemon and verify recovery: the mission enters the loaded set at
+   the intended cadence, no repeat drop is logged for that path, both the alert
+   and the tally are withdrawn, and the quarantine copy still exists. A clean
+   parse or a `mission.recovery_pending` alert is not recovery. If the mission
+   was intentionally retired, delete the record and its alert deliberately
+   instead — deleting only the record leaves the alert and tally standing.
 
 Generic record hydration has the same per-file and aggregate warnings for
 projects, conversations, threads, step batches, event batches, and leases. Each
