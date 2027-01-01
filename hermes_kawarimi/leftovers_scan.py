@@ -56,11 +56,17 @@ class Leftover:
     ``len(entries)`` — every name is accounted for even when only some are
     listed. ``unreadable`` separates "could not be read" from "read, and it
     was empty", which the report must never conflate.
+
+    ``carried`` and ``follow_up`` word the counted line: nothing in this
+    module is ever activated, copied, registered or executed, so the count of
+    what *was* handled is always zero and saying so is the point.
     """
 
     key: str
     label: str
     reason: str
+    carried: str = "handled"
+    follow_up: str = "need review"
     items: int = 0
     unreadable: int = 0
     entries: list[str] = field(default_factory=list)
@@ -81,6 +87,14 @@ class Leftover:
         """``"6 cron schedules"`` — the count that a report line leads with."""
         return f"{self.items} {self.label}"
 
+    @property
+    def count_line(self) -> str:
+        """``"6 cron schedules found · 0 activated · 6 need review"``."""
+        return (
+            f"{self.items} {self.label} found · 0 {self.carried} · "
+            f"{self.items} {self.follow_up}"
+        )
+
 
 @dataclass
 class LeftoverInventory:
@@ -90,14 +104,18 @@ class LeftoverInventory:
         default_factory=lambda: Leftover(
             key="schedules",
             label="cron schedules",
-            reason="no LunarWing routine is created; every job needs review",
+            reason="no LunarWing routine is created; re-create each job in the tenant",
+            carried="activated",
+            follow_up="need review",
         )
     )
     mcp_servers: Leftover = field(
         default_factory=lambda: Leftover(
             key="mcp_servers",
             label="MCP servers",
-            reason="not registered; set them up by hand in the tenant",
+            reason="not registered; set each one up by hand in the tenant",
+            carried="registered",
+            follow_up="need manual setup",
         )
     )
     media: Leftover = field(
@@ -105,6 +123,8 @@ class LeftoverInventory:
             key="media",
             label="attachment media files",
             reason="not copied; references in imported messages will not resolve",
+            carried="copied",
+            follow_up="need re-linking",
         )
     )
     hooks: Leftover = field(
@@ -112,6 +132,8 @@ class LeftoverInventory:
             key="hooks",
             label="hooks",
             reason="inventoried only; no imported script is executed",
+            carried="executed",
+            follow_up="need review",
         )
     )
     plugin_data: Leftover = field(
@@ -119,6 +141,8 @@ class LeftoverInventory:
             key="plugin_data",
             label="plugin data entries",
             reason="per-plugin stores are not read",
+            carried="read",
+            follow_up="need review",
         )
     )
 
