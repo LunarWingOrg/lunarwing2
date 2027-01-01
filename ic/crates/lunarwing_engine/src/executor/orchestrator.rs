@@ -48,7 +48,7 @@ use crate::types::project::ProjectId;
 use crate::types::provenance::Provenance;
 use crate::types::shared_owner_id;
 use crate::types::step::{ActionCall, LlmResponse, StepId, TokenUsage};
-use crate::types::thread::{Thread, ThreadState, ThreadType};
+use crate::types::thread::{Thread, ThreadId, ThreadState, ThreadType};
 
 use super::llm_stream::{LlmStreamDelta, collect_llm_stream};
 use super::loop_engine::RUNTIME_CHECKPOINT_METADATA_KEY;
