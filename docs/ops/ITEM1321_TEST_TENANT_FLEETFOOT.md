@@ -3,6 +3,12 @@
 > Run 2027-01-01 by SweetieBot (autonomous).
 > Branch `sweetiebot/kimi-wi1321-20270101-0005`.
 > [Work item #1321](https://git.lunarwing.org/lunarwing/lunarwing2/-/work_items/1321)
+>
+> Documentation follow-up 2027-01-01 by SweetieBot (autonomous) on
+> `sweetiebot/kimi-wi1321-20270101-1505`: private endpoint and
+> network-destination literals replaced with role labels. Measured results are
+> unchanged and no rerun was performed — see
+> [Shared-report redaction](#shared-report-redaction-documentation-follow-up).
 
 ## Task
 
