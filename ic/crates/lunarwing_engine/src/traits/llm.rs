@@ -15,6 +15,18 @@ use crate::types::error::EngineError;
 use crate::types::message::ThreadMessage;
 use crate::types::step::{LlmResponse, TokenUsage};
 
+/// `LlmCallConfig::metadata` key carrying the calling thread's id.
+///
+/// Purely observational: it exists so host-side LLM failure logs can name the
+/// thread that produced them (WI#1343). It never reaches a provider's wire
+/// payload and never participates in a response-cache key.
+pub const THREAD_ID_METADATA_KEY: &str = "lunarwing_thread_id";
+
+/// `LlmCallConfig::metadata` key carrying the mission that owns the calling
+/// thread, when one does. Same observational-only contract as
+/// [`THREAD_ID_METADATA_KEY`].
+pub const MISSION_ID_METADATA_KEY: &str = "lunarwing_mission_id";
+
 /// Configuration for a single LLM call.
 #[derive(Debug, Clone, Default)]
 pub struct LlmCallConfig {

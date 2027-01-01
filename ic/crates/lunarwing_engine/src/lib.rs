@@ -73,7 +73,8 @@ pub use traits::effect::{
     EffectExecutor, ThreadExecutionContext, prompt_context_from_thread_messages,
 };
 pub use traits::llm::{
-    LlmBackend, LlmCallConfig, LlmOutput, LlmStream, LlmStreamChunk, ProviderStreamObservation,
+    LlmBackend, LlmCallConfig, LlmOutput, LlmStream, LlmStreamChunk, MISSION_ID_METADATA_KEY,
+    ProviderStreamObservation, THREAD_ID_METADATA_KEY,
 };
 pub use traits::store::Store;
 
