@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::capability::lease::LeaseManager;
 use crate::memory::RetrievalEngine;
@@ -54,7 +54,7 @@ const RETRY_ATTEMPT_METADATA_KEY: &str = "retry_attempt";
 /// model-visible trigger data, and the executor forwards it into
 /// `LlmCallConfig::metadata` so host-side LLM failure logs can name both the
 /// thread and its mission.
-const MISSION_ID_THREAD_METADATA_KEY: &str = "mission_id";
+pub(crate) const MISSION_ID_THREAD_METADATA_KEY: &str = "mission_id";
 /// Marker for the debug line recorded when a join handle is lost before any
 /// outcome can be observed (interrupted lineage, WI#188).
 const JOIN_LOST_APPROACH_PREFIX: &str = "INTERRUPTED: thread join handle lost";
@@ -4774,6 +4774,24 @@ async fn process_mission_outcome_and_notify(
         shutting_down,
     );
 
+    // WI#1343: the fire has settled — every branch below is now known, so
+    // classify it and leave the record an operator needs. `notified` alone
+    // cannot establish delivery: an empty channel list reports "nothing owed"
+    // as `true` (see [`send_outcome_notification`]), so the terminal state,
+    // whether a retry was scheduled, whether a channel was configured and the
+    // delivery fact are kept separate.
+    let settlement = MissionFireSettlement {
+        terminal: outcome.terminal_class(),
+        retry_scheduled: effects.pending_retry.is_some(),
+        attempts_spent: current_attempt(store, thread_id).await,
+        channels_configured: !mission.notify_channels.is_empty(),
+        notice_owed: effects.notify_response.is_some(),
+        notified,
+        shutting_down,
+    };
+    log_mission_fire_settlement(&mission, thread_id, &settlement);
+    record_mission_fire_settlement(store, &mut mission, thread_id, &settlement).await;
+
     match &effects.pending_retry {
         Some(pending) => {
             if let Err(e) = persist_retry_marker(&**store, thread_id, pending, notified).await {
@@ -4797,6 +4815,297 @@ async fn process_mission_outcome_and_notify(
         }
     }
     Ok(effects.pending_retry)
+}
+
+/// Stable terminal classification of a settled mission fire (WI#1343).
+///
+/// One spelling for the log line, the persisted per-fire record and any future
+/// query surface, so an operator never has to map a `ThreadOutcome` variant
+/// back to source to learn how a fire ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissionFireTerminal {
+    /// The run produced a response.
+    Completed,
+    /// The run produced no response at all.
+    CompletedSilent,
+    /// A signal stopped the run.
+    Stopped,
+    /// Deliberate work exhaustion; never auto-retried.
+    MaxIterations,
+    /// Terminal failure, with its stable engine classification.
+    Failed(&'static str),
+    /// A unified execution gate paused the run; it is resumable, not final.
+    GatePaused,
+}
+
+impl MissionFireTerminal {
+    /// The snake_case spelling recorded in logs and in the mission row.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::CompletedSilent => "completed_silent",
+            Self::Stopped => "stopped",
+            Self::MaxIterations => "max_iterations",
+            Self::Failed(kind) => kind,
+            Self::GatePaused => "gate_paused",
+        }
+    }
+
+    /// Whether this classification means the fire is finished for good — no
+    /// retry will follow and no resume is pending.
+    fn is_final(self) -> bool {
+        !matches!(self, Self::GatePaused)
+    }
+
+    /// Whether the fire ended badly: the run failed, was interrupted, or
+    /// exhausted its work.
+    ///
+    /// A successful completion is not a failure even when nothing was
+    /// delivered. `notify_channels` is empty by default, and many missions
+    /// keep their results in their own approach history and configure no
+    /// channel at all — treating that posture as an error would make every
+    /// healthy daily run an ERROR line.
+    fn is_failure(self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Stopped | Self::MaxIterations)
+    }
+}
+
+impl ThreadOutcome {
+    /// Classify a terminal outcome for operator-facing records.
+    fn terminal_class(&self) -> MissionFireTerminal {
+        match self {
+            Self::Completed { response: Some(_) } => MissionFireTerminal::Completed,
+            Self::Completed { response: None } => MissionFireTerminal::CompletedSilent,
+            Self::Stopped => MissionFireTerminal::Stopped,
+            Self::MaxIterations => MissionFireTerminal::MaxIterations,
+            Self::Failed { kind, .. } => MissionFireTerminal::Failed(match kind {
+                ThreadFailureKind::Model(_) => "failed_model",
+                ThreadFailureKind::NoProgress => "failed_no_progress",
+                ThreadFailureKind::ConsecutiveErrors => "failed_consecutive_errors",
+                ThreadFailureKind::BudgetExhausted => "failed_budget_exhausted",
+                ThreadFailureKind::Interrupted => "failed_interrupted",
+                ThreadFailureKind::Orchestrator => "failed_orchestrator",
+                ThreadFailureKind::Unknown => "failed_unknown",
+            }),
+            Self::GatePaused { .. } => MissionFireTerminal::GatePaused,
+        }
+    }
+}
+
+/// Everything known about one settled mission fire once its outcome is folded
+/// in, kept as separate facts because no single boolean can establish delivery
+/// (WI#1343).
+#[derive(Debug, Clone, Copy)]
+struct MissionFireSettlement {
+    terminal: MissionFireTerminal,
+    /// A retry was planned, so this fire is not the end of the chain.
+    retry_scheduled: bool,
+    /// Retries this thread's lineage already spent, when the thread record
+    /// could be read. Together with the mission's `max_retries` this tells an
+    /// exhausted chain apart from a disabled policy, an unreadable record or a
+    /// budget stop — all of which also settle with no retry planned.
+    attempts_spent: Option<u32>,
+    /// The mission has at least one outcome channel configured.
+    channels_configured: bool,
+    /// This outcome produced a notice the mission's channels should receive.
+    notice_owed: bool,
+    /// [`send_outcome_notification`] reported delivery — which includes
+    /// "there was nothing to deliver".
+    notified: bool,
+    shutting_down: bool,
+}
+
+impl MissionFireSettlement {
+    /// Whether an outcome notice actually reached a live receiver. `notified`
+    /// alone cannot answer this: an empty channel list reports `true` for
+    /// "nothing owed", and so does an outcome with no notice at all.
+    fn notice_delivered(&self) -> bool {
+        self.notice_owed && self.channels_configured && self.notified && !self.shutting_down
+    }
+
+    /// A final fire that owed a notice, had somewhere to send it, and never
+    /// delivered it. The boot sweep is the only remaining path.
+    fn notice_deferred_to_boot(&self) -> bool {
+        self.terminal.is_final()
+            && !self.retry_scheduled
+            && self.notice_owed
+            && self.channels_configured
+            && !self.notified
+    }
+
+    /// The condition WI#1343 calls out: the fire ended badly, no retry is
+    /// planned, and the mission has no channel to tell anyone. Nothing was
+    /// delivered, nothing is owed, and no boot sweep will ever report it — so
+    /// this log line is the only signal an operator gets.
+    ///
+    /// A retryable failure with a scheduled retry is excluded: that fire is not
+    /// silent, because the next attempt will settle and log for itself. The
+    /// message says "no retry planned" rather than "exhausted" on purpose — a
+    /// disabled policy, an unreadable thread record and a budget stop all
+    /// arrive here too, and only the recorded attempt count can tell them
+    /// apart.
+    fn is_undeliverable_failure(&self) -> bool {
+        self.terminal.is_final()
+            && self.terminal.is_failure()
+            && !self.retry_scheduled
+            && self.notice_owed
+            && !self.channels_configured
+    }
+
+    /// A final fire that owed a notice and has no channel to receive it.
+    ///
+    /// Logged at WARN: the operator's default posture is a mission that keeps
+    /// its results in its own history and configures no channel, so this is a
+    /// delivery fact to record, not an error to page on.
+    fn is_undeliverable_notice(&self) -> bool {
+        self.terminal.is_final()
+            && !self.retry_scheduled
+            && self.notice_owed
+            && !self.channels_configured
+    }
+}
+
+/// Emit the one operator-visible line every settled mission fire owes (WI#1343).
+///
+/// Before this, a mission thread that settled left nothing above debug: an
+/// operator could see `mission fired` and then silence, and a dead thread was
+/// indistinguishable from a slow one until the digest failed to arrive.
+fn log_mission_fire_settlement(
+    mission: &Mission,
+    thread_id: ThreadId,
+    settlement: &MissionFireSettlement,
+) {
+    let terminal = settlement.terminal.as_str();
+    let retry_scheduled = settlement.retry_scheduled;
+    let attempts_spent = settlement.attempts_spent;
+    let max_retries = mission.retry_policy.max_retries;
+    let channels_configured = settlement.channels_configured;
+    let notice_delivered = settlement.notice_delivered();
+    if settlement.is_undeliverable_failure() {
+        error!(
+            mission_id = %mission.id,
+            %thread_id,
+            terminal,
+            retry_scheduled,
+            attempts_spent,
+            max_retries,
+            channels_configured,
+            notice_delivered,
+            "mission fire failed with no retry planned and no notification channel; nothing was delivered"
+        );
+    } else if settlement.notice_deferred_to_boot() {
+        warn!(
+            mission_id = %mission.id,
+            %thread_id,
+            terminal,
+            retry_scheduled,
+            attempts_spent,
+            max_retries,
+            channels_configured,
+            notice_delivered,
+            "mission fire settled without delivering its outcome notice; deferred to the boot sweep"
+        );
+    } else if settlement.is_undeliverable_notice() {
+        warn!(
+            mission_id = %mission.id,
+            %thread_id,
+            terminal,
+            retry_scheduled,
+            attempts_spent,
+            max_retries,
+            channels_configured,
+            notice_delivered,
+            "mission fire settled with no notification channel; outcome notice not delivered"
+        );
+    } else {
+        info!(
+            mission_id = %mission.id,
+            %thread_id,
+            terminal,
+            retry_scheduled,
+            attempts_spent,
+            max_retries,
+            channels_configured,
+            notice_delivered,
+            "mission fire settled"
+        );
+    }
+}
+
+/// Metadata key on a mission holding the bounded per-fire settlement log
+/// (WI#1343): the last [`MAX_FIRE_SETTLEMENT_RECORDS`] fires, keyed by thread
+/// id, each recording terminal state, retry, channel and delivery facts so a
+/// failed day is queryable instead of archaeological.
+const FIRE_SETTLEMENT_KEY: &str = "fire_settlements";
+
+/// How many per-fire settlement records a mission row keeps. FIFO-bounded like
+/// the approach history, so a long-lived mission's row cannot grow without
+/// limit.
+const MAX_FIRE_SETTLEMENT_RECORDS: usize = 50;
+
+/// Persist one settled fire's facts on the mission row (WI#1343).
+///
+/// Best-effort: a failed save only loses queryable history, never the outcome
+/// itself, which is already durable from the settlement above.
+async fn record_mission_fire_settlement(
+    store: &Arc<dyn Store>,
+    mission: &mut Mission,
+    thread_id: ThreadId,
+    settlement: &MissionFireSettlement,
+) {
+    if !mission.metadata.is_object() {
+        mission.metadata = serde_json::json!({});
+    }
+    let Some(metadata) = mission.metadata.as_object_mut() else {
+        return;
+    };
+    let records = metadata
+        .entry(FIRE_SETTLEMENT_KEY.to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !records.is_object() {
+        *records = serde_json::json!({});
+    }
+    let Some(records) = records.as_object_mut() else {
+        return; // safety: normalized to an object immediately above
+    };
+    records.insert(
+        thread_id.0.to_string(),
+        serde_json::json!({
+            "terminal": settlement.terminal.as_str(),
+            "retry_scheduled": settlement.retry_scheduled,
+            "attempts_spent": settlement.attempts_spent,
+            "max_retries": mission.retry_policy.max_retries,
+            "channels_configured": settlement.channels_configured,
+            "notice_delivered": settlement.notice_delivered(),
+            "settled_at": Utc::now().to_rfc3339(),
+        }),
+    );
+    // Insertion order is not durable across a JSON round-trip, so eviction
+    // orders by the recorded settle time rather than by position.
+    let mut by_age: Vec<(String, String)> = records
+        .iter()
+        .map(|(thread, record)| {
+            let settled_at = record
+                .get("settled_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            (thread.clone(), settled_at)
+        })
+        .collect();
+    by_age.sort_by(|left, right| left.1.cmp(&right.1));
+    let overflow = by_age.len().saturating_sub(MAX_FIRE_SETTLEMENT_RECORDS);
+    for (thread, _) in by_age.into_iter().take(overflow) {
+        records.remove(&thread);
+    }
+    mission.updated_at = Utc::now();
+    if let Err(e) = store.save_mission(mission).await {
+        warn!(
+            mission_id = %mission.id,
+            %thread_id,
+            "failed to record mission fire settlement: {e}"
+        );
+    }
 }
 
 /// Drop any retry marker left on a thread whose outcome settled with no retry
