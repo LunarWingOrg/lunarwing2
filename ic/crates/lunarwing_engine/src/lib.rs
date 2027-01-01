@@ -74,7 +74,7 @@ pub use traits::effect::{
 };
 pub use traits::llm::{
     LlmBackend, LlmCallConfig, LlmOutput, LlmStream, LlmStreamChunk, MISSION_ID_METADATA_KEY,
-    ProviderStreamObservation, THREAD_ID_METADATA_KEY,
+    ProviderStreamObservation, THREAD_ID_METADATA_KEY, thread_attribution_metadata,
 };
 pub use traits::store::Store;
 

@@ -27,6 +27,26 @@ pub const THREAD_ID_METADATA_KEY: &str = "lunarwing_thread_id";
 /// [`THREAD_ID_METADATA_KEY`].
 pub const MISSION_ID_METADATA_KEY: &str = "lunarwing_mission_id";
 
+/// Build the attribution metadata for one LLM call made on behalf of a thread
+/// (WI#1343).
+///
+/// `mission_id` comes from the thread record's own `mission_id` metadata,
+/// stamped at spawn by the mission manager; every other thread flavor passes
+/// `None`. The returned map is the whole metadata for the call: nothing else
+/// writes into [`LlmCallConfig::metadata`] today, and a future writer must
+/// merge onto this rather than replace it.
+pub fn thread_attribution_metadata(
+    thread_id: impl ToString,
+    mission_id: Option<&str>,
+) -> HashMap<String, String> {
+    let mut metadata = HashMap::new();
+    metadata.insert(THREAD_ID_METADATA_KEY.to_string(), thread_id.to_string());
+    if let Some(mission_id) = mission_id.filter(|id| !id.is_empty()) {
+        metadata.insert(MISSION_ID_METADATA_KEY.to_string(), mission_id.to_string());
+    }
+    metadata
+}
+
 /// Configuration for a single LLM call.
 #[derive(Debug, Clone, Default)]
 pub struct LlmCallConfig {
