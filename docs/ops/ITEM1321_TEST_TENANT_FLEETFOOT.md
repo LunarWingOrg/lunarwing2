@@ -208,3 +208,82 @@ The bridge still logged `model=openai/gpt-5.2`, the entrypoint default
 so the documented recovery does not work. `configure-opencode`,
 `configure-opencode2` and `configure-kimi` write their model into
 `lunarwing.env` and are unaffected; LunarDepth hashes its own task env.
+
+## Pebble: resolved, three consecutive passes plus a parallel tool turn
+
+Recreating the two pebble containers by hand (`stop-worker` → `podman rm -f`
+→ `start-worker`) made `PEBBLE_MODEL=deepseek/deepseek-v3.2` reach both
+containers, confirming F1's diagnosis. The lane then passed **three
+consecutive** dispatches, as #1327 asks, with the network policy unchanged:
+
+| Attempt | Job ID | Terminal | Result |
+|---|---|---|---|
+| 3 | `23e06235-a713-4081-9982-e0058fe55d39` | `completed` | **PASS** — `WI1321-PEBBLE-3-OK`, toolchain `rustc 1.96.1` / `go 1.24.3` / `g++ 12.2.0` |
+| 4 | `1f9ef0a9-9dc6-4ce3-85ac-9092c490ac62` | `completed` | **PASS** — `WI1321-PEBBLE-4-OK` |
+| 5 | `7841945a-efa3-4cc6-b38d-760692e20ac2` | `completed` | **PASS** — `WI1321-PEBBLE-5-OK` |
+| 6 (parallel) | `827eb1aa-809d-432b-ac21-729013cd42bc` | `completed` | **PASS** — `WI1321-PEBBLE-6-PARALLEL-OK` |
+
+Attempt 6 exercised the parallel-result path that #1327 fixed: one turn
+issuing three tool calls together (`PARALLEL_A`, `PARALLEL_B`,
+`PARALLEL_C`), all three returned. The job events show three provider
+requests (`request 1/2/3 started|finished`) before the single result row.
+
+The image build also ran the named converter regression at build time —
+`convert_messages_merges_parallel_tool_results_into_one_user_message` plus four
+siblings, **5 passed, 0 failed** — on the fat profile, complementing the slim
+candidate run on protected CI.
+
+## Audits and post-smoke verdict
+
+Recorded separately from dispatch results, per the review's instruction.
+
+| Check | Command | Result |
+|---|---|---|
+| Readiness | `worker-readiness fleetfoot` | exit **0** |
+| Exposure audit | `worker-listeners fleetfoot` | `worker listener audit: clean`, exit **0** |
+| Egress control 1 | `worker-egress fleetfoot` | `filter: live`, exit **0** — allowlist admits `100.88.232.146:3000` (gateway) and `216.150.1.1:443` (nano-gpt) |
+| Post-smoke gate | `postsmoke-probe fleetfoot` | `post-smoke verdict: HEALTHY`, exit **0** |
+| Runtime smoke | `worker-smoke fleetfoot lunardepth` | exit **0** (task + bridge) |
+| Runtime smoke | `worker-smoke fleetfoot opencode2` | exit **1** — see F2 |
+
+`postsmoke-probe` prerequisites were verified present first (`jq`, `podman`,
+`nft`), so the exit **0** is a measured verdict and not a setup failure
+masking one — the #1328 distinction.
+
+No worker self-exposed: every published mapping is host loopback
+(`127.0.0.1`), task containers publish nothing, and no lane opened an inbound
+path (WI#357).
+
+### Finding F2 — opencode2 bridge smoke cannot read the task-owned home
+
+`worker-smoke fleetfoot opencode2` exits **1**. The bridge container runs as
+`opencode2-bridge` (uid 10103) but `check_opentunnel_identity` probes
+`/home/opencode2/.local/share/opentunnel`, which is owned by `opencode2` with
+mode `0700`. The probe raises `PermissionError` instead of reporting absence,
+so the check is recorded as `FAIL`:
+
+```
+FAIL: opentunnel_identity: check raised: [Errno 13] Permission denied:
+      '/home/opencode2/.local/share/opentunnel'
+runtime-smoke: 5/6 checks passed      (bridge)
+runtime-smoke: 6/6 checks passed      (task)
+```
+
+The underlying property holds — verified directly inside the task container,
+which owns the home:
+
+```
+$ ls -ld /home/opencode2/.local/share/opentunnel \
+         /home/opencode2/.local/state/opentunnel /home/opencode2/.opentunnel
+No such file or directory   (all three)
+```
+
+No OpenTunnel identity exists, so this is a **harness defect in the probe's
+permission handling**, not an exposure. `runtime_smoke.py` should treat
+`PermissionError` as "cannot prove absence" and say so, rather than scoring it
+as a failed security check. The five other bridge checks pass
+(`service_config`, `listeners`, `share_disabled`, `base_url`,
+`remote_refused` with guard refusal `rc=77`).
+
+Note the earlier `worker-smoke … | tail` in this run reported exit 0 because
+the pipeline's status came from `tail`; the command's own exit is **1**.
