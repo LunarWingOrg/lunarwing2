@@ -81,10 +81,13 @@ impl StreamIntegrityProvider {
         match result {
             Ok(response) => {
                 if let Err(signature) = validate(&response) {
-                    return Err(
-                        reject_repl_arguments(&self.telemetry, provider, signature, attribution)
-                            .await,
-                    );
+                    return Err(reject_repl_arguments(
+                        &self.telemetry,
+                        provider,
+                        signature,
+                        attribution,
+                    )
+                    .await);
                 }
                 let corruptions = content(&response)
                     .map(detect_output_corruption)
@@ -1085,7 +1088,9 @@ mod tests {
             }
         }
         if seen == 0 {
-            return Err(format!("no {level} rejection line was logged; lines: {lines:?}"));
+            return Err(format!(
+                "no {level} rejection line was logged; lines: {lines:?}"
+            ));
         }
         if unattributed.is_empty() {
             return Ok(());

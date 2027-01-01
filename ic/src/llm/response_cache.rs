@@ -396,7 +396,8 @@ fn cache_key(model: &str, request: &CompletionRequest) -> Option<String> {
 /// Whether a request metadata key is observational attribution rather than a
 /// response-affecting parameter (WI#1343).
 fn is_attribution_metadata_key(key: &str) -> bool {
-    key == lunarwing_engine::THREAD_ID_METADATA_KEY || key == lunarwing_engine::MISSION_ID_METADATA_KEY
+    key == lunarwing_engine::THREAD_ID_METADATA_KEY
+        || key == lunarwing_engine::MISSION_ID_METADATA_KEY
 }
 
 #[async_trait]

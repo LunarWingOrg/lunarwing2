@@ -4794,7 +4794,7 @@ async fn process_mission_outcome_and_notify(
     let settlement = MissionFireSettlement {
         terminal: outcome.terminal_class(),
         retry_scheduled: effects.pending_retry.is_some(),
-        attempts_spent: current_attempt(store, thread_id).await,
+        attempts_spent: settled_attempts_spent(store, thread_id).await,
         channels_configured: !mission.notify_channels.is_empty(),
         notice_owed: effects.notify_response.is_some(),
         notified,
@@ -5525,14 +5525,36 @@ async fn current_attempt(store: &Arc<dyn Store>, thread_id: ThreadId) -> Option<
             return None;
         }
     };
-    Some(
-        thread
-            .metadata
-            .get(RETRY_ATTEMPT_METADATA_KEY)
-            .and_then(serde_json::Value::as_u64)
-            .map(|n| n.min(u32::MAX as u64) as u32)
-            .unwrap_or(0),
-    )
+    Some(attempts_spent_on(&thread))
+}
+
+/// Retries `thread`'s own lineage already spent, read from the record.
+///
+/// A thread with no stamp is a legitimate first fire and counts as zero.
+fn attempts_spent_on(thread: &Thread) -> u32 {
+    thread
+        .metadata
+        .get(RETRY_ATTEMPT_METADATA_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n.min(u32::MAX as u64) as u32)
+        .unwrap_or(0)
+}
+
+/// Retries already spent on `thread_id`, for settlement reporting (WI#1343).
+///
+/// Unlike [`current_attempt`] this is observation, not a retry decision, so an
+/// unreadable record must not warn about "skipping automatic retry" — that
+/// claim would be false for a fire that never wanted one. `None` records only
+/// that the attempt count is unknown.
+async fn settled_attempts_spent(store: &Arc<dyn Store>, thread_id: ThreadId) -> Option<u32> {
+    match store.load_thread(thread_id).await {
+        Ok(Some(thread)) => Some(attempts_spent_on(&thread)),
+        Ok(None) => None,
+        Err(error) => {
+            debug!(%thread_id, %error, "could not read attempts spent for settlement record");
+            None
+        }
+    }
 }
 
 /// Whether a persisted retry marker continues the lineage recorded on
@@ -16989,8 +17011,8 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
         let (mission, first) = exhausted_chain_fixture(&store, Vec::new()).await;
         // A second, independent fire of the same mission with its own exhausted
         // lineage — the shape a daily digest produces when it jams.
-        let mut second = push_history_thread(&store, &mission, ThreadState::Failed, "provider cut")
-            .await;
+        let mut second =
+            push_history_thread(&store, &mission, ThreadState::Failed, "provider cut").await;
         second.metadata = serde_json::json!({
             RETRY_ATTEMPT_METADATA_KEY: mission.retry_policy.max_retries,
         });
@@ -17118,7 +17140,9 @@ persistence failure.\n\nNext focus: keep auditing\nGoal achieved: no"
             action_name: "shell".into(),
             call_id: "call-1".into(),
             parameters: serde_json::json!({}),
-            resume_kind: crate::gate::ResumeKind::Approval { allow_always: false },
+            resume_kind: crate::gate::ResumeKind::Approval {
+                allow_always: false,
+            },
             resume_output: None,
         }
         .terminal_class();

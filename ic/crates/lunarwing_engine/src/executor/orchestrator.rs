@@ -985,15 +985,15 @@ async fn handle_llm_complete(
         Some((Ok(output), observations, _)) => {
             LlmHostCallOutcome::Finished(llm_output_result(output, total_tokens, &observations))
         }
-        Some((Err(error), observations, emitted_text)) => LlmHostCallOutcome::Finished(
-            llm_error_result(
+        Some((Err(error), observations, emitted_text)) => {
+            LlmHostCallOutcome::Finished(llm_error_result(
                 error,
                 !emitted_text,
                 &observations,
                 thread_id,
                 mission_id.as_deref(),
-            ),
-        ),
+            ))
+        }
         None => LlmHostCallOutcome::Cancelled,
     }
 }
