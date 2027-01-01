@@ -49,8 +49,18 @@ that image before daemon startup so a failed distribution can be retried after
 `build-sandbox-image`. Existing tenants are not changed by `upgrade-tenant`;
 see `docs/ops/WORKER-CONTAINERS.md` for manual opt-in and recovery.
 
+PostgreSQL is the default, including for tenants with no `database_backend`
+in the port registry. `add-tenant` and `add-tenants` accept
+`--database-backend libsql-local` at allocation. In that case mt-admin sets
+`DATABASE_BACKEND=libsql`, `LIBSQL_PATH=<state dir>/lunarwing.db` and
+`LUNARWING_MT_DATABASE_BACKEND=libsql-local`, and omits `DATABASE_URL`.
+The daemon owns the file. OpenRC skips the PostgreSQL service and supervisor;
+systemd user units have no PostgreSQL Quadlet dependency.
+
 The repository's `lunarwing_mt_onboard` CLI and web frontend verify the gateway,
-daemon, PostgreSQL, and selected workers after provisioning. Container checks
+daemon, PostgreSQL, and selected workers after provisioning. The PostgreSQL
+check is skipped only for an explicit `PostgreSQL: n/a (database_backend=libsql-local; …)`
+status. A missing database line fails verification. Container checks
 use mt-admin's runtime-backed status lines on both systemd user managers and
 OpenRC, so active daemon units cannot hide a broken Podman store or missing
 worker. A selected worker fails verification if mt-admin reports a missing

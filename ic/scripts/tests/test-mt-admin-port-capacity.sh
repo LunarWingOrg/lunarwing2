@@ -120,6 +120,7 @@ tenant_entry() {  # <name> <base>
     | ( $base + 42000 ) as $lbase
     | { ($name): {
         base_port: $base,
+        database_backend: "postgres",
         ports: {
           gateway: ($base + 0), http: ($base + 1), bridge: ($base + 2),
           postgres: ($base + 3), proxy: ($base + 4), weechat: ($base + 5),

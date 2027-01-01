@@ -1,14 +1,12 @@
 """The ``--apply`` path: provision a fresh tenant and populate it.
 
-Sequence (race-free, mirrors the export model where the daemon is stopped but
-PostgreSQL stays up):
+Sequence (the daemon stays down during population):
 
     1. add-tenant --no-health  + build-tenant + install-wasm   (empty tenant)
     2. start-tenant            -> daemon runs migrations + onboard = SCHEMA
     3. stop-writers            -> verified writer quiescence (WI#133/#134)
-    4. stop-tenant             -> daemon down (mt-admin stop-tenant also stops
-       start-pg                PostgreSQL, so bring PG back up PG-only; the
-                                  daemon stays down)
+    4. stop-tenant             -> daemon down, libSQL file ready for population
+       start-pg                -> PostgreSQL tenants only (stop-tenant stops PG)
     5. populate                -> INSERT rows + encrypt secrets, no daemon racing
     6. start-tenant (if --start) else leave STAGED (daemon stopped, data in
        place; PG left running, mirroring import-tenant.sh's staged state)
@@ -22,11 +20,9 @@ stop-tenant performs the same verification itself (WI#133/#134); since WI#137
 both paths poll the check over a bounded window because supervise-daemon
 teardown is asynchronous.
 
-Why start-then-stop for the schema: LunarWing creates its schema via the
-daemon's refinery runner at first boot (``ic/src/app.rs`` run_migrations +
-auto-onboard). ``V1__initial.sql`` uses bare ``CREATE TABLE`` (not
-``IF NOT EXISTS``), so hand-applying SQL would collide with refinery's own run.
-Letting the daemon create the schema is the only safe path.
+Why start-then-stop for the schema: the daemon runs the selected backend's
+migrations at first boot, including PostgreSQL's refinery migrations and
+libSQL's vector index setup when embeddings are enabled.
 
 Every row is written under the tenant's ``LUNARWING_OWNER_ID`` (read from its
 env after provisioning), so owner-scope continuity is inherent — no pg_restore,
@@ -196,7 +192,7 @@ def run_import(
         result.error = "install-wasm failed"
         return result
 
-    # Env (DATABASE_URL / SECRETS_MASTER_KEY / LUNARWING_OWNER_ID) exists now.
+    # The tenant env now supplies the database location, key and owner.
     try:
         env = secrets_ops.parse_tenant_env(plan.tenant)
     except OSError as exc:
@@ -207,7 +203,7 @@ def run_import(
         result.error = env_error
         return result
     # 2. create the schema by booting the daemon once, then 3. quiesce writers,
-    # 4. stop the tenant and bring the database back alone.
+    # 4. stop the tenant and bring back PostgreSQL alone if needed.
     backend = libsql_path.classify(env)
     quiesce_error = _quiesce_for_populate(mt, plan, env, phase)
     if quiesce_error:
@@ -349,10 +345,8 @@ def _populate_libsql(
 ) -> None:
     """Populate a provisioned libSQL tenant through the index-maintaining driver.
 
-    ``require_indexed_vectors`` refuses a tenant whose chunk table cannot hold
-    the vectors this import would write: the runtime's ``vector_top_k`` search
-    cannot use such a tenant, so populating it would report a working import
-    that is not one.
+    The daemon creates the vector index only when embeddings are enabled.
+    Fresh mt-admin tenants use full-text search and leave embeddings NULL.
     """
     path = libsql_store.resolve_path(env)
     result.counts = libsql_store.populate(
@@ -361,7 +355,7 @@ def _populate_libsql(
         mapped,
         embeddings=embeddings,
         warnings=result.warnings,
-        require_indexed_vectors=True,
+        require_indexed_vectors=embeddings.enabled,
     )
     stored, secret_warnings = libsql_store.insert_secrets(
         path, env["SECRETS_MASTER_KEY"], owner_id, mapped

@@ -1065,7 +1065,10 @@ add_tenant() {
   local base_port workers_json
   workers_json="$(printf '{"nanocode":false,"pebble":%s,"opencode":%s,"kimi":%s,"opencode2":%s,"lunardepth":%s}' \
     "$with_pebble" "$with_opencode" "$with_kimi" "$with_opencode2" "$with_lunardepth")"
-  base_port="$(ports_allocate "$name" "$enable_darkirc" "$enable_proxy" "$workers_json" "$darkirc_scope_override" "$database_backend")"
+  # The lifecycle lock disables errexit. An allocation refusal exits only
+  # the substitution, so propagate it before any account or env writes.
+  base_port="$(ports_allocate "$name" "$enable_darkirc" "$enable_proxy" "$workers_json" "$darkirc_scope_override" "$database_backend")" \
+    || return 1
   say ""
 
   create_tenant_user "$name" "$docker_group"
@@ -3179,7 +3182,7 @@ status_tenant() {
 
   # WI#1318: a libSQL tenant has no PostgreSQL container to report, and status
   # must keep printing what it can rather than requiring a container runtime.
-  local container_name="lunarwing-pg-$name"
+  local pg_service=""
   if tenant_uses_libsql "$name"; then
     local libsql_db
     libsql_db="$(tenant_state_dir "$name")/lunarwing.db"
@@ -3188,12 +3191,19 @@ status_tenant() {
     else
       say "PostgreSQL: n/a (database_backend=libsql-local; $libsql_db not created yet)"
     fi
+    # Worker probes run in subshells. Detect an available runtime here so
+    # the service list knows whether to include rootless units. A missing
+    # runtime must still allow a daemon-only status report.
+    if [[ -n "$CONTAINER_RT" ]] || CONTAINER_RT="$(detect_container_runtime 2>/dev/null)"; then
+      ensure_container_runtime
+    fi
   else
+    pg_service="lunarwing-pg-$name"
     ensure_container_runtime
-    if _ctr_inspect "$name" -f '{{.State.Running}}' "$container_name" 2>/dev/null | grep -q true; then
-      say "PostgreSQL: running ($container_name)"
+    if _ctr_inspect "$name" -f '{{.State.Running}}' "$pg_service" 2>/dev/null | grep -q true; then
+      say "PostgreSQL: running ($pg_service)"
     else
-      say "PostgreSQL: stopped ($container_name)"
+      say "PostgreSQL: stopped ($pg_service)"
     fi
   fi
 
@@ -3304,7 +3314,8 @@ status_tenant() {
     fi
     # PostgreSQL and workers use Quadlet only when the Podman version supports it.
     if [[ "$MT_ROOTLESS" == "true" ]] && podman_supports_quadlet; then
-      svcs+=("lunarwing-pg-${name}" "lunarwing-pebble-${name}" "lunarwing-opencode-${name}" "lunarwing-opencode2-${name}" "lunarwing-kimi-${name}")
+      [[ -z "$pg_service" ]] || svcs+=("$pg_service")
+      svcs+=("lunarwing-pebble-${name}" "lunarwing-opencode-${name}" "lunarwing-opencode2-${name}" "lunarwing-kimi-${name}")
     fi
     local svc state
     for svc in "${svcs[@]}"; do
@@ -3312,8 +3323,10 @@ status_tenant() {
       say "  ${svc}.service: $state"
     done
   else
-    local rc_svcs=("lunarwing-pg-${name}" "lunarwing-pg-${name}-sup" "lunarwing-${name}" "xmpp-bridge-${name}" "lunarwing-proxy-${name}" \
-                   "lunarwing-weechat-${name}" "lunarwing-weechat-adapter-${name}")
+    local -a rc_svcs=()
+    [[ -z "$pg_service" ]] || rc_svcs+=("$pg_service" "${pg_service}-sup")
+    rc_svcs+=("lunarwing-${name}" "xmpp-bridge-${name}" "lunarwing-proxy-${name}" \
+              "lunarwing-weechat-${name}" "lunarwing-weechat-adapter-${name}")
     if tenant_vision_local "$name"; then
       rc_svcs+=("lunarwing-vision-${name}" "lunarwing-vision-${name}-sup")
     fi

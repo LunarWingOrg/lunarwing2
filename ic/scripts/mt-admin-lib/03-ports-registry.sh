@@ -1013,6 +1013,8 @@ ports_allocate() {
       [[ "$existing_scope" == "$requested_darkirc_scope" ]] \
         || die "existing tenant has a different DarkIRC scope"
     fi
+    # Refuse a backend switch before enabling any channels, proxy or workers.
+    ports_set_database_backend "$name" "$database_backend"
     say "tenant '$name' already has ports allocated (base $existing); reusing for resume" >&2
     # Reconcile the darkirc flag on resume (H2): add_tenant()'s env/unit writers
     # (write_tenant_lunarwing_env, render_tenant_*_units, start_tenant_*) gate on
@@ -1032,9 +1034,6 @@ ports_allocate() {
         ports_enable_worker "$name" "$_w"
       fi
     done
-    # WI#1318: a resume must not move a tenant between backends. Recording the
-    # same choice is a no-op; a different one is refused by the setter.
-    ports_set_database_backend "$name" "$database_backend"
     printf '%s' "$existing"
     release_ports_lock
     return 0

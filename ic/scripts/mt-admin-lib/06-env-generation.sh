@@ -1671,7 +1671,7 @@ LUNARWING_SOCKET=$run_dir/lunarwing.sock
 
 # Database
 DATABASE_BACKEND=${db_backend_env}
-DATABASE_URL=${db_url}
+${db_url:+DATABASE_URL=$db_url}
 DATABASE_SSLMODE=disable
 PGSSLMODE=disable
 

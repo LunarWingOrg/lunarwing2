@@ -130,9 +130,10 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
 - **Owner-scope continuity is inherent** (all rows minted under the tenant owner).
 - **Managed imports need a deliberately provisioned backend.** mt-admin
   provisions PostgreSQL by default and libSQL on request
-  (`add-tenant --database-backend libsql-local`). A libSQL env mt-admin did not
-  provision that way, a non-canonical `DATABASE_BACKEND` value and `LIBSQL_URL`
-  replicas are refused before population, including on reuse.
+  (`add-tenant --database-backend libsql-local`). The importer accepts
+  `libsql`, `turso` and `sqlite` only with the local provisioning marker.
+  Unknown backends and `LIBSQL_URL` replicas are refused before population,
+  including on reuse.
   `hermes_kawarimi/libsql_path.py` owns the classification and the list of open
   prerequisites, so the refusal stays fail-closed and its reason shrinks as
   prerequisites land — provisioning and the writer have landed, the remote
@@ -207,15 +208,15 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   tenants default to NULL vectors for runtime backfill once embeddings are
   enabled. Explicit tenant env settings can enable import-time embeddings.
   Invalid vectors and provider failures leave NULL vectors with a warning.
-- **Phase 2 — libSQL (provisioning and writer landed, #1318):** mt-admin
+- **Phase 2 — libSQL (local path implemented, #1318 task 1 partial):** mt-admin
   provisions a libSQL-local tenant on request: `add-tenant --database-backend
   libsql-local` records the choice in the port registry, the env render writes
-  `DATABASE_BACKEND=libsql` with `LIBSQL_PATH=<state dir>/lunarwing.db`, no
-  PostgreSQL credentials and the `LUNARWING_MT_DATABASE_BACKEND=libsql-local`
-  marker the importer requires, and every PostgreSQL lifecycle verb
-  short-circuits or refuses for such a tenant. No quiesce verb is needed
-  because the daemon owns the file: the populate window is `stop-writers` →
-  `stop-tenant`, with no `start-pg`.
+  `DATABASE_BACKEND=libsql`, `LIBSQL_PATH=<state dir>/lunarwing.db` and
+  `LUNARWING_MT_DATABASE_BACKEND=libsql-local`. There is no `DATABASE_URL`
+  or PostgreSQL service dependency on either OpenRC or systemd. The daemon
+  owns the file: the populate window is `stop-writers` → `stop-tenant`.
+  Fresh tenants use full-text search with NULL embeddings. Enabling embeddings
+  makes the daemon's vector index a prerequisite for import.
   `hermes_kawarimi/libsql_store.py` populates the tenant through the
   `libsql` driver, which maintains the runtime's `libsql_vector_idx()` index;
   it binds `N * 4` little-endian f32 bytes per non-NULL embedding, leaves a
@@ -230,10 +231,10 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   `libsql_store.compare_replica` compares every column of the content tables in
   local snapshots — including message text, document scope, chunk text, vectors
   and vector index presence — so a text-only change under an unchanged id is a
-  difference. A match still cannot establish remote synchronization or search
-  coverage. Still open: live verification on a real tenant, and a replica
-  tenant, which cannot be written through its primary. Traced in
-  `hermes_kawarimi/README.md` ("libSQL tenants").
+  difference. A match cannot establish remote synchronization or search
+  coverage. The [#1318 checklist](../../hermes_kawarimi/README.md#remaining-verification-for-1318)
+  tracks the outstanding live checks, supervised skill run and cleanup on
+  a dedicated throwaway tenant.
 - **Remote replicas (open, #1318):** gate on `libsql-remote-replica` and use
   the configured replica connection to delegate writes to the primary.
   `LibSqlBackend::shared_db()` exposes `sync()` and `sync_until()` to pull

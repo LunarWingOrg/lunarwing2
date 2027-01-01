@@ -83,17 +83,6 @@ def parse_daemon_state(status_output: str, tenant: str) -> tuple[bool | None, st
     return None, "daemon service line not found in mt-admin status"
 
 
-def _database_line_present(text: str) -> bool:
-    """True when ``mt-admin status`` reported a PostgreSQL container line.
-
-    A libSQL tenant has no PostgreSQL container, so status prints
-    ``PostgreSQL: n/a (database_backend=libsql-local; ...)`` instead. That is a
-    healthy tenant, not a missing container, and must not be verified as one.
-    """
-    match = re.search(r"^[ \t]*PostgreSQL:[ \t]*(.+)$", text, re.MULTILINE)
-    return bool(match) and not match.group(1).strip().startswith("n/a")
-
-
 def check_tenant_status(
     tenant: str,
     *,
@@ -105,9 +94,8 @@ def check_tenant_status(
     """Check the daemon and required containers from one mt-admin status call.
 
     An active init unit is not proof that Podman can see its container. Require
-    the runtime-backed PostgreSQL and selected-worker lines as well. A tenant
-    whose database is not PostgreSQL (``PostgreSQL: n/a``) is not asked for a
-    container it does not have.
+    the runtime-backed PostgreSQL and selected-worker lines as well. Only
+    an explicit libsql-local status exempts a tenant from the PostgreSQL check.
 
     *script* overrides the resolved mt-admin path (tests). *runner* is an
     optional ``(argv) -> CompletedProcess-like`` hook for unit tests.
@@ -147,7 +135,7 @@ def check_tenant_status(
 
     ok, detail = parse_daemon_state(text, tenant)
     results = [CheckResult(label, bool(ok), detail)]
-    labels = ["PostgreSQL"] if require_postgres and _database_line_present(text) else []
+    labels = ["PostgreSQL"] if require_postgres else []
     for worker in workers:
         if worker not in _WORKER_LABELS:
             results.append(CheckResult(f"worker {worker}", False, "unknown worker"))
@@ -156,6 +144,8 @@ def check_tenant_status(
     for container_label in labels:
         match = re.search(rf"^[ \t]*{re.escape(container_label)}:[ \t]*(.+)$", text, re.MULTILINE)
         state = match.group(1).strip() if match else "container line not found in mt-admin status"
+        if container_label == "PostgreSQL" and state.startswith("n/a (database_backend=libsql-local;"):
+            continue
         running = bool(match and state.split() and state.split()[0] == "running")
         if running and _WSS_NOT_READY_RE.search(state):
             running = False
