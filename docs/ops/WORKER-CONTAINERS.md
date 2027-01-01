@@ -4645,6 +4645,79 @@ The daemon's periodic re-probe now also names the workers still unreachable on
 every pass (WI#1288), so continued refusal is visible in `daemon.log` instead of
 going silent after the boot ERROR.
 
+#### Verifying preserved worker configuration after an upgrade
+
+`upgrade-tenant` (like `add-tenant` and `patch-env`) deliberately preserves any
+`[[sandbox.external_workers]]` entry it cannot prove is generated: a custom
+endpoint, an extra setting, or an entry it cannot locate unambiguously in
+`config.toml`. Preservation is safe, but it means a stale lane can survive an
+upgrade that was supposed to remove it. Two independent reads confirm what
+actually happened — the ports registry (what the operator selected) and the
+tenant's `config.toml` (what the daemon will dial). They must agree.
+
+**1. Read the registry selection.** The registry is `/etc/lunarwing/ports.json`;
+each tenant carries a `workers` object whose lane flags must be JSON booleans.
+A missing `workers` map or a missing lane flag means the lane is off:
+
+```bash
+sudo jq -r --arg t "$TENANT" '.tenants[$t].workers // {}' /etc/lunarwing/ports.json
+```
+
+Only the five known lanes are compared: `pebble`, `opencode`, `opencode2`,
+`kimi`, `lunardepth`.
+
+**2. Read the `Worker config:` lines from `status`.** The report is emitted by
+`worker_config_consistency` (`ic/scripts/mt-admin-lib/09-worker-config.sh`) at
+the end of the worker-image section of `status <name>`. It is **read-only** —
+it never edits the registry or the config — and it prints one line per lane:
+
+| Line | Meaning | Action |
+|---|---|---|
+| `Worker config: <lane> enabled in registry and configured for the daemon` | Registry and config agree. | None. |
+| `Worker config: <lane> enabled in registry but MISSING from <path> — the daemon cannot dispatch to it` | The lane was selected but has no route. | The upgrade removed a route the registry still selects, or the entry was never written. Re-run `patch-env <name>`; if it persists, inspect `config.toml` for an entry the editor refused to touch. |
+| `Worker config: <lane> disabled in registry but still configured in <path> — the daemon will dial a lane the operator disabled` | **This is the preserved-entry case.** The registry deselected the lane, the editor could not prove the entry was generated, so it left it in place. | Review the preserved entry by hand (step 3). |
+| `Worker config: cannot confirm <lane> selection in the ports registry` | The registry read failed or the flag is not a boolean. | Fix the registry before trusting anything else; the report is advisory and `status` may still succeed. |
+| `Worker config: <path> is missing, is not a regular file, or is unreadable as tenant '<name>' — cannot confirm the daemon's effective lanes` | The config could not be read. | Do **not** assume consistency. See the read boundary below. |
+| `Worker config: no external workers in <path> — cannot confirm the daemon's effective lanes` | The file parsed but names no lane. | Same: nothing is confirmed. |
+
+Mismatches are **advisory**: `status` can succeed while a mismatch line is
+printed, and `worker_config_consistency`'s non-zero return is deliberately
+discarded by the caller. Read the lines; do not rely on the exit code.
+
+**3. Compare against the preserved `config.toml`.** The file lives in the
+tenant's own state directory, `/home/<tenant>/lunarwing/state/config.toml`.
+Read it **as the tenant account** — the same boundary mt-admin uses:
+
+```bash
+sudo -n -u "$TENANT" grep -n '^\[\[sandbox.external_workers\]\]' -A 12 \
+  "/home/$TENANT/lunarwing/state/config.toml"
+```
+
+For each lane the report flags, decide whether the preserved entry is a stale
+route to remove or an intentional customization to keep. An entry is only
+auto-removed when it matches the lane's reserved loopback endpoint, contains
+only generated fields, and can be located unambiguously — anything else is
+preserved on purpose. Saving settings in the daemon can add
+`endpoints = []`, `tool_allowlist = []` or a `prompt_context` table, and those
+need review even when every added value is a default. Remove a confirmed stale
+route by hand, then run `restart-tenant <name>`; `config.toml` changes need a
+restart to load.
+
+**How the report reads the config (and why it can say "unreadable").** Root
+never opens the tenant's config path itself (WI#390). `worker_config_consistency`
+reads it through `tenant_read_regular_file_bounded`, which runs
+`sudo -n -u <tenant> sh -c '[ -f "$1" ] && [ ! -L "$1" ] && exec head -c …'` —
+bounded to 1 MiB and 5 seconds, into a root-private temp copy that is searched
+and then deleted. A symlink, a named pipe, or anything that is not a regular
+file therefore reads as *unreadable* rather than being followed. Only the five
+lane names are extracted (from `name = "…"` lines); **no content from the file
+is ever printed**. That is why the report can confirm *which lanes* the daemon
+has but not *what they are configured with* — step 3 is the only way to see the
+values.
+
+Keep credentials and endpoint details out of tickets and chat when you paste
+either read.
+
 ### Shared startup isolation (WI#469 / goal 113; WI#552)
 
 `start-tenant` and `restart-tenant` attempt selected workers in the existing
