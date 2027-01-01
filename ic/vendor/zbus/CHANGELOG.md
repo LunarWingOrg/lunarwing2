@@ -5,6 +5,177 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 6.12.0 - 2026-12-31
+
+### ✨ Added
+- Add `Signature::contains_gvariant_type`. It tells whether a signature has a type that only
+  GVariant has: the maybe type (`m`) or the unit type (`()`). Without the `gvariant` feature of
+  zbus_utils, which zgvariant enables, it always returns `false`.
+
+### ♻️ Changed
+- Don't check in `MatchRule::matches` that the arguments of the message are valid. A rule can now
+  match a message with an invalid argument, such as a boolean of 2. A string without the null byte
+  that ends it no longer matches. Use `message::Body::validate` to check a whole body.
+- Serve a new object below an `fdo::ObjectManager` while the properties for its `InterfacesAdded`
+  signal are still being read. So clients can now call the object shortly before this signal, and
+  the reply to `GetManagedObjects` can already have it. `PropertiesChanged` signals of the object
+  can also come first. If they're sent through a `SignalEmitter` or `Connection::emit_signal`, no
+  value in `InterfacesAdded` is older than theirs. If the interface is unregistered before the
+  signal, clients only get `InterfacesRemoved`. The same goes for the signals about the objects
+  below a new `fdo::ObjectManager`.
+- Have `GetManagedObjects` fail with `UnknownInterface` if its `fdo::ObjectManager` is unregistered
+  or replaced before the reply.
+- Have `Get` and `GetAll` fail with `UnknownObject` or `UnknownInterface` if the interface is
+  unregistered while they read its properties. If the interface is replaced meanwhile, they now read
+  those of the new one. If it's replaced during each of ten such attempts, they fail with `Failed`.
+- Leave a property out of `InterfacesAdded` signals and replies to `GetManagedObjects` if its value
+  can still be out of date after ten attempts to read it. For example, `PropertiesChanged` signals
+  can keep invalidating it. Such a reply can also lack the properties of the newest objects if
+  objects keep being added meanwhile. Clients can then get them with `Get`.
+- Leave out the automatic `PropertiesChanged` signal after a `Set` call if the interface was
+  unregistered or replaced meanwhile.
+- Have `ObjectServer::at` and `ObjectServer::remove` wait if a message about objects, such as a
+  `PropertiesChanged` signal, is just being sent.
+- Don't wait in `ObjectServer::remove` for running property getters and setters of the interface.
+  They can now still be running after `remove` returned, as the methods of the interface always
+  could. The interface is only dropped once they have returned.
+
+### 📦 Dependencies
+- Update zbus_utils to 6.3.0. If your program also uses zgvariant, update that too, once its next
+  version is out.
+
+### 🗑️ Deprecated
+- Deprecate `Signature::contains_maybe`. Use `Signature::contains_gvariant_type` instead.
+
+### 📝 Documentation
+- Document that encoding a string doesn't check it for null bytes. A message bus disconnects a
+  program that sends a string with a null byte.
+- Correct when `ObjectServer::at` and `ObjectServer::remove` can deadlock because of an
+  `fdo::ObjectManager`. They wait for each interface that it has to announce because of the call. So
+  a method that makes such a call can deadlock if its own interface is one of these, or if one of
+  these waits for its interface. An interface can make all such calls if its methods and property
+  setters all take `&self`, and nothing calls `InterfaceRef::get_mut` on it. If it uses a lock for
+  its state, it must not hold the lock during such a call. Previously, the documentation said that a
+  `&self` method always can.
+
+### 🐛 Fixed
+- Convert a struct with braces but no fields, such as `struct Foo {}`, to a `Variant` without a
+  panic, if it has the `Variant` or `OwnedVariant` derive macro. It's now converted to a zero byte,
+  and from any byte, as `Serialize` and `Deserialize` do it. Previously, it was converted from any
+  structure. Such a struct now also converts from a `Variant` that borrows from a received message.
+- Report an error for a tuple struct without fields, such as `struct Foo();`, in the `Variant` and
+  `OwnedVariant` derive macros. Previously, they panicked.
+- Deserialize the empty body of a message as a tuple struct without fields. Previously,
+  `message::Body::deserialize` returned an error for that, although such a struct can be sent as a
+  body.
+- Return an error from `message::Builder::build` if the body has a tuple struct without fields
+  inside of another type, such as a `Vec`. D-Bus has no structures without fields, and a message bus
+  disconnects a program that sends one. Previously, zbus built the message. The same is true for a
+  `Signature` value that has such a structure in it.
+- Refuse GVariant's maybe type (`m`) in more places if the program also uses zgvariant: in the
+  signature of a received message, in the signatures that `message::Body::validate` finds in a body,
+  and in a `Variant` from a format such as JSON. zbus already refused to encode and decode values of
+  this type.
+- Leave the null byte out of the error for a string that has one. Previously, the text of the error
+  repeated it. So on a peer-to-peer connection, a client that sent such a string in a method call
+  got an error without a text. If the string isn't UTF-8 either, the error is now `Error::Utf8`.
+- Let property getters and setters register and unregister objects. Previously, such a getter or
+  setter never returned. The documentation of `ObjectServer::at` tells when this can still deadlock.
+- Return from `ObjectServer::interface` without waiting for a running `&mut self` method of the
+  interface. Previously, such a method waited forever if it looked up its own interface. #1430
+- Let the `Drop` of an interface block on the `ObjectServer`, for example to unregister another
+  object. Previously, it waited forever if `ObjectServer::remove` dropped the interface.
+- Never reply to `GetManagedObjects` with an older value of a property than a signal before the
+  reply had. Previously, this could happen if the property changed during the call. This covers the
+  `InterfacesAdded` signals of the `ObjectServer`, and `PropertiesChanged` signals that are sent
+  through a `SignalEmitter` or `Connection::emit_signal`.
+
+### ⚡️ Performance
+- Deserialize an `a{sv}` or `av` in 20 to 30% less time, and serialize it in 5 to 10% less.
+- Deserialize ASCII strings in a single pass over their bytes. An array of strings of up to 60 bytes
+  takes about 30% less time, or about 40% less with link-time optimization.
+- Check strings that aren't ASCII faster in `message::Body::validate`. This takes about 18% less
+  time for an array of German strings, and about 8% less for one of Chinese strings.
+- Check messages against match rules faster. Rules with arguments gain the most: for a
+  `NameOwnerChanged` signal and rules with an `arg0`, this takes 75 to 80% less time.
+- Use about 4 KiB less memory for each match rule on 64-bit platforms.
+
+### 🔒️ Security
+- Fix deadlocks after which no object of an `ObjectServer` answered. They could happen if a method
+  registered or unregistered an object while something else waited for the interface of that method.
+  This could be a property call, `Introspect`, `GetManagedObjects`, or another task that looked up
+  the interface or registered an `fdo::ObjectManager` above it. The methods of an interface were
+  only safe if all of them, and all of its property setters, took `&self`, and nothing called
+  `InterfaceRef::get_mut` on the interface.
+
+## 6.11.1 - 2026-12-30
+
+### 📦 Dependencies
+- Update zbus_utils to 6.2.2.
+
+### 🐛 Fixed
+- Serve the method calls that a bus sends without a destination again. The IBus daemon calls input
+  method engines this way, so none of them worked on zbus 6.11.0. As in 6.10, a match rule with a
+  `destination` matches any message without a destination again. So a `MessageStream` for such a
+  rule also yields broadcast signals again. #2291
+- Send no error for a method call with `message::Flags::NO_REPLY_EXPECTED` if the `ObjectServer`
+  can't run the method, for example because it doesn't exist.
+- Return an I/O error of kind `NotConnected` if an interface is registered, looked up or
+  unregistered with an `ObjectServer` whose connection is gone. Previously, this caused a panic.
+  Without the `object-manager` feature, only a lookup did.
+- Serialize and deserialize enum variants that hold a struct, such as `Add(Item)`, or another enum
+  with data, and arrays of two or more variants that hold data. Previously, serializing these
+  usually failed or caused a panic, and in rare cases gave a wrong encoding. Deserializing such
+  arrays failed.
+- Refuse to serialize an enum variant that holds a `String` with the signature `(u(s))`, if a
+  program writes that by hand. zbus couldn't deserialize it. Such a variant has the signature
+  `(us)`. If a peer needs `(u(s))`, have the variant hold a `(String,)` instead.
+- Align a unit variant as a structure if its enum also has variants that hold data. Such an enum
+  needs a signature written by hand, such as `(ut)`. Previously, zbus couldn't deserialize an array
+  of these unit variants that it had serialized itself. Their encoding only changes where they don't
+  start at a multiple of 8 bytes.
+- Count nested containers as the D-Bus specification does. All structures of an enum variant now
+  count, so zbus no longer accepts values that are nested too deep. In `message::Builder::build` and
+  `message::Body::deserialize_ignore_signature`, the list of the arguments no longer counts as a
+  structure, so these accept arguments that are nested up to the limits.
+- Return `Error::ExcessData` for a signature of more than 255 bytes, or a string of 4 GiB or more.
+  Previously, serializing one caused a panic.
+- Refuse a variant whose signature isn't a single type, as the D-Bus specification requires.
+  Previously, zbus read the signature `yy` as `(yy)`, and `wire::as_variant::Serialize` serialized
+  `()` as a variant without a type.
+- Return an error if a value doesn't fit the signature that it's serialized with. Previously, a
+  struct with fields as `y`, a tuple as a dict, and an `Option` without the `option-as-array`
+  feature caused a panic. A file descriptor as `(h)` was serialized as its number in the process,
+  and a unit variant as `(s)` as its index.
+- Deserialize a `Vec` of a type that reads a fixed number of array elements, such as
+  `struct Address([u8; 4])` with the signature `ay`. Previously, this failed. If an array has more
+  elements than such a type reads, zbus now skips the rest of them. Previously, it read what follows
+  the array at the wrong offset.
+- Deserialize a variant as a type that skips its signature by reading it as `()`. Previously, zbus
+  read what follows the variant from the wrong place, or panicked.
+- Write byte arrays in full in `wire::to_writer`. Previously, bytes could be missing without an
+  error if the writer took fewer of them than it got. This concerned types that serialize their
+  bytes in one go, such as `FilePath` and those of serde_bytes.
+- Keep a structure that holds a single variant as it is in a `Variant`. Previously, `Variant::new`
+  and the conversions of containers into a `Variant` took its signature, `(v)`, for `v`.
+- Keep all entries of a dictionary with signatures as its keys in a `Dict` or a `Variant`.
+  Previously, most of them were lost.
+- Compare a `Signature` with a string that isn't ASCII without a panic. Also tell `(ii)` from
+  `xiiy`, and `a(ii)` from `aii`.
+- Deserialize an `OwnedVariant` with `serde_json::from_value` and `serde_json::from_reader`. Also
+  deserialize a `Variant` from packed CBOR, and from UTF-8 bytes in place of a string or an object
+  path. Previously, these failed.
+- Go by the names of the two fields when deserializing a `Variant` from a format such as JSON.
+  Previously, zbus took the first one for the signature and the second one for the value. A value
+  that comes before its signature is now an error. Other fields are ignored.
+- Check the signature in `wire::as_variant::Deserialize` as soon as it's read. So if it comes before
+  the value, the error for a value of another type now names the signature. The two fields can still
+  come in either order. Also take the fields from packed CBOR, and by the names that zvariant gave
+  them up to 4.2.
+- Return an error if a `Variant` in such a format has no value, a `None` or a `Some` of RON as its
+  value, or a structure with too few fields. Previously, the first two could cause a panic, and the
+  last one gave a structure that didn't match its signature.
+
 ## 6.11.0 - 2026-12-29
 
 ### ✨ Added
