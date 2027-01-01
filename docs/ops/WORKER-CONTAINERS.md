@@ -981,6 +981,41 @@ and each task's existing `timeout_ms` remains the outer bound. Choose values
 that accommodate the expected large-request envelope, and inspect the visible
 retry/failure event rather than waiting silently for the outer task deadline.
 
+### Stop reasons: timeout, silence and cancellation
+
+The Kimi executor (`kimicode4lunarwing/scripts/kimi_task_executor.ts`) ends a
+task through exactly three paths, and each resolves the terminal
+`task_result` differently. All three preserve whatever output was already
+streamed, so a stopped task is never reported as an empty success.
+
+| Stop reason | Trigger | Terminal status | `error` field |
+|---|---|---|---|
+| `timeout` | The task's own `timeout_ms` elapses | `timed_out` | `Task timed out after {timeoutMs}ms` |
+| `silence` | `KIMI_SILENCE_TIMEOUT_MS` (default 900000 ms, clamped to `0..86400000`; `0` disables) elapses with no stream-json output | `timed_out` | `kimi produced no stream output for {budget}ms (wedged after {N}ms of runtime); partial output preserved` |
+| `cancelled` | The hub cancels the task (`abortSignal` fires) | `cancelled` | `null` |
+
+The silence budget is additionally capped at the remaining task deadline, so
+the watchdog can never outlive the task's own timeout. It is a separate
+mechanism from `KIMI_CODE_LLM_HEADERS_TIMEOUT_MS`: the headers timeout is a
+per-attempt response-headers deadline inside the CLI, while the silence
+watchdog is a whole-CLI no-output watchdog in the executor. A request that is
+still receiving headers has not produced stream output, so both can be in play
+at once — the headers deadline fires first on a genuinely dead upstream, and
+the silence watchdog fires on a CLI that is alive but wedged.
+
+On any stop the executor signals the CLI's **process group** with `SIGTERM`,
+then escalates to `SIGKILL` after `KIMI_KILL_GRACE_MS` (default 7000 ms,
+clamped to `100..30000`). A cancellation that arrives before the CLI spawns
+resolves immediately as `cancelled` without starting a process.
+
+So a Kimi task the hub cancels reports status `cancelled` with `error: null`
+and the partial output intact — the same wire value every lane uses for hub
+cancellation (see the terminal `task_result` status list below). A task the
+executor stopped on its own deadline or on silence reports `timed_out` with a
+non-null `error` naming which of the two fired. Pebble distinguishes the same
+two classes: `timed_out` for executor/bridge deadlines and `cancelled` for hub
+cancel.
+
 ## Worker-side tool proxy bridge (WI#324)
 
 The kimi worker image ships the WI#324 worker-side bridge: a per-task unix
