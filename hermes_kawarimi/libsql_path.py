@@ -170,7 +170,6 @@ class Assessment:
         return "; ".join(parts)
 
 
-
 def provisioned_backend(env: dict[str, str]) -> str:
     """The backend mt-admin deliberately provisioned, or "" when it recorded none."""
     return env.get(PROVISIONED_MARKER, "").strip()
