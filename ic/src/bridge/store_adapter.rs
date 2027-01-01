@@ -1339,6 +1339,29 @@ impl HybridStore {
         }
     }
 
+    /// Publish the alert for a quarantined record, or record its retirement.
+    ///
+    /// A retired record keeps being dropped — retirement is a decision about
+    /// the record, never a licence to invent one — but it stops escalating: no
+    /// alert, no tally, no per-window escalation line (WI#1185).
+    async fn record_quarantined_mission(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        content: &str,
+        diagnosis: &MissionQuarantineDiagnosis,
+        published: &HashSet<String>,
+        retired: &HashSet<String>,
+    ) {
+        if retired.contains(path) {
+            self.retire_quarantined_mission(ws, path, published, "quarantined")
+                .await;
+            return;
+        }
+        self.publish_mission_quarantine_alert(ws, path, content, diagnosis)
+            .await;
+    }
+
     /// File names of the alert and tally documents currently in the
     /// quarantine namespace (WI#1185).
     ///
@@ -1369,12 +1392,19 @@ impl HybridStore {
     /// A parseable replacement can still fail selection or secret hydration.
     /// Keep the original tally and backup, but don't report the old parse
     /// diagnosis as current. Never copy a secret reference or an error string.
+    ///
+    /// A retired record stays retired while it is pending: its retirement
+    /// marker is left alone and no alert is re-created for it.
     async fn mark_mission_recovery_pending(
         &self,
         path: &str,
         published: &HashSet<String>,
+        retired: &HashSet<String>,
         reason: &'static str,
     ) {
+        if retired.contains(path) {
+            return;
+        }
         if !published.contains(&mission_quarantine_alert_name(path))
             && !published.contains(&mission_quarantine_tally_name(path))
         {
@@ -1391,6 +1421,110 @@ impl HybridStore {
             .is_err()
         {
             warn!(?path, "could not update outstanding mission recovery alert");
+        }
+    }
+
+    /// Mission record paths an operator has deliberately retired (WI#1185).
+    ///
+    /// A retirement marker names the record path it retires; only a path that
+    /// really is a mission record can be retired, so a stray or malformed
+    /// document can never suppress a quarantine for something else. Markers are
+    /// read once per boot and only when the namespace holds one.
+    async fn retired_mission_paths(
+        &self,
+        ws: &Workspace,
+        published: &HashSet<String>,
+    ) -> HashSet<String> {
+        let mut retired = HashSet::new();
+        for name in published.iter().filter(|name| name.starts_with("retired-")) {
+            let marker = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
+            match self.read_workspace_primary(ws, &marker).await {
+                Ok(document) => match mission_retirement_target(&document.content) {
+                    Some(path) => {
+                        retired.insert(path);
+                    }
+                    None => warn!(
+                        path = ?marker,
+                        "ignoring mission retirement marker without a valid mission_path"
+                    ),
+                },
+                Err(error) => warn!(
+                    path = ?marker,
+                    %error,
+                    "could not read mission retirement marker; the record keeps its quarantine"
+                ),
+            }
+        }
+        retired
+    }
+
+    /// Stop escalating a record an operator retired (WI#1185).
+    ///
+    /// Retirement is a decision about the *record*, so the alert and tally that
+    /// would otherwise escalate forever are withdrawn here. The quarantine copy
+    /// under `backups/` is evidence and is never touched. A record that later
+    /// loads again withdraws its own retirement instead.
+    async fn retire_quarantined_mission(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        published: &HashSet<String>,
+        reason: &'static str,
+    ) {
+        let mut withdrawn = 0usize;
+        for name in mission_quarantine_escalation_names(path) {
+            if !published.contains(&name) {
+                continue;
+            }
+            let stale = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
+            match ws.delete(&stale).await {
+                Ok(()) => withdrawn += 1,
+                Err(error) => warn!(
+                    path = ?stale,
+                    %error,
+                    "could not withdraw mission quarantine evidence for a retired record"
+                ),
+            }
+        }
+        if withdrawn > 0 {
+            warn!(
+                path = ?path,
+                reason,
+                documents = withdrawn,
+                "mission record is retired; quarantine alert and tally withdrawn, \
+                 the record stays dropped"
+            );
+        } else {
+            info!(
+                path = ?path,
+                reason,
+                "mission record is retired; it stays dropped and no longer escalates"
+            );
+        }
+    }
+
+    /// Withdraw the retirement marker for a record that loads again (WI#1185).
+    async fn withdraw_mission_retirement(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        published: &HashSet<String>,
+    ) {
+        let name = mission_quarantine_retirement_name(path);
+        if !published.contains(&name) {
+            return;
+        }
+        let stale = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
+        match ws.delete(&stale).await {
+            Ok(()) => info!(
+                path = ?stale,
+                "mission retirement withdrawn; the record loads again"
+            ),
+            Err(error) => warn!(
+                path = ?stale,
+                %error,
+                "could not withdraw mission retirement marker; the record still loads"
+            ),
         }
     }
 
@@ -1442,6 +1576,9 @@ impl HybridStore {
         // Taken before the scan so a record that loads can be told apart from
         // one that never had an alert, without probing per mission (WI#1185).
         let published_alerts = self.mission_quarantine_documents(ws).await;
+        // Read only when the namespace holds a retirement marker, so a tenant
+        // that never retired anything pays nothing.
+        let retired = self.retired_mission_paths(ws, &published_alerts).await;
         let project_dirs = match self.list_workspace_primary(ws, PROJECTS_PREFIX).await {
             Ok(entries) => entries,
             Err(e) => {
@@ -1535,11 +1672,13 @@ impl HybridStore {
                                 mission_id = %diagnosis.mission_id,
                                 "dropping mission: parse error: {e}"
                             );
-                            self.publish_mission_quarantine_alert(
+                            self.record_quarantined_mission(
                                 ws,
                                 &mission_file,
                                 &doc.content,
                                 &diagnosis,
+                                &published_alerts,
+                                &retired,
                             )
                             .await;
                         }
@@ -1572,11 +1711,13 @@ impl HybridStore {
                             path = ?mission_file,
                             "dropping mission: mission.json parse error: {e}"
                         );
-                        self.publish_mission_quarantine_alert(
+                        self.record_quarantined_mission(
                             ws,
                             &mission_file,
                             &doc.content,
                             &diagnosis,
+                            &published_alerts,
+                            &retired,
                         )
                         .await;
                     }
@@ -1609,7 +1750,7 @@ impl HybridStore {
 
         for (path, _, mission) in stale_candidates {
             let mission_id = mission.id;
-            self.mark_mission_recovery_pending(&path, &published_alerts, "superseded")
+            self.mark_mission_recovery_pending(&path, &published_alerts, &retired, "superseded")
                 .await;
             if self.cleanup_stale_mission(ws, &path, mission).await?
                 && let Some(paths) = discovered_paths.get_mut(&mission_id)
@@ -1628,6 +1769,7 @@ impl HybridStore {
                     self.mark_mission_recovery_pending(
                         &path,
                         &published_alerts,
+                        &retired,
                         "hydration_failed",
                     )
                     .await;
@@ -1658,6 +1800,11 @@ impl HybridStore {
         // Workspace I/O must not run under the in-memory mission locks.
         for path in recovered {
             self.clear_mission_quarantine_alert(ws, &path, &published_alerts)
+                .await;
+            // A retired record that loads again is no longer retired: the
+            // marker must not silently suppress a future quarantine of the
+            // same path (WI#1185).
+            self.withdraw_mission_retirement(ws, &path, &published_alerts)
                 .await;
         }
         if dropped > 0 {
@@ -1982,6 +2129,24 @@ fn mission_quarantine_tally_name(path: &str) -> String {
     format!("tally-{}", mission_quarantine_stem(path))
 }
 
+/// File name of the operator retirement marker for a quarantined record.
+///
+/// Shares the record path's stem, so an operator derives it from the alert
+/// file name (`alert-<stem>.json` → `retired-<stem>.json`) without recomputing
+/// a digest. The engine reads one field out of the document and never logs its
+/// contents, so nothing an operator writes there can reach a log line.
+fn mission_quarantine_retirement_name(path: &str) -> String {
+    format!("retired-{}", mission_quarantine_stem(path))
+}
+
+/// The escalation documents for one record path: operator alert and boot tally.
+fn mission_quarantine_escalation_names(path: &str) -> [String; 2] {
+    [
+        mission_quarantine_alert_name(path),
+        mission_quarantine_tally_name(path),
+    ]
+}
+
 /// Workspace path of the operator alert for a quarantined mission record.
 fn mission_quarantine_alert_path(path: &str) -> String {
     format!(
@@ -2031,6 +2196,27 @@ fn mission_quarantine_tally(content: &str) -> Option<MissionQuarantineTally> {
         .ok()?
         .to_rfc3339();
     Some(tally)
+}
+
+/// The mission record path an operator retirement marker retires (WI#1185).
+///
+/// Only `mission_path` is read: nothing else in the document is used, logged or
+/// copied, so an operator may add their own decision fields freely. The value
+/// must name exactly a record the boot scan reads —
+/// `engine/projects/{project}/missions/{mission}/mission.json`, five segments,
+/// no `..` — so a marker can never suppress a quarantine for anything else.
+fn mission_retirement_target(content: &str) -> Option<String> {
+    let document: serde_json::Value = serde_json::from_str(content).ok()?;
+    let normalized = crate::workspace::normalize_path(document.get("mission_path")?.as_str()?);
+    let segments: Vec<&str> = normalized.split('/').collect();
+    let names_a_scanned_record = segments.len() == 5
+        && segments[0] == "engine"
+        && segments[1] == "projects"
+        && !segments[2].is_empty()
+        && segments[3] == "missions"
+        && !segments[4].is_empty()
+        && segments[4] == "mission.json";
+    names_a_scanned_record.then_some(normalized)
 }
 
 /// Operator-facing record of a quarantined mission (WI#1185).
