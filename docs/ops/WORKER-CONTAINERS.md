@@ -5519,58 +5519,58 @@ the override digest. That fallback applies only to the digest calculation:
 override to stage the task environment. A failed read there can stop setup.
 See `ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh`.
 
-**Which image is a lane actually serving? (`worker-image`, WI#1336).** Neither
-`status` nor `worker-listeners` answers this. `status` reports the revision of
-the image in the tenant *store*, and `worker-listeners` reports binds, so a
-container still created from a pre-promotion image reads as healthy in both.
-A source tree containing a fix, and even a promoted image in the store, still
-say nothing about the image the running task container was created from.
+**Which image is running now? (`worker-image`, WI#1336).** `status` reports the
+revision in the tenant store and `worker-listeners` checks binds. Both can look
+healthy while an older task or bridge container is still running. Use
+`worker-image` to compare each role with the tenant store at inspection time.
 
 ```bash
 sudo ic/scripts/lunarwing-mt-admin.sh worker-image <tenant>          # every selected lane
 sudo ic/scripts/lunarwing-mt-admin.sh worker-image <tenant> pebble   # one lane
 ```
 
-The audit is **read-only** — it inspects and prints, and never tags, removes,
-starts or stops anything; promotion stays an explicit operator step. For each
-selected lane it prints the tenant store image ID with its
-`org.opencontainers.image.revision`, `org.opencontainers.image.toolchain-profile`
-and upstream pin (`org.lunarwing.pebble.revision`,
-`org.lunarwing.lunardepth.revision`, `org.opencontainers.image.kimi-source-ref`
-where the lane's Dockerfile records one), then the **running** task and bridge
-image IDs with the same labels read from the running image ID rather than from
-the store tag. A tag is what is available; an image ID is what ran, and only
-the second answers "which build served this job". Each role is compared with
-the store image ID and reported `STALE` when it differs, so a promotion that
-reached only one role of the pair is still a finding. Exit 0 only when every
-selected lane's pair matches its tenant store image.
+The audit leaves tenant configuration, images and containers unchanged.
+Promotion requires separate authorization. As with other mt-admin commands,
+the dispatcher can save an explicit `LUNARWING_CONTAINER_RUNTIME` choice
+machine-wide in `/etc/lunarwing/container-runtime`. Leave that override unset
+to use the host's existing runtime selection.
 
-Two cases are findings rather than silent passes: an absent container (no
-readable image is not a match) and a missing store image. A lane the ports
-registry cannot confirm is reported `UNCONFIRMED` rather than as a deliberate
-deselection (WI#1300).
+For each selected lane, the audit resolves `lunarwing-worker-<lane>:latest`
+in the tenant store. It reads each container's running flag, status and image
+ID together. Both task and bridge must report `Running=true`, `Status=running`
+and the captured store ID. A stopped container retains its last image ID;
+a paused or restarting container may still have `Running=true`.
 
-The **effective model** is printed next to the image identity but is never
-folded into the verdict, because an override-only model edit recreates the same
-pair on its own (the F1 note above) and would otherwise leave two explanations
-for a recovery. Only pebble's override is read (`PEBBLE_MODEL` in `pebble.env`),
-and it is read through `tenant_read_regular_file_bounded`, whose type check and
-read both run under the tenant account (WI#390) — **not** through
-`_snapshot_tenant_env`, whose root-side `[[ -e ]]` presence test an
-unprivileged operator cannot satisfy against a tenant home, and which therefore
-reported a configured model as `unset`. That reader returns non-zero for a
-missing, linked, non-regular and unreadable file alike, so those cases are not
-separable: a failed read reports only that a configured model **cannot be ruled
-out**, and never prints an absent value as a confirmed default. Other lanes say
-they are not read rather than implying a default. Record the model alongside
-the image whenever an image comparison is used as evidence, and hold it fixed
-across the comparison where feasible.
+The store and running roles each get labels from their captured **image ID**
+using Docker or Podman's `Config.Labels`: `org.opencontainers.image.revision`,
+`org.opencontainers.image.toolchain-profile` and, where applicable, the upstream
+pin (`org.lunarwing.pebble.revision`, `org.lunarwing.lunardepth.revision` or
+`org.opencontainers.image.kimi-source-ref`). An unavailable label is `unknown`.
+The verdict uses IDs and state. The audit samples the store tag again after
+checking both roles. If the tag moved or cannot be rechecked, repeat the audit
+once the promotion has settled.
 
-Use it as the before/after control for a promotion: run it against the
-pre-promotion tenant to capture what was actually serving, then again after
-promotion to show the pair moved to the new image ID. `worker-image` proves
-which image served; it does not prove the lane works — three consecutive green
-daemon jobs, including a parallel turn, remain the separate acceptance check.
+Exit 1 indicates a finding: a stale running image (`STALE`), a stopped,
+missing or unreadable role, an absent or changing store image, or an
+unconfirmed selection (`UNCONFIRMED`, WI#1300). Exit 0 means no findings
+for the lanes checked. Unselected lanes are skipped.
+
+**Configured override** reports only `PEBBLE_MODEL` in `pebble.env`. The
+running task may still have the previous value until its container is
+recreated. The audit reports `runtime model: unknown` and leaves the model
+out of the image verdict. The tenant account checks and reads the file
+through `tenant_read_regular_file_bounded` (WI#390). A missing, linked,
+non-regular or unreadable file yields `not readable`. A file over 65,536
+bytes yields `unknown` because a later assignment can override an earlier
+one. Only a complete read can establish `unset`. Other lanes report `not read`.
+
+Capture the report before and after an authorized promotion, close to job
+dispatch. Compare the task ID and labels with the intended build and record
+the model separately, holding it fixed where possible. These are separate
+observations: containers can change between reads, and a later check cannot
+identify which image handled a past job. WI#1336 still requires three
+consecutive successful daemon jobs including a parallel turn and paired
+receipts on WI#1321 alongside note 39453.
 `ic/scripts/tests/test-mt-admin-worker-image-audit.sh` pins the contract.
 
 **Upgrade rebuilds the containers (WI#796).** The image-ID contract only fires

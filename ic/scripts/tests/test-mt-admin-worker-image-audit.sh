@@ -1,26 +1,6 @@
 #!/usr/bin/env bash
-# WI#1336: the worker image identity audit must answer "which image does this
-# lane actually serve", read-only.
-#
-# The audit exists because nothing else did: `status` reports the revision of
-# the image in the tenant STORE and `worker-listeners` reports binds, so a
-# container still created from a pre-promotion image read as healthy. #1336
-# cannot be closed on "the tree contains the fix" — the promoted image has to
-# be the one serving, and that has to be checkable.
-#
-# These checks pin the audit's contract:
-#  1. a lane whose pair runs the tenant store image audits clean,
-#  2. a task container on a different image is reported STALE (the #1336
-#     pre-promotion shape) and fails the audit,
-#  3. a promotion that reached only one role of the pair is still a finding,
-#  4. an absent container is a finding, never a silent clean,
-#  5. a store image that is missing is a finding,
-#  6. an unselected lane is skipped, and an unconfirmable registry is a
-#     finding rather than a deselection (WI#1300),
-#  7. the effective model is reported separately from the image and never
-#     changes the image verdict,
-#  8. the audit is read-only: it issues no tag/rm/start/stop,
-#  9. the identity labels come from the RUNNING image ID, not only the tag.
+# WI#1336: exercise the worker-image dispatcher, registry and typed container
+# inspection with a private registry, simulated runtime and tenant-side read.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,213 +29,219 @@ assert_not_contains() {  # <haystack> <needle> <label>
   esac
 }
 
-# ── fixture: one tenant, image identities driven by mutable state ────────────
-STORE_ID="sha256:store111"
-TASK_ID="sha256:store111"
-BRIDGE_ID="sha256:store111"
+# Keep real lane validation, names, sanitization, selection and _ctr_inspect.
+PORTS_REGISTRY="$fixture/ports.json"
+set_selection() {
+  printf '{"tenants":{"alice":{"workers":{"pebble":%s}}}}\n' "$1" >"$PORTS_REGISTRY"
+}
+set_selection true
+printf -v STORE_ID 'sha256:%064d' 1
+printf -v OLD_TASK_ID 'sha256:%064d' 2
+printf -v OLD_BRIDGE_ID 'sha256:%064d' 3
+TASK_ID="$STORE_ID"
+BRIDGE_ID="$STORE_ID"
+TASK_STATE="true running"
+BRIDGE_STATE="true running"
 STORE_PRESENT=true
 TASK_PRESENT=true
 BRIDGE_PRESENT=true
-SELECTION_RC=0
-LABEL_READS="$fixture/label-reads"
-: >"$LABEL_READS"
-
-tenant_worker_enabled() { return "$SELECTION_RC"; }
-worker_image_ref() { printf 'lunarwing-worker-%s:%s' "$1" "${2:-latest}"; }
-worker_task_container_name() { printf 'lunarwing-%s-task-%s\n' "$1" "$2"; }
-sanitize_name() { printf '%s' "$1"; }
-require_worker_name() { :; }
-tenant_exists_in_registry() { return 0; }
+TAG_CHANGE=none
+init=systemd
+: >"$fixture/unexpected"
 ensure_container_runtime() { :; }
-sanitize_display_value() { printf '%s' "$1"; }
-tenant_env_dir() { printf '%s/env\n' "$fixture"; }
 
+# Allow only the expected reads. A generic inspect, a full environment read or
+# a lifecycle command fails the suite even when its caller ignores the error.
 _ctr() {
-  local name="$1"; shift
-  # The audit must never mutate the store. Record anything that is not a read.
+  [[ "$1" == alice ]] || { printf 'wrong tenant\n' >>"$fixture/unexpected"; return 1; }
+  shift
+  local source
   case "$*" in
-    *tag*|*" rm "*|*" start "*|*" stop "*|*" restart "*|*" push "*|*" load "*|*" save "*)
-      printf 'MUTATION %s\n' "$*" >>"$fixture/mutations"
-      return 0
-      ;;
-  esac
-  case "$*" in
-    "image inspect -f {{.Id}} lunarwing-worker-pebble:latest")
+    'image inspect -f {{.Id}} lunarwing-worker-'*':latest')
       [[ "$STORE_PRESENT" == true ]] || return 1
+      if [[ -e "$fixture/tag-read" ]]; then
+        case "$TAG_CHANGE" in
+          moved) printf '%s\n' "$OLD_TASK_ID"; return 0 ;;
+          lost) return 1 ;;
+        esac
+      fi
+      : >"$fixture/tag-read"
       printf '%s\n' "$STORE_ID"
       ;;
-    *"--format {{index .Labels"*)
-      # Record which image the label was read from: the audit must read the
-      # RUNNING image's identity, not only the store tag's.
-      printf '%s\n' "${*: -1}" >>"$LABEL_READS"
-      printf 'value-of-%s\n' "${*: -1}"
+    'image inspect --format {{index .Config.Labels "'*'"}} '*)
+      case "$5" in
+        "$STORE_ID"|"${STORE_ID#sha256:}") source=store ;;
+        "$OLD_TASK_ID") source=old-task ;;
+        "$OLD_BRIDGE_ID") source=old-bridge ;;
+        *) printf 'unexpected label source: %s\n' "$5" >>"$fixture/unexpected"; return 1 ;;
+      esac
+      case "$4" in
+        *'"org.opencontainers.image.revision"'*) printf '%s-rev\n' "$source" ;;
+        *'"org.opencontainers.image.toolchain-profile"'*) printf 'lean\n' ;;
+        *'"org.lunarwing.pebble.revision"'*) printf 'pebble-pin\n' ;;
+        *'"org.lunarwing.lunardepth.revision"'*) printf 'lunardepth-pin\n' ;;
+        *'"org.opencontainers.image.kimi-source-ref"'*) printf 'kimi-pin\n' ;;
+        *) return 1 ;;
+      esac
       ;;
-    *) return 0 ;;
-  esac
-}
-
-_ctr_inspect() {
-  local name="$1"; shift
-  case "$*" in
-    "-f {{.Image}} lunarwing-pebble-task-alice")
+    'container inspect -f {{.State.Running}} {{.State.Status}} {{.Image}} lunarwing-'*'-task-alice')
       [[ "$TASK_PRESENT" == true ]] || return 1
-      printf '%s\n' "$TASK_ID"
+      printf '%s %s\n' "$TASK_STATE" "$TASK_ID"
       ;;
-    "-f {{.Image}} lunarwing-pebble-alice")
+    'container inspect -f {{.State.Running}} {{.State.Status}} {{.Image}} lunarwing-'*'-alice')
       [[ "$BRIDGE_PRESENT" == true ]] || return 1
-      printf '%s\n' "$BRIDGE_ID"
+      printf '%s %s\n' "$BRIDGE_STATE" "$BRIDGE_ID"
       ;;
-    *) return 1 ;;
+    *) printf '%s\n' "$*" >>"$fixture/unexpected"; return 1 ;;
   esac
 }
 
-run_audit() {  # <lane> -> stdout, returns audit status
-  worker_image_audit alice "${1:-}" 2>&1
+# Only the tenant-side reader sees the override. Match its successful-prefix
+# semantics, including when the model assignment is beyond the requested bytes.
+tenant_env_dir() { printf '%s/tenant-view/env\n' "$fixture"; }
+tenant_pebble_env="$fixture/tenant-override"
+tenant_read_regular_file_bounded() {
+  [[ "$1" == alice && "$2" == "$(tenant_env_dir alice)/pebble.env" ]] || return 1
+  head -c "$3" -- "$tenant_pebble_env"
 }
 
-# ── 1. a pair on the store image audits clean ───────────────────────────────
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 0 "a pair running the tenant store image audits clean (exit 0)"
+audit() {  # <expected rc> <description> [lane]
+  local rc=0
+  rm -f -- "$fixture/tag-read"
+  out="$(INIT_SYSTEM="$init" OPENRC_INITD_DIR="$fixture/init.d" \
+    LUNARWING_SERVICE_MANAGER='' LUNARWING_CONTAINER_RUNTIME='' main worker-image alice "${@:3}" 2>&1)" || rc=$?
+  assert_eq "$rc" "$1" "$2"
+}
+
+audit 0 "a pair running the tenant store image audits clean" pebble
 assert_contains "$out" "worker image audit: clean" "the clean verdict is printed"
+assert_contains "$out" "task state: running" "the task's running state is reported"
+assert_contains "$out" "bridge state: running" "the bridge's running state is reported"
 assert_contains "$out" "task image id: $TASK_ID" "the running task image id is reported"
 assert_contains "$out" "bridge image id: $BRIDGE_ID" "the running bridge image id is reported"
+assert_contains "$out" "toolchain-profile: lean" "the toolchain profile is read from Config.Labels"
+assert_contains "$out" "org.lunarwing.pebble.revision): pebble-pin" "the upstream pin is reported"
+TASK_ID="${STORE_ID#sha256:}"
+audit 0 "the same full digest matches with or without the sha256: prefix" pebble
+assert_contains "$out" "task image id: $TASK_ID"$'\n    revision: store-rev' "an unprefixed Podman ID resolves its labels"
+TASK_ID="$STORE_ID"
 
-# ── 9. identity labels are read from the RUNNING image ──────────────────────
-: >"$LABEL_READS"
-out="$(run_audit pebble)" || true
-assert_contains "$(cat "$LABEL_READS")" "$TASK_ID" \
-  "the task image's identity labels are read from the running image id"
-assert_contains "$(cat "$LABEL_READS")" "$STORE_ID" \
-  "the store image's identity labels are also reported"
+# The image survives a stop. Docker can also report Running=true while paused
+# or restarting. Both fields must confirm a running role in the same read.
+for TASK_STATE in 'false exited' 'true paused' 'true restarting' 'false running'; do
+  audit 1 "task state '$TASK_STATE' fails even with matching images" pebble
+  assert_contains "$out" "task: NOT RUNNING" "the affected task is identified"
+  assert_not_contains "$out" "worker image audit: clean" "the stopped task never passes"
+done
+TASK_STATE="false exited"
+BRIDGE_STATE="false exited"
+audit 1 "a stopped pair fails" pebble
+assert_contains "$out" "2 finding(s)" "each stopped role contributes a finding"
+TASK_STATE="true running"
+audit 1 "a stopped bridge alone fails" pebble
+assert_contains "$out" "bridge: NOT RUNNING" "the affected bridge is identified"
+BRIDGE_STATE="true running"
+for TASK_STATE in '' 'true' 'unknown running' $'true running\nfalse exited'; do
+  audit 1 "missing or malformed task state fails" pebble
+  assert_contains "$out" "task: UNCONFIRMED" "unreadable state is inconclusive"
+done
+TASK_STATE="true running"
+TASK_ID="<no value>"
+audit 1 "an unreadable image ID fails" pebble
+assert_contains "$out" "task: UNCONFIRMED" "missing ID is not a stale image"
 
-# ── 2. the #1336 pre-promotion shape: task on a different image ─────────────
-TASK_ID="sha256:prepatch222"
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 1 "a task container on a different image fails the audit"
+TASK_ID="$OLD_TASK_ID"
+audit 1 "a task container on a different image fails the audit" pebble
 assert_contains "$out" "STALE" "a stale task is named STALE"
 assert_contains "$out" "$TASK_ID" "the stale task image id is printed for comparison"
 assert_not_contains "$out" "worker image audit: clean" \
   "a stale lane never reports the clean verdict"
 
-# ── 3. a promotion that reached only the bridge is still a finding ──────────
-TASK_ID="sha256:store111"
-BRIDGE_ID="sha256:prepatch333"
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 1 "a bridge left on the old image fails the audit"
+# Three distinct IDs make omissions and misattributed labels observable.
+BRIDGE_ID="$OLD_BRIDGE_ID"
+audit 1 "the pair can be on two different old builds" pebble
+assert_contains "$out" "store image id: $STORE_ID"$'\n  revision: store-rev' "store revision belongs to the captured ID"
+assert_contains "$out" "task image id: $TASK_ID"$'\n    revision: old-task-rev' "task revision belongs to the task ID"
+assert_contains "$out" "bridge image id: $BRIDGE_ID"$'\n    revision: old-bridge-rev' "bridge revision belongs to the bridge ID"
+TASK_ID="$STORE_ID"
+audit 1 "a bridge left on the old image fails the audit" pebble
 assert_contains "$out" "STALE" "the stale bridge is named"
-BRIDGE_ID="sha256:store111"
+BRIDGE_ID="$STORE_ID"
 
-# ── 4. an absent container is a finding, never a silent clean ───────────────
+TAG_CHANGE=moved
+audit 1 "a tag that moves during the comparison invalidates the result" pebble
+assert_contains "$out" "store: UNCONFIRMED" "tag drift is explicit"
+assert_contains "$out" "store image id: $STORE_ID"$'\n  revision: store-rev' "tag drift cannot replace the captured revision"
+assert_not_contains "$out" "worker image audit: clean" "a moving tag never passes"
+TAG_CHANGE=lost
+audit 1 "a failed tag recheck invalidates the result" pebble
+TAG_CHANGE=none
+
 TASK_PRESENT=false
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 1 "an absent task container fails the audit"
-assert_contains "$out" "no readable container image" \
-  "an absent container is reported rather than treated as a match"
+audit 1 "an absent task container fails the audit" pebble
+assert_contains "$out" "task: UNCONFIRMED" "an absent task cannot match"
 TASK_PRESENT=true
+BRIDGE_PRESENT=false
+audit 1 "an absent bridge container fails the audit" pebble
+BRIDGE_PRESENT=true
 
-# ── 5. a missing store image is a finding ───────────────────────────────────
 STORE_PRESENT=false
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 1 "a missing tenant store image fails the audit"
+audit 1 "a missing tenant store image fails the audit" pebble
 assert_contains "$out" "store: MISSING" "the missing store image is named"
 STORE_PRESENT=true
 
-# ── 6. selection: unselected skips, unconfirmable is a finding ──────────────
-SELECTION_RC=1
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 0 "an unselected lane is skipped without a finding"
+set_selection false
+audit 0 "an unselected lane is skipped without a finding" pebble
 assert_contains "$out" "not selected for tenant" "the skip says why"
-SELECTION_RC=2
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 1 "an unconfirmable registry read is a finding, not a deselection"
+set_selection null
+audit 1 "an unconfirmable registry read is a finding" pebble
 assert_contains "$out" "UNCONFIRMED" "the unconfirmable lane is named"
-SELECTION_RC=0
+set_selection true
+audit 1 "an unknown lane is refused" nosuchlane
+assert_contains "$out" "unknown worker 'nosuchlane'" "real lane validation explains the refusal"
+assert_not_contains "$out" "worker image audit:" "validation precedes the audit"
 
-# ── 7. the model is reported separately and never changes the verdict ───────
-rc=0; out="$(run_audit pebble)" || rc=$?
-assert_eq "$rc" 0 "the reported model does not affect a clean image verdict"
-# No pebble.env exists yet at this point, so the real read reports that a
-# configured model cannot be ruled out — never a confirmed unset.
-assert_contains "$out" "effective model: not readable" \
-  "the effective model is printed next to the image identity"
-assert_contains "$out" "reported separately from the image" \
-  "the report states the model is not part of the image verdict"
+audit 0 "an unreadable override leaves the image verdict alone" pebble
+assert_contains "$out" "configured override: not readable" "a missing override cannot confirm an unset model"
+assert_contains "$out" "runtime model: unknown" "runtime model is independent of configuration"
 
-# ── 7b. the model read must not decide presence as the invoking user ────────
-# The audit used to read the override through _snapshot_tenant_env, whose
-# root-side `[[ -e ]]` presence test an unprivileged operator cannot satisfy
-# against a tenant home: a CONFIGURED model was reported as unset, a false
-# statement about the field a before/after image comparison must hold fixed.
-#
-# The fixture therefore models a tenant-side read faithfully: the reader decides
-# presence and reads as the TENANT (here: via a file only the reader's own
-# account-independent path knows about), and the caller's own view of the path
-# is made to disagree. Concretely, tenant_env_dir reports a path the harness
-# process cannot stat at all (`[[ -e ]]` is false for it), while the stubbed
-# tenant-side reader still finds the file. A read that gates on the caller's
-# view reports unset for a configured model and fails the first assertion.
-command mkdir -p "$fixture/tenant-home/env" "$fixture/tenant-view/env"
-tenant_env_dir() { printf '%s/tenant-view/env\n' "$fixture"; }
-# The path the audit computes: not stat-able by the harness process.
-pebble_env="$fixture/tenant-view/env/pebble.env"
-# The content the tenant-side reader actually returns.
-tenant_pebble_env="$fixture/tenant-home/env/pebble.env"
-
-tenant_read_regular_file_bounded() {  # <tenant> <path> [max] [secs]
-  # A real tenant-side read resolves the file as the tenant, so it succeeds even
-  # though the invoking user cannot stat the computed path.
-  [[ -f "$tenant_pebble_env" ]] || return 1
-  command cat -- "$tenant_pebble_env"
-}
-
-# Precondition for the whole block: the caller cannot see the path.
-if [[ -e "$pebble_env" ]]; then
-  fail "fixture precondition: the computed override path must not be stat-able by the caller"
-else
-  pass "fixture precondition: the caller cannot stat the computed override path"
-fi
-
-printf 'NANOGPT_API_KEY=fixture-key\nPEBBLE_MODEL=deepseek/deepseek-v3.2\n' >"$tenant_pebble_env"
-assert_eq "$(_worker_effective_model alice pebble)" "set: deepseek/deepseek-v3.2" \
-  "a configured PEBBLE_MODEL is reported as set, not unset"
+# A configure-pebble edit can be pending a restart. The tenant sees the file
+# even though the invoking account cannot stat the path (WI#390).
+[[ ! -e "$(tenant_env_dir alice)/pebble.env" ]] || fail "fixture exposes the tenant file to the caller"
+printf 'NANOGPT_API_KEY=fixture-key\nPEBBLE_MODEL=vendor/initial\nPEBBLE_MODEL="vendor/next"\n' >"$tenant_pebble_env"
+audit 0 "an override edit leaves the image verdict alone" pebble
+assert_contains "$out" "configured override: set: vendor/next" "only the latest configured value is reported"
+assert_contains "$out" "runtime model: unknown" "the override cannot confirm the running model"
+assert_not_contains "$out" "effective model" "a pending edit is never presented as effective"
+assert_not_contains "$out" "fixture-key" "unrelated tenant values stay private"
+printf 'PEBBLE_MODEL=vendor/next\033[31m\n' >"$tenant_pebble_env"
+assert_contains "$(_worker_model_override alice pebble)" 'vendor/next%1B[31m' "the displayed model is sanitized"
 
 printf 'NANOGPT_API_KEY=fixture-key\n' >"$tenant_pebble_env"
-assert_eq "$(_worker_effective_model alice pebble)" "unset (no PEBBLE_MODEL in pebble.env)" \
+assert_contains "$(_worker_model_override alice pebble)" "unset" \
   "an override file without PEBBLE_MODEL reports unset"
 
-# A failed read must never print an absent value as a confirmed default. The
-# bounded reader cannot separate a missing file from an unreadable one, so the
-# audit claims only that a configured model cannot be ruled out.
-command rm -f -- "$tenant_pebble_env"
-assert_eq "$(_worker_effective_model alice pebble)" \
-  "not readable (pebble.env absent or unreadable — a configured model cannot be ruled out)" \
-  "a missing override file never reports a confirmed unset model"
+assignment='PEBBLE_MODEL=vendor/initial'
+printf '%*s\n%s\n' "$((65536 - ${#assignment} - 2))" ' ' "$assignment" >"$tenant_pebble_env"
+assert_eq "$(_worker_model_override alice pebble)" "set: vendor/initial" "exactly 65536 bytes is readable"
+printf '\n' >>"$tenant_pebble_env"
+assert_contains "$(_worker_model_override alice pebble)" "unknown" "one extra newline invalidates a partial value"
+printf '%65535s\nPEBBLE_MODEL=vendor/next\n' ' ' >"$tenant_pebble_env"
+audit 0 "oversized configuration leaves the image verdict alone" pebble
+assert_contains "$out" "configured override: unknown" "a model past the limit cannot be reported unset"
+assert_not_contains "$out" "unset" "the prefix is never parsed as a complete file"
 
-tenant_read_regular_file_bounded() { return 2; }
-assert_eq "$(_worker_effective_model alice pebble)" \
-  "not readable (pebble.env absent or unreadable — a configured model cannot be ruled out)" \
-  "a failed tenant-side read reports not-readable, never a false unset"
+printf '%s\n' '{"tenants":{"alice":{"workers":{"pebble":true,"opencode":true,"opencode2":true,"kimi":true,"lunardepth":true}}}}' >"$PORTS_REGISTRY"
+for init in systemd openrc; do
+  audit 0 "all selected lanes pass under $init"
+  assert_eq "$(grep -c 'task state: running' <<<"$out")" 5 "all five tasks inspected under $init"
+  assert_eq "$(grep -c 'bridge state: running' <<<"$out")" 5 "all five bridges inspected under $init"
+  assert_contains "$out" "configured override: not read (Pebble only)" "other lanes make no model claim under $init"
+  assert_contains "$out" "org.opencontainers.image.kimi-source-ref): kimi-pin" "Kimi pin under $init"
+  assert_contains "$out" "org.lunarwing.lunardepth.revision): lunardepth-pin" "LunarDepth pin under $init"
+done
 
-assert_eq "$(_worker_effective_model alice opencode)" \
-  "not read (lane opencode has no override model file)" \
-  "a lane without an override model file says so rather than implying a default"
-
-# ── 8. the audit is read-only ───────────────────────────────────────────────
-TASK_ID="sha256:prepatch444"
-out="$(run_audit pebble)" || true
-if [[ -s "$fixture/mutations" ]]; then
-  fail "the audit mutated the store: $(tr '\n' ';' <"$fixture/mutations")"
-else
-  pass "the audit issues no tag/rm/start/stop against the tenant store"
-fi
-TASK_ID="sha256:store111"
-
-# ── an unknown lane is refused, not silently audited ────────────────────────
-if out="$(run_audit nosuchlane 2>&1)"; then
-  fail "an unknown lane must be refused"
-else
-  pass "an unknown lane is refused"
-fi
+assert_eq "$(<"$fixture/unexpected")" "" "only typed, read-only requests with the expected fields and label sources"
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'RESULT: %d failure(s)\n' "$failures"

@@ -4407,37 +4407,31 @@ worker_runtime_smoke() {  # <tenant> [opencode2]
 # binds, so a container still created from a pre-promotion image read as
 # healthy.
 #
-# Identity is read from the RUNNING container's image ID, not from the store
-# tag: a tag is what is available, an image ID is what ran, and only the second
-# answers the question. The effective model is printed next to the image but
-# never folded into the verdict, because an override-only model edit recreates
-# the same pair on its own (WI#1321 F1) and would otherwise leave two
-# explanations for a recovery.
+# Each observation describes the role at inspection time. A later snapshot
+# cannot attribute a past job. The configured model override is independent:
+# an edit may be waiting for the pair to be recreated (WI#1321 F1).
 #
 # Read-only by construction: it inspects and prints, and never tags, removes,
 # starts or stops anything. Promotion stays an explicit operator step.
 
-# One label of a tenant-store image (ref or ID), sanitized; "unknown" when
-# absent. Never a credential: these labels are commit ids, pins and flags.
-_worker_image_label() {  # <tenant> <image ref or id> <label>
-  local name="$1" image="$2" label="$3" value
+# Resolve the mutable tag separately. Only use full Docker or Podman image
+# IDs for label lookups, even if the tag moves during the audit.
+_worker_store_image_id() {  # <tenant> <image ref>
+  local image_id
+  image_id="$(_ctr "$1" image inspect -f '{{.Id}}' "$2" 2>/dev/null)" || return 1
+  [[ "$image_id" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$image_id"
+}
+
+_worker_image_label() {  # <tenant> <image id> <label>
+  local name="$1" image_id="$2" label="$3" value
   value="$(_ctr "$name" image inspect \
-    --format "{{index .Labels \"$label\"}}" "$image" 2>/dev/null || true)"
+    --format "{{index .Config.Labels \"$label\"}}" "$image_id" 2>/dev/null)" || value=""
   value="${value//$'\n'/ }"
   case "$value" in
     ""|"<no value>") printf 'unknown' ;;
     *) printf '%s' "$(sanitize_display_value "$value" 64)" ;;
   esac
-}
-
-# The image ID a tenant container was actually created from. An inspect failure
-# returns non-zero so a caller can tell "no container" from "cannot read the
-# container" instead of reading an empty string as a match.
-_worker_container_image_id() {  # <tenant> <container>
-  local name="$1" container="$2" image_id
-  image_id="$(_ctr_inspect "$name" -f '{{.Image}}' "$container" 2>/dev/null)" || return 1
-  [[ -n "$image_id" ]] || return 1
-  printf '%s' "$image_id"
 }
 
 # The upstream source pin a lane's image records, where its Dockerfile sets
@@ -4451,58 +4445,35 @@ _worker_image_pin_label() {  # <lane>
   esac
 }
 
-# The lane's effective model, read tenant-side (WI#390: the value never comes
-# from a root open of the tenant-writable path). Only pebble's override is
-# read: configure-pebble is the one lane whose model lives in its own override
-# file (PEBBLE_MODEL in pebble.env), and it is the lane #1336 tracks. Every
-# other lane says so rather than printing an absent value as a confirmed
-# default.
-#
-# The tenant-side read runs inside the command substitution with its errexit
-# cleared: the snapshot helper dies on an unreadable file, and `raw=` would
-# otherwise abort the whole audit under `set -e` instead of degrading this one
-# line. The substitution's status is deliberately ignored.
-_worker_effective_model() {  # <tenant> <lane>
-  local name="$1" lane="$2" override_env raw=""
+# Only the Pebble override is in scope. Keep the file check and bounded read
+# tenant-side (WI#390); the caller may be unable to stat a configured file.
+# The private snapshot may contain credentials. Display only PEBBLE_MODEL.
+_worker_model_override() (  # <tenant> <lane>
+  local name="$1" lane="$2" override_env snapshot model bytes max_bytes=65536
   [[ "$lane" == pebble ]] \
-    || { printf 'not read (lane %s has no override model file)' "$lane"; return 0; }
+    || { printf 'not read (Pebble only)'; return 0; }
   override_env="$(tenant_env_dir "$name")/pebble.env"
-  # Read through tenant_read_regular_file_bounded, NOT _snapshot_tenant_env: the
-  # latter decides presence with a root-side `[[ -e ]]` on the tenant-writable
-  # path, and an unprivileged operator cannot stat a tenant's home at all. That
-  # test reports a CONFIGURED model as unset, which is a false statement about
-  # the very field a before/after image comparison has to hold fixed.
-  #
-  # The bounded reader runs its type check and read under the tenant account
-  # (WI#390) and returns non-zero for a missing, linked, non-regular or
-  # unreadable file alike, so those cases are NOT separable here. A failed read
-  # therefore says only that a configured model cannot be ruled out — it never
-  # prints an absent value as a confirmed default.
-  raw="$(set +e
-    snapshot="$(mktemp)" || exit 0
-    if ! tenant_read_regular_file_bounded "$name" "$override_env" 65536 5 >"$snapshot" 2>/dev/null; then
-      rm -f -- "$snapshot"
-      printf 'unreadable'
-      exit 0
-    fi
-    model="$(_read_env_value "$snapshot" PEBBLE_MODEL)"
-    rm -f -- "$snapshot"
-    if [[ -n "$model" ]]; then
-      printf 'v=%s' "$(sanitize_display_value "$model" 64)"
-    else
-      printf 'unset'
-    fi
-  )" || true
-  case "$raw" in
-    v=*) printf 'set: %s' "${raw#v=}" ;;
-    unset) printf 'unset (no PEBBLE_MODEL in pebble.env)' ;;
-    *) printf 'not readable (pebble.env absent or unreadable — a configured model cannot be ruled out)' ;;
-  esac
-}
+  snapshot="$(mktemp)" || { printf 'unknown (cannot stage pebble.env)'; return 0; }
+  trap 'rm -f -- "$snapshot"' EXIT
+  # A successful read may be a prefix. The last assignment wins, so even a
+  # complete assignment in that prefix is inconclusive if the file is larger.
+  if ! tenant_read_regular_file_bounded "$name" "$override_env" "$((max_bytes + 1))" 5 >"$snapshot" 2>/dev/null ||
+     ! bytes="$(stat -c %s -- "$snapshot")"; then
+    printf 'not readable (pebble.env absent or unreadable; a configured model cannot be ruled out)'
+  elif (( bytes > max_bytes )); then
+    printf 'unknown (pebble.env exceeds %s bytes)' "$max_bytes"
+  elif ! model="$(_read_env_value "$snapshot" PEBBLE_MODEL)"; then
+    printf 'unknown (cannot read PEBBLE_MODEL)'
+  elif [[ -n "$model" ]]; then
+    printf 'set: %s' "$(sanitize_display_value "$model" 64)"
+  else
+    printf 'unset (no non-empty PEBBLE_MODEL in pebble.env)'
+  fi
+)
 
 # Print the identity labels of one image. Findings are never touched here: this
 # only reports, so a caller cannot lose an earlier lane's count to it.
-_worker_image_report_identity() {  # <tenant> <lane> <image ref or id> <indent>
+_worker_image_report_identity() {  # <tenant> <lane> <image id> <indent>
   local name="$1" lane="$2" image="$3" indent="$4" pin_label
   say "${indent}revision: $(_worker_image_label "$name" "$image" org.opencontainers.image.revision)"
   say "${indent}toolchain-profile: $(_worker_image_label "$name" "$image" org.opencontainers.image.toolchain-profile)"
@@ -4511,32 +4482,41 @@ _worker_image_report_identity() {  # <tenant> <lane> <image ref or id> <indent>
   fi
 }
 
-# One role's running image identity, compared with the store image ID. Prints
-# its own findings count and returns 1 when the role is stale or unreadable.
+# Read state and image in one typed request: a stopped container retains its
+# image, and Docker can report Running=true for paused or restarting roles.
 _worker_image_report_role() {  # <tenant> <lane> <role> <container> <store_id>
   local name="$1" lane="$2" role="$3" container="$4" store_id="$5"
-  local running_id rc=0
-  running_id="$(_worker_container_image_id "$name" "$container")" || rc=$?
-  if ((rc != 0)) || [[ -z "$running_id" ]]; then
-    say "  $role: no readable container image (not created, or the store cannot be read)"
+  local state running status running_id
+  local fields='^(true|false) ([a-z]{1,32}) ((sha256:)?[0-9a-f]{64})$'
+  if ! state="$(_ctr_inspect "$name" -f '{{.State.Running}} {{.State.Status}} {{.Image}}' "$container" 2>/dev/null)" ||
+     [[ ! "$state" =~ $fields ]]; then
+    say "  $role: UNCONFIRMED — cannot read container state and image ID for $container"
     return 1
   fi
+  running="${BASH_REMATCH[1]}"
+  status="${BASH_REMATCH[2]}"
+  running_id="${BASH_REMATCH[3]}"
+  if [[ "$running" != true || "$status" != running ]]; then
+    say "  $role: NOT RUNNING (running=$running status=$status); last image id: $running_id"
+    return 1
+  fi
+  say "  $role state: $status"
   say "  $role image id: $running_id"
   _worker_image_report_identity "$name" "$lane" "$running_id" "    "
   if [[ -z "$store_id" ]]; then
     return 0
   fi
-  if [[ "$running_id" == "$store_id" ]]; then
-    say "    matches the tenant store image"
+  if [[ "${running_id#sha256:}" == "${store_id#sha256:}" ]]; then
+    say "    matches the captured tenant store image"
     return 0
   fi
-  say "    STALE: runs a different image than the tenant store image"
+  say "    STALE: runs a different image than the captured tenant store image"
   return 1
 }
 
 # One lane's image identity block. Returns the number of findings it added.
 _worker_image_audit_lane() {  # <tenant> <lane>
-  local name="$1" lane="$2" image store_id selection_rc=0 lane_findings=0
+  local name="$1" lane="$2" image store_id current_id selection_rc=0 lane_findings=0
   image="$(worker_image_ref "$lane" latest)"
 
   # WI#1300: a lane the registry cannot confirm is not a deliberate
@@ -4552,13 +4532,12 @@ _worker_image_audit_lane() {  # <tenant> <lane>
   fi
 
   say "$lane: image $image"
-  store_id="$(_ctr "$name" image inspect -f '{{.Id}}' "$image" 2>/dev/null || true)"
-  if [[ -z "$store_id" ]]; then
-    say "  store: MISSING — $image is absent from the tenant store, so this lane cannot start on it"
-    lane_findings=$((lane_findings + 1))
-  else
+  if store_id="$(_worker_store_image_id "$name" "$image")"; then
     say "  store image id: $store_id"
-    _worker_image_report_identity "$name" "$lane" "$image" "  "
+    _worker_image_report_identity "$name" "$lane" "$store_id" "  "
+  else
+    say "  store: MISSING or unreadable — cannot confirm the image ID for $image"
+    lane_findings=$((lane_findings + 1))
   fi
 
   # The task container runs the jobs; the bridge is reported alongside it
@@ -4570,14 +4549,27 @@ _worker_image_audit_lane() {  # <tenant> <lane>
     "lunarwing-${lane}-${name}" "$store_id" \
     || lane_findings=$((lane_findings + 1))
 
-  say "  effective model: $(_worker_effective_model "$name" "$lane") (reported separately from the image; an override-only model edit can recreate the pair on its own)"
+  say "  configured override: $(_worker_model_override "$name" "$lane")"
+  say "  runtime model: unknown"
+
+  # The individual reads are snapshots. Detect a tag change between the
+  # two samples without relabeling an earlier observation with a newer build.
+  if [[ -n "$store_id" ]]; then
+    if ! current_id="$(_worker_store_image_id "$name" "$image")"; then
+      say "  store: UNCONFIRMED — could not recheck $image; repeat the audit"
+      lane_findings=$((lane_findings + 1))
+    elif [[ "${current_id#sha256:}" != "${store_id#sha256:}" ]]; then
+      say "  store: UNCONFIRMED — $image changed to $current_id during the audit; repeat the audit"
+      lane_findings=$((lane_findings + 1))
+    fi
+  fi
   return "$lane_findings"
 }
 
 # WI#1336: report, per selected lane, which image the tenant's worker
 # containers actually run and whether it is the one in the tenant store.
-# Read-only. Exit 0 when every selected lane's pair matches the store image,
-# 1 when a lane is stale, unconfirmable or unreadable.
+# Exit 1 for an unconfirmed selection, a missing or changing store image,
+# or a selected role that cannot be confirmed running on the captured ID.
 worker_image_audit() {  # <tenant> [lane]
   local name lane findings=0 lane_rc=0
   name="$(sanitize_name "$1")"
@@ -4600,9 +4592,9 @@ worker_image_audit() {  # <tenant> [lane]
   fi
 
   if ((findings > 0)); then
-    say "worker image audit: $findings finding(s) — a promoted image is not proven to be serving until every selected lane matches its tenant store image"
+    say "worker image audit: $findings finding(s)"
     return 1
   fi
-  say "worker image audit: clean — every selected lane's task and bridge run the tenant store image"
+  say "worker image audit: clean — no image or running-state findings for the selected lanes checked"
   return 0
 }
