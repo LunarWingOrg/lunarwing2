@@ -545,6 +545,7 @@ class PerRoleReportTests(unittest.TestCase):
         )
         self.assertFalse(identity["ok"])
         self.assertEqual(identity["verdict"], smoke.INCONCLUSIVE)
+        self.assertIn("absence is not established", identity["detail"])
 
     def test_explicit_role_label_overrides_the_uid(self) -> None:
         import contextlib
