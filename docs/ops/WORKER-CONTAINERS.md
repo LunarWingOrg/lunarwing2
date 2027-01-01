@@ -5553,9 +5553,16 @@ deselection (WI#1300).
 The **effective model** is printed next to the image identity but is never
 folded into the verdict, because an override-only model edit recreates the same
 pair on its own (the F1 note above) and would otherwise leave two explanations
-for a recovery. Only pebble's override is read (`PEBBLE_MODEL` in `pebble.env`,
-tenant-side per WI#390); other lanes say they are not read rather than
-printing an absent value as a confirmed default. Record the model alongside
+for a recovery. Only pebble's override is read (`PEBBLE_MODEL` in `pebble.env`),
+and it is read through `tenant_read_regular_file_bounded`, whose type check and
+read both run under the tenant account (WI#390) — **not** through
+`_snapshot_tenant_env`, whose root-side `[[ -e ]]` presence test an
+unprivileged operator cannot satisfy against a tenant home, and which therefore
+reported a configured model as `unset`. That reader returns non-zero for a
+missing, linked, non-regular and unreadable file alike, so those cases are not
+separable: a failed read reports only that a configured model **cannot be ruled
+out**, and never prints an absent value as a confirmed default. Other lanes say
+they are not read rather than implying a default. Record the model alongside
 the image whenever an image comparison is used as evidence, and hold it fixed
 across the comparison where feasible.
 
