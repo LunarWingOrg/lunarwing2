@@ -219,8 +219,10 @@ runtime), `lunarwing_mt_onboard.provisioner` (mt-admin wrappers, `PhaseResult`),
   makes the daemon's vector index a prerequisite for import.
   `hermes_kawarimi/libsql_store.py` populates the tenant through the
   `libsql` driver, which maintains the runtime's `libsql_vector_idx()` index;
-  it binds `N * 4` little-endian f32 bytes per non-NULL embedding, leaves a
-  wrong-dimension vector NULL instead of letting the index abort the import,
+  it binds `N * 4` little-endian f32 bytes per non-NULL embedding, refuses a
+  tenant whose usable embedding settings disagree with its vector index before
+  the first write (a single mis-sized vector from a provider is left NULL
+  instead of letting the index abort the import),
   inserts documents with `INSERT OR IGNORE` (the NULL-agent uniqueness is the
   expression index `idx_memory_documents_unique_path`, which no column-list
   `ON CONFLICT` can name) and checks writes through `changes()`. The final

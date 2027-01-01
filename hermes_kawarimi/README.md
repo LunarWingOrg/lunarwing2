@@ -288,12 +288,20 @@ produce warnings and leave NULL vectors for backfill.
 **Local imports.** A managed `--apply` import uses PostgreSQL by default.
 `--database-backend libsql-local` tells mt-admin to provision an embedded
 database. The importer accepts `DATABASE_BACKEND=libsql` and the runtime
-aliases `turso` and `sqlite` only with the `libsql-local` provisioning marker.
+aliases `turso` and `sqlite` (case-insensitively, like the runtime) only with
+the `libsql-local` provisioning marker: the marker decides, not the spelling.
 A nonempty `LIBSQL_URL` always refuses population, even with `--force`.
 `hermes_kawarimi/libsql_path.py` classifies the tenant
 environment, lists missing prerequisites and reports differences in embedding
 settings. `libsql_path_tests.py` checks PostgreSQL acceptance, acceptance of a
 provisioned local tenant and refusal of everything else.
+
+The env-level assessment never decides a dimension outcome for a provisioned
+tenant — the writer does. A **configured** mismatch (the importer's usable
+settings disagree with the dimension the migration resolves) refuses the tenant
+before its first write; an individual mis-sized vector returned by a provider
+is left NULL with a warning for the runtime backfill. PostgreSQL stays strict
+in the other direction: only the canonical `postgres` spelling is populated.
 
 The local path has fixture coverage. [Live verification](#remaining-verification-for-1318)
 on a dedicated tenant and remote replica support remain open under #1318.
@@ -502,7 +510,12 @@ and a dedicated throwaway tenant. Never use an existing tenant.
 
 The writer tests cover indexed vector writes, full-text projection, re-import,
 owner conflicts, tied history repair, rollback, the wrong-dimension case and
-local snapshot differences. `loader_tests.py::BackendSelectionTest` checks that
+local snapshot differences. `libsql_store_tests.py::IsolationTest` imports two
+owners into one file and reads them back through the runtime's own scoped
+full-text and `vector_top_k` query shapes, so an import for one owner never
+becomes another owner's hit. That is the writer's half of tenant isolation only:
+a live primary/replica isolation check still belongs to the rehearsal below.
+`loader_tests.py::BackendSelectionTest` checks that
 an unprovisioned libSQL env is still refused, and
 `loader_tests.py::LibSqlImportTest` that a provisioned one is populated with no
 PostgreSQL verb at all. `libsql_store_tests.py::ManagedImportTest` stages

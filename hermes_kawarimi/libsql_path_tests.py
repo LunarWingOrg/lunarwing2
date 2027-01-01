@@ -57,8 +57,10 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(libsql_path.classify(_postgres_env()), libsql_path.POSTGRES)
 
     def test_case_and_padding_do_not_widen_acceptance(self) -> None:
-        # Only the canonical spelling is populated; the runtime's aliases are
-        # deliberately not adopted (the dialect handling is untested for them).
+        # PostgreSQL stays strict: only the canonical spelling is populated,
+        # because the importer's PostgreSQL dialect was never exercised
+        # against the runtime's aliases. The libSQL side is deliberately
+        # different — see test_runtime_libsql_aliases_are_local_only_when_provisioned.
         self.assertEqual(
             libsql_path.classify(_postgres_env(DATABASE_BACKEND="  POSTGRES  ")),
             libsql_path.POSTGRES,
@@ -67,6 +69,19 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(
                     libsql_path.classify(_postgres_env(DATABASE_BACKEND=raw)),
+                    libsql_path.UNKNOWN,
+                )
+
+    def test_libsql_spelling_is_normalized_but_the_marker_still_decides(self) -> None:
+        """The marker decides, not the spelling; padding and case still apply."""
+        for raw in ("  LIBSQL  ", "Turso", "SQLite"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    libsql_path.classify(_libsql_env(DATABASE_BACKEND=raw)),
+                    libsql_path.LIBSQL_LOCAL,
+                )
+                self.assertEqual(
+                    libsql_path.classify(_unprovisioned_libsql_env(DATABASE_BACKEND=raw)),
                     libsql_path.UNKNOWN,
                 )
 
@@ -298,7 +313,14 @@ class ParityTest(unittest.TestCase):
         self.assertEqual(libsql_path.vector_index_dimension(env), 1536)
 
     def test_parity_never_refuses_a_provisioned_tenant(self) -> None:
-        """A mismatch is a reported warning: the writer leaves vectors NULL."""
+        """The assessment reports parity; the writer decides what it means.
+
+        A **configured** mismatch on a usable importer refuses the tenant in
+        ``libsql_store._check_vector_index`` before its first write, and an
+        individual mis-sized vector is left NULL for the runtime backfill.
+        Neither is decided here, so the env-level assessment stays supported;
+        ``libsql_store_tests`` pins both writer outcomes.
+        """
         for overrides in (
             {"EMBEDDING_ENABLED": "yes"},
             {"EMBEDDING_ENABLED": "true", "EMBEDDING_DIMENSION": "0"},
@@ -480,7 +502,16 @@ class PrerequisiteTest(unittest.TestCase):
     def test_provisioning_gaps_name_mt_admin(self) -> None:
         joined = " ".join(libsql_path.PROVISION_GAPS)
         self.assertIn("06-env-generation.sh", joined)
-        self.assertIn("start-pg", joined)
+        self.assertIn("add-tenant --database-backend", joined)
+        self.assertIn("LIBSQL_URL", joined)
+
+    def test_provisioning_gaps_no_longer_claim_the_local_path_is_missing(self) -> None:
+        """Local provisioning landed; a remote replica's gaps must say so."""
+        joined = " ".join(libsql_path.PROVISION_GAPS)
+        self.assertNotIn("mt-admin has no backend option", joined)
+        self.assertNotIn("renders DATABASE_BACKEND=postgres", joined)
+        self.assertNotIn("equivalent of the start-pg", joined)
+        self.assertNotIn("needs to render LIBSQL_PATH", joined)
 
     def test_provisioning_gaps_are_closed_for_a_local_tenant(self) -> None:
         """mt-admin provisions libsql-local, so a local tenant has no gaps."""
@@ -511,8 +542,15 @@ class PrerequisiteTest(unittest.TestCase):
 
     def test_write_gaps_still_name_the_managed_path_and_the_primary(self) -> None:
         joined = " ".join(libsql_path.WRITE_GAPS)
-        self.assertIn("psycopg2", joined)
+        self.assertIn("_populate_libsql", joined)
+        self.assertIn("LIBSQL_PATH", joined)
         self.assertIn("primary", joined)
+
+    def test_write_gaps_no_longer_claim_the_managed_path_is_postgres_only(self) -> None:
+        """The managed path reaches libsql_store now, so the old claim is gone."""
+        joined = " ".join(libsql_path.WRITE_GAPS)
+        self.assertNotIn("through psycopg2", joined)
+        self.assertNotIn("libsql_store is a separate local writer", joined)
 
     def test_local_assessment_carries_dimension_and_parity(self) -> None:
         env = _libsql_env(EMBEDDING_ENABLED="true", EMBEDDING_MODEL="all-minilm")
