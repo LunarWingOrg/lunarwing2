@@ -812,6 +812,15 @@ Commands:
                                    registry port missing from the published
                                    mappings, or on a selected lane with no
                                    running bridge to confirm its bind (WI#994)
+  worker-image <name> [lane]       WI#1336 image identity audit: report the
+                                   image each selected lane's task and bridge
+                                   container actually run, whether it matches the
+                                   tenant store image, the store image's source
+                                   revision / toolchain profile / upstream pin,
+                                   and the effective model (reported separately
+                                   from the image). Read-only; exit 1 on a stale,
+                                   unconfirmable or unreadable lane
+
   postsmoke-probe <name>           WI#1134 post-smoke gate: re-probe the agent
                                    gateway (/api/health, host side) and every
                                    running worker lane's health endpoint FROM
@@ -1920,6 +1929,14 @@ main() {
     worker-listeners)
       [[ -n "${1:-}" ]] || die "usage: worker-listeners <name>"
       worker_listeners "$1"
+      ;;
+
+    worker-image)
+      # WI#1336: read-only image identity audit. No require_root: it only
+      # inspects the tenant's own store, like worker-listeners, so an operator
+      # can check what a lane serves without holding root.
+      [[ -n "${1:-}" ]] || die "usage: worker-image <name> [lane]"
+      worker_image_audit "$1" "${2:-}"
       ;;
 
     worker-failure-log)
