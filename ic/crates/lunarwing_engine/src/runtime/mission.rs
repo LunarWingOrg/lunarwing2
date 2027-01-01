@@ -1567,11 +1567,15 @@ impl MissionManager {
         }
 
         // Only ids, cadence kind and timestamps are logged (WI#323): never
-        // the mission name, goal, prompt or trigger payload.
+        // the mission name, goal, prompt or trigger payload. WI#1343: the
+        // attempt number distinguishes an automatic retry re-fire from a fresh
+        // scheduled fire — both carry an already-advanced `next_fire_at`, so
+        // without it three attempts in one window looked like three schedules.
         info!(
             mission_id = %id,
             thread_id = %thread_id,
             trigger_kind = %trigger_kind,
+            attempt = retry_attempt.unwrap_or(0),
             next_fire_at = %next_fire_at.as_deref().unwrap_or("none"),
             "mission fired"
         );
@@ -2901,7 +2905,12 @@ impl MissionManager {
             .await;
         match spawned {
             Ok(Some(thread_id)) => {
-                debug!(
+                // WI#1343: a retry re-fire was indistinguishable from a fresh
+                // cron fire in the log — the `mission fired` line carries the
+                // already-advanced next_fire_at either way — and the chain's
+                // own settlement lines were invisible at default level. An
+                // operator must be able to count attempts from the log alone.
+                info!(
                     mission_id = %mission_id,
                     %thread_id,
                     attempt,
@@ -2917,7 +2926,9 @@ impl MissionManager {
                 }
             }
             Ok(None) => {
-                debug!(
+                // A bypassed retry ends the chain without spawning anything, so
+                // no settlement line will follow it — this is the only trace.
+                warn!(
                     mission_id = %mission_id,
                     attempt,
                     "mission retry bypassed (dedup/terminal/paused/budget/suppressed)"
@@ -5486,7 +5497,9 @@ async fn plan_outcome_retry(
         Utc::now(),
     )?
     .with_source_thread(thread_id);
-    debug!(mission_id = %mission.id, %attempt, %reason, "mission retry scheduled");
+    // WI#1343: a scheduled retry is the difference between "this fire failed"
+    // and "this fire failed and another is coming" — invisible at debug.
+    info!(mission_id = %mission.id, %thread_id, %attempt, %reason, "mission retry scheduled");
     Some(pending)
 }
 
