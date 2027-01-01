@@ -1362,8 +1362,8 @@ impl HybridStore {
             .await;
     }
 
-    /// File names of the alert and tally documents currently in the
-    /// quarantine namespace (WI#1185).
+    /// File names in the quarantine namespace, including candidate retirement
+    /// markers. Only validated markers can affect a record (WI#1185).
     ///
     /// One listing per boot, taken before the project scan, so the recovery
     /// check below costs nothing for a tenant that has never quarantined a
@@ -1393,16 +1393,19 @@ impl HybridStore {
     /// Keep the original tally and backup, but don't report the old parse
     /// diagnosis as current. Never copy a secret reference or an error string.
     ///
-    /// A retired record stays retired while it is pending: its retirement
-    /// marker is left alone and no alert is re-created for it.
+    /// For a retired record, withdraw any prior diagnosis and tally before
+    /// stale duplicate cleanup can remove the record from future scans.
     async fn mark_mission_recovery_pending(
         &self,
+        ws: &Workspace,
         path: &str,
         published: &HashSet<String>,
         retired: &HashSet<String>,
         reason: &'static str,
     ) {
         if retired.contains(path) {
+            self.retire_quarantined_mission(ws, path, published, reason)
+                .await;
             return;
         }
         if !published.contains(&mission_quarantine_alert_name(path))
@@ -1426,10 +1429,8 @@ impl HybridStore {
 
     /// Mission record paths an operator has deliberately retired (WI#1185).
     ///
-    /// A retirement marker names the record path it retires; only a path that
-    /// really is a mission record can be retired, so a stray or malformed
-    /// document can never suppress a quarantine for something else. Markers are
-    /// read once per boot and only when the namespace holds one.
+    /// Match the exact name recovery will withdraw, using the normalized
+    /// mission path. Leave unrelated documents and backup copies alone.
     async fn retired_mission_paths(
         &self,
         ws: &Workspace,
@@ -1440,9 +1441,13 @@ impl HybridStore {
             let marker = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
             match self.read_workspace_primary(ws, &marker).await {
                 Ok(document) => match mission_retirement_target(&document.content) {
-                    Some(path) => {
+                    Some(path) if *name == mission_quarantine_retirement_name(&path) => {
                         retired.insert(path);
                     }
+                    Some(_) => warn!(
+                        path = ?marker,
+                        "ignoring mission retirement marker whose filename does not match mission_path"
+                    ),
                     None => warn!(
                         path = ?marker,
                         "ignoring mission retirement marker without a valid mission_path"
@@ -1472,6 +1477,7 @@ impl HybridStore {
         reason: &'static str,
     ) {
         let mut withdrawn = 0usize;
+        let mut failed = 0usize;
         for name in mission_quarantine_escalation_names(path) {
             if !published.contains(&name) {
                 continue;
@@ -1479,20 +1485,30 @@ impl HybridStore {
             let stale = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
             match ws.delete(&stale).await {
                 Ok(()) => withdrawn += 1,
-                Err(error) => warn!(
-                    path = ?stale,
-                    %error,
-                    "could not withdraw mission quarantine evidence for a retired record"
-                ),
+                Err(error) => {
+                    failed += 1;
+                    warn!(
+                        path = ?stale,
+                        %error,
+                        "could not withdraw mission quarantine evidence for a retired record"
+                    );
+                }
             }
         }
-        if withdrawn > 0 {
+        if failed > 0 {
+            warn!(
+                path = ?path,
+                reason,
+                withdrawn,
+                failed,
+                "mission record is retired; quarantine cleanup incomplete"
+            );
+        } else if withdrawn > 0 {
             warn!(
                 path = ?path,
                 reason,
                 documents = withdrawn,
-                "mission record is retired; quarantine alert and tally withdrawn, \
-                 the record stays dropped"
+                "mission record is retired; outstanding quarantine diagnostics withdrawn"
             );
         } else {
             info!(
@@ -1503,17 +1519,18 @@ impl HybridStore {
         }
     }
 
-    /// Withdraw the retirement marker for a record that loads again (WI#1185).
+    /// Only withdraw a decision validated for the record that loaded. A
+    /// matching filename alone does not establish which record it retires.
     async fn withdraw_mission_retirement(
         &self,
         ws: &Workspace,
         path: &str,
-        published: &HashSet<String>,
+        retired: &HashSet<String>,
     ) {
-        let name = mission_quarantine_retirement_name(path);
-        if !published.contains(&name) {
+        if !retired.contains(path) {
             return;
         }
+        let name = mission_quarantine_retirement_name(path);
         let stale = format!("{MISSION_QUARANTINE_ALERT_DIR}/{name}");
         match ws.delete(&stale).await {
             Ok(()) => info!(
@@ -1750,8 +1767,14 @@ impl HybridStore {
 
         for (path, _, mission) in stale_candidates {
             let mission_id = mission.id;
-            self.mark_mission_recovery_pending(&path, &published_alerts, &retired, "superseded")
-                .await;
+            self.mark_mission_recovery_pending(
+                ws,
+                &path,
+                &published_alerts,
+                &retired,
+                "superseded",
+            )
+            .await;
             if self.cleanup_stale_mission(ws, &path, mission).await?
                 && let Some(paths) = discovered_paths.get_mut(&mission_id)
             {
@@ -1767,6 +1790,7 @@ impl HybridStore {
                     dropped += 1;
                     warn!(%path, "skipping mission whose webhook secret could not be loaded");
                     self.mark_mission_recovery_pending(
+                        ws,
                         &path,
                         &published_alerts,
                         &retired,
@@ -1804,8 +1828,7 @@ impl HybridStore {
             // A retired record that loads again is no longer retired: the
             // marker must not silently suppress a future quarantine of the
             // same path (WI#1185).
-            self.withdraw_mission_retirement(ws, &path, &published_alerts)
-                .await;
+            self.withdraw_mission_retirement(ws, &path, &retired).await;
         }
         if dropped > 0 {
             // WI#930/WI#963: a dropped mission keeps no schedule, so its work
@@ -4741,14 +4764,60 @@ mod tests {
     }
 
     #[cfg(feature = "libsql")]
+    fn retirement_marker_path(path: &str) -> String {
+        format!(
+            "{MISSION_QUARANTINE_ALERT_DIR}/{}",
+            mission_quarantine_retirement_name(path)
+        )
+    }
+
+    #[cfg(feature = "libsql")]
+    async fn scan_missions(workspace: &Arc<Workspace>, expected_drops: usize) -> HybridStore {
+        let store = HybridStore::new(Some(Arc::clone(workspace)));
+        assert_eq!(
+            store.load_missions_from_projects(workspace).await.unwrap(),
+            expected_drops
+        );
+        store
+    }
+
+    #[cfg(feature = "libsql")]
+    async fn assert_quarantine_boots(workspace: &Workspace, path: &str, boots: u64) {
+        let alert = workspace
+            .read_primary(&mission_quarantine_alert_path(path))
+            .await
+            .unwrap();
+        let alert: MissionQuarantineAlert = serde_json::from_str(&alert.content).unwrap();
+        assert_eq!(alert.kind, "mission.quarantined");
+        assert_eq!(alert.mission_path, path);
+        assert_eq!(alert.boots_quarantined, boots);
+        let tally = workspace
+            .read_primary(&mission_quarantine_tally_path(path))
+            .await
+            .unwrap();
+        assert_eq!(
+            mission_quarantine_tally(&tally.content).unwrap().boots,
+            boots
+        );
+    }
+
+    #[cfg(feature = "libsql")]
+    async fn assert_quarantine_cleared(workspace: &Workspace, path: &str) {
+        for stale in [
+            mission_quarantine_alert_path(path),
+            mission_quarantine_tally_path(path),
+        ] {
+            assert!(
+                !workspace.exists(&stale).await.unwrap(),
+                "left behind {stale}"
+            );
+        }
+    }
+
+    #[cfg(feature = "libsql")]
     #[tokio::test]
     #[traced_test]
     async fn retired_quarantined_mission_stops_escalating_and_keeps_its_backup() {
-        // WI#1185: a record whose identity, owner and cadence cannot be
-        // confirmed cannot be repaired, and until now it had no way to stop
-        // escalating — the alert and tally were withdrawn only by paths that
-        // actually load. Retiring it must keep the record dropped and its
-        // quarantine copy intact, while withdrawing the escalation.
         let (db, _temp_dir) = crate::testing::test_db().await;
         let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-retired", db));
         let store = HybridStore::new(Some(Arc::clone(&workspace)));
@@ -4768,42 +4837,24 @@ mod tests {
             &mission.name,
             mission.id,
         );
-        let good = workspace
-            .read_primary(&path)
-            .await
-            .expect("read mission")
-            .content;
+        let good = workspace.read_primary(&path).await.unwrap().content;
         let mut raw: serde_json::Value = serde_json::from_str(&good).expect("mission json");
         raw["cadence"] = serde_json::json!("not-a-cadence");
-        workspace
-            .write(&path, &raw.to_string())
-            .await
-            .expect("corrupt mission");
+        let broken = raw.to_string();
+        workspace.write(&path, &broken).await.unwrap();
 
         // Two boots over the same bytes publish an alert and advance the tally.
         for _ in 0..2 {
-            let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
-            reloaded
-                .load_state_from_workspace()
-                .await
-                .expect("reload engine state");
+            scan_missions(&workspace, 1).await;
         }
-        let alert_path = mission_quarantine_alert_path(&path);
-        let tally_path = mission_quarantine_tally_path(&path);
-        assert!(
-            workspace.exists(&alert_path).await.expect("exists"),
-            "the unrepaired record must escalate before it is retired"
-        );
+        assert_quarantine_boots(&workspace, &path, 2).await;
 
-        let marker_path = format!(
-            "{MISSION_QUARANTINE_ALERT_DIR}/{}",
-            mission_quarantine_retirement_name(&path)
-        );
+        let marker_path = retirement_marker_path(&path);
         workspace
             .write(
                 &marker_path,
                 &serde_json::json!({
-                    "mission_path": path,
+                    "mission_path": format!("/{path}/"),
                     "decision": "retired: identity and cadence unconfirmable",
                 })
                 .to_string(),
@@ -4811,35 +4862,14 @@ mod tests {
             .await
             .expect("write retirement marker");
 
-        let retired = HybridStore::new(Some(Arc::clone(&workspace)));
-        retired
-            .load_state_from_workspace()
-            .await
-            .expect("reload engine state");
-
-        assert!(
-            retired
-                .load_mission(mission.id)
-                .await
-                .expect("load mission")
-                .is_none(),
-            "a retired record stays dropped"
-        );
-        for withdrawn in [&alert_path, &tally_path] {
-            assert!(
-                !workspace.exists(withdrawn).await.expect("exists"),
-                "{withdrawn} must be withdrawn for a retired record"
-            );
+        // Both withdrawal and the next boot still count the dropped record.
+        for _ in 0..2 {
+            let retired = scan_missions(&workspace, 1).await;
+            assert!(retired.load_mission(mission.id).await.unwrap().is_none());
+            assert_quarantine_cleared(&workspace, &path).await;
+            assert!(workspace.exists(&marker_path).await.unwrap());
+            assert_eq!(quarantined_copies(&workspace, &path).await.len(), 1);
         }
-        assert!(
-            workspace.exists(&marker_path).await.expect("exists"),
-            "the retirement decision itself stays on record"
-        );
-        assert_eq!(
-            quarantined_copies(&workspace, &path).await.len(),
-            1,
-            "retirement must never delete the quarantine copy"
-        );
 
         // A repaired record that loads again withdraws its own retirement, so a
         // later breakage of the same path is not silently suppressed.
@@ -4862,6 +4892,11 @@ mod tests {
             "a record that loads again is no longer retired"
         );
 
+        // Even the same bad bytes start a new incident after recovery.
+        workspace.write(&path, &broken).await.unwrap();
+        scan_missions(&workspace, 1).await;
+        assert_quarantine_boots(&workspace, &path, 1).await;
+
         logs_assert(|lines: &[&str]| {
             assert_logged_at(
                 lines,
@@ -4873,7 +4908,7 @@ mod tests {
                     "documents=2",
                 ],
             )?;
-            assert_logged_count(lines, "WARN", "mission record quarantined again", 2)?;
+            assert_logged_count(lines, "WARN", "mission record quarantined again", 3)?;
             assert_no_log_carries_at_or_above(lines, "not-a-cadence", "WARN")?;
             assert_no_log_carries_at_or_above(lines, "private goal text", "WARN")
         });
@@ -4882,104 +4917,198 @@ mod tests {
     #[cfg(feature = "libsql")]
     #[tokio::test]
     #[traced_test]
-    async fn malformed_retirement_marker_keeps_the_quarantine_escalating() {
-        // WI#1185: retirement is an operator decision, so a marker the engine
-        // cannot trust must never suppress a quarantine. The record keeps its
-        // alert, its tally and its escalation.
+    async fn stray_retirement_markers_do_not_suppress_alerts_and_survive_recovery() {
         let (db, _temp_dir) = crate::testing::test_db().await;
         let workspace = Arc::new(Workspace::new_with_db("mission-quarantine-unretired", db));
-        let store = HybridStore::new(Some(Arc::clone(&workspace)));
-        let project = Project::new("test-user", "unretired project", "test");
-        let mission = Mission::new(
-            project.id,
-            "test-user",
-            "safetylayer-watch",
-            "keep watching",
-            lunarwing_engine::MissionCadence::Manual,
-        );
-        store.save_project(&project).await.expect("save project");
-        store.save_mission(&mission).await.expect("save mission");
+        let a = "engine/projects/p/missions/a/mission.json";
+        let b = "engine/projects/p/missions/b/mission.json";
+        workspace.write(a, "{").await.unwrap();
+        workspace.write(b, "{").await.unwrap();
+        scan_missions(&workspace, 2).await;
+        assert_quarantine_boots(&workspace, b, 1).await;
 
-        let path = mission_path(
-            &store.project_slug(project.id).await,
-            &mission.name,
-            mission.id,
-        );
-        let mut raw: serde_json::Value = serde_json::from_str(
-            &workspace
-                .read_primary(&path)
-                .await
-                .expect("read mission")
-                .content,
-        )
-        .expect("mission json");
-        raw["cadence"] = serde_json::json!("not-a-cadence");
+        // All three misnamed files point to B. Loading A must preserve the
+        // one bearing A's name. Loading B must preserve its malformed marker.
+        let body = serde_json::json!({"mission_path": b, "note": "private decision"}).to_string();
+        let markers = [
+            (retirement_marker_path(a), body.as_str()),
+            (format!("{}.bak", retirement_marker_path(b)), body.as_str()),
+            (
+                format!("{MISSION_QUARANTINE_ALERT_DIR}/retired-draft"),
+                body.as_str(),
+            ),
+            (retirement_marker_path(b), "{ this is not json"),
+        ];
+        for (name, content) in &markers {
+            workspace.write(name, content).await.unwrap();
+        }
         workspace
-            .write(&path, &raw.to_string())
+            .write(a, &baseline_mission_value().to_string())
             .await
-            .expect("corrupt mission");
-
-        // A marker that retires some other path, under this record's own name.
-        let marker_path = format!(
-            "{MISSION_QUARANTINE_ALERT_DIR}/{}",
-            mission_quarantine_retirement_name(&path)
-        );
+            .unwrap();
+        scan_missions(&workspace, 1).await;
+        assert_quarantine_boots(&workspace, b, 2).await;
+        assert_quarantine_cleared(&workspace, a).await;
         workspace
-            .write(
-                &marker_path,
-                &serde_json::json!({"mission_path": "engine/projects/p/missions/m/mission.json"})
-                    .to_string(),
-            )
+            .write(b, &baseline_mission_value().to_string())
             .await
-            .expect("write unrelated retirement marker");
+            .unwrap();
+        scan_missions(&workspace, 0).await;
+        assert_quarantine_cleared(&workspace, b).await;
+        for (name, content) in &markers {
+            assert_eq!(
+                workspace.read_primary(name).await.unwrap().content,
+                *content
+            );
+        }
 
-        let reloaded = HybridStore::new(Some(Arc::clone(&workspace)));
-        reloaded
-            .load_state_from_workspace()
-            .await
-            .expect("reload engine state");
-
-        let alert: serde_json::Value = serde_json::from_str(
-            &workspace
-                .read_primary(&mission_quarantine_alert_path(&path))
-                .await
-                .expect("read alert")
-                .content,
-        )
-        .expect("alert json");
-        assert_eq!(alert["kind"], "mission.quarantined");
-        assert_eq!(alert["mission_path"], path.as_str());
-        assert_eq!(alert["boots_quarantined"], 1);
-
-        // An unparseable marker is reported and ignored the same way.
-        workspace
-            .write(&marker_path, "{ this is not json")
-            .await
-            .expect("write malformed retirement marker");
-        let second = HybridStore::new(Some(Arc::clone(&workspace)));
-        second
-            .load_state_from_workspace()
-            .await
-            .expect("reload engine state");
-        let alert: serde_json::Value = serde_json::from_str(
-            &workspace
-                .read_primary(&mission_quarantine_alert_path(&path))
-                .await
-                .expect("read alert")
-                .content,
-        )
-        .expect("alert json");
-        assert_eq!(alert["kind"], "mission.quarantined");
-        assert_eq!(alert["boots_quarantined"], 2);
+        workspace.write(b, "{}").await.unwrap();
+        scan_missions(&workspace, 1).await;
+        assert_quarantine_boots(&workspace, b, 1).await;
+        assert_eq!(quarantined_copies(&workspace, b).await.len(), 2);
 
         logs_assert(|lines: &[&str]| {
-            // The unrelated marker names a valid record path, so it retires
-            // nothing here and is not reported; only the malformed one is.
             assert_logged_count(
                 lines,
                 "WARN",
                 "ignoring mission retirement marker without a valid mission_path",
-                1,
+                3,
+            )?;
+            assert_no_log_carries_at_or_above(lines, "private decision", "DEBUG")
+        });
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn retired_partial_repairs_clear_both_quarantine_and_pending_diagnostics() {
+        // The older path loses duplicate selection. The winner cannot hydrate
+        // its webhook. Neither path may lose its marker or quarantine copy.
+        let older = "engine/projects/p/missions/old/mission.json";
+        let newer = "engine/projects/p/missions/new/mission.json";
+        let mut mission = Mission::new(
+            ProjectId::new(),
+            "user",
+            "watch",
+            "goal",
+            MissionCadence::Manual,
+        );
+        let manual = serde_json::to_string(&mission).unwrap();
+        mission.updated_at += chrono::Duration::seconds(1);
+        let mut webhook = serde_json::to_value(&mission).unwrap();
+        let unavailable = format!("{}missing", HybridStore::mission_secret_prefix(mission.id));
+        webhook["cadence"] = serde_json::json!({
+            "Webhook": {"path": "hook", "secret_ref": unavailable}
+        });
+        let webhook = webhook.to_string();
+
+        for start_pending in [false, true] {
+            let (db, _temp_dir) = crate::testing::test_db().await;
+            let workspace = Arc::new(Workspace::new_with_db("retired-partial", db));
+            for path in [older, newer] {
+                workspace.write(path, "{").await.unwrap();
+            }
+            scan_missions(&workspace, 2).await;
+            for path in [older, newer] {
+                assert_quarantine_boots(&workspace, path, 1).await;
+            }
+            if start_pending {
+                workspace.write(older, &manual).await.unwrap();
+                workspace.write(newer, &webhook).await.unwrap();
+                scan_missions(&workspace, 1).await;
+                for (path, reason) in [(older, "superseded"), (newer, "hydration_failed")] {
+                    let doc = workspace
+                        .read_primary(&mission_quarantine_alert_path(path))
+                        .await
+                        .unwrap();
+                    let alert: serde_json::Value = serde_json::from_str(&doc.content).unwrap();
+                    assert_eq!(alert["kind"], "mission.recovery_pending");
+                    assert_eq!(alert["reason"], reason);
+                    let tally = mission_quarantine_tally_path(path);
+                    assert!(workspace.exists(&tally).await.unwrap());
+                }
+            }
+
+            // Recreate the superseded path if the unretired scan removed it.
+            for (path, content) in [(older, &manual), (newer, &webhook)] {
+                workspace.write(path, content).await.unwrap();
+                let marker = serde_json::json!({"mission_path": path});
+                workspace
+                    .write(&retirement_marker_path(path), &marker.to_string())
+                    .await
+                    .unwrap();
+            }
+            let store = scan_missions(&workspace, 1).await;
+            assert!(store.load_mission(mission.id).await.unwrap().is_none());
+            assert!(!workspace.exists(older).await.unwrap());
+            assert!(workspace.exists(newer).await.unwrap());
+            for path in [older, newer] {
+                assert_quarantine_cleared(&workspace, path).await;
+                let marker = retirement_marker_path(path);
+                assert!(workspace.exists(&marker).await.unwrap());
+                let backup = unparseable_mission_copy_path(path, "{");
+                assert_eq!(workspace.read_primary(&backup).await.unwrap().content, "{");
+            }
+        }
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    #[traced_test]
+    async fn retired_mission_reports_incomplete_cleanup_and_retries_remaining_document() {
+        let db = crate::testing::FaultInjectingTestDb::new().await;
+        let workspace = Arc::new(Workspace::new_with_db("retired-delete", db.database()));
+        let path = "engine/projects/p/missions/watch/mission.json";
+        let alert = mission_quarantine_alert_path(path);
+        let tally = mission_quarantine_tally_path(path);
+        let marker = retirement_marker_path(path);
+        workspace.write(path, "{").await.unwrap();
+        scan_missions(&workspace, 1).await;
+        assert_quarantine_boots(&workspace, path, 1).await;
+        workspace
+            .write(
+                &marker,
+                &serde_json::json!({"mission_path": path}).to_string(),
+            )
+            .await
+            .unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER keep_alert BEFORE DELETE ON memory_documents
+             WHEN OLD.path = '{alert}'
+             BEGIN SELECT RAISE(FAIL, 'injected alert delete failure'); END;"
+        ))
+        .await;
+
+        scan_missions(&workspace, 1).await;
+        assert!(workspace.exists(&alert).await.unwrap());
+        assert!(!workspace.exists(&tally).await.unwrap());
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &["could not withdraw mission quarantine evidence", &alert],
+            )?;
+            assert_logged_at(
+                lines,
+                "WARN",
+                &[
+                    "quarantine cleanup incomplete",
+                    path,
+                    "withdrawn=1",
+                    "failed=1",
+                ],
+            )?;
+            assert_logged_count(lines, "WARN", "diagnostics withdrawn", 0)
+        });
+
+        db.execute_batch("DROP TRIGGER keep_alert;").await;
+        scan_missions(&workspace, 1).await;
+        assert_quarantine_cleared(&workspace, path).await;
+        assert!(workspace.exists(&marker).await.unwrap());
+        logs_assert(|lines: &[&str]| {
+            assert_logged_at(
+                lines,
+                "WARN",
+                &["diagnostics withdrawn", path, "documents=1"],
             )
         });
     }

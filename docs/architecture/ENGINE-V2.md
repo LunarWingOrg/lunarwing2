@@ -1015,44 +1015,45 @@ memory CLI only after verifying that the daemon's primary workspace owner
 is `default` and the CLI targets the same database. A named owner requires
 an authorized operator path for that workspace.
 
-The engine withdraws the alert and tally only after the record at the
-**original path** is selected among duplicates, successfully hydrated and
-loaded. A successful parse alone is insufficient. Moving or deleting the
-original leaves the alert and tally in place. Recovery retains the backup.
+Without a valid retirement marker, the engine withdraws the alert and tally
+only after the record at the **original path** wins duplicate selection,
+passes webhook hydration and loads. A successful parse alone is insufficient.
+Moving or deleting the original leaves the alert and tally in place.
+Recovery retains the backup.
 
-**Retiring a record instead of repairing it.** A record whose identity, owner
-or intended cadence cannot be confirmed from trusted history cannot be
-repaired, and it used to have no way to stop escalating: only a path that
-loads withdraws its own alert and tally. An operator retires such a record by
-writing `retired-<digest16>.json` next to its alert, with at least
-`{"mission_path": "<the record path from the alert>"}`. Any other field is
-ignored, and nothing in the marker is logged, so the decision can carry its
-own notes. On the next boot the engine:
+**Retiring a record instead of repairing it.** Retirement stops escalation.
+It does not disable a mission: a record that loads again can run. The
+operator writes `retired-<digest16>.json` next to the alert with
+`{"mission_path": "<the record path from the alert>"}`. The engine ignores
+extra fields and does not log the marker contents.
 
-- keeps dropping the record — retirement is a decision about the record, never
-  a licence to invent one — and never deletes the quarantine copy;
-- withdraws the standing alert and tally for that path and publishes no new
-  one, so the tally stops advancing and the escalation line stops repeating;
-- withdraws the marker itself if the record at that path later loads, so a
-  later breakage of the same path is not silently suppressed.
+The normalized `mission_path` must be
+`engine/projects/{project}/missions/{mission}/mission.json`. The filename
+must match that path's digest exactly. The engine warns about unreadable,
+malformed or misnamed markers, including another record's filename and
+`.bak` copies. It ignores them and leaves them in place even on recovery.
 
-Only a path the boot scan really reads is honoured —
-`engine/projects/{project}/missions/{mission}/mission.json` after path
-normalization. A marker naming anything else, or one that cannot be read or
-parsed, is reported and ignored: the record keeps its quarantine. Retirement
-does not silence the boot-level "mission records were dropped" WARN, which
-still counts the record. See
-[retiring a record](#retiring-a-quarantined-mission-record-operator-procedure).
+When the engine reads a retired record at boot, it keeps the backup.
+Parse and webhook hydration failures still count toward the boot warning.
+Superseded duplicates still undergo normal stale-record cleanup. In all
+three cases the engine withdraws any quarantine or pending alert and the
+tally, keeps the marker and publishes no new alert for that path.
+
+If the record at that path loads, the engine withdraws its validated marker
+along with any alert and tally. After successful cleanup, a new failure
+starts at one boot. A missing original cannot trigger cleanup. See the
+[retirement procedure](#retiring-a-quarantined-mission-record-operator-procedure).
 
 The alert is deduplicated by content through the tally: a record whose bytes
 change restarts at one boot, and unchanged bytes advance. Once unchanged bytes
 reach eight consecutive boots, one escalated WARN states that no repair has
 happened. An unexpected tally read error preserves prior evidence; malformed
-timestamps cannot be copied into the next alert. A parseable replacement that
-loses duplicate selection or fails webhook hydration leaves a
-`mission.recovery_pending` alert with the record path and a fixed reason
-(`superseded` or `hydration_failed`). Every step is best-effort: a failed tally
-read or write, alert publish or withdrawal warns and never fails the boot.
+timestamps cannot be copied into the next alert. Without retirement, a
+parseable replacement that loses duplicate selection or fails webhook
+hydration leaves a `mission.recovery_pending` alert with the record path and
+a fixed reason (`superseded` or `hydration_failed`). Every step is best-effort:
+a failed tally read or write, alert publish or withdrawal warns and never
+fails the boot.
 
 The `mission.quarantined` alert also includes `absent_required_fields`. For a
 JSON object, the alert and parse WARN list every required top-level `Mission`
@@ -1185,21 +1186,22 @@ for cron missions.
 3. **Preserve the evidence.** Verify that the copy at `quarantine_path`
    matches the original and retain it. If the copy failed, `quarantine_path`
    can be null. Securely save the exact original bytes before any change.
-   For an approved retirement, record the decision and the disposition of
-   the original, alert and tally. Moving or deleting the original leaves both
-   runtime documents in place. Keep the backup and skip the repair steps.
+   For an approved retirement, follow the
+   [retirement procedure](#retiring-a-quarantined-mission-record-operator-procedure)
+   and skip the repair steps.
 4. **Repair in place.** Confirm the intended mission ID, owner, project and
    cadence from trusted history. Stop if any are uncertain. Guessing `Manual`
    can leave scheduled work disabled. Correct the invalid values, supply all
    keys in `absent_required_fields` and validate the whole document. Re-read
    the original and stop if its path or content has changed. Replace it at
    the original `mission_path` and verify the saved content there.
-5. **Verify recovery on a controlled reload.** The engine withdraws the alert
-   and tally only after the original path wins duplicate selection, hydrates
-   successfully and enters the loaded set. Verify the intended identity and
-   cadence, no repeat drop for that path, removal of both runtime documents
-   and retention of the backup. A `mission.recovery_pending` alert means
-   selection or hydration failed despite a clean parse.
+5. **Verify recovery on a controlled reload.** Confirm the original path
+   wins duplicate selection, hydrates successfully and loads with the intended
+   identity and cadence. Check for repeat drops, verify removal of the alert,
+   tally and any valid retirement marker, and confirm the backup remains.
+   A `mission.recovery_pending` alert reports a selection or hydration failure
+   despite a clean parse. Retirement can also clear these diagnostics, so
+   their absence alone cannot establish recovery.
 
 ### Retiring a quarantined mission record (operator procedure)
 
@@ -1215,28 +1217,34 @@ that it is stopped.
 2. **Record the decision outside the workspace** — who decided, when, and why
    the mission is not being repaired. The marker is not a substitute for that
    record.
-3. **Preserve the evidence.** Verify that the copy at `quarantine_path` matches
-   the original and retain it. Retirement never deletes it. Leave the original
-   record in place unless its removal is separately approved: a retired record
-   that is deleted stops being counted, and the engine cannot distinguish that
-   from an accidental loss.
+3. **Preserve the evidence.** Match the original path, byte count and digest
+   to the alert as in step 2 of the repair procedure. Verify and retain the
+   copy at `quarantine_path`. If the copy failed, securely save the exact
+   original bytes before proceeding. Leave the original in place unless its
+   removal is separately approved. A missing record stops being counted and
+   the engine cannot apply the marker to it.
 4. **Write the marker** at
    `engine/.runtime/mission-quarantine/retired-<digest16>.json` in the daemon's
-   primary workspace, where `<digest16>` is the alert file name's suffix, with
-   at least `{"mission_path": "<the alert's mission_path>"}`. Copy `mission_path`
-   from the alert rather than retyping it. The value must name exactly
-   `engine/projects/{project}/missions/{mission}/mission.json`; anything else is
-   reported and ignored. Only `mission_path` is read, so extra fields are safe.
+   primary workspace. Replace only `alert-` with `retired-` in the alert's
+   filename, keeping the same 16 hex digits and `.json` extension. Copy
+   `mission_path` from that same alert into
+   `{"mission_path": "<the alert's mission_path>"}`. A mismatch or extra
+   filename suffix invalidates the marker.
    This path is under `engine/**`, so the web memory write route and agent tools
    cannot write it: use the memory CLI after the step-1 owner check, or an
    authorized operator path for a named owner.
-5. **Verify on a controlled reload.** The boot must log `mission record is
-   retired` naming the path, the alert and tally must be gone, the retirement
-   marker must remain, the quarantine copy must remain, and the record must
-   still be dropped. A `mission.quarantined` alert that survives means the
-   marker was ignored — check `mission_path` and the workspace owner.
+5. **Verify on a controlled reload.** For a still-broken record, confirm the
+   drop and the `mission record is retired` log for the exact path. Verify the
+   marker and quarantine copy remain. Check the alert and tally separately:
+   both should be gone. Either can survive a failed delete even when the
+   engine accepted the marker. Check for `quarantine cleanup incomplete` and
+   the path-specific errors, then verify the workspace owner, filename and
+   `mission_path`. After resolving any errors, verify cleanup on the next
+   authorized reload. A superseded record may already have been removed;
+   review any remaining diagnostics manually if the path is gone.
 6. **Undo a retirement** by deleting the marker. If the record at that path
-   loads again, the engine deletes the marker itself.
+   loads again, the engine attempts to delete the marker itself. Check for
+   withdrawal errors: a surviving valid marker can suppress a later quarantine.
 
 ### What a restart may safely resume (WI#1215)
 
