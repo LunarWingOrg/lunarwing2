@@ -55,7 +55,8 @@ pub use types::event::{EventId, EventKind, ThreadEvent};
 pub use types::memory::{DocId, DocType, MemoryDoc};
 pub use types::message::{ActionImages, MessageRole, ThreadMessage, TransientContentPart};
 pub use types::mission::{
-    Mission, MissionCadence, MissionId, MissionRetryPolicy, MissionStatus, usable_webhook_secret,
+    Mission, MissionCadence, MissionFireSettlement, MissionFireTerminal, MissionId,
+    MissionRetryPolicy, MissionStatus, usable_webhook_secret,
 };
 pub use types::project::{Project, ProjectId};
 pub use types::provenance::Provenance;
