@@ -638,24 +638,11 @@ write_worker_task_runtime_env() {
   printf '%s\n' "$target"
 }
 
-# WI#1336: digest of a lane's optional operator override env file
-# (<tenant>/env/<worker>.env), for folding into a container's launch contract.
-# Every lane passes that file to the container with --env-file (task side,
-# prepare_worker_task_launch) or EnvironmentFile= (bridge side,
-# render_worker_quadlet / the imperative create paths), yet the reuse contract
-# hashed only lunarwing.env, so an override-only edit — configure-pebble
-# --model writes PEBBLE_MODEL into pebble.env — left both containers running
-# with the old environment and the documented "restart the pebble worker to
-# pick up new config" recovery did not work (F1, fleetfoot run 889).
-# The read is tenant-side (_snapshot_tenant_env / tenant_cat), never a root
-# open of the tenant-writable path (WI#390). A missing override file is not an
-# error: the lane simply runs without one, and an unreadable one digests as
-# absent so a start is never refused by the contract alone.
+# Hash the optional override for the task and bridge launch contracts (#1321 F1).
+# Read as the tenant (WI#390). The command substitution contains the snapshot
+# helper's fatal exit so a failed read omits only the digest. Staging the task
+# environment still requires a readable snapshot of any configured override.
 # Usage: _worker_override_env_digest <tenant> <worker>
-# The whole read runs in a command substitution so _snapshot_tenant_env's die
-# (which is an `exit 1`) cannot abort the caller's tenant start: an override
-# file that cannot be read as the tenant degrades to "no digest", which leaves
-# the reuse decision to the rest of the contract rather than refusing the lane.
 _worker_override_env_digest() {
   local name="$1" worker="$2" override_env
   override_env="$(tenant_env_dir "$name")/${worker}.env"

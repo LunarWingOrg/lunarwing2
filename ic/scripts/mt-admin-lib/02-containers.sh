@@ -231,17 +231,9 @@ _ensure_tenant_image() {
 # pre-WI#424 containers always recreate; an inspect failure alone forces no extra
 # recreate beyond that migration.
 #
-# WI#1336: the lane's optional operator override env file is part of the
-# contract too. Every lane hands <tenant>/env/<worker>.env to its containers
-# (--env-file on the task side, EnvironmentFile= on the bridge side) but the
-# reuse decision hashed only lunarwing.env, so an override-only edit —
-# configure-pebble --model writes PEBBLE_MODEL into pebble.env — recreated
-# neither container and the documented "restart the pebble worker to pick up
-# new config" recovery silently kept the old environment (F1, fleetfoot run
-# 889; the run had to `podman rm -f` both containers by hand). Folding the
-# override digest in here covers every lane at once, because they all resolve
-# their contract through this function; the worker name is derived from the
-# image ref, which is the lane's own identity in this contract.
+# WI#1321 F1: configure-pebble --model changes pebble.env without changing
+# lunarwing.env or the image. Derive the lane from its worker image ref so
+# both task and bridge pick up override-only edits on the next start.
 # Usage: _worker_launch_contract <tenant> <image-ref> [<base-contract>]
 _worker_launch_contract() {
   local name="$1" image="$2" base="${3:-}" image_id worker override

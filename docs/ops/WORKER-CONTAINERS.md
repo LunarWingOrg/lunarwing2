@@ -5339,27 +5339,27 @@ sudo ic/scripts/lunarwing-mt-admin.sh restart-tenant <tenant>  # logs "config ch
 
 Rollout note: the first `start-tenant` after upgrading mt-admin to this version recreates every worker container once, because the stored contract hash gains the image segment. The replaced image stays in the tenant store until the next rebuild's prune. `ic/scripts/tests/test-mt-admin-worker-image-contract.sh` pins the behaviour for all five lanes on both paths.
 
-**Override env files are part of the contract (WI#1336).** Every lane hands
-its optional operator override file `<tenant>/env/<worker>.env` to the
-containers (`--env-file` on the task side via `prepare_worker_task_launch`,
-`EnvironmentFile=` on the bridge side via `render_worker_quadlet` and the
-imperative create paths), but the reuse decision used to hash only
-`lunarwing.env`. An override-only edit therefore recreated neither container,
-so `configure-pebble --model` — which writes `PEBBLE_MODEL` into `pebble.env` —
-never took effect through the `restart-worker` / `restart-tenant` recovery the
-command itself prints, and the bridge kept serving the entrypoint default
-(fleetfoot run 889, finding F1; that run had to `podman rm -f` both containers
-by hand). `_worker_launch_contract` now folds the override file's digest into
-the contract, read tenant-side (`_worker_override_env_digest`, never a root open
-of the tenant-writable path — WI#390), so `start-tenant` and `restart-tenant`
-force-recreate the pair and the new value actually reaches the containers.
-Because all six lanes resolve their contract through that one function, the fix
-covers `pebble`, `opencode`, `opencode2`, `kimi` and `lunardepth` at once. An
-absent override file contributes nothing (pre-existing tenants keep their old
-contract shape), and an unreadable one degrades to no digest rather than
-refusing the lane. The digest is over content, not mtime, so rewriting
-byte-identical content does not churn the containers.
-`ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh` pins this.
+**Override env files are part of the contract (#1321 F1).** All five lanes
+(`pebble`, `opencode`, `opencode2`, `kimi` and `lunardepth`) use a digest of
+the optional `<tenant>/env/<worker>.env` file to decide whether to reuse
+the task and bridge. On OpenRC and systemd, adding, changing or removing a
+readable override causes mt-admin to recreate both containers on the next
+worker start. On the first start after this upgrade, mt-admin also recreates
+an existing pair with a readable override as the stored contract gains the
+digest. Rewriting identical bytes leaves the digest unchanged.
+
+For example, `configure-pebble --model` writes `PEBBLE_MODEL` to `pebble.env`.
+When the bridge container exists, the command prints `stop-tenant <tenant>`
+followed by `start-tenant <tenant>`. The `restart-worker <tenant> pebble`
+used in the fleetfoot rehearsal also checks the contract on start. A model
+change alone now triggers replacement, even with the same image.
+
+`_worker_override_env_digest` reads a snapshot as the tenant (WI#390).
+If the file is absent or the read fails, `_worker_launch_contract` omits
+the override digest. That fallback applies only to the digest calculation:
+`prepare_worker_task_launch` still needs a readable snapshot of a configured
+override to stage the task environment. A failed read there can stop setup.
+See `ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh`.
 
 **Upgrade rebuilds the containers (WI#796).** The image-ID contract only fires
 when a lane's starter reaches its recreate path, so a lane that soft-skipped or

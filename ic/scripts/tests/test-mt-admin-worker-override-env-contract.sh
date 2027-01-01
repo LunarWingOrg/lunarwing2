@@ -1,23 +1,16 @@
 #!/usr/bin/env bash
-# WI#1336: the operator override env file is part of a worker container's
-# launch contract.
+# shellcheck source-path=SCRIPTDIR
+# The operator override env file is part of a worker's launch contract.
 #
-# Every lane hands <tenant>/env/<worker>.env to its containers (--env-file on
-# the task side, EnvironmentFile= on the bridge side), but the reuse decision
-# used to hash only lunarwing.env. An override-only edit — configure-pebble
-# --model writes PEBBLE_MODEL into pebble.env — therefore recreated neither
-# container, so the documented "restart the pebble worker to pick up new
-# config" recovery silently kept the old environment (fleetfoot run 889,
-# finding F1; that run had to `podman rm -f` both containers by hand).
+# In #1321 F1, configure-pebble --model changed pebble.env but the reuse
+# decision missed the edit. Both containers kept their old environment.
 #
-# These checks pin the contract itself rather than any one lane's start path:
-#  1. an override-only edit changes the launch contract (so the container
-#     force-recreates and actually receives the new value),
-#  2. an unchanged override file leaves the contract stable (no needless
-#     recreate churn on every start),
-#  3. an absent override file contributes nothing (pre-existing tenants and
-#     lanes without overrides keep their old contract shape), and
-#  4. a non-worker image ref is never given an override digest.
+# These checks cover the shared launch contract:
+#  1. an override-only edit changes the contract,
+#  2. an unchanged override file leaves the contract stable,
+#  3. an absent override file contributes nothing,
+#  4. a non-worker image ref is never given an override digest, and
+#  5. a failed tenant read leaves the rest of the contract intact.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -104,19 +97,18 @@ for other_ref in lunarwing-vision:latest lunarwing-voice:latest some-other:lates
   esac
 done
 
-# ── an unreadable override file degrades to no digest, never a refusal ──────
-# _snapshot_tenant_env dies on an unreadable file; the digest helper must
-# contain that so a tenant start is not refused by the contract alone.
-command chmod 000 "$pebble_env"
-if unreadable="$(_worker_launch_contract alice lunarwing-worker-pebble:latest "base" 2>/dev/null)"; then
-  case "$unreadable" in
-    *override-env=*) fail "an unreadable override file must not yield a digest (got '$unreadable')" ;;
-    *) pass "an unreadable override file degrades to no digest" ;;
-  esac
+# Root can read mode-000 files. Fail the tenant read only in this command
+# substitution so the real snapshot handles the error and later reads work.
+if unreadable="$(
+  # shellcheck disable=SC2329  # Called indirectly by _snapshot_tenant_env.
+  tenant_cat() { return 1; }
+  _worker_launch_contract alice lunarwing-worker-pebble:latest "base"
+)"; then
+  assert_eq "$unreadable" "$no_override" \
+    "an unreadable override omits only the override digest"
 else
-  fail "an unreadable override file refused the contract (start must not be blocked)"
+  fail "a failed tenant read prevented launch contract calculation"
 fi
-command chmod 600 "$pebble_env"
 
 # ── other lanes resolve their override digest through the same choke point ──
 command rm -f -- "$pebble_env"
