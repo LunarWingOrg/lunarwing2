@@ -11,7 +11,14 @@ from unittest import mock
 
 from hermes_kawarimi import skills_mapper
 from hermes_kawarimi.mapper import map_agent
-from hermes_kawarimi.model import HermesAgentSnapshot, HermesSkill, HermesSkillFile, MappedAgent
+from hermes_kawarimi.model import (
+    SKILL_FILE_OVERSIZED,
+    SKILL_FILE_UNREADABLE,
+    HermesAgentSnapshot,
+    HermesSkill,
+    HermesSkillFile,
+    MappedAgent,
+)
 from hermes_kawarimi.skills_extract import extract_skills
 from hermes_kawarimi.skills_mapper import (
     MAX_KEYWORDS_PER_SKILL,
@@ -220,6 +227,54 @@ class SidecarTests(unittest.TestCase):
         row = map_skill(skill)
         self.assertIsNotNone(row)
         self.assertEqual(list(row.sidecars), ["scripts/x.py"])
+        self.assertEqual(row.skipped_sidecars, {})
+
+    def test_textless_sidecars_are_reported_not_silently_dropped(self) -> None:
+        """An empty file, a binary asset and an oversized file are three
+        different omissions; each must name itself and its reason."""
+        skill = _skill(
+            files=[
+                HermesSkillFile(rel_path="SKILL.md", content="raw", size=3),
+                HermesSkillFile(rel_path="assets/ok.txt", content="hi", size=2),
+                HermesSkillFile(rel_path="assets/empty.txt", content="", size=0),
+                HermesSkillFile(
+                    rel_path="assets/logo.png",
+                    content="",
+                    size=99,
+                    skipped_reason=SKILL_FILE_UNREADABLE,
+                ),
+                HermesSkillFile(
+                    rel_path="assets/big.bin",
+                    content="",
+                    size=3 * 1024 * 1024,
+                    skipped_reason=SKILL_FILE_OVERSIZED,
+                ),
+            ]
+        )
+        row = map_skill(skill)
+        self.assertIsNotNone(row)
+        self.assertEqual(list(row.sidecars), ["assets/ok.txt"])
+        self.assertEqual(
+            row.skipped_sidecars,
+            {
+                "assets/empty.txt": "empty (0 bytes)",
+                "assets/logo.png": "unreadable (99 bytes)",
+                "assets/big.bin": "oversized (3145728 bytes)",
+            },
+        )
+        note = next(w for w in row.warnings if "sidecar file(s) not installed" in w)
+        self.assertIn("3 sidecar file(s) not installed", note)
+        for path in ("assets/empty.txt", "assets/logo.png", "assets/big.bin"):
+            self.assertIn(path, note)
+        self.assertIn("unreadable", note)
+
+    def test_a_file_collected_without_a_reason_reads_as_empty(self) -> None:
+        """Rows built before ``skipped_reason`` existed must not read as text."""
+        row = map_skill(
+            _skill(files=[HermesSkillFile(rel_path="assets/x.txt", content="", size=0)])
+        )
+        self.assertIsNotNone(row)
+        self.assertEqual(row.skipped_sidecars, {"assets/x.txt": "empty (0 bytes)"})
 
 
 class MappingListTests(unittest.TestCase):

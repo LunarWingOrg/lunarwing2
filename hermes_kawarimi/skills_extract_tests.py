@@ -6,8 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hermes_kawarimi.model import HermesAgentSnapshot
-from hermes_kawarimi.skills_extract import extract_skills, parse_frontmatter
+from hermes_kawarimi.model import (
+    SKILL_FILE_EMPTY,
+    SKILL_FILE_OVERSIZED,
+    SKILL_FILE_UNREADABLE,
+    HermesAgentSnapshot,
+)
+from hermes_kawarimi.skills_extract import MAX_FILE_BYTES, extract_skills, parse_frontmatter
 
 SKILL_TEMPLATE = """---
 name: {name}
@@ -65,6 +70,24 @@ class SkillsExtractTests(unittest.TestCase):
             paths = {f.rel_path for f in skill.files}
             self.assertIn("scripts/run.py", paths)
             self.assertIn("references/api.md", paths)
+
+    def test_textless_files_record_why_they_have_no_text(self) -> None:
+        """Empty, binary and oversized are distinct omissions, not one "empty"."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            d = _write_skill(home / "skills", "tool", "tool")
+            (d / "assets").mkdir()
+            (d / "assets" / "ok.txt").write_text("text", encoding="utf-8")
+            (d / "assets" / "empty.txt").write_bytes(b"")
+            (d / "assets" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe\x00")
+            (d / "assets" / "big.bin").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+            snap = HermesAgentSnapshot(source_path=tmp)
+            extract_skills(home, snap)
+            reasons = {f.rel_path: f.skipped_reason for f in snap.skills[0].files}
+            self.assertEqual(reasons["assets/ok.txt"], "")
+            self.assertEqual(reasons["assets/empty.txt"], SKILL_FILE_EMPTY)
+            self.assertEqual(reasons["assets/logo.png"], SKILL_FILE_UNREADABLE)
+            self.assertEqual(reasons["assets/big.bin"], SKILL_FILE_OVERSIZED)
 
     def test_archived_dir_skipped_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
