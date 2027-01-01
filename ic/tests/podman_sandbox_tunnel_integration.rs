@@ -1849,6 +1849,21 @@ fn recovery_replacement_error(kill_error: &str, lookup_error: Option<String>) ->
     error
 }
 
+/// The per-run recovery decision for one kill/lookup pair. Replacement is
+/// credited only when the kill succeeded and the lookup that followed
+/// returned a healthy sidecar, so a restored lookup-only return fails the
+/// decision test below.
+fn recovery_replacement_outcome(
+    kill: Result<(), String>,
+    lookup: Result<String, String>,
+) -> Result<(), String> {
+    match (kill, lookup) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Err(kill_error), lookup) => Err(recovery_replacement_error(&kill_error, lookup.err())),
+        (Ok(()), Err(lookup_error)) => Err(lookup_error),
+    }
+}
+
 #[test]
 fn netbird_peer_status_requires_the_same_peer_block() {
     let ip: IpAddr = "100.64.0.2".parse().unwrap();
@@ -1876,6 +1891,39 @@ fn a_failed_kill_cannot_credit_recovery_replacement() {
     assert!(both.contains("cannot prove replacement"));
     assert!(both.contains("replacement lookup also failed"));
     assert!(both.contains("sidecar unavailable"));
+}
+
+/// Crucible's review 39689: the formatter test above still passes when the
+/// lane's lookup-only return is restored, so exercise the decision itself for
+/// all four kill/lookup pairs.
+#[test]
+fn recovery_replacement_outcome_credits_only_a_successful_kill_and_lookup() {
+    let kill_error = "podman kill failed: no such container".to_string();
+    let lookup_error = "sidecar unavailable".to_string();
+    let healthy = "container-id".to_string();
+
+    let credited = recovery_replacement_outcome(Ok(()), Ok(healthy.clone()));
+    assert_eq!(credited, Ok(()));
+
+    // The regression crucible flagged: a failed kill followed by a healthy
+    // lookup must fail, even though the lookup alone looks successful.
+    let kill_failed = recovery_replacement_outcome(Err(kill_error.clone()), Ok(healthy.clone()));
+    let kill_failed = kill_failed.expect_err("a failed kill must not credit replacement");
+    assert!(kill_failed.contains("cannot prove replacement"));
+    assert!(kill_failed.contains("no such container"));
+    assert!(!kill_failed.contains("replacement lookup also failed"));
+
+    let both_failed =
+        recovery_replacement_outcome(Err(kill_error.clone()), Err(lookup_error.clone()))
+            .expect_err("a failed kill and a failed lookup must not credit replacement");
+    assert!(both_failed.contains("cannot prove replacement"));
+    assert!(both_failed.contains("replacement lookup also failed"));
+    assert!(both_failed.contains("sidecar unavailable"));
+
+    let lookup_failed = recovery_replacement_outcome(Ok(()), Err(lookup_error.clone()))
+        .expect_err("a failed lookup must not credit replacement");
+    assert_eq!(lookup_failed, lookup_error);
+    assert!(!lookup_failed.contains("cannot prove replacement"));
 }
 
 #[test]
@@ -2600,14 +2648,7 @@ async fn tunnel_sidecar_netbird_live() {
         // A failed kill leaves the original sidecar healthy, so a healthy
         // lookup then proves nothing about replacement. Credit recovery only
         // when the kill succeeded and the replacement came back.
-        match (killed, recovered) {
-            (Ok(()), Ok(_)) => Ok(()),
-            (Err(error), recovered) => Err(recovery_replacement_error(
-                &error,
-                recovered.err().map(|error| error.to_string()),
-            )),
-            (Ok(()), Err(error)) => Err(error.to_string()),
-        }
+        recovery_replacement_outcome(killed, recovered.map_err(|error| error.to_string()))
     };
     with_lane_cleanup(exercise, async {
         primary.stop().await;
