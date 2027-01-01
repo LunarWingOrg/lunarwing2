@@ -817,7 +817,7 @@ class IsolationTest(_LibSqlTestCase):
             require_indexed_vectors=True,
         )
 
-    def _fts(self, owner: str) -> list[tuple]:
+    def _fts_hits(self, owner: str) -> list[tuple]:
         return self.rows(
             "SELECT d.user_id, d.path FROM memory_chunks_fts fts "
             "JOIN memory_chunks c ON c._rowid = fts.rowid "
@@ -827,7 +827,7 @@ class IsolationTest(_LibSqlTestCase):
             (owner,),
         )
 
-    def _vector(self, owner: str) -> list[tuple]:
+    def _vector_hits(self, owner: str) -> list[tuple]:
         return self.rows(
             "SELECT d.user_id, d.path FROM "
             "vector_top_k('idx_memory_chunks_embedding', vector(?), 10) AS top_k "
@@ -838,14 +838,18 @@ class IsolationTest(_LibSqlTestCase):
         )
 
     def test_scoped_full_text_search_never_crosses_owners(self) -> None:
-        self.assertEqual(self._fts(OWNER), [(OWNER, "notes/a.md")])
-        self.assertEqual(self._fts(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")])
-        self.assertEqual(self._fts("owner3"), [])
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(
+            self._fts_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+        )
+        self.assertEqual(self._fts_hits("owner3"), [])
 
     def test_scoped_vector_search_never_crosses_owners(self) -> None:
-        self.assertEqual(self._vector(OWNER), [(OWNER, "notes/a.md")])
-        self.assertEqual(self._vector(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")])
-        self.assertEqual(self._vector("owner3"), [])
+        self.assertEqual(self._vector_hits(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(
+            self._vector_hits(self.OTHER_OWNER), [(self.OTHER_OWNER, "notes/b.md")]
+        )
+        self.assertEqual(self._vector_hits("owner3"), [])
 
     def test_a_second_owner_import_leaves_the_first_owners_rows_intact(self) -> None:
         self.assertEqual(
@@ -884,7 +888,7 @@ class IsolationTest(_LibSqlTestCase):
             ),
             before,
         )
-        self.assertEqual(self._fts(OWNER), [(OWNER, "notes/a.md")])
+        self.assertEqual(self._fts_hits(OWNER), [(OWNER, "notes/a.md")])
 
 
 @unittest.skipUnless(
