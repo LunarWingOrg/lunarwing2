@@ -53,7 +53,7 @@ structurally cannot occur here — there is no restore and no rekey.
 | `state.db` `sessions` / `messages` | `conversations` / `conversation_messages` (deterministic `uuid5` ids) |
 | `state.db` assistant row with `tool_calls` + matched `tool` rows | one `conversation_messages` row with `role="tool_calls"` (see below) |
 | `.env` + `auth.json` (credentials) | `secrets` (AES-256-GCM via `secrets_ops.insert_secret`) |
-| `skills/**/SKILL.md` + sidecars | `skills/<name>/` (flattened, frontmatter translated) |
+| Flat or categorised `SKILL.md` + collected nonempty UTF-8 sidecars | `skills/<name>/` (flattened, frontmatter translated) |
 | `mem0_qdrant/` (Mem0 OSS) | `memory_documents` `imported/hermes-memory/mem0/<point-id>` |
 | `memory_store.db` `facts` (Enfold) | `memory_documents` `imported/hermes-memory/enfold/<fact-id>` |
 | Mem0 platform / self-hosted API (`--mem0-api-base`) | `memory_documents` `imported/hermes-memory/mem0/<id>` |
@@ -589,11 +589,12 @@ the same ID appears in both sources.
 
 ## Skills (Phase 2 — implemented)
 
-Hermes nests skills under category directories
-(`skills/creative/volta-rp-ideas/SKILL.md`). LunarWing discovers skills with a
-**single-level `read_dir`** (`ic/src/skills/registry.rs`): a directory is a skill
-only when `SKILL.md` sits directly inside it. The importer therefore **flattens**
-to `skills/<name>/` and drops the category level.
+**Discovery.** `skills_extract.py` checks `skills/<name>/SKILL.md` first.
+If the top-level directory has no manifest, it checks one more level for
+`skills/<category>/<name>/SKILL.md`. A deeper manifest below a child with
+no direct `SKILL.md` triggers a warning and is not discovered as a skill.
+LunarWing discovers only `skills/<name>/SKILL.md`, so the mapper drops the
+category and retains the original path for reporting.
 
 Frontmatter is translated between two different contracts:
 
@@ -659,17 +660,40 @@ resolved numeric value both at the top level and inside `activation`, so
 retired skills and are **skipped by default** — importing them would resurrect
 everything the agent ever retired. Pass `--include-archived` to take them too.
 
+**File collection.** Once it finds a skill, the extractor reads `SKILL.md`
+as UTF-8 into `raw` and parses it **before** collecting files. It then sorts
+the recursive file listing for that skill. `scripts/`, `references/`,
+`templates/` and `assets/` are conventions. The collector enforces neither
+`KNOWN_SIDECAR_DIRS` nor `MAX_SKILL_DEPTH`: other directories and deeply
+nested files can be collected without a path warning.
+
+- The collector skips symlinks and non-files. It considers the first 200
+  regular files per skill (`MAX_SKILL_FILES`), counting `SKILL.md` and files
+  whose content is skipped. It warns and stops at the 201st file.
+- For files larger than 2 MiB (`MAX_FILE_BYTES`), the collector warns and
+  records only the path and size. An oversized `SKILL.md` can still be
+  mapped because the separate manifest read has no such limit.
+- `skills_mapper.py` keeps only sidecars with nonempty UTF-8 text. Empty
+  files, non-UTF-8 assets and files that fail the text read can disappear
+  without a warning. Text reads normalize CRLF and CR to LF.
+
 **Discovery cap.** LunarWing stops discovering after
 `MAX_DISCOVERED_SKILLS = 100` per directory. The report flags an overflow
 prominently, since the excess would otherwise vanish silently.
 
 ### Installation (the write path)
 
-`--apply` writes each mapped skill to `<skills dir>/<name>/SKILL.md` plus every
-sidecar — exactly the single-level layout discovery reads. The destination is
+`--apply` writes the translated `<skills dir>/<name>/SKILL.md` and the
+mapped text sidecars at their relative paths. The destination is
 resolved the way the daemon resolves it: `SKILLS_DIR`, else
 `<LUNARWING_BASE_DIR>/skills` (mt-admin sets `LUNARWING_BASE_DIR` to the tenant
 state dir).
+
+**Check required files before using the skill.** The selection check reads
+the installed `SKILL.md` only. It can pass even when an asset is missing.
+Compare required scripts, templates, references and assets with the source,
+including contents and permissions. Keep the source until you reconcile
+any differences.
 
 **Collisions are resolved before anything is written.** Flattening drops the
 category level, so `creative/demo` and `devops/demo` can both map to
@@ -1040,7 +1064,7 @@ snapshot.
 settings; PostgreSQL only (fails closed on libsql, matching Kawarimi).
 
 **Phase 2 (skill installation):** Hermes `skills/` → LunarWing `skills/<name>/`
-(flattened, frontmatter translated, sidecars carried, installed on `--apply`
+(flattened, frontmatter translated, collected nonempty text sidecars installed on `--apply`
 with a source-vs-installed selection check).
 
 **Phase 2 (memory providers — DONE):** Mem0 OSS (local Qdrant) and Enfold

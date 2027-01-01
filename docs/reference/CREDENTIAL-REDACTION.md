@@ -199,9 +199,8 @@ applies the tool's exact-match `sensitive_params` and, for an action named
 `http` or `web_fetch` only, delegates to `redact_event_params`. Mission verbs
 take the shared key list directly. The hook payloads of the v1 chat loop, the
 background job worker, and the external-worker tool proxy get
-`sensitive_params` only. So for an `http` call the prompt a user sees matches
-the persisted event; for any tool other than `http` and the mission verbs, the
-prompt is not passed through the key list. `http` declares no
+`sensitive_params` only. For an `http` call the prompt a user sees matches
+the persisted event. `http` declares no
 `sensitive_params`; the HTTP-surface arm is what keeps a raw `Authorization`
 header or `?api_key=…` URL out of the prompt.
 
@@ -231,6 +230,103 @@ What this means in practice: take a WASM or MCP tool called with
 Do not send hook payloads or approval prompts to an external consumer on the
 assumption that the shared key list was applied to them.
 
+## Worked example: one call, four surfaces
+
+This example uses dummy values to show how the same `http` arguments appear
+on different surfaces. The original gated call:
+
+```json
+{
+  "action": "http",
+  "params": {
+    "id": "mission-1",
+    "url": "https://user:pass@api.example.com/v1/items?api_key=abc123&page=2&sig=deadbeef#access_token=frag",
+    "hmac_secret": "s3cr3t",
+    "author": "ada",
+    "webhook_secret": null,
+    "api_key": "",
+    "_args": [{ "webhook_secret": "nested-secret", "name": "ok" }],
+    "headers": [{ "name": "Authorization", "value": "Bearer raw" }],
+    "body": "grant_type=refresh_token&client_secret=form-secret&scope=read%20write&flag&password="
+  }
+}
+```
+
+### 1. URL query parameters
+
+`sanitize_url_credentials` rewrites the `url` string. The userinfo
+`user:pass@` is stripped, the `#access_token=frag` fragment is dropped,
+credential-named query values become `[REDACTED]`, and untouched pairs keep
+their original spelling:
+
+```
+https://api.example.com/v1/items?api_key=[REDACTED]&page=2&sig=[REDACTED]
+```
+
+`page=2` survives because `page` matches nothing in either list; `api_key` and
+`sig` match. An unparseable URL degrades to the text before `?`/`#`, so
+`not a url?api_key=x` becomes `not a url`.
+
+### 2. Form body fields
+
+A string body that is not JSON goes through `redact_form_credentials`, which
+uses the same decoded-key heuristics as the query:
+
+```
+grant_type=refresh_token&client_secret=[REDACTED]&scope=read%20write&flag&password=
+```
+
+Note three details. `scope=read%20write` is preserved **byte-for-byte** — no
+`%20`→`+` re-encoding — because the pair is not credential-named. `flag` keeps
+its bare form instead of growing an `=`. `password=` is left with an empty
+value: redacting it would claim a credential was present where there is none.
+
+### 3. JSON body and parameter fields
+
+`redact_credential_params` recurses through objects and arrays. Applied to the
+object fields above:
+
+```json
+{
+  "hmac_secret": "[REDACTED]",
+  "author": "[REDACTED]",
+  "webhook_secret": null,
+  "api_key": "",
+  "_args": [{ "name": "ok", "webhook_secret": "[REDACTED]" }],
+  "id": "mission-1"
+}
+```
+
+- `author` becomes `[REDACTED]` even though it holds a person's name — `auth`
+  is a substring, and on a redaction path over-redaction costs display quality
+  while under-redaction leaks credentials.
+- `null` and `""` are left as they are, for the same reason as the empty
+  `password=` above.
+- The nested `webhook_secret` under `_args[0]` is redacted; its sibling `name`
+  is not.
+- `id` survives.
+
+### 4. Approval displays and the persisted event
+
+On Engine V2 the whole set — JSON fields, URL, headers, string body — is what
+`redact_event_params` stores in `ApprovalRequested.parameters`. In the header
+list above, `Authorization: Bearer raw` is redacted on this surface because
+the header name matches and the value carries an auth-scheme prefix, whereas
+in step 3 it is untouched: array-item `name` keys are not credential keys, and
+only the HTTP-surface pass handles header values.
+
+For this call, the Engine V2 approval prompt and persisted event both show
+`"value": "[REDACTED]"`. The v1 approval prompt and failed-tool status use
+`redact_display_params`, which applies the same shared key and HTTP redaction
+to the displayed parameters. Approval resumes with the original arguments.
+
+**Keep the v1 `ToolCall` hook payload private.** The chat dispatcher calls
+`redact_params` with only the tool's exact `sensitive_params` list. For
+`http` that list is empty, so the hook receives the original arguments,
+including the URL credentials, `Bearer raw` and `form-secret`. A redacted
+prompt gives no assurance that the hook copy is safe to forward. See
+[Which surface gets which redaction](#which-surface-gets-which-redaction).
+
 ## Inspecting the sanitized strings
 
 | Surface | How to read it |
@@ -238,17 +334,11 @@ assumption that the shared key list was applied to them.
 | Live pending gates (Engine V2) | `GET /api/chat/pending-gates` — each `PendingGateView.parameters` is the approval prompt's display copy, pretty-printed as a JSON string; `tool_name` and `resume_kind` identify the call |
 | History envelope | `GET /api/chat/history` — `pending_approval` carries `request_id`, `tool_name`, and the approval prompt's display parameters for a live approval (an Engine V2 gate or a v1 approval) |
 | Persisted event | The thread's `ApprovalRequested` event — `action_name`, `call_id`, `parameters` (redacted with the shared key list), `params_summary` |
-| Hooks | `ToolCall` hook payloads receive the hook copy, which is redacted the same as the persisted event or less |
+| Hooks | Check the [per-surface rules](#which-surface-gets-which-redaction) before handling `ToolCall` parameters. The v1 `http` hook receives raw arguments. |
 
-The prompt and hook copies are redacted as listed
-[per surface](#which-surface-gets-which-redaction), not as the persisted event
-is.
-
-For Engine V2 gates these surfaces expose only the display copy; the
-executable parameters stay on the in-memory gate. To see what an
-approval would actually run, read the pending-gate store
-(`$LUNARWING_BASE_DIR/pending-gates.json`, mode 0600) or the thread transcript —
-both hold the raw copy.
+Engine V2 keeps executable parameters on the in-memory gate. Treat the
+pending-gate store (`$LUNARWING_BASE_DIR/pending-gates.json`, mode 0600)
+and the thread transcript as sensitive: both can contain raw arguments.
 
 ## Configuring and extending redaction
 
