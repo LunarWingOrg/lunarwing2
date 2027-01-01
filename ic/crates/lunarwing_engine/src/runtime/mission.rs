@@ -49,6 +49,12 @@ type MissionLockRegistry = Mutex<HashMap<MissionId, Weak<MissionExecutionLock>>>
 /// (not inside the trigger payload) so prompts never see it and channel
 /// producers' `content_hash`/`source_thread_id` keep their meaning.
 const RETRY_ATTEMPT_METADATA_KEY: &str = "retry_attempt";
+/// Metadata key on a spawned mission thread recording the mission that owns
+/// it (WI#1343). Host-internal attribution only — it never enters
+/// model-visible trigger data, and the executor forwards it into
+/// `LlmCallConfig::metadata` so host-side LLM failure logs can name both the
+/// thread and its mission.
+const MISSION_ID_THREAD_METADATA_KEY: &str = "mission_id";
 /// Marker for the debug line recorded when a join handle is lost before any
 /// outcome can be observed (interrupted lineage, WI#188).
 const JOIN_LOST_APPROACH_PREFIX: &str = "INTERRUPTED: thread join handle lost";
@@ -1535,6 +1541,9 @@ impl MissionManager {
                 // WI#1221: the attempt number rides the thread record from
                 // birth. It is host-internal bookkeeping — never model-visible
                 // trigger data, never the mission's `last_trigger_payload`.
+                // WI#1343: the owning mission id rides it the same way so
+                // host-side LLM failure logs can attribute a rejection to a
+                // mission and not just a thread.
                 retry_attempt
                     .map(|attempt| {
                         (
@@ -1543,6 +1552,10 @@ impl MissionManager {
                         )
                     })
                     .into_iter()
+                    .chain(std::iter::once((
+                        MISSION_ID_THREAD_METADATA_KEY.to_string(),
+                        serde_json::json!(id.to_string()),
+                    )))
                     .collect(),
             )
             .await;
