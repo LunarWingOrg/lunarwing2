@@ -11446,21 +11446,13 @@ done
     #[cfg(feature = "libsql")]
     #[tokio::test]
     async fn test_owner_routing_target_key_presence_decides_over_store() -> Result<(), String> {
-        use crate::db::{Database, SettingsStore};
-
-        let dir = tempfile::tempdir().map_err(|error| format!("tempdir failed: {error}"))?;
-        let db = Arc::new(
-            crate::db::libsql::LibSqlBackend::new_local(&dir.path().join("owner-target.db"))
-                .await
-                .map_err(|error| format!("create backend failed: {error}"))?,
-        );
-        db.run_migrations()
-            .await
-            .map_err(|error| format!("migration failed: {error}"))?;
+        // Migrated temporary database; the `dir` guard stays alive for the rest
+        // of the test so the tools/channels dirs and the database file persist.
+        let (db, dir) = crate::testing::test_db().await;
         let manager = make_manager_custom_dirs_and_db(
             dir.path().join("tools"),
             dir.path().join("channels"),
-            Some(db.clone()),
+            Some(Arc::clone(&db)),
         );
 
         db.set_setting(
