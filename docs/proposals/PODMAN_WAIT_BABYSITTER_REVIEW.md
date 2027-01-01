@@ -156,7 +156,7 @@ Both should be excluded from any eventual babysitter cherry-pick so the feature 
 
 **Done:** the helper; the 3 mt-admin functions + gating; full lifecycle wiring (start/stop/uninstall/status/boot-enable); worker registration; installer hooks; restart caps; the proposal/spec/plan docs.
 
-**TODO (its own plan's items, unmet):** fault-injection validation; decouple helper install from the watchdog (+existence guard); verify env threading on a real host (add a fallback + logs); fix `_deregister_worker_unit` ordering; reconcile path/mechanism docs (`/sbin` vs `/bin`, installer-only vs render-systemd/launchd); correct the "pg_isready fix" overstatement (already on staging); update `GOALS_1.1.6.md`/`ROADMAP_2026.md`; document the `podman stop` operator caveat; split the stray RELEASE/GOALS docs out.
+**TODO (its own plan's items, unmet):** fault-injection validation; decouple helper install from the watchdog (+existence guard); verify env threading on a real host (add a fallback + logs); fix `_deregister_worker_unit` ordering; reconcile path/mechanism docs (`/sbin` vs `/bin`, installer-only vs render-systemd/launchd); correct the "pg_isready fix" overstatement (already on staging); update `GOALS_1.1.6.md`/`ROADMAP_2027.md`; document the `podman stop` operator caveat; split the stray RELEASE/GOALS docs out.
 
 ---
 

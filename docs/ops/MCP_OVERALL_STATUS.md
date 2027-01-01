@@ -197,4 +197,4 @@ locking, containment, audit, revocation, health, and rollback policies exist.
 
 - [`MCP_ADDITIONS.md`](MCP_ADDITIONS.md): detailed implementation and security scope.
 - [`V2_MCP_EXTENSION_ARCHITECTURE_EXPLORATION.md`](../proposals/V2_MCP_EXTENSION_ARCHITECTURE_EXPLORATION.md): later-phase architecture.
-- [`ROADMAP_2026.md`](ROADMAP_2026.md): release targets for MCP overhaul phases.
+- [`ROADMAP_2027.md`](ROADMAP_2027.md): release targets for MCP overhaul phases.

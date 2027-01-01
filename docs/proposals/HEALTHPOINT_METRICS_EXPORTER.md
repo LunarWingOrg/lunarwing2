@@ -298,7 +298,7 @@ No chaos-harness changes; the exporter never mutates services.
    `SELF_HEAL_ESCALATE_COOLDOWN` discipline) + `contrib/` alerting rules and
    Grafana dashboard.
 4. Roadmap bookkeeping: DONE (2026-08-13) — v2.0.7.0 goals item #28 added the
-   health exporter to `docs/ops/ROADMAP_2026.md` (target v2.0.8.0) referencing
+   health exporter to `docs/ops/ROADMAP_2027.md` (target v2.0.8.0) referencing
    this document; the internal analysis report's M4 milestone flips to Done
    with this implementation.
 5. When LTX lands as a healthpoint, verify its metrics appear with correct

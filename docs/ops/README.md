@@ -132,7 +132,7 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
   [`v2.1.5.0_CARGO_DENY_AUDIT.md`](v2.1.5.0_CARGO_DENY_AUDIT.md),
   [`v2.1.5.0_OPEN_WORK_ITEMS_STATUS.md`](v2.1.5.0_OPEN_WORK_ITEMS_STATUS.md).
   Each describes the tree it audited, not the current one.
-- [`ROADMAP_2026.md`](ROADMAP_2026.md) and
+- [`ROADMAP_2027.md`](ROADMAP_2027.md) and
   [`RELEASE_CADENCE.md`](RELEASE_CADENCE.md) define forward planning.
 - [`SUNBURST_BUG_LIST.md`](SUNBURST_BUG_LIST.md),
   [`COORDINATION_FIXES.md`](COORDINATION_FIXES.md), and

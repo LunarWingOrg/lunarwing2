@@ -21,7 +21,7 @@ Implement the "podman wait" babysitter pattern (Option 1 from ROOTLESS_PODMAN_CO
 - Update PG container unit status() to use pg_isready health check instead of State.Running only
 - Add babysitter unit registration to _register_worker_unit for nanocode/pebble workers
 - Test with fault injection: kill container, verify sub-2-second recovery via supervise-daemon
-- Update ROADMAP_2026.md to mark feature as implemented in v1.1.7
+- Update ROADMAP_2027.md to mark feature as implemented in v1.1.7
 
 ## Required Specs
 <!-- SPECS_START -->

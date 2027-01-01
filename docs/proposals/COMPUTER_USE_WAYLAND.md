@@ -3,7 +3,7 @@
 Status: **implemented on `master`; live desktop acceptance is tracked in
 #927.** The roadmap row "Polishing of Wayland Desktop Computer Use
 Capability with upgraded multimodal capable MCP server" was removed from
-`docs/ops/ROADMAP_2026.md` by `bb25fbea0` ("items specifically for v2.2.5.0
+`docs/ops/ROADMAP_2027.md` by `bb25fbea0` ("items specifically for v2.2.5.0
 added as work items seperate from this roadmap"), so this proposal is
 tracked as work item #1082 rather than by a roadmap row.
 

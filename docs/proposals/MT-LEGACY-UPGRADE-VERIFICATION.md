@@ -373,7 +373,7 @@ with a real tenant.
 3. **Report results** — if all items pass:
    - Mark this document's status as "Live-validated — production-ready" with the date and operator
      name.
-   - Update `docs/ops/ROADMAP_2026.md` to mark the legacy upgrade item as shipped.
+   - Update `docs/ops/ROADMAP_2027.md` to mark the legacy upgrade item as shipped.
    - If historical bookkeeping is required, record it alongside the archived
      `docs/ops/history/GOALS_1.1.5.md`; do not treat that frozen checklist as
      current operator guidance.
