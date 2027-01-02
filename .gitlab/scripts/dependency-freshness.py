@@ -41,9 +41,10 @@ USER_AGENT = (
 
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_RETRIES = 2
-DEFAULT_MAX_RPS = 4.0
 DEFAULT_MAX_AGE_DAYS = 14
 DEFAULT_RETRY_BACKOFF = 1.5
+DEFAULT_RATE_LIMIT_COOLDOWN = 30.0
+DEFAULT_MAX_RPS = 2.0
 
 CRATES_VERSIONS_API = "https://crates.io/api/v1/crates/{name}/versions"
 NPM_PACKUMENT = "https://registry.npmjs.org/{name}"
@@ -1297,6 +1298,7 @@ class HttpFetcher:
         retries: int = DEFAULT_RETRIES,
         max_rps: float = DEFAULT_MAX_RPS,
         backoff: float = DEFAULT_RETRY_BACKOFF,
+        cooldown: float = DEFAULT_RATE_LIMIT_COOLDOWN,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         opener: Callable[..., object] | None = None,
@@ -1304,15 +1306,22 @@ class HttpFetcher:
         self.timeout = timeout
         self.retries = max(0, retries)
         self.backoff = backoff
+        self.cooldown = cooldown
         self.min_interval = 0.0 if max_rps <= 0 else 1.0 / max_rps
         self._sleep = sleep
         self._clock = clock
         self._opener = opener or urllib.request.urlopen
         self._last_request = 0.0
         self.request_count = 0
+        self._cooldown_until: dict[str, float] = {}
+        self._current_host = ""
 
     def fetch_text(self, url: str) -> str:
         headers = {"User-Agent": USER_AGENT}
+        self._current_host = self._host_of(url)
+        self._wait_for_cooldown(self._current_host)
+        self._current_host = self._host_of(url)
+        self._wait_for_cooldown(self._current_host)
         last: RegistryError | None = None
         for attempt in range(self.retries + 1):
             self._throttle()
@@ -1324,6 +1333,8 @@ class HttpFetcher:
                     body = response.read()
             except urllib.error.HTTPError as error:
                 last = self._http_error(url, error)
+                if error.code == 429:
+                    self._respect_cooldown(self._current_host)
                 if error.code in (429, 500, 502, 503, 504) and attempt < self.retries:
                     self._backoff(attempt, error)
                     continue
@@ -1335,6 +1346,8 @@ class HttpFetcher:
                     self._backoff(attempt)
                     continue
                 raise last from error
+            if status == 429:
+                self._respect_cooldown(self._current_host)
             if status in (429, 500, 502, 503, 504):
                 last = RegistryError("http", f"{url}: HTTP {status}")
                 if attempt < self.retries:
@@ -1349,8 +1362,29 @@ class HttpFetcher:
                 raise RegistryError("incomplete", f"{url}: undecodable body: {error}") from error
         raise last or RegistryError("http", f"{url}: no attempt succeeded")
 
+    def _host_of(self, url: str) -> str:
+        return urllib.parse.urlsplit(url).netloc
+
+    def _wait_for_cooldown(self, host: str) -> None:
+        until = self._cooldown_until.get(host)
+        if until is None:
+            return
+        remaining = until - self._clock()
+        if remaining > 0:
+            self._sleep(min(remaining, 120.0))
+
+    def _respect_cooldown(self, host: str) -> None:
+        """Back off the whole host after a 429, not just the one request.
+
+        A per-request retry keeps hammering a registry that has already said
+        it is rate limiting, which turns one failure into hundreds.
+        """
+        self._cooldown_until[host] = self._clock() + self.cooldown
+
     def fetch_json(self, url: str, accept: str | None = None) -> object:
         headers = {"User-Agent": USER_AGENT, "Accept": accept or "application/json"}
+        self._current_host = self._host_of(url)
+        self._wait_for_cooldown(self._current_host)
         last: RegistryError | None = None
         for attempt in range(self.retries + 1):
             self._throttle()
@@ -1362,6 +1396,8 @@ class HttpFetcher:
                     body = response.read()
             except urllib.error.HTTPError as error:
                 last = self._http_error(url, error)
+                if error.code == 429:
+                    self._respect_cooldown(self._current_host)
                 if error.code in (429, 500, 502, 503, 504) and attempt < self.retries:
                     self._backoff(attempt, error)
                     continue
@@ -1378,6 +1414,8 @@ class HttpFetcher:
                     self._backoff(attempt)
                     continue
                 raise last from error
+            if status == 429:
+                self._respect_cooldown(self._current_host)
             if status in (429, 500, 502, 503, 504):
                 last = RegistryError("http", f"{url}: HTTP {status}")
                 if attempt < self.retries:

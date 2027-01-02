@@ -305,6 +305,25 @@ class RegistryClientTests(unittest.TestCase):
         self.assertEqual(fetcher.fetch_json("https://example.invalid/x"), {"ok": True})
         self.assertEqual(opener.calls, 2)
 
+    def test_rate_limit_cools_down_the_whole_host(self):
+        slept = []
+        clock = iter([0.0] * 20)
+        opener = FailingOpener(429)
+        fetcher = scanner.HttpFetcher(
+            retries=0,
+            max_rps=0,
+            cooldown=30.0,
+            sleep=slept.append,
+            clock=lambda: next(clock),
+            opener=opener,
+        )
+        with self.assertRaises(scanner.RegistryError):
+            fetcher.fetch_json("https://crates.io/api/v1/crates/a/versions")
+        fetcher.fetch_json = fetcher.fetch_json  # keep the same fetcher state
+        with self.assertRaises(scanner.RegistryError):
+            fetcher.fetch_text("https://crates.io/api/v1/crates/b/versions")
+        self.assertIn(30.0, slept)
+
     def test_undecodable_body_is_incomplete(self):
         fetcher = scanner.HttpFetcher(retries=0, max_rps=0, opener=FailingOpener(200, b"not json"))
         with self.assertRaises(scanner.RegistryError) as caught:
