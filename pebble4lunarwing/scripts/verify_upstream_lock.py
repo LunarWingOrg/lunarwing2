@@ -64,11 +64,29 @@ import tomllib
 # bypasses the 128-level nesting limit and overflows the stack). Both are
 # patched in 1.0.157 and the dependency set is unchanged, so only the
 # version/checksum lines move.
+# 2027-01-02 (WI#1358): tokio 1.53.3 -> 1.53.5 (newest patch on the 1.53 LTS
+# line the brief pins; 1.53.4/1.53.5 are the only later releases on it) and
+# rustls 0.23.46 -> 0.23.49. Both keep their dependency sets and MSRV, so only
+# their version/checksum lines change.
+# hyper is raised 1.10.1 -> 1.13.1 for the first time and joins the allowlist
+# for that reason alone. At 1.13.1 hyper activates its `futures-channel`
+# dependency only behind the `client` and `server` features, which the lock
+# does not resolve, so the edge is dropped from hyper's record; every other
+# hyper dependency (atomic-waker, bytes, futures-core, http, http-body,
+# httparse, itoa, pin-project-lite, smallvec, tokio, want) stays. hyper 1.13.1
+# also raises its optional `want` requirement to ^0.3.2, so want 0.3.1 -> 0.3.2
+# moves with it and joins the allowlist too; want keeps its only edge
+# (try-lock). h2 is not in this lock at all: the `http2` feature is off, so
+# hyper's raised `h2 ^0.4.16` requirement (RUSTSEC-2026-0258) adds no record.
+# The allowlist additions are therefore scoped to exactly two names: `hyper`
+# and `want`, and the complete-record comparison below is unchanged, so an
+# unexpected record, a metadata change or a digest mismatch still fails.
 ALLOWED_PACKAGES = {
     "chacha20",
     "clipboard-win",
     "fd-lock",
     "form_urlencoded",
+    "hyper",
     "pin-project-lite",
     "pulldown-cmark",
     "quinn",
@@ -80,6 +98,7 @@ ALLOWED_PACKAGES = {
     "serde_json",
     "tokio",
     "url",
+    "want",
     "webpki-roots",
 }
 
