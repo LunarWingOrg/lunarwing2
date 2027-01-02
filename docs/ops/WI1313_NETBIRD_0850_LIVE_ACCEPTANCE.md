@@ -171,12 +171,16 @@ startup, adoption and every join fail closed with an unavailable sidecar.
 
 **Consequence for case 6.** The refusal for a derivative rollback image is a
 runtime health failure, not the pre-startup configuration error, and it is not
-covered by `netbird_rollback_pin_requires_mlkem_opt_out`, which only exercises
-the upstream references. Case 6 stays open: the derivative still has to be
-built, and the refusal of a derivative has to be demonstrated on an authorized
-tenant, not inferred from the upstream-pin test. No behavior was changed for
-this observation; it records where the existing guardrail applies and where it
-does not.
+what `netbird_rollback_pin_requires_mlkem_opt_out` tests — that one only
+exercises the upstream references. The runtime path is covered offline by
+`netbird_mlkem_custom_image_must_confirm_the_requested_local_mode`, which
+drives a non-upstream image (`localhost/netbird:custom`) with ML-KEM requested
+against a simulated runtime and refuses reports that omit `mlkemStrict` or
+carry only peer evidence. That is simulated-runtime coverage, not a real
+0.82.0 derivative. Case 6 stays open: the derivative still has to be built,
+and the refusal of a real derivative has to be demonstrated on an authorized
+tenant. No behavior was changed for this observation; it records where each
+existing guardrail applies and where neither does.
 
 [CI job 292146](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/292146)
 at `cf879f440` passed `netbird_rollback_pin_requires_mlkem_opt_out` for that
@@ -377,11 +381,12 @@ blocked on that plus the separate written opt-out approval.
 
 **What this run added while waiting.** Case 6's section above records that the
 pre-startup configuration refusal keys on the upstream 0.82.0 reference only,
-so it does not cover a digest-pinned `nft`-capable rollback derivative; the
-runtime `verify_netbird_mlkem` check is what refuses that image, and no test
-exercises that combination. The lane's cited anchors were re-verified against
-`0b6d8d870`: `tunnel_sidecar_netbird_live` (line 2731), the gate return
-(line 2737), `recovery_replacement_outcome` (line 1966),
+so a digest-pinned `nft`-capable rollback derivative is refused at runtime by
+`verify_netbird_mlkem` instead; the existing offline coverage of that runtime
+path uses a simulated runtime on a non-upstream image, not a real 0.82.0
+derivative. The lane's cited anchors were re-verified against `0b6d8d870`:
+`tunnel_sidecar_netbird_live` (line 2731), the gate return (line 2737),
+`recovery_replacement_outcome` (line 1966),
 `recovery_replacement_outcome_credits_only_a_successful_kill_and_lookup`
 (line 2010) and the plain-peer start (lines 2796–2797) all still resolve, and
 the case 1 lifecycle anchors in `tunnel_sidecar.rs` still resolve. This is
