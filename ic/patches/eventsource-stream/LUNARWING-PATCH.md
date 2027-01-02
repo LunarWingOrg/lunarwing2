@@ -151,7 +151,7 @@ cp -r ic/patches/eventsource-stream/. "$SCRATCH"/
 
 The scratch copy needs one edit. `[dev-dependencies.reqwest]` (`Cargo.toml`)
 pins `0.11`, which only `tests/eventsource-stream.rs` uses and which the
-vendored tree does not carry (`ic/vendor/reqwest` is 0.13.5, and it would be
+vendored tree does not carry (`ic/vendor/reqwest` is 0.13.6, and it would be
 the `ic/patches/reqwest` WI#1073 path patch besides). Delete that stanza **in
 the scratch copy only** — never in the committed manifest — and run `--lib`,
 which skips the integration target that needed it:
