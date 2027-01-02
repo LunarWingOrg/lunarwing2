@@ -515,6 +515,7 @@ current = "1.0"
             ("serde", "1.0.1", REGISTRY),
             ("pinned", "2.0.0", REGISTRY),
             ("current", "1.0.0", REGISTRY),
+            ("current", "0.9.0", REGISTRY),
             ("transitive", "0.4.0", REGISTRY),
             ("transitive", "0.5.0", REGISTRY),
             ("fresh", "1.0.0", REGISTRY),
@@ -585,6 +586,26 @@ current = "1.0"
         _report, entries = self.scan(self.answers())
         self.assertEqual(entries["current"]["status"], "current")
         self.assertEqual(entries["fresh"]["status"], "current")
+
+    def test_duplicate_pin_does_not_make_a_current_dependency_stale(self):
+        answers = self.answers()
+        answers[index_key("current")] = index_payload(["0.9.0", "1.0.0", "1.0.1"])
+        report, entries = self.scan(answers)
+        current = entries["current"]
+        self.assertEqual(current["status"], "compatible-update")
+        by_version = {item["version"]: item for item in current["locked_analysis"]}
+        self.assertTrue(by_version["0.9.0"]["duplicate"])
+        self.assertIs(by_version["0.9.0"]["in_declared_range"], False)
+        self.assertFalse(by_version["1.0.0"]["duplicate"])
+        self.assertEqual(by_version["1.0.0"]["latest_compatible"], "1.0.1")
+        self.assertEqual(report["summary"]["duplicate_lock_versions"], 1)
+
+    def test_duplicate_pin_alone_leaves_the_entry_current(self):
+        answers = self.answers()
+        answers[index_key("current")] = index_payload(["0.9.0", "1.0.0"])
+        report, entries = self.scan(answers)
+        self.assertEqual(entries["current"]["status"], "current")
+        self.assertEqual(report["summary"]["outdated_duplicate_versions"], 1)
 
     def test_duplicate_versions_are_reported_separately(self):
         _report, entries = self.scan(self.answers())

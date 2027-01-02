@@ -2137,6 +2137,11 @@ def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None
             "the declared range excludes the newest published release; "
             "reaching it needs a manifest change, not a lockfile update"
         )
+    if entry.relationship == "transitive":
+        entry.notes.append(
+            "transitive: the resolver picks this version inside its dependents' "
+            "ranges, so a newer upstream release is not automatically available"
+        )
     entry.status = _entry_status(entry)
 
 
@@ -2162,25 +2167,28 @@ def _analyze_locked(
         if semver_compatible(locked, version) and _admits_any(requirements, version)
     ]
     manifest_upgrades = [version for version in newer if version not in lockfile_updates]
+    in_range = None if not requirements else _admits_any(requirements, locked)
     analysis = {
         "version": item["version"],
         "lockfile": item["lockfile"],
         "source": item["source"],
         "source_kind": item["source_kind"],
         "yanked": item["version"] in answer.yanked,
+        "in_declared_range": in_range,
+        "duplicate": in_range is False,
         "latest_compatible": lockfile_updates[-1].raw if lockfile_updates else None,
         "latest_breaking": manifest_upgrades[-1].raw if manifest_upgrades else None,
         "latest_available": newer[-1].raw if newer else None,
         "compatible_update": bool(lockfile_updates),
         "breaking_upgrade": bool(manifest_upgrades),
-        "in_declared_range": (
-            None if not requirements else _admits_any(requirements, lockfile_updates[-1])
-            if lockfile_updates
-            else None
-        ),
     }
     if analysis["yanked"]:
         analysis["note"] = "locked version is yanked upstream"
+    if analysis["duplicate"]:
+        analysis["note"] = (
+            "no declared range admits this locked version; it is pinned by a "
+            "dependent, so its upgrade is that dependent's decision"
+        )
     return analysis
 
 
@@ -2190,12 +2198,28 @@ def _admits_any(requirements: list[Requirement], version: Version) -> bool:
     return any(requirement.matches(version) is True for requirement in requirements)
 
 
+def _primary_analysis(entry: Entry) -> list[dict]:
+    """Locked versions that carry the entry's verdict.
+
+    A version no declared range admits is a duplicate pinned by a dependent
+    (`axum 0.6.20` beside the declared `0.8.9`); it is reported, but it must
+    not make a current direct dependency look stale.
+    """
+    primary = [
+        analysis
+        for analysis in entry.locked_analysis
+        if analysis.get("in_declared_range") is not False
+    ]
+    return primary or entry.locked_analysis
+
+
 def _entry_status(entry: Entry) -> str:
     if not entry.locked_analysis:
         return "unlocked-declaration" if entry.declarations else "current"
-    if any(analysis["compatible_update"] for analysis in entry.locked_analysis):
+    primary = _primary_analysis(entry)
+    if any(analysis["compatible_update"] for analysis in primary):
         return "compatible-update"
-    if any(analysis["breaking_upgrade"] for analysis in entry.locked_analysis):
+    if any(analysis["breaking_upgrade"] for analysis in primary):
         return "breaking-upgrade"
     return "current"
 
@@ -2382,12 +2406,22 @@ def build_report(data: ReportInput) -> dict:
         "compatible_updates": sum(
             1
             for entry in entries
-            if any(item["compatible_update"] for item in entry.locked_analysis)
+            if any(item["compatible_update"] for item in _primary_analysis(entry))
         ),
         "breaking_upgrades": sum(
             1
             for entry in entries
-            if any(item["breaking_upgrade"] for item in entry.locked_analysis)
+            if any(item["breaking_upgrade"] for item in _primary_analysis(entry))
+        ),
+        "duplicate_lock_versions": sum(
+            1 for entry in entries for item in entry.locked_analysis if item.get("duplicate")
+        ),
+        "outdated_duplicate_versions": sum(
+            1
+            for entry in entries
+            for item in entry.locked_analysis
+            if item.get("duplicate")
+            and (item["compatible_update"] or item["breaking_upgrade"])
         ),
         "manifest_range_upgrades": sum(
             1 for entry in entries if entry.manifest_upgrade_available
@@ -2551,6 +2585,8 @@ def render_summary(report: dict) -> str:
         f"(direct {summary['direct']}, transitive {summary['transitive']})",
         f"compatible lockfile updates: {summary['compatible_updates']}  "
         f"breaking upgrades: {summary['breaking_upgrades']}  "
+        f"duplicate lock versions: {summary['duplicate_lock_versions']} "
+        f"({summary['outdated_duplicate_versions']} outdated)  "
         f"manifest-range upgrades: {summary['manifest_range_upgrades']}  "
         f"current: {summary['current']}  local patches: {summary['local_patched']}",
         f"deferred: {summary['deferred']}  held: {summary['held']}  "
@@ -2707,20 +2743,23 @@ def _baseline_table(report: dict, flag: str) -> str:
     both tables: the two are different actions, not one verdict.
     """
     header = (
-        "| Root | Package | Kind | Locked | Compatible | Breaking | Range | Patched |\n"
-        "| --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| Root | Package | Kind | Locked | Compatible | Breaking | Range | Patched | Note |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     )
     rows: list[str] = []
     for entry in report["entries"]:
         for analysis in entry["locked_analysis"]:
             if not analysis[flag]:
                 continue
+            note = "duplicate pin" if analysis.get("duplicate") else ""
+            if analysis.get("yanked"):
+                note = f"{note}; yanked".strip("; ")
             rows.append(
                 f"| `{entry['root']}` | `{entry['name']}` | {entry['relationship']} "
                 f"| {analysis['version']} | {analysis['latest_compatible'] or '-'} "
                 f"| {analysis['latest_breaking'] or '-'} "
                 f"| {'manifest change' if entry['manifest_upgrade_available'] else 'ok'} "
-                f"| {'yes' if entry['patched'] else 'no'} |"
+                f"| {'yes' if entry['patched'] else 'no'} | {note} |"
             )
     return header if not rows else header + "\n" + "\n".join(rows)
 
