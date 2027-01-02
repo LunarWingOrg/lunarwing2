@@ -39,7 +39,7 @@
 set -eu
 
 ssh_probe='set -e; command -v ssh'
-probe='set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'
+probe='set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'
 
 if [ -n "${CONTAINER_RT:-}" ]; then
   runtime="${CONTAINER_RT}"

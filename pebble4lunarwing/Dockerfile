@@ -262,6 +262,11 @@ RUN chmod 0644 /etc/profile.d/lunarwing-toolchain.sh \
 #   2. a fully sanitised shell — env -i /bin/sh -c, where only the
 #      /usr/local/bin symlinks and the rustup wrapper can resolve the
 #      toolchains. The command -v lines are the resolution evidence.
+# WI#1346: the probe also pins the Go toolchain itself — `GOTOOLCHAIN=local
+# go version` must report the archive version built above for this image's
+# architecture, and a dependency-free program must compile and run with
+# GOPROXY=off (no network, no module downloads). Its scratch directory is
+# removed again, so the layer keeps no build cache.
 RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       set -eu; \
       toolchain_bins="$(ls -d /usr/local/rustup/toolchains/*/bin)"; \
@@ -273,8 +278,8 @@ RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt; \
       install -m 0755 /usr/local/share/lunarwing/rustup-wrapper.sh /usr/local/bin/rustup; \
       mkdir -p /root/go/bin; \
-      /bin/sh -lc 'set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'; \
-      env -i /bin/sh -c 'set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'; \
+      /bin/sh -lc 'set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'; \
+      env -i /bin/sh -c 'set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'; \
     fi
 
 COPY --from=builder /build/bridge/target/release/pebble4lunarwing /usr/local/bin/pebble4lunarwing

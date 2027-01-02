@@ -31,10 +31,7 @@ guard = load_module("verify_upstream_lock", ROOT / "pebble4lunarwing/scripts/ver
 
 # WI#334: one probe text is shared by the Dockerfile build-time proof and the
 # standalone smoke script, so both always exercise the same commands.
-TOOLCHAIN_PROBE = (
-    "set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; "
-    "cargo --version; rustc --version; go version; rustup --version"
-)
+TOOLCHAIN_PROBE = r'''set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'''
 
 
 class WorkerSshCapabilityTests(unittest.TestCase):
