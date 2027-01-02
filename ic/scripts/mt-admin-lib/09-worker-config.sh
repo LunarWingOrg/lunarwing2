@@ -4434,6 +4434,33 @@ _worker_image_label() {  # <tenant> <image id> <label>
   esac
 }
 
+# The registry manifest digests a local image records. A local image ID and a
+# registry manifest digest identify different objects, so a before/after
+# comparison has to carry both. An image distributed by mt-admin's save|load
+# path (or built locally) records none, which is a fact about provenance and
+# not a finding: only a pairing the operator can actually make is printed.
+_worker_image_repo_digests() {  # <tenant> <image id>
+  local name="$1" image_id="$2" value digest
+  local -a digests=()
+  value="$(_ctr "$name" image inspect \
+    --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" 2>/dev/null)" || value=""
+  while IFS= read -r digest; do
+    [[ -n "$digest" ]] || continue
+    # Only a well-formed repository@sha256:<64 hex> reference can be paired
+    # with a registry manifest; anything else is reported as unparseable
+    # rather than printed as if it were a digest.
+    [[ "$digest" =~ ^[A-Za-z0-9._/:-]+@sha256:[0-9a-f]{64}$ ]] || continue
+    digests+=("$digest")
+  done <<<"$value"
+  if (( ${#digests[@]} == 0 )); then
+    printf 'none recorded (locally built or save|load distributed; cannot be paired with a registry manifest)'
+    return 0
+  fi
+  local joined
+  joined="$(printf '%s, ' "${digests[@]}")"
+  printf '%s' "$(sanitize_display_value "${joined%, }" 400)"
+}
+
 # The upstream source pin a lane's image records, where its Dockerfile sets
 # one. Returns non-zero for a lane with no such label.
 _worker_image_pin_label() {  # <lane>
@@ -4480,6 +4507,7 @@ _worker_image_report_identity() {  # <tenant> <lane> <image id> <indent>
   if pin_label="$(_worker_image_pin_label "$lane")"; then
     say "${indent}upstream pin ($pin_label): $(_worker_image_label "$name" "$image" "$pin_label")"
   fi
+  say "${indent}registry digest: $(_worker_image_repo_digests "$name" "$image")"
 }
 
 # Read state and image in one typed request: a stopped container retains its
