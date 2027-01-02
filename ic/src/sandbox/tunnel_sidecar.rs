@@ -5326,37 +5326,33 @@ mod tests {
         PathBuf,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let base =
-            std::env::temp_dir().join(format!("lw-tunnel-nftless-{label}-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir()
+            .join(format!("lw-tunnel-nftless-{label}-{}", uuid::Uuid::new_v4()));
         let runtime_dir = base.join("runtime");
         std::fs::create_dir_all(&runtime_dir).unwrap();
-        let listing = listing_for(&EgressPolicy {
-            tunnel_mark: NETBIRD_CONTROL_PLANE_MARK,
-            resolvers: vec!["9.9.9.9".parse().unwrap()],
-        });
         let install_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let runtime = crate::sandbox::cli_runner::TestRuntime::new({
             let install_attempts = install_attempts.clone();
             move |args, stdin| {
                 let install_attempts = install_attempts.clone();
-                let listing = listing.clone();
                 async move {
                     let (stdout, success) = match args.first().map(String::as_str) {
-                        Some("exec") => match args.get(2).map(String::as_str) {
-                            Some("netbird") => ("9.9.9.9\n".to_string(), true),
-                            // `nft` is not in the image: the runtime reports the
-                            // exec failure for both install and list.
-                            Some("nft") if stdin.is_some() => {
+                        Some("exec") if args.iter().any(|arg| arg == "nft") => {
+                            // `nft` is not in the image, so the runtime reports
+                            // the exec failure for both the install (`-f -`,
+                            // with stdin) and the verification (`list`).
+                            if stdin.is_some() {
                                 install_attempts
                                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                (String::new(), false)
                             }
-                            Some("nft") => (String::new(), false),
-                            other => panic!("unexpected sidecar exec: {other:?}"),
-                        },
+                            (String::new(), false)
+                        }
+                        Some("exec") if args.iter().any(|arg| arg == "netbird") => {
+                            ("9.9.9.9\n".to_string(), true)
+                        }
+                        Some("exec") => panic!("unexpected sidecar exec: {args:?}"),
                         other => panic!("unexpected runtime call: {other:?}"),
                     };
-                    let _ = &listing;
                     Ok(health_runtime_output(stdout, success))
                 }
             }
