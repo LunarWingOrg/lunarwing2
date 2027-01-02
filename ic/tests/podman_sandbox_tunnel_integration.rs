@@ -1915,9 +1915,8 @@ async fn report_peer_quantum_resistance(primary: &str, peer: &str, peer_ip: IpAd
         None => "unknown",
     };
     let primary_ip = netbird_ipv4(primary).await.ok();
-    let read = |container: &str| async move { netbird_status_json(container).await.ok() };
-    let primary_status = read(primary).await;
-    let peer_status = read(peer).await;
+    let primary_status = netbird_status_json(primary).await.ok();
+    let peer_status = netbird_status_json(peer).await.ok();
     let peer_side = primary_status
         .as_ref()
         .and_then(|status| peer_quantum_resistance(status, peer_ip));
