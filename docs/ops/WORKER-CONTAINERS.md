@@ -5552,6 +5552,25 @@ The verdict uses IDs and state. The audit samples the store tag again after
 checking both roles. If the tag moved or cannot be rechecked, repeat the audit
 once the promotion has settled.
 
+**Registry manifest digests.** A local image ID and a registry manifest digest
+identify different objects, so a before/after comparison has to carry both. Each
+inspected image (store, task and bridge) also reports the `RepoDigests` it
+records, as `registry digest:`. Only well-formed
+`<repository>@sha256:<64 hex>` references are printed; a malformed entry is
+skipped rather than shown as if it were a digest.
+
+An image that records none reports
+`none recorded (locally built or save|load distributed; cannot be paired with a
+registry manifest)`. This is the expected result for a tenant whose image
+arrived through mt-admin's `save|load` distribution path
+(`_ensure_tenant_image`), which does not preserve `RepoDigests`, and for a
+host-local build. It is a fact about provenance, not a finding: it never
+changes the exit status, and no digest is ever inferred. To pair a running
+image with a registry manifest, pull the digest-pinned image from the registry
+and tag it as described in
+[GITLAB_CONTAINER_REGISTRY.md](GITLAB_CONTAINER_REGISTRY.md) §3; the audit then
+reports the digest that image recorded.
+
 Exit 1 indicates a finding: a stale running image (`STALE`), a stopped,
 missing or unreadable role, an absent or changing store image, or an
 unconfirmed selection (`UNCONFIRMED`, WI#1300). Exit 0 means no findings
@@ -5567,7 +5586,8 @@ bytes yields `unknown` because a later assignment can override an earlier
 one. Only a complete read can establish `unset`. Other lanes report `not read`.
 
 Capture the report before and after an authorized promotion, close to job
-dispatch. Compare the task ID and labels with the intended build and record
+dispatch. Compare the task ID and labels with the intended build, pair the
+local ID with its registry manifest digest where one is recorded, and record
 the model separately, holding it fixed where possible. These are separate
 observations: containers can change between reads, and a later check cannot
 identify which image handled a past job. WI#1336 still requires three
