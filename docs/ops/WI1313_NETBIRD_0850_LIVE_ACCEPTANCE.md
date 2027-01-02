@@ -344,6 +344,49 @@ logic. It demonstrates no live enrollment, peer traffic, DNS or routing, and it
 closes no case. Case 3 still needs a separate 0.82.0 peer, and the mixed-version
 pair is out of scope for this lane.
 
+## Disposition — 2027-01-02T06:13Z: still no operator-confirmed change; no host sweep
+
+The work item still asks the agent to wait for an operator message naming
+which prerequisite changed, and to report the blocker rather than sweep the
+host again when none is present. **No such confirmation exists.** All 54 notes
+on #1313 were read; the newest is crucible's description update at
+2027-01-02T03:54Z, whose brief says the seven operator prerequisites are still
+missing. The linked items were re-read through the API as well: #1188 and
+#1335 are closed, and #1306 and #1307 carry pipeline and release-notes
+discussion with no prerequisite change. #1347 is now closed — its 0.85.0
+derivative image was merged as `a9a541c3c` — but its closing note records
+maintainer direction for the image only and repeats that the operator must
+still confirm a changed prerequisite before any host check.
+
+**No host sweep, tenant operation, container, image, service or enrollment was
+performed in this run.** This disposition grants no test, rollback or rollout
+authorization. All six live cases remain open and blocked on the same seven
+prerequisites; the per-case blocking table above is still the current answer.
+
+**One prerequisite moved without an operator message.** The `nft`-capable
+0.85.0 derivative now exists as merged tooling
+(`ic/docker/tunnel-netbird.Dockerfile`, `build-tunnel-netbird-image.sh`,
+`check-tunnel-netbird-image.sh`) and its record
+[WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
+That changes how cases 1–5 must be prepared, not whether they can run: the
+derivative is local-only and unpublished, and the trial must use the full
+`repository@sha256:…` reference verified in the store that will run the
+sidecar, for both `SANDBOX_TUNNEL_IMAGE` and `LUNARWING_E2E_NETBIRD_IMAGE`. The
+0.82.0 rollback derivative is still not built, so case 6's live rollback stays
+blocked on that plus the separate written opt-out approval.
+
+**What this run added while waiting.** Case 6's section above records that the
+pre-startup configuration refusal keys on the upstream 0.82.0 reference only,
+so it does not cover a digest-pinned `nft`-capable rollback derivative; the
+runtime `verify_netbird_mlkem` check is what refuses that image, and no test
+exercises that combination. The lane's cited anchors were re-verified against
+`0b6d8d870`: `tunnel_sidecar_netbird_live` (line 2731), the gate return
+(line 2737), `recovery_replacement_outcome` (line 1966),
+`recovery_replacement_outcome_credits_only_a_successful_kill_and_lookup`
+(line 2010) and the plain-peer start (lines 2796–2797) all still resolve, and
+the case 1 lifecycle anchors in `tunnel_sidecar.rs` still resolve. This is
+source verification only; it demonstrates nothing live.
+
 ## Rollout recommendation (separate from any deployment decision)
 
 **Do not roll out yet.** The unenrolled 0.85.0 client reported the requested
