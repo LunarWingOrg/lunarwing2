@@ -9,8 +9,11 @@
 #  1. an override-only edit changes the contract,
 #  2. an unchanged override file leaves the contract stable,
 #  3. an absent override file contributes nothing,
-#  4. a non-worker image ref is never given an override digest, and
-#  5. a failed tenant read leaves the rest of the contract intact.
+#  4. a non-worker image ref is never given an override digest,
+#  5. a failed tenant read is reported and never collapses into the
+#     no-override contract (WI#1361), and
+#  6. a stored contract from either prior state requests a recreate after
+#     an unreadable override, and an unreadable contract is never stored.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,16 +102,86 @@ done
 
 # Root can read mode-000 files. Fail the tenant read only in this command
 # substitution so the real snapshot handles the error and later reads work.
-if unreadable="$(
+# WI#1361: a configured override that cannot be read must never collapse into
+# "no override configured" — the contract has to change so the next start
+# recreates the containers instead of reusing a stale environment.
+unreadable_contract="$(
   # shellcheck disable=SC2329  # Called indirectly by _snapshot_tenant_env.
   tenant_cat() { return 1; }
   _worker_launch_contract alice lunarwing-worker-pebble:latest "base"
-)"; then
-  assert_eq "$unreadable" "$no_override" \
-    "an unreadable override omits only the override digest"
+)"
+case "$unreadable_contract" in
+  *override-env=unreadable*)
+    pass "an unreadable override contributes an explicit unreadable component" ;;
+  *)
+    fail "an unreadable override must contribute override-env=unreadable (got '$unreadable_contract')" ;;
+esac
+assert_ne "$unreadable_contract" "$no_override" \
+  "an unreadable override never yields the no-override contract"
+assert_ne "$unreadable_contract" "$after_model_edit" \
+  "an unreadable override never yields the readable contract"
+if ( _worker_launch_contract alice lunarwing-worker-pebble:latest "base" ) >/dev/null 2>&1; then
+  pass "a failed tenant read does not prevent launch contract calculation"
 else
   fail "a failed tenant read prevented launch contract calculation"
 fi
+
+# The warning has to reach the operator, not just the contract.
+warning="$(
+  # shellcheck disable=SC2329  # Called indirectly by _snapshot_tenant_env.
+  tenant_cat() { return 1; }
+  _worker_launch_contract alice lunarwing-worker-pebble:latest "base" 2>&1 >/dev/null
+)"
+case "$warning" in
+  *"could not read the pebble override environment"*)
+    pass "an unreadable override warns on stderr" ;;
+  *)
+    fail "an unreadable override must warn on stderr (got '$warning')" ;;
+esac
+
+# The stored contract of a start whose read failed must never be persisted:
+# a second consecutive failed read would otherwise match the first and reuse a
+# container still serving the pre-edit environment.
+CONTAINER_HASH_DIR="$fixture/container-hashes"
+hash_sidecar="$CONTAINER_HASH_DIR/alice/lunarwing-pebble-alice.hash"
+command mkdir -p "$CONTAINER_HASH_DIR/alice"
+# `_container_config_changed` has no opinion on a missing config file, so the
+# comparison needs the hashed config the container actually stores.
+config_file="$fixture/env/lunarwing.env"
+printf 'FIXTURE_CONFIG=1\n' >"$config_file"
+command rm -f -- "$hash_sidecar"
+if ( _store_container_hash alice lunarwing-pebble-alice "$config_file" \
+      "$unreadable_contract" ) 2>/dev/null \
+    && [[ ! -e "$hash_sidecar" ]]; then
+  pass "a contract built from an unreadable override is never stored"
+else
+  fail "a contract built from an unreadable override must not be stored"
+fi
+
+# Both prior states must request a recreate against the unreadable contract:
+#   valid previous digest -> unreadable (the pre-WI#1361 stale-reuse shape)
+#   previously omitted    -> unreadable
+# A missing sidecar requests a recreate on its own, so seed each prior state.
+for prior in "$no_override" "$after_model_edit"; do
+  printf '%s\n' "$(_container_config_hash "$config_file" "$prior")" \
+    >"$hash_sidecar"
+  if _container_config_changed alice lunarwing-pebble-alice \
+      "$config_file" "$unreadable_contract"; then
+    pass "stored '$prior' contract + an unreadable override requests recreation"
+  else
+    fail "stored '$prior' contract + an unreadable override must request recreation"
+  fi
+done
+# Control: the readable contract is unchanged against itself.
+printf '%s\n' "$(_container_config_hash "$config_file" "$after_model_edit")" \
+  >"$hash_sidecar"
+if _container_config_changed alice lunarwing-pebble-alice \
+    "$config_file" "$after_model_edit"; then
+  fail "a readable override whose digest did not move must not request recreation"
+else
+  pass "a readable override whose digest did not move requests no recreation"
+fi
+command rm -f -- "$hash_sidecar" "$config_file"
 
 # ── other lanes resolve their override digest through the same choke point ──
 command rm -f -- "$pebble_env"
