@@ -593,6 +593,30 @@ current = "1.0"
                 root_filters=["does-not-exist"],
             )
 
+    def test_every_tracked_package_file_is_grouped_or_a_gap(self):
+        report, _entries = self.scan(self.answers())
+        self.assertEqual(report["ungrouped_files"], [])
+        grouped = set()
+        for root in report["roots"]:
+            grouped.update(root["grouped_files"])
+            grouped.update(root["manifests"])
+            grouped.update(root["lockfiles"])
+        self.assertIn("ic/Cargo.toml", grouped)
+        self.assertIn("web/package-lock.json", grouped)
+
+    def test_ungrouped_tracked_file_makes_the_report_incomplete(self):
+        # A tracked manifest git lists but that is absent from the checkout
+        # (a sparse checkout, a half-applied filter) must not be swallowed.
+        report = scanner.scan(
+            repo_root=self.root,
+            fetcher=FakeFetcher(answers=self.answers()),
+            register=[],
+            scanned_at="2027-01-02T00:00:00+00:00",
+            files=self.files + ["orphan/Cargo.toml"],
+        )
+        self.assertEqual(report["ungrouped_files"], ["orphan/Cargo.toml"])
+        self.assertFalse(report["complete"])
+
     def test_report_is_deterministic_apart_from_its_timestamp(self):
         first, _ = self.scan(self.answers())
         second, _ = self.scan(self.answers())

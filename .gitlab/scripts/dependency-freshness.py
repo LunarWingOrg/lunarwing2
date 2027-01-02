@@ -469,6 +469,10 @@ class Root:
     kind: str
     manifests: list[str] = dataclasses.field(default_factory=list)
     lockfiles: list[str] = dataclasses.field(default_factory=list)
+    # Every tracked package file grouped into this root, including the member
+    # manifests a Cargo workspace resolves through its own lockfile. The
+    # report lists them so a reader can see nothing was silently dropped.
+    grouped_files: list[str] = dataclasses.field(default_factory=list)
     owner: str | None = None
     deliverable: str | None = None
     notes: list[str] = dataclasses.field(default_factory=list)
@@ -485,6 +489,7 @@ class Root:
             "deliverable": self.deliverable,
             "manifests": sorted(self.manifests),
             "lockfiles": sorted(self.lockfiles),
+            "grouped_files": sorted(self.grouped_files),
             "notes": sorted(self.notes),
             "local_patches": dict(sorted(self.local_patches.items())),
             "declaration_count": len(self.declarations),
@@ -1091,6 +1096,12 @@ def discover_roots(
         if ecosystem != "cargo":
             continue
         for manifest in bucket["manifest"]:
+            if not (repo_root / manifest).is_file():
+                # `git ls-files` can name a file a sparse checkout or a
+                # half-applied filter left out. Leave it ungrouped so the
+                # report marks itself incomplete instead of failing with a
+                # bare traceback.
+                continue
             manifests[manifest] = load_toml(repo_root / manifest)
     member_dirs: dict[str, str] = {}
     for manifest, data in manifests.items():
@@ -1102,7 +1113,18 @@ def discover_roots(
         roots[(ecosystem, directory)] = root
     for root in roots.values():
         _populate_root(repo_root, root, manifests, owners)
+    _attach_member_manifests(roots, member_dirs)
     return sorted(roots.values(), key=lambda item: (item.ecosystem, item.id)), gaps
+
+
+def _attach_member_manifests(roots: dict, member_dirs: dict[str, str]) -> None:
+    for member, workspace in member_dirs.items():
+        owner = roots.get(("cargo", directory_of(workspace)))
+        if owner is None:
+            continue
+        path = f"{member}/{CARGO_MANIFEST}"
+        if path not in owner.grouped_files:
+            owner.grouped_files.append(path)
 
 
 def _root_for_bucket(
@@ -1121,6 +1143,7 @@ def _root_for_bucket(
                 id=directory,
                 ecosystem=ecosystem,
                 kind="workspace-member",
+                grouped_files=list(manifest_paths),
                 notes=[f"member of {member}"],
             )
     kind = "root"
@@ -1135,6 +1158,8 @@ def _root_for_bucket(
     root = Root(id=directory, ecosystem=ecosystem, kind=kind)
     root.manifests = manifest_paths
     root.lockfiles = lockfiles
+    if manifest_paths:
+        root.grouped_files = list(manifest_paths)
     return root
 
 
@@ -1153,6 +1178,13 @@ def _populate_root(
 ) -> None:
     if root.kind == "workspace-member":
         return
+    absent = [path for path in root.manifests if not (repo_root / path).is_file()]
+    if absent:
+        root.manifests = [path for path in root.manifests if path not in absent]
+        root.grouped_files = [path for path in root.grouped_files if path not in absent]
+        root.notes.append(f"manifest absent from the checkout: {', '.join(sorted(absent))}")
+        if not root.manifests and not root.lockfiles:
+            return
     if root.ecosystem == "cargo":
         _populate_cargo_root(repo_root, root, manifests)
     elif root.ecosystem == "npm":
@@ -1165,6 +1197,8 @@ def _populate_root(
             root.declarations.extend(parse_go_mod(repo_root, manifest))
     elif root.ecosystem == "python":
         for manifest in root.manifests:
+            if manifest not in root.grouped_files:
+                root.grouped_files.append(manifest)
             if manifest.rsplit("/", 1)[-1] == "pyproject.toml":
                 root.declarations.extend(parse_pyproject(repo_root, manifest))
             else:
@@ -2220,10 +2254,12 @@ def build_report(
     revision: dict,
     max_age_days: int,
     offline: bool = False,
+    tracked: Sequence[str] | None = None,
 ) -> dict:
     counts: dict[str, int] = {}
     for entry in entries:
         counts[entry.status] = counts.get(entry.status, 0) + 1
+    ungrouped = ungrouped_package_files(roots, gaps, tracked)
     truncated = [
         {
             "ecosystem": entry.ecosystem,
@@ -2237,8 +2273,15 @@ def build_report(
     ]
     # An offline run resolves nothing, so it can never claim completeness: a
     # reader must not mistake "no registry was asked" for "nothing is stale".
-    # The same holds for a scan that produced no dependency at all.
-    complete = bool(entries) and not errors and not truncated and offline is False
+    # The same holds for a scan that produced no dependency at all, or that
+    # left a tracked package file unaccounted for.
+    complete = (
+        bool(entries)
+        and not errors
+        and not truncated
+        and offline is False
+        and not ungrouped
+    )
     summary = {
         "roots": len(roots),
         "entries": len(entries),
@@ -2267,6 +2310,7 @@ def build_report(
         ),
         "registry_errors": len(errors),
         "coverage_gaps": len(gaps),
+        "ungrouped_files": len(ungrouped),
         "status_counts": dict(sorted(counts.items())),
     }
     return {
@@ -2281,6 +2325,7 @@ def build_report(
         "summary": summary,
         "deferred_coverage": list(DEFERRED_COVERAGE),
         "coverage_gaps": gaps,
+        "ungrouped_files": ungrouped,
         "registry_errors": errors,
         "incomplete_answers": truncated,
         "register": {
@@ -2305,6 +2350,29 @@ UNRESOLVED_STATUSES = frozenset(
         "local-patch-dependency",
     }
 )
+
+
+def ungrouped_package_files(
+    roots: list[Root], gaps: list[dict], tracked: Sequence[str] | None
+) -> list[str]:
+    """Tracked package files that belong to no root and are not a known gap."""
+    if tracked is None:
+        return []
+    grouped: set[str] = set()
+    for root in roots:
+        grouped.update(root.grouped_files)
+        grouped.update(root.manifests)
+        grouped.update(root.lockfiles)
+    grouped.update(gap["path"] for gap in gaps)
+    missing: list[str] = []
+    for path in tracked:
+        if is_excluded(path):
+            continue
+        if classify(path) is None:
+            continue
+        if path not in grouped:
+            missing.append(path)
+    return sorted(missing)
 
 
 def overdue_register_entries(register: list[dict], scanned_at: str) -> list[dict]:
@@ -2422,6 +2490,8 @@ def _summary_coverage_lines(report: dict) -> list[str]:
         lines.append(f"  - {item['scope']}: {item['reason']}")
     for gap in report["coverage_gaps"]:
         lines.append(f"  - unparsed lockfile {gap['path']}: {gap['reason']}")
+    for path in report.get("ungrouped_files", []):
+        lines.append(f"  - tracked package file in no root: {path}")
     return lines
 
 
@@ -2478,6 +2548,8 @@ def render_baseline(report: dict) -> str:
         lines.append(f"- {item['scope']}: {item['reason']}")
     for gap in report["coverage_gaps"]:
         lines.append(f"- unparsed lockfile `{gap['path']}`: {gap['reason']}")
+    for path in report.get("ungrouped_files", []):
+        lines.append(f"- tracked package file in no root: `{path}`")
     return "\n".join(lines) + "\n"
 
 
@@ -2596,6 +2668,7 @@ def scan(
 ) -> dict:
     """Discover, resolve and classify every root; returns the report."""
     roots, gaps = discover_roots(repo_root, files=files)
+    tracked = tracked_files(repo_root, files)
     discovered = len(roots)
     roots = _filter_roots(roots, ecosystems, root_filters)
     if not roots:
@@ -2628,6 +2701,7 @@ def scan(
         revision=source_revision(repo_root),
         max_age_days=max_age_days,
         offline=fetcher is None,
+        tracked=tracked,
     )
 
 
