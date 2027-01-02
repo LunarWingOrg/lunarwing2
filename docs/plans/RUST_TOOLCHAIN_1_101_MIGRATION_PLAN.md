@@ -28,8 +28,8 @@ policy change.**
 ### 1.1 Why the two pins move together
 
 They cannot move separately under current policy. `ci-config` enforces a
-*single* value across five surfaces through one constant,
-`EXPECTED_RUST_VERSION` (`.gitlab/scripts/validate_config.py:215`):
+*single* value across seven checks on five kinds of surface, all through one
+constant, `EXPECTED_RUST_VERSION` (`.gitlab/scripts/validate_config.py:215`):
 
 - `ic/Cargo.toml` `rust-version` must equal it (`validate_config.py:5808-5812`);
 - `ic/rust-toolchain.toml` `channel` must equal it (`validate_config.py:5893-5901`);
