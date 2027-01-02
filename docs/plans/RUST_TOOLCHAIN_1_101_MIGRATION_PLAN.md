@@ -261,3 +261,22 @@ fixtures fail the pipeline unless they move with the constant. Each hardcodes
 `.gitlab/tests/test_goal1_ci.py:2765` already derives its tag from
 `config.EXPECTED_RUST_VERSION`; the classes above should be converted the same
 way rather than re-hardcoded.
+
+## 3. Separate decision: the toolchain bump is not a dependency upgrade
+
+The migration changes **compiler and floor only**. It must not carry any
+dependency version change, `Cargo.lock` edit, vendor refresh or `[patch]` change
+in the same review. Reasons:
+
+- `ic/vendor/` is pinned third-party source and `refresh-vendor.sh` re-resolves
+  the whole closure; a lock change would make the toolchain bump and a
+  dependency bump indistinguishable in a bisect or a rollback.
+- Each blocked upgrade already has its own gate list in
+  [`WI920_MSRV_MIGRATION_SCOPE.md`](../ops/WI920_MSRV_MIGRATION_SCOPE.md), and
+  those gates are behavioural (finish-reason parity, converter fixtures,
+  Wasmtime host/capability tests), not toolchain gates.
+- A compiler bump is revertible by editing one constant and one toolchain file.
+  A lock/vendor change is not.
+
+See [§6](#6-separate-dependency-upgrades-and-blockers) for the specific
+upgrades this unblocks and what each still needs on its own.
