@@ -1330,28 +1330,33 @@ class RegistryError(Exception):
         self.kind = kind
 
 
+@dataclasses.dataclass
+class FetcherTuning:
+    """Rate limiting, retry and injection knobs for one fetcher."""
+
+    timeout: float = DEFAULT_TIMEOUT
+    retries: int = DEFAULT_RETRIES
+    max_rps: float = DEFAULT_MAX_RPS
+    backoff: float = DEFAULT_RETRY_BACKOFF
+    cooldown: float = DEFAULT_RATE_LIMIT_COOLDOWN
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+    opener: Callable[..., object] | None = None
+
+
 class HttpFetcher:
     """Rate-limited JSON fetcher with bounded retries and typed failures."""
 
-    def __init__(
-        self,
-        timeout: float = DEFAULT_TIMEOUT,
-        retries: int = DEFAULT_RETRIES,
-        max_rps: float = DEFAULT_MAX_RPS,
-        backoff: float = DEFAULT_RETRY_BACKOFF,
-        cooldown: float = DEFAULT_RATE_LIMIT_COOLDOWN,
-        sleep: Callable[[float], None] = time.sleep,
-        clock: Callable[[], float] = time.monotonic,
-        opener: Callable[..., object] | None = None,
-    ) -> None:
-        self.timeout = timeout
-        self.retries = max(0, retries)
-        self.backoff = backoff
-        self.cooldown = cooldown
-        self.min_interval = 0.0 if max_rps <= 0 else 1.0 / max_rps
-        self._sleep = sleep
-        self._clock = clock
-        self._opener = opener or urllib.request.urlopen
+    def __init__(self, tuning: "FetcherTuning | None" = None) -> None:
+        tuning = tuning or FetcherTuning()
+        self.timeout = tuning.timeout
+        self.retries = max(0, tuning.retries)
+        self.backoff = tuning.backoff
+        self.cooldown = tuning.cooldown
+        self.min_interval = 0.0 if tuning.max_rps <= 0 else 1.0 / tuning.max_rps
+        self._sleep = tuning.sleep
+        self._clock = tuning.clock
+        self._opener = tuning.opener or urllib.request.urlopen
         self._last_request = 0.0
         self.request_count = 0
         self._cooldown_until: dict[str, float] = {}
@@ -2250,19 +2255,33 @@ def source_revision(repo_root: pathlib.Path) -> dict:
     return revision
 
 
-def build_report(
-    repo_root: pathlib.Path,
-    roots: list[Root],
-    entries: list[Entry],
-    errors: list[dict],
-    gaps: list[dict],
-    register: list[dict],
-    scanned_at: str,
-    revision: dict,
-    max_age_days: int,
-    offline: bool = False,
-    tracked: Sequence[str] | None = None,
-) -> dict:
+@dataclasses.dataclass
+class ReportInput:
+    """The assembled scan result a report is rendered from."""
+
+    roots: list[Root]
+    entries: list[Entry]
+    errors: list[dict]
+    gaps: list[dict]
+    register: list[dict]
+    scanned_at: str
+    revision: dict
+    max_age_days: int
+    offline: bool = False
+    tracked: Sequence[str] | None = None
+
+
+def build_report(data: ReportInput) -> dict:
+    roots = data.roots
+    entries = data.entries
+    errors = data.errors
+    gaps = data.gaps
+    register = data.register
+    scanned_at = data.scanned_at
+    revision = data.revision
+    max_age_days = data.max_age_days
+    offline = data.offline
+    tracked = data.tracked
     counts: dict[str, int] = {}
     for entry in entries:
         counts[entry.status] = counts.get(entry.status, 0) + 1
@@ -2663,21 +2682,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@dataclasses.dataclass
+class ScanOptions:
+    """Everything one scan needs beyond the repository and the fetcher."""
+
+    register: list[dict] = dataclasses.field(default_factory=list)
+    scanned_at: str = ""
+    ecosystems: Sequence[str] | None = None
+    roots: Sequence[str] | None = None
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS
+    files: Iterable[str] | None = None
+
+
 def scan(
     repo_root: pathlib.Path,
     fetcher: HttpFetcher | None,
-    register: list[dict],
-    scanned_at: str,
-    ecosystems: Sequence[str] | None = None,
-    root_filters: Sequence[str] | None = None,
-    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
-    files: Iterable[str] | None = None,
+    options: ScanOptions,
 ) -> dict:
     """Discover, resolve and classify every root; returns the report."""
-    roots, gaps = discover_roots(repo_root, files=files)
-    tracked = tracked_files(repo_root, files)
+    roots, gaps = discover_roots(repo_root, files=options.files)
+    tracked = tracked_files(repo_root, options.files)
     discovered = len(roots)
-    roots = _filter_roots(roots, ecosystems, root_filters)
+    roots = _filter_roots(roots, options.ecosystems, options.roots)
     if not roots:
         raise ScannerError(
             f"no package root selected: discovery found {discovered} tracked root(s) "
@@ -2694,22 +2720,24 @@ def scan(
             for entry in root_entries:
                 _classify_unresolvable(root, entry)
         else:
-            errors.extend(resolve_entries(root, root_entries, fetcher, register, cache))
+            errors.extend(
+                resolve_entries(root, root_entries, fetcher, options.register, cache)
+            )
     if fetcher is None:
-        _apply_register(entries, register, errors)
-    return build_report(
-        repo_root=repo_root,
+        _apply_register(entries, options.register, errors)
+    report = ReportInput(
         roots=roots,
         entries=entries,
         errors=errors,
         gaps=gaps,
-        register=register,
-        scanned_at=scanned_at,
+        register=options.register,
+        scanned_at=options.scanned_at,
         revision=source_revision(repo_root),
-        max_age_days=max_age_days,
+        max_age_days=options.max_age_days,
         offline=fetcher is None,
         tracked=tracked,
     )
+    return build_report(report)
 
 
 def _filter_roots(
@@ -2789,18 +2817,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     fetcher = (
         None
         if args.offline
-        else HttpFetcher(timeout=args.timeout, retries=args.retries, max_rps=args.max_rps)
+        else HttpFetcher(
+            FetcherTuning(timeout=args.timeout, retries=args.retries, max_rps=args.max_rps)
+        )
+    )
+    options = ScanOptions(
+        register=register,
+        scanned_at=utc_now(),
+        ecosystems=args.ecosystems,
+        roots=args.roots,
+        max_age_days=args.max_age_days,
     )
     try:
-        report = scan(
-            repo_root=repo_root,
-            fetcher=fetcher,
-            register=register,
-            scanned_at=utc_now(),
-            ecosystems=args.ecosystems,
-            root_filters=args.roots,
-            max_age_days=args.max_age_days,
-        )
+        report = scan(repo_root, fetcher, options)
     except ScannerError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return EXIT_INCOMPLETE

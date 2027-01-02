@@ -294,14 +294,16 @@ class RegistryClientTests(unittest.TestCase):
         self.assertEqual(answer.versions, [])
 
     def test_rate_limit_is_typed(self):
-        fetcher = scanner.HttpFetcher(retries=0, max_rps=0, opener=FailingOpener(429))
+        fetcher = scanner.HttpFetcher(scanner.FetcherTuning(retries=0, max_rps=0, opener=FailingOpener(429)))
         with self.assertRaises(scanner.RegistryError) as caught:
             fetcher.fetch_json("https://example.invalid/x")
         self.assertEqual(caught.exception.kind, "rate-limited")
 
     def test_rate_limit_is_retried_then_succeeds(self):
         opener = FlakyOpener([429, 200], b'{"ok": true}')
-        fetcher = scanner.HttpFetcher(retries=2, max_rps=0, sleep=lambda _seconds: None, opener=opener)
+        fetcher = scanner.HttpFetcher(
+            scanner.FetcherTuning(retries=2, max_rps=0, sleep=lambda _seconds: None, opener=opener)
+        )
         self.assertEqual(fetcher.fetch_json("https://example.invalid/x"), {"ok": True})
         self.assertEqual(opener.calls, 2)
 
@@ -310,22 +312,25 @@ class RegistryClientTests(unittest.TestCase):
         clock = iter([0.0] * 20)
         opener = FailingOpener(429)
         fetcher = scanner.HttpFetcher(
-            retries=0,
-            max_rps=0,
-            cooldown=30.0,
-            sleep=slept.append,
-            clock=lambda: next(clock),
-            opener=opener,
+            scanner.FetcherTuning(
+                retries=0,
+                max_rps=0,
+                cooldown=30.0,
+                sleep=slept.append,
+                clock=lambda: next(clock),
+                opener=opener,
+            )
         )
         with self.assertRaises(scanner.RegistryError):
             fetcher.fetch_json("https://crates.io/api/v1/crates/a/versions")
-        fetcher.fetch_json = fetcher.fetch_json  # keep the same fetcher state
         with self.assertRaises(scanner.RegistryError):
             fetcher.fetch_text("https://crates.io/api/v1/crates/b/versions")
         self.assertIn(30.0, slept)
 
     def test_undecodable_body_is_incomplete(self):
-        fetcher = scanner.HttpFetcher(retries=0, max_rps=0, opener=FailingOpener(200, b"not json"))
+        fetcher = scanner.HttpFetcher(
+            scanner.FetcherTuning(retries=0, max_rps=0, opener=FailingOpener(200, b"not json"))
+        )
         with self.assertRaises(scanner.RegistryError) as caught:
             fetcher.fetch_json("https://example.invalid/x")
         self.assertEqual(caught.exception.kind, "incomplete")
@@ -334,11 +339,13 @@ class RegistryClientTests(unittest.TestCase):
         slept = []
         clock = iter([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
         fetcher = scanner.HttpFetcher(
-            retries=0,
-            max_rps=2.0,
-            sleep=slept.append,
-            clock=lambda: next(clock),
-            opener=FailingOpener(200, b"{}"),
+            scanner.FetcherTuning(
+                retries=0,
+                max_rps=2.0,
+                sleep=slept.append,
+                clock=lambda: next(clock),
+                opener=FailingOpener(200, b"{}"),
+            )
         )
         fetcher.fetch_json("https://example.invalid/a")
         self.assertEqual(slept, [0.5])
@@ -437,12 +444,13 @@ current = "1.0"
         ]
 
     def scan(self, answers, failures=None, register=None):
-        report = scanner.scan(
-            repo_root=self.root,
-            fetcher=FakeFetcher(answers=answers, failures=failures),
+        options = scanner.ScanOptions(
             register=register or [],
             scanned_at="2027-01-02T00:00:00+00:00",
             files=self.files,
+        )
+        report = scanner.scan(
+            self.root, FakeFetcher(answers=answers, failures=failures), options
         )
         by_name = {}
         for entry in report["entries"]:
@@ -569,14 +577,12 @@ current = "1.0"
         self.assertEqual(len(report["register"]["overdue"]), 1)
 
     def test_offline_run_is_never_complete(self):
-        report = scanner.scan(
-            repo_root=self.root,
-            fetcher=None,
-            register=[],
+        options = scanner.ScanOptions(
             scanned_at="2027-01-02T00:00:00+00:00",
             max_age_days=14,
             files=self.files,
         )
+        report = scanner.scan(self.root, None, options)
         self.assertFalse(report["complete"])
         self.assertTrue(report["offline"])
         self.assertEqual(report["summary"]["current"], 0)
@@ -584,13 +590,14 @@ current = "1.0"
     def test_empty_selection_is_a_discovery_failure(self):
         with self.assertRaises(scanner.ScannerError):
             scanner.scan(
-                repo_root=self.root,
-                fetcher=FakeFetcher(answers=self.answers()),
-                register=[],
-                scanned_at="2027-01-02T00:00:00+00:00",
-                files=self.files,
-                ecosystems=["cargo"],
-                root_filters=["does-not-exist"],
+                self.root,
+                FakeFetcher(answers=self.answers()),
+                scanner.ScanOptions(
+                    scanned_at="2027-01-02T00:00:00+00:00",
+                    files=self.files,
+                    ecosystems=["cargo"],
+                    roots=["does-not-exist"],
+                ),
             )
 
     def test_every_tracked_package_file_is_grouped_or_a_gap(self):
@@ -608,11 +615,12 @@ current = "1.0"
         # A tracked manifest git lists but that is absent from the checkout
         # (a sparse checkout, a half-applied filter) must not be swallowed.
         report = scanner.scan(
-            repo_root=self.root,
-            fetcher=FakeFetcher(answers=self.answers()),
-            register=[],
-            scanned_at="2027-01-02T00:00:00+00:00",
-            files=self.files + ["orphan/Cargo.toml"],
+            self.root,
+            FakeFetcher(answers=self.answers()),
+            scanner.ScanOptions(
+                scanned_at="2027-01-02T00:00:00+00:00",
+                files=self.files + ["orphan/Cargo.toml"],
+            ),
         )
         self.assertEqual(report["ungrouped_files"], ["orphan/Cargo.toml"])
         self.assertFalse(report["complete"])
