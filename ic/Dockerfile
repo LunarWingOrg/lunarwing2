@@ -21,6 +21,14 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
+# WI#1349: local dependency inputs a registry cache cannot supply. `.cargo/config.toml`
+# source-replaces crates-io and every git source with `vendor/` (which also holds the
+# `libsignal-protocol{,-sys}` path crates), and `patches/` supplies the four `[patch]`
+# path crates. Without these three the workspace cannot resolve at all.
+COPY .cargo/ .cargo/
+COPY vendor/ vendor/
+COPY patches/ patches/
+
 # Copy source, build script, tests, and supporting directories
 COPY build.rs build.rs
 COPY src/ src/
@@ -30,8 +38,21 @@ COPY registry/ registry/
 COPY channels-src/ channels-src/
 COPY wit/ wit/
 COPY providers.json providers.json
-# [[bench]] entries in Cargo.toml require bench sources to exist for cargo to parse the manifest
+# [[bench]] and [[example]] entries in Cargo.toml require their sources to exist for
+# cargo to parse the manifest — a missing target file fails the build before any
+# dependency is resolved.
 COPY benches/ benches/
+COPY examples/ examples/
+
+# WI#1349: files `include_str!`ed by the release binary. Each is a hard compile error
+# when absent, so they must be staged before `cargo build`.
+COPY config/hooks/ config/hooks/
+COPY systemd/lunarwing.openrc systemd/xmpp-bridge.openrc systemd/
+COPY deploy/config.toml deploy/config.toml
+COPY deploy/workspace-template/ deploy/workspace-template/
+# build.rs embeds `skills/*/SKILL.md`; an absent `skills/` silently writes an empty
+# catalog instead of failing, so the image would ship zero bundled skills.
+COPY skills/ skills/
 
 # WI#870: `.git/` is dockerignored, so build.rs cannot derive the commit.
 # Pass it in, e.g. `--build-arg LUNARWING_BUILD_COMMIT=$(git rev-parse --short=8 HEAD)`,
