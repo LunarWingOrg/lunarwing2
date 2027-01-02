@@ -918,7 +918,7 @@ container-runtime call:
 ```bash
 SANDBOX_NETWORK=tunnel
 SANDBOX_TUNNEL_PROVIDER=netbird
-SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>  # nft + provider tools
+SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>  # nft + provider tools; the amd64 default base lacks nft (WI#1347)
 SANDBOX_TUNNEL_NETBIRD_MANAGEMENT_URL=https://netbird.example.com
 SANDBOX_TUNNEL_NETBIRD_SETUP_KEY=<dedicated-setup-key>  # secret
 SANDBOX_TUNNEL_NETBIRD_PQ_MLKEM=true   # opt-in ML-KEM post-quantum KEX (0.85.0, experimental); false when unset
