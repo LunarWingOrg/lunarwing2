@@ -2194,7 +2194,8 @@ def build_report(
     ]
     # An offline run resolves nothing, so it can never claim completeness: a
     # reader must not mistake "no registry was asked" for "nothing is stale".
-    complete = not errors and not truncated and offline is False
+    # The same holds for a scan that produced no dependency at all.
+    complete = bool(entries) and not errors and not truncated and offline is False
     summary = {
         "roots": len(roots),
         "entries": len(entries),
@@ -2552,7 +2553,14 @@ def scan(
 ) -> dict:
     """Discover, resolve and classify every root; returns the report."""
     roots, gaps = discover_roots(repo_root, files=files)
+    discovered = len(roots)
     roots = _filter_roots(roots, ecosystems, root_filters)
+    if not roots:
+        raise ScannerError(
+            f"no package root selected: discovery found {discovered} tracked root(s) "
+            f"and the --ecosystem/--root filters matched none of them; an empty "
+            "selection is a discovery failure, never an empty inventory"
+        )
     entries: list[Entry] = []
     errors: list[dict] = []
     cache: dict = {}

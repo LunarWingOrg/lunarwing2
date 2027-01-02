@@ -562,6 +562,18 @@ current = "1.0"
         self.assertTrue(report["offline"])
         self.assertEqual(report["summary"]["current"], 0)
 
+    def test_empty_selection_is_a_discovery_failure(self):
+        with self.assertRaises(scanner.ScannerError):
+            scanner.scan(
+                repo_root=self.root,
+                fetcher=FakeFetcher(answers=self.answers()),
+                register=[],
+                scanned_at="2027-01-02T00:00:00+00:00",
+                files=self.files,
+                ecosystems=["cargo"],
+                root_filters=["does-not-exist"],
+            )
+
     def test_report_is_deterministic_apart_from_its_timestamp(self):
         first, _ = self.scan(self.answers())
         second, _ = self.scan(self.answers())
