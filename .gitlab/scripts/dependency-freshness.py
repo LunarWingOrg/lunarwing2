@@ -1253,3 +1253,317 @@ def load_deliverable_owners(repo_root: pathlib.Path) -> dict[str, dict]:
         if isinstance(manifest, str):
             owners[manifest] = entry
     return owners
+
+
+# --------------------------------------------------------------------------
+# registry clients
+# --------------------------------------------------------------------------
+
+
+class RegistryError(Exception):
+    """A registry answer that cannot be trusted as a complete version list."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+class HttpFetcher:
+    """Rate-limited JSON fetcher with bounded retries and typed failures."""
+
+    def __init__(
+        self,
+        timeout: float = DEFAULT_TIMEOUT,
+        retries: int = DEFAULT_RETRIES,
+        max_rps: float = DEFAULT_MAX_RPS,
+        backoff: float = DEFAULT_RETRY_BACKOFF,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        opener: Callable[..., object] | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.retries = max(0, retries)
+        self.backoff = backoff
+        self.min_interval = 0.0 if max_rps <= 0 else 1.0 / max_rps
+        self._sleep = sleep
+        self._clock = clock
+        self._opener = opener or urllib.request.urlopen
+        self._last_request = 0.0
+        self.request_count = 0
+
+    def fetch_text(self, url: str) -> str:
+        headers = {"User-Agent": USER_AGENT}
+        last: RegistryError | None = None
+        for attempt in range(self.retries + 1):
+            self._throttle()
+            self.request_count += 1
+            try:
+                request = urllib.request.Request(url, headers=headers)
+                with self._opener(request, timeout=self.timeout) as response:
+                    status = getattr(response, "status", 200)
+                    body = response.read()
+            except urllib.error.HTTPError as error:
+                last = self._http_error(url, error)
+                if error.code in (429, 500, 502, 503, 504) and attempt < self.retries:
+                    self._backoff(attempt, error)
+                    continue
+                raise last from error
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                reason = getattr(error, "reason", error)
+                last = RegistryError("network", f"{url}: {reason}")
+                if attempt < self.retries:
+                    self._backoff(attempt)
+                    continue
+                raise last from error
+            if status in (429, 500, 502, 503, 504):
+                last = RegistryError("http", f"{url}: HTTP {status}")
+                if attempt < self.retries:
+                    self._backoff(attempt)
+                    continue
+                raise last
+            if status >= 400:
+                raise RegistryError("http", f"{url}: HTTP {status}")
+            try:
+                return body.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise RegistryError("incomplete", f"{url}: undecodable body: {error}") from error
+        raise last or RegistryError("http", f"{url}: no attempt succeeded")
+
+    def fetch_json(self, url: str, accept: str | None = None) -> object:
+        headers = {"User-Agent": USER_AGENT, "Accept": accept or "application/json"}
+        last: RegistryError | None = None
+        for attempt in range(self.retries + 1):
+            self._throttle()
+            self.request_count += 1
+            try:
+                request = urllib.request.Request(url, headers=headers)
+                with self._opener(request, timeout=self.timeout) as response:
+                    status = getattr(response, "status", 200)
+                    body = response.read()
+            except urllib.error.HTTPError as error:
+                last = self._http_error(url, error)
+                if error.code in (429, 500, 502, 503, 504) and attempt < self.retries:
+                    self._backoff(attempt, error)
+                    continue
+                raise last from error
+            except urllib.error.URLError as error:
+                last = RegistryError("network", f"{url}: {error.reason}")
+                if attempt < self.retries:
+                    self._backoff(attempt)
+                    continue
+                raise last from error
+            except (TimeoutError, OSError) as error:
+                last = RegistryError("network", f"{url}: {error}")
+                if attempt < self.retries:
+                    self._backoff(attempt)
+                    continue
+                raise last from error
+            if status in (429, 500, 502, 503, 504):
+                last = RegistryError("http", f"{url}: HTTP {status}")
+                if attempt < self.retries:
+                    self._backoff(attempt)
+                    continue
+                raise last
+            if status >= 400:
+                raise RegistryError("http", f"{url}: HTTP {status}")
+            return self._decode(url, body)
+        raise last or RegistryError("http", f"{url}: no attempt succeeded")
+
+    @staticmethod
+    def _decode(url: str, body: bytes) -> object:
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RegistryError("incomplete", f"{url}: undecodable body: {error}") from error
+
+    @staticmethod
+    def _http_error(url: str, error: urllib.error.HTTPError) -> RegistryError:
+        if error.code == 429:
+            return RegistryError("rate-limited", f"{url}: HTTP 429")
+        if error.code == 404:
+            return RegistryError("not-found", f"{url}: HTTP 404")
+        return RegistryError("http", f"{url}: HTTP {error.code}")
+
+    def _throttle(self) -> None:
+        if self.min_interval <= 0:
+            return
+        elapsed = self._clock() - self._last_request
+        if elapsed < self.min_interval:
+            self._sleep(self.min_interval - elapsed)
+        self._last_request = self._clock()
+
+    def _backoff(self, attempt: int, error: Exception | None = None) -> None:
+        delay = self.backoff * (2**attempt)
+        retry_after = getattr(error, "headers", {}).get("Retry-After") if error else None
+        if isinstance(retry_after, str) and retry_after.isdigit():
+            delay = max(delay, min(float(retry_after), 60.0))
+        self._sleep(delay)
+
+
+@dataclasses.dataclass
+class RegistryAnswer:
+    """A registry's answer for one package name."""
+
+    ecosystem: str
+    name: str
+    versions: list[str]
+    latest: str | None
+    total: int | None
+    pages: int
+    truncated: bool
+    errors: list[dict]
+    yanked: set[str] = dataclasses.field(default_factory=set)
+
+
+def crates_versions(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
+    """Every published crates.io version, following the seek pagination."""
+    url = CRATES_VERSIONS_API.format(name=name) + "?per_page=100"
+    collected: list[str] = []
+    yanked: set[str] = set()
+    total: int | None = None
+    pages = 0
+    seen: set[str] = set()
+    while url:
+        if url in seen:
+            raise RegistryError("incomplete", f"{name}: pagination loop at {url}")
+        seen.add(url)
+        payload = fetcher.fetch_json(url)
+        if not isinstance(payload, dict) or not isinstance(payload.get("versions"), list):
+            raise RegistryError("incomplete", f"{name}: response has no versions list")
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        if total is None and isinstance(meta.get("total"), int):
+            total = meta["total"]
+        entries = payload["versions"]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            number = entry.get("num")
+            if isinstance(number, str):
+                collected.append(number)
+                if entry.get("yanked") is True:
+                    yanked.add(number)
+        pages += 1
+        next_page = meta.get("next_page")
+        if not isinstance(next_page, str) or not next_page:
+            url = ""
+            continue
+        if total is None:
+            raise RegistryError("incomplete", f"{name}: paginated response without a total")
+        if pages > 200:
+            raise RegistryError("incomplete", f"{name}: pagination exceeded 200 pages")
+        url = CRATES_VERSIONS_API.format(name=name) + next_page
+    truncated = total is not None and len(collected) != total
+    errors: list[dict] = []
+    if truncated:
+        errors.append(
+            {
+                "kind": "incomplete",
+                "message": f"{name}: collected {len(collected)} of {total} versions",
+            }
+        )
+    return RegistryAnswer(
+        ecosystem="cargo",
+        name=name,
+        versions=collected,
+        latest=None,
+        total=total,
+        pages=pages,
+        truncated=truncated,
+        errors=errors,
+        yanked=yanked,
+    )
+
+
+def npm_versions(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
+    quoted = urllib.parse.quote(name, safe="@")
+    payload = fetcher.fetch_json(
+        NPM_PACKUMENT.format(name=quoted),
+        accept="application/vnd.npm.install-v1+json",
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("versions"), dict):
+        raise RegistryError("incomplete", f"{name}: packument has no versions object")
+    versions = [key for key in payload["versions"] if isinstance(key, str)]
+    tags = payload.get("dist-tags")
+    latest = tags.get("latest") if isinstance(tags, dict) else None
+    if not isinstance(latest, str):
+        raise RegistryError("incomplete", f"{name}: packument has no latest dist-tag")
+    if latest not in versions:
+        raise RegistryError(
+            "incomplete", f"{name}: latest dist-tag {latest!r} is absent from versions"
+        )
+    return RegistryAnswer(
+        ecosystem="npm",
+        name=name,
+        versions=versions,
+        latest=latest,
+        total=len(versions),
+        pages=1,
+        truncated=False,
+        errors=[],
+    )
+
+
+def pypi_versions(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
+    payload = fetcher.fetch_json(PYPI_JSON.format(name=urllib.parse.quote(name)))
+    if not isinstance(payload, dict) or not isinstance(payload.get("releases"), dict):
+        raise RegistryError("incomplete", f"{name}: payload has no releases object")
+    releases = payload["releases"]
+    versions = [key for key in releases if isinstance(key, str)]
+    if not versions:
+        raise RegistryError("incomplete", f"{name}: releases object is empty")
+    info = payload.get("info")
+    latest = info.get("version") if isinstance(info, dict) else None
+    if not isinstance(latest, str):
+        raise RegistryError("incomplete", f"{name}: payload has no info.version")
+    return RegistryAnswer(
+        ecosystem="python",
+        name=name,
+        versions=versions,
+        latest=latest,
+        total=len(versions),
+        pages=1,
+        truncated=False,
+        errors=[],
+    )
+
+
+def go_versions(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
+    """Module version list from the Go module proxy."""
+    escaped = _go_escape(name)
+    payload = fetcher.fetch_text(GO_PROXY_LIST.format(module=escaped))
+    versions = [line.strip() for line in payload.splitlines() if line.strip()]
+    if not versions:
+        raise RegistryError("incomplete", f"{name}: module proxy returned no versions")
+    latest: str | None = None
+    try:
+        info = fetcher.fetch_json(GO_PROXY_LATEST.format(module=escaped))
+        if isinstance(info, dict) and isinstance(info.get("Version"), str):
+            latest = info["Version"]
+    except RegistryError as error:
+        if error.kind != "not-found":
+            raise
+    return RegistryAnswer(
+        ecosystem="go",
+        name=name,
+        versions=versions,
+        latest=latest,
+        total=len(versions),
+        pages=1,
+        truncated=False,
+        errors=[],
+    )
+
+
+def _go_escape(module: str) -> str:
+    """Go module proxy case encoding: an uppercase letter becomes !lowercase."""
+    return "".join(
+        f"!{character.lower()}" if character.isupper() else character for character in module
+    )
+
+
+REGISTRY_CLIENTS: dict[str, Callable[[HttpFetcher, str], RegistryAnswer]] = {
+    "cargo": crates_versions,
+    "npm": npm_versions,
+    "python": pypi_versions,
+    "go": go_versions,
+}
