@@ -61,11 +61,13 @@ sha512sum dompurify-3.5.3.tgz marked-18.4.5.tgz   # must match dist.integrity
 ## Rendering compatibility (WI#1353)
 
 Checked with the shipped `renderMarkdown()` / `sanitizeRenderedHtml()` in
-`app.js` against the previous pair (DOMPurify 3.2.3 + marked 17.0.2), in both
-upgrade steps:
+`app.js`, rendering the same inputs in headless Chromium under the gateway's
+response policy and diffing the resulting DOM:
 
-* DOMPurify 3.5.3 with marked 17.0.2 — no differences.
-* DOMPurify 3.5.3 with marked 18.4.5 — no differences.
+* DOMPurify 3.5.3 with marked 17.0.2 (step 1) — no differences from the
+  previous pair.
+* DOMPurify 3.5.3 with marked 18.4.5 (step 2, the committed pair) — no
+  differences from step 1.
 
 The covered cases are normal messages, tool output, links, fenced code with
 copy buttons, escaped HTML error pages, prose that mentions HTML tags, and the
@@ -75,3 +77,7 @@ marked 18 changed its package `type` to `module` and its default export to
 ESM; the vendored UMD build still assigns the global `marked` with a
 synchronous `marked.parse()`, which is the only API `app.js` uses. No parser
 incompatibility was found, and no `app.js` change was needed.
+
+`tests/e2e/scenarios/test_vendor_renderer.py` keeps the step 2 behaviour under
+test. Step 1 is a historical comparison: it needs the pre-upgrade marked
+bundle, which is no longer in the tree, so it is not part of the suite.
