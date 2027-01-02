@@ -381,33 +381,45 @@ Configuration validation:
 
 ### 4.3 Known blocker found by this plan: Clippy on 1.101.0
 
-`cargo clippy --locked --all --benches --tests --examples --all-features -- -D warnings`
-**fails on 1.101.0** and passes on 1.96.1:
+`cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings`
+**fails on 1.101.0** (RC 101) with 18 distinct findings, and the same command on
+1.96.1 is clean. `rust-clippy-all` is a **blocking** job under a zero-warning
+policy, so the toolchain bump cannot merge until all of them are fixed.
 
-```
-error: the loop variable `i` is used to index `criteria.patterns`
-   --> crates/lunarwing_skills/src/types.rs:392:18
-392 |         for i in 0..MAX_PATTERNS_PER_SKILL {
-    = note: `-D clippy::needless_range_loop` implied by `-D warnings`
-```
+| Lint | Site | Target |
+|---|---|---|
+| `needless_range_loop` | `ic/crates/lunarwing_skills/src/types.rs:392` | `lunarwing_skills` lib test |
+| `needless_range_loop` | `ic/src/skills/mod.rs:445` | `lunarwing` lib test |
+| `deprecated` — `Atomic::fetch_update` renamed to `try_update` | `ic/src/channels/web/sse.rs:264` | lib |
+| `deprecated` — same | `ic/src/channels/unix_socket_repl/writer.rs:100` | lib |
+| `deprecated` — same | `ic/src/history/activity.rs:29` | lib |
+| `deprecated` — same | `ic/src/tools/mcp/transport.rs:46` | lib |
+| `deprecated` — same | `ic/src/bin/lunarwing-darkirc-key-helper/unix.rs:1091` | bin |
+| `deprecated` — same | `ic/src/workspace/embedding_cache.rs:450`, `:462` | lib test |
+| `unnecessary_box_pin` | `ic/src/channels/web/sse.rs:466`, `:498`, `:499` | lib |
+| `needless_bool` | `ic/src/tools/builtin/path_utils.rs:304`, `:320` | lib |
+| `needless_bool` | `ic/src/tools/mcp/stdio_transport.rs:186` | lib |
+| `drain_collect` | `ic/src/agent/session.rs:374` | lib |
+| `question_mark` | `ic/src/channels/web/util.rs:305` | lib |
+| `unnecessary_lazy_evaluations` | `ic/src/estimation/diagnostics.rs:393` | lib |
+| `chunks_exact_to_as_chunks` | `ic/src/db/libsql/reflex.rs:22` | lib (libSQL feature) |
 
-`ic/crates/lunarwing_skills/src/types.rs:392-394` is inside the crate's
-`#[cfg(test)] mod tests` (line 312). The same command on 1.96.1
-(`cargo clippy -j18 --locked -p lunarwing_skills --all-targets --all-features -- -D warnings`)
-exits 0, so the lint is new or newly triggered in 1.101.0's Clippy.
+That is every `fetch_update` call site in the tree (7 of them, 5 production and
+2 test-only), plus 11 other lints. Two `needless_range_loop` sites are inside
+`#[cfg(test)]` modules (`ic/crates/lunarwing_skills/src/types.rs:312`,
+`ic/src/skills/mod.rs:291`); they still fail the job because `--tests` lints them.
 
-Because `rust-clippy-all` is a **blocking** job with a zero-warning policy, the
-toolchain bump cannot merge until this is fixed. The fix is mechanical — iterate
-`criteria.patterns.iter().enumerate()` instead of indexing by range — and it must
-be a **separate commit before the pin change**, so a rollback of the pin does not
-revert a source fix. Note that `panic-policy`
-(`ic/scripts/check_no_panics.py`) flags added `assert_eq!` lines; the rewritten
-loop keeps the existing assertion rather than adding one.
+Every finding is mechanical to fix and none changes behaviour, but each is a
+source edit, so the fixes must land as **separate commits before the pin change**
+(step 1 of the plan) — a rollback of the pin must not revert a source fix. Note
+that `panic-policy` (`ic/scripts/check_no_panics.py`) flags added `assert_eq!`
+lines; rewriting the two range loops should reuse the existing assertions rather
+than add new ones.
 
-The full clippy run stopped at the first failing crate. The remaining workspace
-members, benches, tests and examples were not linted on 1.101.0, so **more
-Clippy findings are possible**; the implementation MR must treat a clean full run
-as a precondition, not an expectation.
+Coverage caveat: because the run failed, **benches and examples were not linted**
+on 1.101.0, and the crates that depend on `lunarwing` did not get a clean pass.
+More findings are possible. The implementation MR must treat a clean full run as
+a precondition, not an expectation.
 
 ### 4.4 Untested areas, recorded explicitly
 
