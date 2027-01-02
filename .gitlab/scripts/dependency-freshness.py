@@ -1532,8 +1532,9 @@ def go_versions(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
     escaped = _go_escape(name)
     payload = fetcher.fetch_text(GO_PROXY_LIST.format(module=escaped))
     versions = [line.strip() for line in payload.splitlines() if line.strip()]
-    if not versions:
-        raise RegistryError("incomplete", f"{name}: module proxy returned no versions")
+    # A module pinned by pseudo-version publishes no tagged version at all.
+    # That is an answer, not a failure, so it is reported as undetermined
+    # instead of failing the whole inventory.
     latest: str | None = None
     try:
         info = fetcher.fetch_json(GO_PROXY_LATEST.format(module=escaped))
@@ -1789,6 +1790,9 @@ def resolve_entries(
             answers[key] = _ask_registry(root.ecosystem, entry.name, fetcher)
         answer = answers[key]
         if isinstance(answer, RegistryError):
+            if answer.kind == "not-found":
+                _classify_not_published(entry, answer)
+                continue
             entry.registry = {"resolved": False, "error": answer.kind, "message": str(answer)}
             entry.status = "unresolved"
             entry.notes.append(f"registry error ({answer.kind}): {answer}")
@@ -1803,16 +1807,41 @@ def resolve_entries(
             )
             continue
         _classify_resolved(root, entry, answer)
+    not_published = sum(
+        1 for entry in entries if entry.registry.get("error") == "not-found"
+    )
+    if entries and not_published * 2 > len(entries):
+        errors.append(
+            {
+                "kind": "incomplete",
+                "ecosystem": root.ecosystem,
+                "name": "*",
+                "root": root.id,
+                "message": (
+                    f"{not_published} of {len(entries)} names answered 404; a registry "
+                    "that cannot resolve most of a lockfile is broken, not empty"
+                ),
+            }
+        )
     _apply_register(entries, register, errors)
     return errors
 
 
 def _is_resolvable(root: Root, entry: Entry) -> bool:
+    """Only names a registry can answer for are queried.
+
+    A `[patch]`-overridden crate keeps its registry identity and is still
+    resolved (its freshness matters for re-basing the patch); a plain `path`
+    dependency, a git source and a patch manifest's own dependencies are not
+    published anywhere and would only produce misleading 404s.
+    """
     if root.ecosystem not in REGISTRY_CLIENTS:
         return False
-    if entry.source in {"git", "workspace", "other"}:
+    if root.kind == "patch":
         return False
-    return True
+    if entry.patched:
+        return True
+    return entry.source not in {"path", "path-patch", "git", "workspace", "other"}
 
 
 def _ask_registry(ecosystem: str, name: str, fetcher: HttpFetcher):
@@ -1823,8 +1852,21 @@ def _ask_registry(ecosystem: str, name: str, fetcher: HttpFetcher):
         return error
 
 
+def _classify_not_published(entry: Entry, error: RegistryError) -> None:
+    entry.registry = {"resolved": False, "error": "not-found", "message": str(error)}
+    entry.status = "not-published"
+    entry.notes.append(f"the registry has no package named {entry.name!r}")
+    entry.notes.append("freshness cannot be determined for this name")
+
+
 def _classify_unresolvable(root: Root, entry: Entry) -> None:
     entry.registry = {"resolved": False, "error": "not-queried"}
+    if root.kind == "patch":
+        entry.status = "local-patch-dependency"
+        entry.notes.append(
+            "a patch manifest's own ranges are resolved by the consuming root's lock"
+        )
+        return
     if entry.declarations and not entry.locked and entry.source == "registry":
         entry.status = "unlocked-declaration"
         entry.notes.append("declared without any resolved lock entry")
@@ -2145,6 +2187,7 @@ UNRESOLVED_STATUSES = frozenset(
         "unresolved",
         "unlocked-declaration",
         "not-queried",
+        "not-published",
         "local-path",
         "git-source",
         "workspace-inherited",
