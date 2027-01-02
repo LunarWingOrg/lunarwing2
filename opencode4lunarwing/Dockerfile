@@ -262,6 +262,20 @@ RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       tar -C /usr/local -xzf /tmp/go.tgz; \
       rm /tmp/go.tgz; \
     fi
+
+# WI#1346: build-time proof of the Go pin above. `GOTOOLCHAIN=local` (no
+# toolchain download) must report the pinned archive version for this image's
+# architecture, and a dependency-free program must compile and run with
+# GOPROXY=off — no network, no module fetch. The scratch tree is removed
+# again, so this layer keeps neither a build cache nor telemetry state.
+RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
+      set -eu; \
+      go_smoke="$(mktemp -d)"; \
+      [ "$(HOME="${go_smoke}" GOTOOLCHAIN=local /usr/local/go/bin/go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; \
+      printf 'package main\n\nimport "fmt"\n\nfunc main() { fmt.Println("lunarwing go smoke ok") }\n' > "${go_smoke}/main.go"; \
+      ( cd "${go_smoke}" && HOME="${go_smoke}" GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" /usr/local/go/bin/go run main.go ); \
+      rm -rf "${go_smoke}"; \
+    fi
 # WI#454/ME-1: the image-wide PATH carries ONLY root-owned directories.
 # Since WI#400 the container runs as root, and every root-side command
 # resolution (the image HEALTHCHECK, the root entrypoint on an in-place
