@@ -1670,6 +1670,8 @@ class Entry:
     notes: list[str] = dataclasses.field(default_factory=list)
     register: dict | None = None
     locked_analysis: list[dict] = dataclasses.field(default_factory=list)
+    ranges: list[dict] = dataclasses.field(default_factory=list)
+    patched: bool = False
 
     def to_json(self) -> dict:
         return {
@@ -1683,6 +1685,8 @@ class Entry:
             "declarations": self.declarations,
             "locked": self.locked,
             "locked_analysis": self.locked_analysis,
+            "ranges": self.ranges,
+            "patched": self.patched,
             "registry": self.registry,
             "status": self.status,
             "notes": sorted(set(self.notes)),
@@ -1734,7 +1738,11 @@ def _entry_for(root: Root, name: str, record: dict) -> Entry:
         status="unresolved",
     )
     if record.get("patches"):
+        entry.patched = True
         entry.notes.append(f"patched by {record['patches']['declared_in']}")
+        entry.notes.append(
+            "an upgrade requires re-basing the local patch and refreshing its vendor tree"
+        )
     if root.kind == "patch":
         entry.notes.append("local patch manifest")
     return entry
@@ -1767,17 +1775,19 @@ def resolve_entries(
     entries: list[Entry],
     fetcher: HttpFetcher,
     register: list[dict],
+    cache: dict | None = None,
 ) -> list[dict]:
     """Query the registry once per name and classify every entry."""
     errors: list[dict] = []
-    answers: dict[str, RegistryAnswer | RegistryError] = {}
+    answers: dict = cache if cache is not None else {}
     for entry in entries:
         if not _is_resolvable(root, entry):
             _classify_unresolvable(root, entry)
             continue
-        if entry.name not in answers:
-            answers[entry.name] = _ask_registry(root.ecosystem, entry.name, fetcher)
-        answer = answers[entry.name]
+        key = (root.ecosystem, entry.name)
+        if key not in answers:
+            answers[key] = _ask_registry(root.ecosystem, entry.name, fetcher)
+        answer = answers[key]
         if isinstance(answer, RegistryError):
             entry.registry = {"resolved": False, "error": answer.kind, "message": str(answer)}
             entry.status = "unresolved"
@@ -1815,6 +1825,10 @@ def _ask_registry(ecosystem: str, name: str, fetcher: HttpFetcher):
 
 def _classify_unresolvable(root: Root, entry: Entry) -> None:
     entry.registry = {"resolved": False, "error": "not-queried"}
+    if entry.declarations and not entry.locked and entry.source == "registry":
+        entry.status = "unlocked-declaration"
+        entry.notes.append("declared without any resolved lock entry")
+        return
     if entry.source == "path-patch" or entry.source == "path":
         entry.status = "local-path"
     elif entry.source == "git":
@@ -1877,6 +1891,7 @@ def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None
         _analyze_locked(ecosystem, version, item, published, answer)
         for version, item in locked_objects
     ]
+    entry.ranges = _range_verdict(entry, ecosystem, published)
     entry.status = _entry_status(entry, ecosystem, published)
 
 
@@ -1918,18 +1933,12 @@ def _analyze_locked(
 def _entry_status(entry: Entry, ecosystem: str, published: list[Version]) -> str:
     if not entry.locked:
         return "unlocked-declaration"
-    statuses = set()
-    for analysis in entry.locked_analysis:
-        if analysis["breaking_upgrade"]:
-            statuses.add("breaking-upgrade")
-        elif analysis["compatible_update"]:
-            statuses.add("compatible-update")
-        else:
-            statuses.add("current")
-    if "breaking-upgrade" in statuses and "compatible-update" in statuses:
+    if not entry.locked_analysis:
+        return "unlocked-declaration"
+    if any(analysis["breaking_upgrade"] for analysis in entry.locked_analysis):
         return "breaking-upgrade"
-    if statuses:
-        return sorted(statuses)[0] if len(statuses) == 1 else "breaking-upgrade"
+    if any(analysis["compatible_update"] for analysis in entry.locked_analysis):
+        return "compatible-update"
     return "current"
 
 
@@ -2001,3 +2010,469 @@ def _apply_register(entries: list[Entry], register: list[dict], errors: list[dic
                 entry.notes.append(f"excluded by {rule['owner']} ({rule['work_item']})")
                 entry.status = "excluded"
             break
+
+
+# --------------------------------------------------------------------------
+# report assembly
+# --------------------------------------------------------------------------
+
+
+def source_revision(repo_root: pathlib.Path) -> dict:
+    """Commit, branch and dirty state of the scanned tree."""
+    revision = {
+        "commit": None,
+        "short_commit": None,
+        "branch": None,
+        "dirty": None,
+        "describe": None,
+    }
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head.returncode == 0:
+            revision["commit"] = head.stdout.strip()
+            revision["short_commit"] = revision["commit"][:12]
+        branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if branch.returncode == 0:
+            revision["branch"] = branch.stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if status.returncode == 0:
+            revision["dirty"] = bool(status.stdout.strip())
+        describe = subprocess.run(
+            ["git", "describe", "--tags", "--always"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if describe.returncode == 0:
+            revision["describe"] = describe.stdout.strip()
+    except FileNotFoundError:
+        revision["error"] = "git binary unavailable"
+    return revision
+
+
+def build_report(
+    repo_root: pathlib.Path,
+    roots: list[Root],
+    entries: list[Entry],
+    errors: list[dict],
+    gaps: list[dict],
+    register: list[dict],
+    scanned_at: str,
+    revision: dict,
+    max_age_days: int,
+    offline: bool = False,
+) -> dict:
+    counts: dict[str, int] = {}
+    for entry in entries:
+        counts[entry.status] = counts.get(entry.status, 0) + 1
+    truncated = [
+        {
+            "ecosystem": entry.ecosystem,
+            "name": entry.name,
+            "root": entry.root,
+            "message": note,
+        }
+        for entry in entries
+        for note in entry.notes
+        if note.startswith("registry warning")
+    ]
+    # An offline run resolves nothing, so it can never claim completeness: a
+    # reader must not mistake "no registry was asked" for "nothing is stale".
+    complete = not errors and not truncated and offline is False
+    summary = {
+        "roots": len(roots),
+        "entries": len(entries),
+        "direct": sum(1 for entry in entries if entry.relationship == "direct"),
+        "transitive": sum(1 for entry in entries if entry.relationship == "transitive"),
+        "compatible_updates": counts.get("compatible-update", 0),
+        "breaking_upgrades": counts.get("breaking-upgrade", 0),
+        "current": counts.get("current", 0),
+        "deferred": counts.get("deferred", 0),
+        "held": counts.get("held", 0),
+        "unlocked_declarations": counts.get("unlocked-declaration", 0),
+        "unresolved": sum(
+            count for status, count in counts.items() if status in UNRESOLVED_STATUSES
+        ),
+        "registry_errors": len(errors),
+        "coverage_gaps": len(gaps),
+        "status_counts": dict(sorted(counts.items())),
+    }
+    return {
+        "schema": SCHEMA,
+        "tool": TOOL,
+        "generated_by": "run this script; see .gitlab/scripts/dependency-freshness.py",
+        "scanned_at": scanned_at,
+        "source_revision": revision,
+        "max_age_days": max_age_days,
+        "offline": offline,
+        "complete": complete,
+        "summary": summary,
+        "deferred_coverage": list(DEFERRED_COVERAGE),
+        "coverage_gaps": gaps,
+        "registry_errors": errors,
+        "incomplete_answers": truncated,
+        "register": {
+            "path": str(REGISTER_PATH),
+            "entries": len(register),
+            "overdue": overdue_register_entries(register, scanned_at),
+        },
+        "roots": [root.to_json() for root in roots],
+        "entries": [entry.to_json() for entry in entries],
+    }
+
+
+UNRESOLVED_STATUSES = frozenset(
+    {
+        "unresolved",
+        "unlocked-declaration",
+        "not-queried",
+        "local-path",
+        "git-source",
+        "workspace-inherited",
+        "local-patch-dependency",
+    }
+)
+
+UPDATE_STATUSES = frozenset({"compatible-update", "breaking-upgrade"})
+
+
+def overdue_register_entries(register: list[dict], scanned_at: str) -> list[dict]:
+    """Register entries whose re-check date has passed."""
+    try:
+        today = datetime.date.fromisoformat(scanned_at[:10])
+    except ValueError:
+        return []
+    overdue: list[dict] = []
+    for entry in register:
+        try:
+            recheck = datetime.date.fromisoformat(entry["recheck"])
+        except ValueError:
+            continue
+        if recheck < today:
+            overdue.append(
+                {
+                    "name": entry["name"],
+                    "ecosystem": entry["ecosystem"],
+                    "root": entry["root"],
+                    "owner": entry["owner"],
+                    "recheck": entry["recheck"],
+                    "work_item": entry["work_item"],
+                }
+            )
+    return overdue
+
+
+def render_summary(report: dict) -> str:
+    """Compact human-readable view of a report."""
+    summary = report["summary"]
+    revision = report["source_revision"]
+    lines = [
+        f"{TOOL} schema {report['schema']}",
+        f"scanned_at: {report['scanned_at']}",
+        f"source: {revision.get('short_commit') or 'unknown'} "
+        f"(branch {revision.get('branch') or 'unknown'}, dirty={revision.get('dirty')})",
+        f"roots: {summary['roots']}  entries: {summary['entries']} "
+        f"(direct {summary['direct']}, transitive {summary['transitive']})",
+        f"compatible updates: {summary['compatible_updates']}  "
+        f"breaking upgrades: {summary['breaking_upgrades']}  "
+        f"current: {summary['current']}",
+        f"deferred: {summary['deferred']}  held: {summary['held']}  "
+        f"unlocked declarations: {summary['unlocked_declarations']}  "
+        f"unresolved: {summary['unresolved']}",
+        f"registry errors: {summary['registry_errors']}  "
+        f"coverage gaps: {summary['coverage_gaps']}  "
+        f"complete: {report['complete']}"
+        + ("  (offline run: no registry was queried)" if report.get("offline") else ""),
+    ]
+    lines.extend(_summary_update_lines(report))
+    lines.extend(_summary_problem_lines(report))
+    lines.extend(_summary_register_lines(report))
+    lines.extend(_summary_coverage_lines(report))
+    return "\n".join(lines) + "\n"
+
+
+def _summary_update_lines(report: dict) -> list[str]:
+    lines: list[str] = []
+    for entry in report["entries"]:
+        if entry["status"] not in UPDATE_STATUSES:
+            continue
+        for analysis in entry["locked_analysis"]:
+            if not (analysis["compatible_update"] or analysis["breaking_upgrade"]):
+                continue
+            lines.append(
+                f"  [{entry['status']}] {entry['ecosystem']}:{entry['name']} "
+                f"root={entry['root']} {entry['relationship']} "
+                f"locked={analysis['version']} "
+                f"compatible={analysis['latest_compatible'] or '-'} "
+                f"breaking={analysis['latest_breaking'] or '-'}"
+            )
+    return lines
+
+
+def _summary_problem_lines(report: dict) -> list[str]:
+    lines: list[str] = []
+    for problem in report["registry_errors"]:
+        lines.append(
+            f"  [registry-error] {problem['ecosystem']}:{problem['name']} "
+            f"root={problem['root']} {problem['kind']}: {problem['message']}"
+        )
+    for problem in report["incomplete_answers"]:
+        lines.append(
+            f"  [incomplete] {problem['ecosystem']}:{problem['name']} "
+            f"root={problem['root']}: {problem['message']}"
+        )
+    for entry in report["entries"]:
+        if entry["status"] != "unlocked-declaration":
+            continue
+        for declaration in entry["declarations"]:
+            lines.append(
+                f"  [unlocked] {entry['ecosystem']}:{entry['name']} "
+                f"root={entry['root']} {declaration['table']} "
+                f"requires {declaration['requirement']}"
+            )
+    return lines
+
+
+def _summary_register_lines(report: dict) -> list[str]:
+    register = report["register"]
+    lines = [f"register: {register['path']} ({register['entries']} entries)"]
+    for entry in register["overdue"]:
+        lines.append(
+            f"  [overdue] {entry['ecosystem']}:{entry['name']} root={entry['root']} "
+            f"owner={entry['owner']} recheck={entry['recheck']} ({entry['work_item']})"
+        )
+    return lines
+
+
+def _summary_coverage_lines(report: dict) -> list[str]:
+    lines = ["deferred coverage:"]
+    for item in report["deferred_coverage"]:
+        lines.append(f"  - {item['scope']}: {item['reason']}")
+    for gap in report["coverage_gaps"]:
+        lines.append(f"  - unparsed lockfile {gap['path']}: {gap['reason']}")
+    return lines
+
+
+# --------------------------------------------------------------------------
+# command line
+# --------------------------------------------------------------------------
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="dependency-freshness",
+        description=(
+            "Inventory dependency freshness across every tracked first-party "
+            "package root. Reads only; mutates nothing."
+        ),
+    )
+    parser.add_argument("--repo-root", type=pathlib.Path, default=pathlib.Path("."))
+    parser.add_argument(
+        "--json-out",
+        type=pathlib.Path,
+        default=pathlib.Path("dependency-freshness.json"),
+        help="machine-readable report path",
+    )
+    parser.add_argument(
+        "--summary-out",
+        type=pathlib.Path,
+        default=pathlib.Path("dependency-freshness.txt"),
+        help="human-readable summary path",
+    )
+    parser.add_argument("--ecosystem", action="append", dest="ecosystems")
+    parser.add_argument("--root", action="append", dest="roots")
+    parser.add_argument("--register", type=pathlib.Path, default=None)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
+    parser.add_argument("--max-rps", type=float, default=DEFAULT_MAX_RPS)
+    parser.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS)
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="discover roots and classify declarations without any registry query",
+    )
+    parser.add_argument(
+        "--check-age",
+        type=pathlib.Path,
+        default=None,
+        help="fail when an existing report's scanned_at is older than --max-age-days",
+    )
+    parser.add_argument("--stdout", action="store_true", help="print the summary to stdout")
+    return parser.parse_args(argv)
+
+
+def scan(
+    repo_root: pathlib.Path,
+    fetcher: HttpFetcher | None,
+    register: list[dict],
+    scanned_at: str,
+    ecosystems: Sequence[str] | None = None,
+    root_filters: Sequence[str] | None = None,
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+) -> dict:
+    """Discover, resolve and classify every root; returns the report."""
+    roots, gaps = discover_roots(repo_root)
+    roots = _filter_roots(roots, ecosystems, root_filters)
+    entries: list[Entry] = []
+    errors: list[dict] = []
+    cache: dict = {}
+    for root in roots:
+        root_entries = build_entries(root)
+        entries.extend(root_entries)
+        if fetcher is None:
+            for entry in root_entries:
+                _classify_unresolvable(root, entry)
+        else:
+            errors.extend(resolve_entries(root, root_entries, fetcher, register, cache))
+    if fetcher is None:
+        _apply_register(entries, register, errors)
+    return build_report(
+        repo_root=repo_root,
+        roots=roots,
+        entries=entries,
+        errors=errors,
+        gaps=gaps,
+        register=register,
+        scanned_at=scanned_at,
+        revision=source_revision(repo_root),
+        max_age_days=max_age_days,
+        offline=fetcher is None,
+    )
+
+
+def _filter_roots(
+    roots: list[Root], ecosystems: Sequence[str] | None, root_filters: Sequence[str] | None
+) -> list[Root]:
+    selected = roots
+    if ecosystems:
+        wanted = set(ecosystems)
+        selected = [root for root in selected if root.ecosystem in wanted]
+    if root_filters:
+        wanted = set(root_filters)
+        selected = [root for root in selected if root.id in wanted]
+    return selected
+
+
+def check_report_age(path: pathlib.Path, max_age_days: int, now: str | None = None) -> int:
+    """EXIT_OK when fresh, EXIT_STALE when old, EXIT_INCOMPLETE when unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        print(f"ERROR: cannot read report {path}: {error}", file=sys.stderr)
+        return EXIT_INCOMPLETE
+    scanned_at = data.get("scanned_at") if isinstance(data, dict) else None
+    if not isinstance(scanned_at, str):
+        print(f"ERROR: report {path} has no scanned_at", file=sys.stderr)
+        return EXIT_INCOMPLETE
+    try:
+        moment = datetime.datetime.fromisoformat(scanned_at)
+    except ValueError:
+        print(f"ERROR: report {path} has an unparseable scanned_at {scanned_at!r}", file=sys.stderr)
+        return EXIT_INCOMPLETE
+    reference = datetime.datetime.fromisoformat(now) if now else datetime.datetime.now(
+        datetime.timezone.utc
+    )
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=datetime.timezone.utc)
+    age_days = (reference - moment).total_seconds() / 86400
+    if age_days > max_age_days:
+        print(
+            f"ERROR: {path} was scanned {age_days:.1f} days ago (limit {max_age_days})",
+            file=sys.stderr,
+        )
+        return EXIT_STALE
+    print(f"Report {path} is {age_days:.1f} days old (limit {max_age_days}).")
+    return EXIT_OK
+
+
+def write_outputs(report: dict, json_out: pathlib.Path, summary_out: pathlib.Path) -> None:
+    json_out.parent.mkdir(parents=True, exist_ok=True)
+    summary_out.parent.mkdir(parents=True, exist_ok=True)
+    json_out.write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    summary_out.write_text(render_summary(report), encoding="utf-8")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    repo_root = args.repo_root.resolve()
+    if args.check_age is not None:
+        return check_report_age(args.check_age, args.max_age_days)
+    try:
+        register = load_register(repo_root, args.register)
+    except (RegisterError, ScannerError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return EXIT_USAGE
+    fetcher = (
+        None
+        if args.offline
+        else HttpFetcher(timeout=args.timeout, retries=args.retries, max_rps=args.max_rps)
+    )
+    try:
+        report = scan(
+            repo_root=repo_root,
+            fetcher=fetcher,
+            register=register,
+            scanned_at=utc_now(),
+            ecosystems=args.ecosystems,
+            root_filters=args.roots,
+            max_age_days=args.max_age_days,
+        )
+    except ScannerError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return EXIT_INCOMPLETE
+    write_outputs(report, args.json_out, args.summary_out)
+    summary = render_summary(report)
+    if args.stdout:
+        print(summary, end="")
+    else:
+        print(summary.splitlines()[0])
+        print(f"wrote {args.json_out} and {args.summary_out}")
+    if report.get("offline"):
+        print(
+            "ERROR: --offline resolved no registry versions; the report is a "
+            "discovery listing, not a freshness inventory",
+            file=sys.stderr,
+        )
+        return EXIT_INCOMPLETE
+    if not report["complete"]:
+        print(
+            "ERROR: the inventory is incomplete; a registry error or truncated "
+            "answer must never be read as 'everything is current'",
+            file=sys.stderr,
+        )
+        return EXIT_INCOMPLETE
+    if report["register"]["overdue"]:
+        print("ERROR: overdue dependency deferrals in the exception register", file=sys.stderr)
+        return EXIT_STALE
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
