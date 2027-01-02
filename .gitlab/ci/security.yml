@@ -142,7 +142,9 @@ secret-history-advisory-regression:
 # visibly on registry errors, incomplete answers and rate limits, so an
 # unreachable registry can never read as "everything is current".
 dependency-freshness:
-  extends: .lint-job
+  # .shell-job, not .lint-job: the scanner enumerates roots with `git ls-files`
+  # and records the source revision, and the pinned lint image ships no git.
+  extends: .shell-job
   stage: security
   needs: []
   rules:

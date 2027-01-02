@@ -1081,6 +1081,9 @@ merge-request pipeline and never blocks one. It is not an `allow_failure` job:
 when it does run, an incomplete scan fails it, because an unreachable registry
 must never be reported as "everything is current".
 
+- It extends `.shell-job` (not `.lint-job`): the scanner enumerates roots
+  with `git ls-files` and records the source revision, and the pinned lint
+  image ships no git.
 - It runs `.gitlab/scripts/dependency-freshness.py`, which enumerates every
   tracked first-party package root (Cargo manifests and lockfiles, npm/Bun
   manifests and locks, Go modules, Python requirement files and `pyproject`
