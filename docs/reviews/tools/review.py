@@ -343,6 +343,63 @@ def status_offer(args, state, todo, warnings, idle_open, now):
                       now + timedelta(minutes=minutes), cutoff)
 
 
+def expiry_warning(idle_open):
+    """The warning for a phase whose deadline passed without a close."""
+    return (f"idle phase {idle_open.get('id', '-')} ({idle_open.get('scope')}) passed its deadline "
+            f"{idle_open.get('deadline')} without being closed: close it with `review.py idle --close "
+            "\"expired: nothing recorded\"`, or let the next `idle` record it as expired")
+
+
+def status_report(view, warnings, idle_open, expired, offer):
+    """The `--json` document: the queue, the open phase and the next action."""
+    return {"checked_at": now_iso(), "target": view["target"], "heads": view["heads"],
+            "last_run": view["state"].get("last_run"), "next_prefix": view["state"].get("next_prefix"),
+            "warnings": warnings,
+            "idle": idle_open,
+            "idle_expired": expired,
+            "next_action": offer,
+            "mrs": view["rows"],
+            "out_of_scope": [{"iid": int(m["iid"]), "target": m["target_branch"],
+                              "source": m["source_branch"], "draft": bool(m.get("draft"))}
+                             for m in view["other"]]}
+
+
+def print_status_table(view, warnings, todo, idle_open, offer):
+    """The text report: state line, heads, open phase, warnings, the table, the offer."""
+    state, heads, rows, other = view["state"], view["heads"], view["rows"], view["other"]
+    print(f"{now_iso()}  state: last_run={state.get('last_run')} next_prefix={state.get('next_prefix')}")
+    print(f"target {view['target']} {short(heads[view['target']])}   master {short(heads['master'])}")
+    if idle_open:
+        print(f"idle phase open: {idle_open.get('scope')} (phase {idle_open.get('id', '-')}, started "
+              f"{idle_open.get('start')}, deadline {idle_open.get('deadline')}); close it with "
+              f"`review.py idle --close \"...\" --phase {idle_open.get('id', '-')}`")
+    for warning in warnings:
+        print(f"WARNING: {warning}")
+    print(f"{'IID':<6}{'STATUS':<11}{'HEAD':<11}{'KNOWN':<11}{'PFX':<5}{'RUN':<5}{'MERGE':<13}"
+          f"{'PIPELINE':<16}{'AUTHOR':<12}SOURCE | TITLE")
+    for r in rows:
+        pipe = f"{r['pipeline']} {r['pipeline_status']}" if r["pipeline"] else "-"
+        print(f"{r['iid']:<6}{r['status']:<11}{short(r['head']):<11}{short(r['known_head']) or '-':<11}"
+              f"{r['prefix'] or '-':<5}{r['posted_run'] or '-':<5}{r['merge_status'] or '-':<13}"
+              f"{pipe:<16}{r['author']:<12}{r['source']} | {r['title'][:60]}")
+    print(f"to review: {', '.join('!' + str(i) for i in todo) or 'none'}  "
+          f"(open against target: {len(rows)})")
+    print_out_of_scope(other)
+    if offer:
+        print_idle_offer(offer)
+
+
+def print_out_of_scope(other):
+    if not other:
+        return
+    desc = []
+    for m in other:
+        tag = " draft" if m.get("draft") else ""
+        tag += " inttest" if m["source_branch"].startswith("sweetiebot/test-") else ""
+        desc.append(f"!{m['iid']} -> {m['target_branch']} ({m['source_branch']}{tag})")
+    print("out of scope: " + "; ".join(desc))
+
+
 def cmd_status(args):
     api = Api(args.url, args.project)
     state = load_state(args.state, missing_ok=True)
@@ -361,50 +418,15 @@ def cmd_status(args):
     now = datetime.now(timezone.utc)
     idle_open = open_idle(state)
     expired = bool(idle_open) and phase_expired(idle_open, now)
+    # The offer follows the inventory warnings alone; the expiry notice is output.
     offer = status_offer(args, state, todo, warnings, idle_open, now)
     if expired:
-        warnings.append(f"idle phase {idle_open.get('id', '-')} ({idle_open.get('scope')}) passed its "
-                        f"deadline {idle_open.get('deadline')} without being closed: close it with "
-                        f"`review.py idle --close \"expired: nothing recorded\"`, or let the next `idle` "
-                        "record it as expired")
-
+        warnings.append(expiry_warning(idle_open))
+    view = {"target": args.target, "state": state, "heads": heads, "rows": rows, "other": other}
     if args.json:
-        print(json.dumps({"checked_at": now_iso(), "target": args.target, "heads": heads,
-                          "last_run": state.get("last_run"), "next_prefix": state.get("next_prefix"),
-                          "warnings": warnings,
-                          "idle": idle_open,
-                          "idle_expired": expired,
-                          "next_action": offer,
-                          "mrs": rows,
-                          "out_of_scope": [{"iid": int(m["iid"]), "target": m["target_branch"],
-                                            "source": m["source_branch"], "draft": bool(m.get("draft"))}
-                                           for m in other]}, indent=2))
+        print(json.dumps(status_report(view, warnings, idle_open, expired, offer), indent=2))
         return
-
-    print(f"{now_iso()}  state: last_run={state.get('last_run')} next_prefix={state.get('next_prefix')}")
-    print(f"target {args.target} {short(heads[args.target])}   master {short(heads['master'])}")
-    if idle_open:
-        print(f"idle phase open: {idle_open.get('scope')} (phase {idle_open.get('id', '-')}, started "
-              f"{idle_open.get('start')}, deadline {idle_open.get('deadline')}); close it with "
-              f"`review.py idle --close \"...\" --phase {idle_open.get('id', '-')}`")
-    for warning in warnings:
-        print(f"WARNING: {warning}")
-    print(f"{'IID':<6}{'STATUS':<11}{'HEAD':<11}{'KNOWN':<11}{'PFX':<5}{'RUN':<5}{'MERGE':<13}{'PIPELINE':<16}{'AUTHOR':<12}SOURCE | TITLE")
-    for r in rows:
-        pipe = f"{r['pipeline']} {r['pipeline_status']}" if r["pipeline"] else "-"
-        print(f"{r['iid']:<6}{r['status']:<11}{short(r['head']):<11}{short(r['known_head']) or '-':<11}"
-              f"{r['prefix'] or '-':<5}{r['posted_run'] or '-':<5}{r['merge_status'] or '-':<13}"
-              f"{pipe:<16}{r['author']:<12}{r['source']} | {r['title'][:60]}")
-    print(f"to review: {', '.join('!' + str(i) for i in todo) or 'none'}  (open against target: {len(rows)})")
-    if other:
-        desc = []
-        for m in other:
-            tag = " draft" if m.get("draft") else ""
-            tag += " inttest" if m["source_branch"].startswith("sweetiebot/test-") else ""
-            desc.append(f"!{m['iid']} -> {m['target_branch']} ({m['source_branch']}{tag})")
-        print("out of scope: " + "; ".join(desc))
-    if offer:
-        print_idle_offer(offer)
+    print_status_table(view, warnings, todo, idle_open, offer)
 
 
 # ---------------------------------------------------------------- idle-time phase
