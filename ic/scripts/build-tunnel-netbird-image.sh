@@ -12,7 +12,7 @@
 #   ic/scripts/build-tunnel-netbird-image.sh [tag]
 #
 # Environment:
-#   LUNARWING_TUNNEL_CONTAINER_RUNTIME  podman (default) or docker
+#   LUNARWING_TUNNEL_CONTAINER_RUNTIME  local Podman executable (default: podman)
 #   LUNARWING_TUNNEL_NETBIRD_BASE       base image reference (digest-pinned)
 #   LUNARWING_TUNNEL_NFTABLES_PACKAGE   apk package spec, e.g. nftables=1.1.6-r1
 #   LUNARWING_TUNNEL_NETBIRD_VERSION    expected `netbird version` output
@@ -20,9 +20,9 @@
 #                                       localhost/lunarwing-tunnel-netbird:0.85.0-nft)
 #
 # The default tag is local-only. Publish the result to a registry the tenant
-# store can reach, or `podman save | podman load` it into each tenant store,
-# then pin it by digest through SANDBOX_TUNNEL_IMAGE (see
-# docs/guides/SANDBOX_TUNNEL_NETWORKING.md).
+# store can reach, or use `podman save --format oci-archive` and `podman load`.
+# Verify the image ID and full repository@digest in the destination store
+# before setting SANDBOX_TUNNEL_IMAGE (docs/guides/SANDBOX_TUNNEL_NETWORKING.md).
 
 set -euo pipefail
 
@@ -36,6 +36,7 @@ readonly nftables_package="${LUNARWING_TUNNEL_NFTABLES_PACKAGE:-nftables=1.1.6-r
 readonly netbird_version="${LUNARWING_TUNNEL_NETBIRD_VERSION:-0.85.0}"
 readonly tag="${1:-${LUNARWING_TUNNEL_NETBIRD_TAG:-localhost/lunarwing-tunnel-netbird:0.85.0-nft}}"
 readonly platform="linux/amd64"
+readonly export_format="oci-archive"
 
 log() {
     printf '%s build-tunnel-netbird-image: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
@@ -47,10 +48,18 @@ die() {
 }
 
 require_digest_pinned_base() {
-    case "$base_image" in
-        *@sha256:*) ;;
-        *) die "base image must be digest-pinned (image@sha256:<64 hex>), got '${base_image}'" ;;
-    esac
+    [[ "$base_image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] ||
+        die "base image must be digest-pinned (image@sha256:<64 hex>), got '${base_image}'"
+}
+
+# Check before any pull. Docker Buildx has different pull and timestamp flags.
+require_podman() {
+    local version flags
+    version="$("$runtime" --version)" || die "cannot identify Podman"
+    [[ "$version" == "podman version "* ]] || die "this builder requires local Podman"
+    flags="$("$runtime" build --help)" || die "cannot inspect Podman build options"
+    [[ "$flags" == *--timestamp* && "$flags" == *--created-annotation* ]] ||
+        die "Podman build must support --timestamp and --created-annotation (tested with Podman 6.1.4)"
 }
 
 require_amd64_host() {
@@ -79,9 +88,7 @@ resolve_base_digest() {
 # produces a different digest, so a recorded `image@sha256:` reference would
 # stop resolving. `--timestamp=0` pins the layer/info timestamps and
 # `--created-annotation=false` drops the creation annotation that otherwise
-# carries the wall clock. Both are supported by podman >= 4 and docker
-# buildx; the digest then depends only on the base, the package pin and this
-# Dockerfile.
+# carries the wall clock.
 build_image() {
     log "building ${tag} from ${base_image} (${platform})"
     "$runtime" build \
@@ -97,41 +104,33 @@ build_image() {
         "${script_dir}/../docker"
 }
 
-# The manifest digest a `podman save | podman load` round trip leaves in the
-# destination store. Podman re-serializes the manifest on export, so it is not
-# the build store's digest: a reference that resolves where the image was built
-# does not resolve after transport. Both are printed, and the image ID is the
-# identity that is invariant across both.
+# Read the single manifest descriptor from the same format operators transfer.
+# A plain `podman save` writes docker-archive, which can load with a different
+# manifest digest even when the image ID matches.
 resolve_export_digest() {
-    local dir digest=""
-    dir="$(mktemp -d)"
-    if "$runtime" save --format oci-dir -o "$dir" "$tag" >/dev/null 2>&1; then
-        digest="$(tr ',' '\n' <"$dir/index.json" |
-            sed -n 's/.*"digest":"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' || true)"
-        digest="$(printf '%s\n' "$digest" | sed -n '1p')"
-    fi
-    rm -rf "$dir"
-    case "$digest" in
-        sha256:*) printf '%s' "$digest" ;;
-        *) printf '%s' "(unavailable)" ;;
-    esac
+    "$runtime" save --format "$export_format" "$tag" |
+        tar -xOf - index.json |
+        jq -er '.manifests | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$"))'
 }
 
 main() {
     command -v "$runtime" >/dev/null 2>&1 || die "container runtime '${runtime}' not found"
     [[ -f "$dockerfile" ]] || die "missing Dockerfile ${dockerfile}"
+    require_podman
+    command -v tar >/dev/null || die "tar is required to read the OCI archive"
+    command -v jq >/dev/null || die "jq is required to read the OCI archive"
     require_digest_pinned_base
     require_amd64_host
 
     local base_digest base_id image_id image_digest export_digest
     base_digest="$(resolve_base_digest)"
     base_id="$("$runtime" image inspect --format '{{.Id}}' "$base_image")"
-    build_image
+    build_image >&2  # Keep stdout limited to the summary used for transfer.
 
     image_id="$("$runtime" image inspect --format '{{.Id}}' "$tag")"
     image_digest="$("$runtime" image inspect --format '{{.Digest}}' "$tag" 2>/dev/null || true)"
     [[ -n "$image_digest" && "$image_digest" != "<none>" ]] || image_digest="(unavailable)"
-    export_digest="$(resolve_export_digest)"
+    export_digest="$(resolve_export_digest)" || die "could not resolve a single OCI archive manifest digest"
 
     printf 'base_image=%s\n' "$base_image"
     printf 'base_digest=%s\n' "$base_digest"
@@ -142,8 +141,11 @@ main() {
     printf 'image_tag=%s\n' "$tag"
     printf 'image_id=%s\n' "$image_id"
     printf 'image_digest=%s\n' "$image_digest"
+    printf 'image_export_format=%s\n' "$export_format"
     printf 'image_export_digest=%s\n' "$export_digest"
     log "built ${tag}; verify it with ic/scripts/check-tunnel-netbird-image.sh ${tag}"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

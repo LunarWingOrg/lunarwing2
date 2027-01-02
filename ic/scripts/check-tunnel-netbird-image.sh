@@ -2,7 +2,7 @@
 # Network-disabled readiness check for a sandbox tunnel sidecar image
 # (WI#1347).
 #
-# Runs one short-lived container with `--network none` and no enrollment, no
+# Runs short-lived containers with `--network none` and no enrollment, no
 # management service, no setup key and no tenant credentials, and verifies:
 #   * the `nft` executable exists and answers `nft --version`,
 #   * the image reports the expected NetBird client version,
@@ -10,14 +10,15 @@
 #   * the NetBird entrypoint is still the image entrypoint,
 #   * the image platform is linux/amd64 when a platform is required.
 #
-# Every container runs with `--rm`, `--network none`, `--read-only`,
+# Every container runs with `--rm`, `--pull=never`, `--network none`, `--read-only`,
 # `--cap-drop=ALL` and `--security-opt=no-new-privileges`, so the check cannot
 # reach anything and leaves nothing behind. It exits non-zero — it never skips
 # — when the image is missing `nft`, which is exactly how the upstream NetBird
 # 0.85.0 amd64 base behaves.
 #
 # Usage:
-#   ic/scripts/check-tunnel-netbird-image.sh [--expect-missing-nft] <image>
+#   ic/scripts/check-tunnel-netbird-image.sh [--expect-missing-nft] [--expected-image-id ID] <image>
+#   For transfers, supply the trusted build's ID and the destination repository@digest.
 #
 # Environment:
 #   LUNARWING_TUNNEL_CONTAINER_RUNTIME  podman (default) or docker
@@ -33,10 +34,11 @@ set -euo pipefail
 readonly runtime="${LUNARWING_TUNNEL_CONTAINER_RUNTIME:-podman}"
 readonly expected_version="${LUNARWING_TUNNEL_NETBIRD_VERSION:-0.85.0}"
 readonly require_amd64="${LUNARWING_TUNNEL_REQUIRE_AMD64:-1}"
-readonly expected_entrypoint="/usr/local/bin/netbird-entrypoint.sh"
+readonly expected_entrypoint='["/usr/local/bin/netbird-entrypoint.sh"]'
 readonly acceptance_tools=(nc wget ping nslookup)
 
 expect_missing_nft=0
+expected_image_id=""
 image=""
 
 log() {
@@ -54,7 +56,7 @@ pass() {
 
 usage() {
     cat >&2 <<'USAGE'
-usage: check-tunnel-netbird-image.sh [--expect-missing-nft] <image>
+usage: check-tunnel-netbird-image.sh [--expect-missing-nft] [--expected-image-id ID] <image>
 USAGE
 }
 
@@ -64,6 +66,12 @@ parse_args() {
             --expect-missing-nft)
                 expect_missing_nft=1
                 shift
+                ;;
+            --expected-image-id)
+                expected_image_id="${2:-}"
+                expected_image_id="${expected_image_id#sha256:}"
+                [[ "$expected_image_id" =~ ^[0-9a-f]{64}$ ]] || die "expected a full build image ID"
+                shift 2
                 ;;
             -h | --help)
                 usage
@@ -88,14 +96,18 @@ parse_args() {
         usage
         die "no image given"
     }
+    if [[ -n "$expected_image_id" && ! "$image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+        die "--expected-image-id requires a full repository@sha256:digest reference"
+    fi
 }
 
-# One container, one probe script: the runtime flags keep it offline and
+# Each probe runs in its own container. The runtime flags keep it offline and
 # read-only, and `--entrypoint /bin/sh` bypasses the NetBird entrypoint so the
 # check never starts the daemon.
 run_probe() {
     local probe="$1"
     "$runtime" run --rm \
+        --pull=never \
         --network none \
         --read-only \
         --cap-drop=ALL \
@@ -118,7 +130,7 @@ check_platform() {
 check_entrypoint() {
     local entrypoint
     entrypoint="$("$runtime" image inspect --format '{{json .Config.Entrypoint}}' "$image")"
-    [[ "$entrypoint" == *"${expected_entrypoint}"* ]] ||
+    [[ "$entrypoint" == "$expected_entrypoint" ]] ||
         die "${image} no longer uses the NetBird entrypoint (${entrypoint})"
     pass "NetBird entrypoint preserved"
 }
@@ -127,16 +139,15 @@ check_nft() {
     local output
     output="$(run_probe 'command -v nft && nft --version')" ||
         die "${image} does not provide a working nft executable"
-    if [[ "$expect_missing_nft" == "1" ]]; then
-        die "${image} unexpectedly provides nft (${output//$'\n'/ })"
-    fi
     pass "nft present: ${output//$'\n'/ }"
 }
 
 check_missing_nft() {
-    if run_probe 'command -v nft' >/dev/null 2>&1; then
-        die "${image} unexpectedly provides nft"
-    fi
+    local result
+    result="$(run_probe 'if command -v nft >/dev/null 2>&1; then echo present; else echo absent; fi')" ||
+        die "cannot check whether nft is absent in ${image}"
+    [[ "$result" != present ]] || die "${image} unexpectedly provides nft"
+    [[ "$result" == absent ]] || die "inconclusive nft check for ${image}"
     pass "nft absent, as expected for the upstream base"
 }
 
@@ -161,9 +172,14 @@ check_acceptance_tools() {
 main() {
     parse_args "$@"
     command -v "$runtime" >/dev/null 2>&1 || die "container runtime '${runtime}' not found"
-    "$runtime" image exists "$image" 2>/dev/null ||
-        "$runtime" image inspect "$image" >/dev/null 2>&1 ||
+    local image_id
+    image_id="$("$runtime" image inspect --format '{{.Id}}' "$image")" ||
         die "image ${image} is not present locally"
+    if [[ -n "$expected_image_id" ]]; then
+        [[ "${image_id#sha256:}" == "$expected_image_id" ]] ||
+            die "${image} resolves to a different image ID than the build"
+        pass "${image} resolves to build image ID ${expected_image_id}"
+    fi
 
     check_platform
     check_entrypoint

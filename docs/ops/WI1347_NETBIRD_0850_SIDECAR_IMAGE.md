@@ -35,19 +35,43 @@ the 0.82.0 pin; it is specific to the inspected platform.
 | Upstream amd64 image ID (local) | `960b9411239a0ecb5263848dfbe2a5894f539e239a7ecb8062a16a5d9f44d225` |
 | Base OS / client | Alpine 3.24.4, NetBird `0.85.0` |
 | Package added | `nftables=1.1.6-r1` (`nftables v1.1.6 (Commodore Bullmoose #7)`, `/usr/sbin/nft`) |
-| **Derivative image ID** (invariant) | `9005a26db924a5886baeb456cd3dffcf9fb5474ddf005f16c735975540a84a1e` |
+| **Derivative image ID** (compare after loading) | `9005a26db924a5886baeb456cd3dffcf9fb5474ddf005f16c735975540a84a1e` |
 | Derivative manifest digest, clean build in the building store | `sha256:4436bf37bbf84199c150e764a0887397c5021627c7dd073e54e5d7a82e502da2` |
-| Derivative manifest digest after `podman save | podman load` (OCI transport) | `sha256:c0db3f1f8a72e535cc8d7838f08815d9c4a2ae5b730ec403b7537dfaa8503a56` |
+| Reported derivative OCI manifest digest (`oci-dir` calculation at `2007e5a3d`) | `sha256:c0db3f1f8a72e535cc8d7838f08815d9c4a2ae5b730ec403b7537dfaa8503a56` |
 | Derivative tag | `localhost/lunarwing-tunnel-netbird:0.85.0-nft` (local only, not published) |
 
-A locally built image has no registry digest. The digest Podman reports for it
-is store-local: it differs between a cached and a clean build, and an OCI
-transport re-serializes the manifest, so the digest that resolves in the
-building store does not resolve after `save | load`. The build script prints
-both (`image_digest`, `image_export_digest`) together with the image ID.
-**Use the digest of the store that will run the sidecar**, and confirm it
-resolves there before starting the daemon. The derivative is not published to
-any registry; a registry digest will only exist once an operator pushes it.
+**Original transfer format unconfirmed.** The January 2 build script used
+`podman save --format oci-dir` to calculate the OCI digest. The trial notes
+called the transfer OCI but showed `podman save` without `--format`, which
+selects `docker-archive` on Podman 6.1.4. The available record contains no
+command trace. The reported `c0db3f1f…` value cannot establish which archive
+was loaded or which reference will resolve in another store.
+
+The corrected builder reads `image_export_digest` from the single manifest
+descriptor in an **`oci-archive`** and reports `image_export_format` alongside
+the build store's `image_digest` and `image_id`. Follow the
+[transfer procedure](../guides/SANDBOX_TUNNEL_NETWORKING.md#the-nftables-sidecar-image-wi1347):
+use `podman save --format oci-archive`, then `podman load` in the destination
+store. For a default `docker-archive`, take the digest from the loaded tag
+there. In either case, compare the loaded ID with the trusted build and run
+`ic/scripts/check-tunnel-netbird-image.sh --expected-image-id "$image_id" "$ref"`
+on the full destination `repository@sha256:…` before selecting it.
+
+### Transfer regression — 2027-01-02, Podman 6.2.0
+
+`bash ic/scripts/tests/test-tunnel-netbird-transfer.sh` imported a one-file
+fixture into a temporary VFS store and loaded each archive into a separate
+empty store. The test ran in a network namespace without external access.
+These values identify **only the inert fixture**:
+
+| Save command | Destination manifest digest | Verified image ID (prefix) |
+|---|---|---|
+| `podman save --format oci-archive` | `sha256:a395817ce1962a1d3928fb35b9d04fff73c7f5c5834c4f300c7ef2a29cdd298c` | `3c8b298fa862…` |
+| `podman save` (default `docker-archive`) | `sha256:df43e15713e6935731768246fca263dc4f1eec59f85d5f062c23e9f012ad704c` | `3c8b298fa862…` |
+
+Both full destination references resolved to the source image ID. Only the
+OCI archive matched the builder's export digest. Looking up the OCI reference
+in the Docker archive store failed. No NetBird image or tenant was involved.
 
 ## What the derivative changes
 
@@ -80,18 +104,21 @@ Alpine repositories, not a content-addressed download.
 
 ## Offline image check
 
-`ic/scripts/check-tunnel-netbird-image.sh` runs short-lived containers with
+At `2007e5a3d`, `ic/scripts/check-tunnel-netbird-image.sh` ran containers with
 `--rm --network none --read-only --cap-drop=ALL
---security-opt=no-new-privileges --entrypoint /bin/sh`. It requires no tenant,
-no management service, no setup key and no enrollment; it never starts the
-NetBird daemon. It checks the platform, the preserved entrypoint, `nft
---version`, `netbird version` and the acceptance tools `nc`, `wget`, `ping`,
-`nslookup`, and exits non-zero rather than skipping.
+--security-opt=no-new-privileges --entrypoint /bin/sh`. The current checker
+also sets `--pull=never`, requires the exact entrypoint array and accepts
+`--expect-missing-nft` only when the probe succeeds and reports absence.
+Neither version starts the NetBird daemon or requires tenant credentials.
+Both check the platform, NetBird version and acceptance tools (`nc`, `wget`,
+`ping` and `nslookup`); ordinary readiness also requires `nft --version`.
+
+Original results:
 
 | Target | Expectation | Result |
 |---|---|---|
 | Derivative by tag | pass | exit 0 — nft `/usr/sbin/nft` v1.1.6, NetBird 0.85.0, all four tools, entrypoint preserved |
-| Derivative by transport digest after `save | load` | pass | exit 0 — same four checks, reference resolves to image ID `9005a26d…` |
+| Derivative by reported OCI digest (original archive format unconfirmed) | pass | originally reported exit 0, image ID `9005a26d…`; repeat in the destination store |
 | Upstream amd64 base | fail | exit 1 — `does not provide a working nft executable` |
 | Upstream amd64 base with `--expect-missing-nft` | pass | exit 0 — `nft absent, as expected for the upstream base` |
 | Derivative with `--expect-missing-nft` | fail | exit 1 — `unexpectedly provides nft` |
@@ -125,12 +152,18 @@ fails:
 
 ## Verification
 
-- `taskset -c 0-17 cargo test -j18 --lib sandbox::tunnel_sidecar::tests::` —
-  68 passed, 0 failed
-- `taskset -c 0-17 cargo clippy -j18 --lib --tests -- -D warnings` — clean
-- `cargo fmt --all -- --check` — clean
+- The original 18-job run reported 68 passing sidecar tests, clean Clippy
+  and formatting. [Pipeline 11050](https://git.lunarwing.org/lunarwing/lunarwing2/-/pipelines/11050)
+  passed all 68 tests in both library configurations at `cb3a0edff`.
+  For local reruns from `ic/`, use `taskset -c 0-11 cargo test -j12 --lib sandbox::tunnel_sidecar::tests::`,
+  `taskset -c 0-11 cargo clippy -j12 --lib --tests -- -D warnings` and
+  `taskset -c 0-11 cargo fmt --all -- --check`.
 - `python3 scripts/check_no_panics.py --base 8391fde6f… --head HEAD` — OK
 - `shellcheck --severity=warning` on both new scripts — clean
+- `bash ic/scripts/tests/test-tunnel-netbird-image.sh` — the stub runtime
+  confirmed rejection of a different entrypoint, extra arguments, an image
+  ID mismatch, an ambiguous OCI index and a runtime error during the
+  missing-`nft` probe. It also checked the offline runtime restrictions.
 
 ## Hand-off to #1313
 
@@ -141,9 +174,9 @@ fails:
   the plain second peer and the joined run. Both must name the derivative, by
   the digest that resolves in the store running the test — not the upstream
   index and not a digest from a different store.
-- The digest-pinned image prerequisite for cases 1–5 is satisfied by this
-  derivative once it is present in the test tenant's store. The 0.82.0 rollback
-  derivative (case 6) is **not** built here.
+- The image prerequisite for cases 1–5 requires a verified derivative in the
+  authorized test store. The 0.82.0 rollback derivative (case 6) is **not**
+  built here.
 - Live cases, rollback and rollout remain open under #1313.
 
 ## Not done here

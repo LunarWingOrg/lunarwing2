@@ -190,11 +190,13 @@ derivative for 0.85.0 is built by
 `ic/scripts/check-tunnel-netbird-image.sh`, and recorded with its base digest,
 package version and image identities in
 [WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
-It is local-only and unpublished; load it into the test tenant's store and use
-the digest that resolves there for both `SANDBOX_TUNNEL_IMAGE` and
-`LUNARWING_E2E_NETBIRD_IMAGE`. This satisfies the 0.85.0 image prerequisite
-only: the 0.82.0 rollback derivative is not built, and nothing here authorizes
-enrollment, rollback or rollout.
+It is local-only and unpublished. For an authorized trial, follow the
+[OCI archive transfer and destination checks](../guides/SANDBOX_TUNNEL_NETWORKING.md#the-nftables-sidecar-image-wi1347).
+Compare the image ID with the trusted build and check the full `repo@sha256:…`
+in the test store. Use that same reference for `SANDBOX_TUNNEL_IMAGE` and
+`LUNARWING_E2E_NETBIRD_IMAGE`. The default Docker archive can have a different
+digest. The 0.82.0 rollback derivative is still outstanding; nothing here
+authorizes enrollment, rollback or rollout.
 
 ## Blocked prerequisites (summary)
 

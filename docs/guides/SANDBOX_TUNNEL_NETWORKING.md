@@ -421,55 +421,79 @@ The upstream base is **not** a runnable sidecar: without `nft` the egress
 firewall cannot be installed or verified, so startup fails closed and every
 health check refuses sandbox execution. The derivative below adds the Alpine
 `nftables` package to the pinned 0.85.0 amd64 base and changes nothing else —
-same entrypoint, same environment, same working directory, same root user, so
-the sidecar's `--cap-drop=ALL --cap-add=NET_ADMIN
---security-opt=no-new-privileges --read-only` runtime is untouched.
+same entrypoint, environment, working directory and root user. The read-only
+sidecar still drops all capabilities and adds back only `NET_ADMIN`, `NET_RAW`
+and `NET_BIND_SERVICE`, with `no-new-privileges` enabled.
 
 ```bash
-# Build the derivative and print base digest, package version and image identity.
-ic/scripts/build-tunnel-netbird-image.sh
+# Build the derivative and keep its base digest, package version and image identity.
+ic/scripts/build-tunnel-netbird-image.sh >netbird-build.txt
 # Check it offline: no network, no enrollment, no setup key, no tenant.
 ic/scripts/check-tunnel-netbird-image.sh localhost/lunarwing-tunnel-netbird:0.85.0-nft
-# The same check must fail on the upstream base (nft missing):
-ic/scripts/check-tunnel-netbird-image.sh \
+# Confirm the upstream base lacks nft. The ordinary readiness check fails on it.
+ic/scripts/check-tunnel-netbird-image.sh --expect-missing-nft \
   docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d
 ```
 
-`ic/docker/tunnel-netbird.Dockerfile` pins the base by digest and pins the
-package (`nftables=1.1.6-r1` for the inspected Alpine 3.24.4 base), and the
-build script refuses a non-digest base or a non-amd64 host. Override the base,
-package or expected client version through the `LUNARWING_TUNNEL_*` variables
-documented at the top of each script. The build is reproducible: fixed
-timestamps, no creation annotation and no `/var/log/apk.log`, so two clean
-builds give the same image ID and the same manifest digest.
+The Linux amd64 builder requires `tar`, `jq` and local Podman with
+`--timestamp` and `--created-annotation` support (build tested on 6.1.4).
+It rejects Docker Buildx. `ic/docker/tunnel-netbird.Dockerfile` pins the
+base by digest and `nftables=1.1.6-r1` for Alpine 3.24.4. The scripts list
+the `LUNARWING_TUNNEL_*` overrides. Two clean builds with fixed timestamps,
+no creation annotation and no `/var/log/apk.log` gave identical IDs and digests.
 
-**Selecting it.** The build is local-only, and a locally built image has no
-registry digest: what `podman image inspect` reports as its digest is a
-store-local value that changes between a cached and a clean build, and
-`podman save | podman load` re-serializes the manifest, so a reference that
-resolves where the image was built does not resolve after transport. The
-build script therefore prints both `image_digest` (this store) and
-`image_export_digest` (what an OCI transport leaves in the destination store),
-plus the image ID, which is invariant across all of them.
+**Transferring the image.** In the trusted `netbird-build.txt` summary,
+`image_id` identifies the build, `image_digest` is the build store's manifest
+digest, and `image_export_digest` comes from the format named by
+`image_export_format` (`oci-archive`). Plain `podman save` defaults to
+`docker-archive`, which can produce a different manifest digest for the same
+image ID.
 
-Use whichever of these matches how the image reaches the tenant store, and
-verify the reference resolves there before starting the daemon:
+For an authorized transfer, save in the **build store** and move the archive
+to the destination through the approved channel:
 
-```env
-# published to a registry the tenant store can reach (preferred; digest from the registry)
-SANDBOX_TUNNEL_IMAGE=<registry>/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
-# moved with `podman save | podman load`: the image_export_digest
-SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
-# built in the tenant store itself: the image_digest that store reports
-SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
+```bash
+podman save --format oci-archive --output netbird.tar localhost/lunarwing-tunnel-netbird:0.85.0-nft
 ```
+
+Run the following in the **destination store** as the account that will run
+the sidecar. Set `image_id` and `image_export_digest` from the trusted build
+summary. If you received a default Podman archive, set `archive_format` to
+`docker-archive` below and use the digest inspected after loading. In both
+cases verify the full reference offline before using it:
+
+```bash
+set -euo pipefail
+archive_format=oci-archive
+repo=localhost/lunarwing-tunnel-netbird
+tag="$repo:0.85.0-nft"
+podman load --input netbird.tar >&2
+loaded_id="$(podman image inspect --format '{{.Id}}' "$tag")"
+[[ "${loaded_id#sha256:}" == "${image_id#sha256:}" ]] || { echo 'wrong image ID' >&2; exit 1; }
+digest="$(podman image inspect --format '{{.Digest}}' "$tag")"
+case "$archive_format" in
+    oci-archive)
+        [[ "$digest" == "$image_export_digest" ]] || { echo 'OCI manifest digest mismatch' >&2; exit 1; } ;;
+    docker-archive) ;;  # Use the destination digest.
+    *) echo 'unknown archive format' >&2; exit 1 ;;
+esac
+ref="$repo@$digest"
+ic/scripts/check-tunnel-netbird-image.sh --expected-image-id "$image_id" "$ref"
+printf 'SANDBOX_TUNNEL_IMAGE=%s\nLUNARWING_E2E_NETBIRD_IMAGE=%s\n' "$ref" "$ref"
+```
+
+For an image built directly in the destination store, verify `repo@image_digest`
+there. For a published image, use the registry repository and digest after
+pulling it into the destination store. Apply the same full-reference check
+with `--expected-image-id`. The daemon and the gated acceptance test have
+separate settings; give both the same verified reference.
 
 Keep the identities distinct in every record: the upstream multi-architecture
 index digest (the `default_image` pin), the amd64 platform manifest digest the
 derivative was built from, the derivative's image ID, and the derivative
-manifest digest for the store that will run it. A digest-pinned reference is
-required with auto-pull; see [Image identity](#image-identity). The verified
-0.85.0 derivative and its evidence are recorded in
+manifest digest for the store that will run it. Use a digest for acceptance;
+auto-pull warns on mutable tags (see [Image identity](#image-identity)).
+The original 0.85.0 build and transfer evidence are recorded in
 [docs/ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](../ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
 This image is a prerequisite for #1313 only — it authorizes no enrollment,
 tenant change, rollback or rollout, and the 0.82.0 rollback derivative stays

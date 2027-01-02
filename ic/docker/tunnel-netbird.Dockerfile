@@ -9,13 +9,13 @@
 # the NetBird entrypoint, the image environment, the working directory, the
 # root user and therefore the sidecar's privileges and read-only runtime are
 # inherited unchanged from the base. LunarWing still runs the sidecar with
-# `--cap-drop=ALL --cap-add=NET_ADMIN --security-opt=no-new-privileges
-# --read-only`; nothing here widens that.
+# `--cap-drop=ALL --cap-add=NET_ADMIN --cap-add=NET_RAW --cap-add=NET_BIND_SERVICE
+# --security-opt=no-new-privileges --read-only`; nothing here widens that.
 #
 # Build it with ic/scripts/build-tunnel-netbird-image.sh, which pins the
 # platform, records the base digest, the package version and the resulting
-# image identity separately, and then runs
-# ic/scripts/check-tunnel-netbird-image.sh against the result.
+# image identity separately. Then run ic/scripts/check-tunnel-netbird-image.sh
+# against the result as a separate offline verification step.
 #
 # The base digest below is the OCI multi-architecture index that
 # `TunnelProvider::default_image` pins. Keep the two in sync when the NetBird
