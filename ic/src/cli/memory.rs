@@ -311,7 +311,8 @@ mod tests {
     #[tokio::test]
     async fn memory_write_targets_the_daemon_owner_scope_only() {
         const OWNER: &str = "tenant-owner";
-        const PATH: &str = "engine/projects/default--d7b8b1f9/missions/safetylayer-watch--s1f9c2d3/mission.json";
+        const PATH: &str =
+            "engine/projects/default--d7b8b1f9/missions/safetylayer-watch--s1f9c2d3/mission.json";
         const REPAIRED: &str = "{\"repaired\":true}";
 
         let (db, _temp_dir) = crate::testing::test_db().await;
