@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "comment": "Reviewed dependency deferrals for the WI#1359 freshness inventory. Every entry records an owner, a rationale, a re-check date and the linked upgrade work item. An entry with an overdue re-check date fails .gitlab/scripts/dependency-freshness.py, so a deferral cannot rot silently. Matching is by ecosystem + name, optionally narrowed by root and source; a wildcard root/source applies to every occurrence. The scanner never mutates a manifest, lockfile or vendor tree: an entry documents a decision, it does not enforce one.",
+  "exceptions": [
+    {
+      "name": "reqwest",
+      "ecosystem": "cargo",
+      "root": "*",
+      "source": "path-patch",
+      "action": "hold",
+      "owner": "core",
+      "rationale": "The ic workspace and the XMPP bridge resolve reqwest through ic/patches/reqwest (WI#1073, negotiated-TLS-KEX telemetry on TlsInfo). A newer upstream release cannot be adopted by a lockfile update: the local patch must be re-based and the vendor tree refreshed with ic/scripts/refresh-vendor.sh. The registry-resolved OCR sidecar copy is deliberately not covered by this entry.",
+      "recheck": "2027-04-01",
+      "work_item": "#1355"
+    },
+    {
+      "name": "eventsource-stream",
+      "ecosystem": "cargo",
+      "root": "*",
+      "source": "path-patch",
+      "action": "hold",
+      "owner": "core",
+      "rationale": "Patched in ic/patches/eventsource-stream (WI#1301) because no released version carries the fix for RUSTSEC-2026-0733. Freshness is meaningless until upstream publishes a release containing the fix; the scanner's verdict for this name is a re-base prompt, not an upgrade candidate.",
+      "recheck": "2027-04-01",
+      "work_item": "#1301"
+    },
+    {
+      "name": "monty",
+      "ecosystem": "cargo",
+      "root": "*",
+      "source": "path-patch",
+      "action": "hold",
+      "owner": "core",
+      "rationale": "Patched in ic/patches/monty (WI#934, postcard default features off) against a pinned git revision. The upstream is a git source, so there is no registry version list to compare against; the entry records that the pin is intentional rather than stale.",
+      "recheck": "2027-04-01",
+      "work_item": "#934"
+    },
+    {
+      "name": "wasmtime-internal-cache",
+      "ecosystem": "cargo",
+      "root": "*",
+      "source": "path-patch",
+      "action": "hold",
+      "owner": "core",
+      "rationale": "Patched in ic/patches/wasmtime-internal-cache (zstd floor). Any upstream bump moves the whole wasmtime family through ic/vendor/, so it is a deliberate, reviewed vendor refresh rather than a routine lockfile update.",
+      "recheck": "2027-04-01",
+      "work_item": "#1359"
+    },
+    {
+      "name": "libfuzzer-sys",
+      "ecosystem": "cargo",
+      "root": "*",
+      "source": "registry",
+      "action": "exclude",
+      "owner": "security",
+      "rationale": "ic/fuzz and ic/crates/lunarwing_safety/fuzz declare libfuzzer-sys without a lockfile: cargo-fuzz resolves it on demand against a nightly toolchain, and no committed lock root pins it. The scanner reports the unlocked declaration; it must not be read as a dependency of any shipped image.",
+      "recheck": "2027-06-30",
+      "work_item": "#1359"
+    }
+  ]
+}
