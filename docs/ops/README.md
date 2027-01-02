@@ -88,6 +88,13 @@ system-bus `systemctl` or duplicate OpenRC lifecycle logic in wrappers.
 - [`WI920_MSRV_MIGRATION_SCOPE.md`](WI920_MSRV_MIGRATION_SCOPE.md) —
   dependency candidates that fit Rust 1.96.1 after the v2.2.3.0 sweep, with
   separate review gates for Wasmtime, rig-core, and HTML converter upgrades.
+  Its 1.96.1 floor is superseded by the plan below once those pins are
+  approved; its per-dependency gates stay valid.
+- [`../plans/RUST_TOOLCHAIN_1_101_MIGRATION_PLAN.md`](../plans/RUST_TOOLCHAIN_1_101_MIGRATION_PLAN.md)
+  — WI#1356 plan for the 2.2.8.0 Rust 1.96.1 → 1.101.0 compiler and MSRV bump:
+  recommended pins, full surface inventory, verified compatibility evidence
+  (including a blocking Clippy failure), validation matrix, and an ordered
+  implementation and rollback plan. Planning only; no pin is changed.
 - Release work is assigned through **work items**, not a goals file. The
   `AGENT_GOALS_*.md` checklist was retired on 2026-11-16
   (`4473ae365`); [`AGENT_GOALS_2.2.0.0.md`](AGENT_GOALS_2.2.0.0.md) is kept
