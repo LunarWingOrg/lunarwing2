@@ -1074,6 +1074,39 @@ Formerly observational, now blocking: `rust-clippy-all` and
 Each job names its owner and removal condition in `.gitlab/ci/*.yml`. Do not add
 new permanent `allow_failure` jobs.
 
+### Dependency freshness inventory (WI#1359)
+
+`dependency-freshness` is **scheduled and manual only** — it never runs in a
+merge-request pipeline and never blocks one. It is not an `allow_failure` job:
+when it does run, an incomplete scan fails it, because an unreachable registry
+must never be reported as "everything is current".
+
+- It runs `.gitlab/scripts/dependency-freshness.py`, which enumerates every
+  tracked first-party package root (Cargo manifests and lockfiles, npm/Bun
+  manifests and locks, Go modules, Python requirement files and `pyproject`
+  projects) with `git ls-files`, excluding `ic/vendor/` and generated
+  directories, and resolves the versions each registry publishes.
+- It writes `dependency-freshness.json` (deterministic, sorted), a compact
+  `dependency-freshness.txt` summary and a `dependency-freshness.md` baseline.
+  All three record the scanned source revision and the scan timestamp, and are
+  kept as job artifacts for 30 days (the longest a pipeline outlives, WI#791).
+- The scanner reads only. It mutates no manifest, lockfile, vendor tree or
+  image, and it never opens a merge request or enables auto-merge.
+- Reviewed deferrals live in `.gitlab/dependency-freshness-exceptions.json`.
+  Every entry names an owner, a rationale, a re-check date and the linked
+  upgrade work item; an overdue re-check date fails the job, so a deferral
+  cannot rot silently.
+- Staleness: `--check-age <report>` fails when an existing report is older
+  than `--max-age-days` (14 by default), so a schedule that stopped firing
+  cannot be mistaken for a fresh inventory. The job needs no pipeline schedule
+  of its own: a **Run pipeline** (web) run is enough to refresh the baseline
+  by hand.
+- Container base images, OS package pins and git/path-sourced dependencies are
+  explicitly **not** covered; the report lists that deferred coverage in every
+  run instead of implying completeness.
+- Owner: core maintainers. Removal condition: none — this is the recurring
+  inventory the release audit asks for.
+
 ## GitLab setup runbook
 
 The public `/help` page confirms this instance runs GitLab Community Edition.
