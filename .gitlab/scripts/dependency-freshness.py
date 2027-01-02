@@ -1673,6 +1673,7 @@ class Entry:
     locked_analysis: list[dict] = dataclasses.field(default_factory=list)
     ranges: list[dict] = dataclasses.field(default_factory=list)
     patched: bool = False
+    manifest_upgrade_available: bool = False
 
     def to_json(self) -> dict:
         return {
@@ -1687,6 +1688,7 @@ class Entry:
             "locked": self.locked,
             "locked_analysis": self.locked_analysis,
             "ranges": self.ranges,
+            "manifest_upgrade_available": self.manifest_upgrade_available,
             "patched": self.patched,
             "registry": self.registry,
             "status": self.status,
@@ -1928,12 +1930,23 @@ def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None
     if not published:
         entry.status = "unresolved"
         entry.notes.append("registry published no stable versions")
+        if answer.latest:
+            entry.notes.append(f"the registry's newest answer is {answer.latest}")
         return
     entry.locked_analysis = [
         _analyze_locked(ecosystem, version, item, published, answer)
         for version, item in locked_objects
     ]
     entry.ranges = _range_verdict(entry, ecosystem, published)
+    entry.manifest_upgrade_available = any(
+        verdict["parsed"] and verdict["admits_latest_available"] is False
+        for verdict in entry.ranges
+    )
+    if entry.manifest_upgrade_available:
+        entry.notes.append(
+            "the declared range excludes the newest published release; "
+            "reaching it needs a manifest change, not a lockfile update"
+        )
     entry.status = _entry_status(entry, ecosystem, published)
 
 
@@ -1987,6 +2000,13 @@ def _entry_status(entry: Entry, ecosystem: str, published: list[Version]) -> str
 def _range_verdict(entry: Entry, ecosystem: str, published: list[Version]) -> list[dict]:
     """Whether each declared manifest range still admits the newest versions."""
     verdicts: list[dict] = []
+    locked = _locked_version_objects(entry, ecosystem)
+    base = max((version for version, _item in locked), default=None)
+    compatible = (
+        [version for version in published if version > base and semver_compatible(base, version)]
+        if base is not None
+        else []
+    )
     for declaration in entry.declarations:
         requirement = declaration.get("requirement")
         parsed = Requirement(requirement, ecosystem)
@@ -1995,30 +2015,26 @@ def _range_verdict(entry: Entry, ecosystem: str, published: list[Version]) -> li
             "table": declaration["table"],
             "requirement": requirement,
             "parsed": not parsed.parse_error,
+            "error": parsed.parse_error,
+            "latest_in_range": None,
+            "latest_available": published[-1].raw if published else None,
             "admits_latest_compatible": None,
             "admits_latest_available": None,
-            "error": parsed.parse_error,
         }
         if parsed.parse_error or not published:
             verdicts.append(verdict)
             continue
-        verdict["admits_latest_compatible"] = _admits(parsed, published, entry, ecosystem)
-        verdict["admits_latest_available"] = parsed.matches(published[-1])
+        in_range = [version for version in published if parsed.matches(version)]
+        verdict["latest_in_range"] = in_range[-1].raw if in_range else None
+        verdict["admits_latest_available"] = bool(
+            in_range and in_range[-1] == published[-1]
+        )
+        if base is not None:
+            verdict["admits_latest_compatible"] = (
+                parsed.matches(compatible[-1]) if compatible else True
+            )
         verdicts.append(verdict)
     return verdicts
-
-
-def _admits(parsed: Requirement, published: list[Version], entry: Entry, ecosystem: str) -> bool | None:
-    locked = _locked_version_objects(entry, ecosystem)
-    if not locked:
-        return parsed.matches(published[-1])
-    base = max(version for version, _item in locked)
-    compatible = [
-        version for version in published if version > base and semver_compatible(base, version)
-    ]
-    if not compatible:
-        return True
-    return parsed.matches(compatible[-1])
 
 
 def _apply_register(entries: list[Entry], register: list[dict], errors: list[dict]) -> None:
@@ -2147,6 +2163,10 @@ def build_report(
         "transitive": sum(1 for entry in entries if entry.relationship == "transitive"),
         "compatible_updates": counts.get("compatible-update", 0),
         "breaking_upgrades": counts.get("breaking-upgrade", 0),
+        "manifest_range_upgrades": sum(
+            1 for entry in entries if entry.manifest_upgrade_available
+        ),
+        "local_patched": sum(1 for entry in entries if entry.patched),
         "current": counts.get("current", 0),
         "deferred": counts.get("deferred", 0),
         "held": counts.get("held", 0),
@@ -2235,9 +2255,10 @@ def render_summary(report: dict) -> str:
         f"(branch {revision.get('branch') or 'unknown'}, dirty={revision.get('dirty')})",
         f"roots: {summary['roots']}  entries: {summary['entries']} "
         f"(direct {summary['direct']}, transitive {summary['transitive']})",
-        f"compatible updates: {summary['compatible_updates']}  "
+        f"compatible lockfile updates: {summary['compatible_updates']}  "
         f"breaking upgrades: {summary['breaking_upgrades']}  "
-        f"current: {summary['current']}",
+        f"manifest-range upgrades: {summary['manifest_range_upgrades']}  "
+        f"current: {summary['current']}  local patches: {summary['local_patched']}",
         f"deferred: {summary['deferred']}  held: {summary['held']}  "
         f"unlocked declarations: {summary['unlocked_declarations']}  "
         f"unresolved: {summary['unresolved']}",
@@ -2263,10 +2284,12 @@ def _summary_update_lines(report: dict) -> list[str]:
                 continue
             lines.append(
                 f"  [{entry['status']}] {entry['ecosystem']}:{entry['name']} "
-                f"root={entry['root']} {entry['relationship']} "
+                f"root={entry['root']} {entry['relationship']}"
+                f"{' patched' if entry['patched'] else ''} "
                 f"locked={analysis['version']} "
                 f"compatible={analysis['latest_compatible'] or '-'} "
-                f"breaking={analysis['latest_breaking'] or '-'}"
+                f"breaking={analysis['latest_breaking'] or '-'} "
+                f"range={'needs-manifest-change' if entry['manifest_upgrade_available'] else 'ok'}"
             )
     return lines
 
