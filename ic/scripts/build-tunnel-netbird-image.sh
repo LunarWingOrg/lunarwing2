@@ -74,11 +74,21 @@ resolve_base_digest() {
     printf '%s' "$digest"
 }
 
+# A local build only gets a stable manifest digest when the timestamps are
+# fixed: with the default "now" the image ID stays the same but every rebuild
+# produces a different digest, so a recorded `image@sha256:` reference would
+# stop resolving. `--timestamp=0` pins the layer/info timestamps and
+# `--created-annotation=false` drops the creation annotation that otherwise
+# carries the wall clock. Both are supported by podman >= 4 and docker
+# buildx; the digest then depends only on the base, the package pin and this
+# Dockerfile.
 build_image() {
     log "building ${tag} from ${base_image} (${platform})"
     "$runtime" build \
         --platform "$platform" \
         --pull=never \
+        --timestamp=0 \
+        --created-annotation=false \
         --file "$dockerfile" \
         --tag "$tag" \
         --build-arg "NETBIRD_BASE_IMAGE=${base_image}" \

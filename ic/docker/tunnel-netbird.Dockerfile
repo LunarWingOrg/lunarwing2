@@ -43,9 +43,13 @@ LABEL org.opencontainers.image.title="lunarwing-tunnel-netbird" \
       io.lunarwing.nftables.package="${NFTABLES_PACKAGE}"
 
 # Fail the build, not the sidecar, when the base is not the expected client or
-# the package does not provide a working `nft`.
+# the package does not provide a working `nft`. `/var/log/apk.log` records the
+# wall clock, so it is the one file that makes two clean builds differ; drop it
+# to keep the layer content reproducible.
 RUN set -eux; \
     apk add --no-cache "${NFTABLES_PACKAGE}"; \
     nft --version; \
     test "$(netbird version)" = "${NETBIRD_VERSION}"; \
-    apk info -e -v nftables
+    apk info -e -v nftables; \
+    rm -f /var/log/apk.log; \
+    test ! -e /var/log/apk.log
