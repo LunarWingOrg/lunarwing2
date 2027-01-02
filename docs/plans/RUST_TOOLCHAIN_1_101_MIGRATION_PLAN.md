@@ -306,7 +306,7 @@ committed `ic/vendor/` closure. No manifest, lock or source file was changed.
 | `cargo check --locked --tests --no-default-features --features postgres` | as check 2 below | **pass** (RC 0) |
 | `cargo check --locked --tests --no-default-features --features libsql` | as check 3 below | **pass** (RC 0) |
 | `cargo check --locked --all-features` | as check 4 below | **pass** (RC 0) |
-| Clippy, all targets, all features, `-D warnings` | `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **fails** — see §4.3 |
+| Clippy, all targets, all features, `-D warnings` | `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **fails** on 1.101.0 (RC 101, 18 findings), **passes** on 1.96.1 — see §4.3 |
 
 **Warnings 1.101.0 adds that 1.96.1 does not emit.** The default `cargo check` is
 warning-free on 1.96.1 and produces 25 warning lines on 1.101.0. They are new
@@ -338,7 +338,7 @@ Workspace and feature configurations, from `ic/`:
 | 2 | PostgreSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features postgres` | **verified pass** (RC 0) |
 | 3 | libSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features libsql` | **verified pass** (RC 0) |
 | 4 | All features | `taskset -c 0-17 cargo check -j18 --locked --all-features` | **verified pass** (RC 0) |
-| 5 | Clippy, zero warnings, all features | `taskset -c 0-17 cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **verified fail** (§4.3) |
+| 5 | Clippy, zero warnings, all features | `taskset -c 0-17 cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **verified fail** on 1.101.0, **verified pass** on 1.96.1 (§4.3) |
 | 6 | rustfmt | `taskset -c 0-17 cargo fmt --all -- --check` | **verified pass** |
 | 7 | Vendored/git-source integrity, cold Cargo home | `python3 ic/scripts/check-vendor-git-sources.py --offline` | untested — must run |
 | 8 | Lock metadata | `taskset -c 0-17 cargo metadata --locked --no-deps --format-version 1` | untested |
@@ -452,10 +452,14 @@ and rollout. No step touches `Cargo.lock`, `ic/vendor/` or `ic/patches/`.
 
 ### Step 1 — Fix the Clippy blocker on the current toolchain (no pin change)
 
-- Rewrite `ic/crates/lunarwing_skills/src/types.rs:392-394` to iterate
-  `criteria.patterns.iter().enumerate()` (see [§4.3](#43-known-blocker-found-by-this-plan-clippy-on-11010)).
+- Fix all 18 findings listed in
+  [§4.3](#43-known-blocker-found-by-this-plan-clippy-on-11010): the two
+  `needless_range_loop` sites, the seven `fetch_update` → `try_update`
+  deprecations, and the eleven remaining lints. Each is mechanical; group them
+  by lint so a reviewer can check each class once.
 - Confirm `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings`
-  still passes on 1.96.1, and that `ic/scripts/check_no_panics.py` is satisfied.
+  passes on **both** 1.96.1 and 1.101.0, and that `ic/scripts/check_no_panics.py`
+  is satisfied.
 - Merge on its own. This step is independently revertible and unblocks step 3.
 
 ### Step 2 — Make the CI test fixtures derive the version (no pin change)
@@ -564,10 +568,11 @@ migration. Each keeps the gates already written for it in
 
 **Blockers for the toolchain migration itself:**
 
-1. **Clippy on 1.101.0** — `needless_range_loop` in
-   `ic/crates/lunarwing_skills/src/types.rs:392` fails the blocking
-   `rust-clippy-all` job. Fixed by step 1 of the plan. Further findings are
-   possible: the full run stopped at the first failing crate.
+1. **Clippy on 1.101.0** — 18 findings, listed in
+   [§4.3](#43-known-blocker-found-by-this-plan-clippy-on-11010), fail the blocking
+   `rust-clippy-all` job; the same command is clean on 1.96.1. Fixed by step 1 of
+   the plan. Further findings are possible: benches and examples were not linted
+   because the run failed first.
 2. **Three new warning classes** ([§4.1](#41-compatibility-evidence-recorded-for-this-plan))
    under a zero-warning policy, including one that cannot be fixed in-tree
    (`package.homepage` on vendored `libsignal-protocol{,-sys}`).
