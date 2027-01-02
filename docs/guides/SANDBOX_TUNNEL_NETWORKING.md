@@ -237,7 +237,7 @@ SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90   # must be greater than zero, at most 60
 |---|---|---|
 | `SANDBOX_NETWORK` | `proxy-enforced` on Linux, `none` elsewhere | `tunnel` enables everything on this page |
 | `SANDBOX_TUNNEL_PROVIDER` | `netbird` | `netbird` or `wireguard` (`wg` also accepted); case-insensitive |
-| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.85.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | digest form must be `image@sha256:<64 hex characters>`; the 0.82.0 rollback pin is incompatible with ML-KEM |
+| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.85.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | digest form must be `image@sha256:<64 hex characters>`; the 0.82.0 rollback pin is incompatible with ML-KEM; the amd64 default base lacks `nft`, so an override to the [nftables derivative](#the-nftables-sidecar-image-wi1347) is required |
 | `SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS` | `90` | integer from 1 through 600 |
 | `SANDBOX_TUNNEL_DNS` | unset | comma-separated unicast IPs; WireGuard only |
 | `SANDBOX_TUNNEL_WIREGUARD_CONFIG` | unset, required for `wireguard` | regular, non-symlink file, at most 1 MiB, no group/other permission bits (normally `0600`), nonempty `PrivateKey` |
@@ -414,6 +414,51 @@ derivative with the base image's package manager (for example,
 Preserve the `netbird` entrypoint. For acceptance testing, pin the result by
 digest and record it separately from the upstream base digest, including for
 an approved rollback.
+
+### The nftables sidecar image (WI#1347)
+
+The upstream base is **not** a runnable sidecar: without `nft` the egress
+firewall cannot be installed or verified, so startup fails closed and every
+health check refuses sandbox execution. The derivative below adds the Alpine
+`nftables` package to the pinned 0.85.0 amd64 base and changes nothing else —
+same entrypoint, same environment, same working directory, same root user, so
+the sidecar's `--cap-drop=ALL --cap-add=NET_ADMIN
+--security-opt=no-new-privileges --read-only` runtime is untouched.
+
+```bash
+# Build the derivative and print base digest, package version and image identity.
+ic/scripts/build-tunnel-netbird-image.sh
+# Check it offline: no network, no enrollment, no setup key, no tenant.
+ic/scripts/check-tunnel-netbird-image.sh localhost/lunarwing-tunnel-netbird:0.85.0-nft
+# The same check must fail on the upstream base (nft missing):
+ic/scripts/check-tunnel-netbird-image.sh \
+  docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d
+```
+
+`ic/docker/tunnel-netbird.Dockerfile` pins the base by digest and pins the
+package (`nftables=1.1.6-r1` for the inspected Alpine 3.24.4 base), and the
+build script refuses a non-digest base or a non-amd64 host. Override the base,
+package or expected client version through the `LUNARWING_TUNNEL_*` variables
+documented at the top of each script.
+
+**Selecting it.** The build is local-only. Either publish it to a registry the
+tenant store can reach and pin that registry digest, or `podman save | podman
+load` it into each tenant store, then set `SANDBOX_TUNNEL_IMAGE` to the
+derivative digest:
+
+```env
+SANDBOX_TUNNEL_IMAGE=<registry>/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
+```
+
+Keep three identities distinct in every record: the upstream multi-architecture
+index digest (the `default_image` pin), the platform base the derivative was
+built from, and the derivative's own digest. A digest-pinned reference is
+required with auto-pull; see [Image identity](#image-identity). The verified
+0.85.0 derivative and its evidence are recorded in
+[docs/ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](../ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
+This image is a prerequisite for #1313 only — it authorizes no enrollment,
+tenant change, rollback or rollout, and the 0.82.0 rollback derivative stays
+under #1313.
 
 The image's entrypoint starts the NetBird daemon and runs `netbird up` with
 `NB_MANAGEMENT_URL` and `NB_SETUP_KEY` supplied through a randomly named,
@@ -977,7 +1022,8 @@ failed check, not a recovery demonstration.
 1. Use the dedicated account and serial execution described above. Prepare an
    isolated, throwaway NetBird management deployment and one
    dedicated reusable setup key. Use an image containing NetBird, `nft`, `nc`,
-   `wget`, `ping`, and `nslookup`; the lane starts its own plain second peer
+   `wget`, `ping`, and `nslookup` — the [nftables derivative](#the-nftables-sidecar-image-wi1347),
+   checked offline before the lane runs; the lane starts its own plain second peer
    with the same key. Do not point this at the production management server or
    reuse the gateway-exposure peer and key from `docs/guides/NETBIRD_TUNNEL.md`.
 2. Store the setup key in a mode-`0600` file outside the repository. Do not
