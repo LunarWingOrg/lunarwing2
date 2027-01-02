@@ -1567,3 +1567,437 @@ REGISTRY_CLIENTS: dict[str, Callable[[HttpFetcher, str], RegistryAnswer]] = {
     "python": pypi_versions,
     "go": go_versions,
 }
+
+
+# --------------------------------------------------------------------------
+# exception / deferral register
+# --------------------------------------------------------------------------
+
+REGISTER_PATH = pathlib.Path(".gitlab/dependency-freshness-exceptions.json")
+REQUIRED_REGISTER_FIELDS = ("owner", "rationale", "recheck", "work_item")
+VALID_REGISTER_ACTIONS = ("defer", "hold", "exclude")
+
+
+class RegisterError(Exception):
+    """The exception register is unusable."""
+
+
+def load_register(repo_root: pathlib.Path, path: pathlib.Path | None = None) -> list[dict]:
+    """Reviewed deferrals; every entry must carry owner/rationale/recheck/WI."""
+    register_path = path or (repo_root / REGISTER_PATH)
+    if not register_path.is_file():
+        return []
+    data = load_json(register_path)
+    if not isinstance(data, dict) or not isinstance(data.get("exceptions"), list):
+        raise RegisterError(f"{register_path} must contain an 'exceptions' list")
+    entries: list[dict] = []
+    seen: set[tuple] = set()
+    for index, entry in enumerate(data["exceptions"]):
+        if not isinstance(entry, dict):
+            raise RegisterError(f"{register_path} exception {index} is not an object")
+        entries.append(_validated_register_entry(register_path, index, entry, seen))
+    return entries
+
+
+def _validated_register_entry(
+    register_path: pathlib.Path, index: int, entry: dict, seen: set[tuple]
+) -> dict:
+    for field in REQUIRED_REGISTER_FIELDS:
+        value = entry.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise RegisterError(
+                f"{register_path} exception {index} is missing a non-empty {field!r}"
+            )
+    action = entry.get("action", "defer")
+    if action not in VALID_REGISTER_ACTIONS:
+        raise RegisterError(
+            f"{register_path} exception {index} action {action!r} is not one of "
+            f"{VALID_REGISTER_ACTIONS}"
+        )
+    name = entry.get("name")
+    ecosystem = entry.get("ecosystem")
+    if not isinstance(name, str) or not isinstance(ecosystem, str):
+        raise RegisterError(f"{register_path} exception {index} needs 'name' and 'ecosystem'")
+    recheck = entry["recheck"]
+    try:
+        datetime.date.fromisoformat(recheck)
+    except ValueError as error:
+        raise RegisterError(
+            f"{register_path} exception {index} recheck {recheck!r} is not an ISO date"
+        ) from error
+    key = (ecosystem, name, entry.get("root") or "*", entry.get("source") or "*")
+    if key in seen:
+        raise RegisterError(f"{register_path} exception {index} duplicates {key}")
+    seen.add(key)
+    normalized = dict(entry)
+    normalized["action"] = action
+    normalized["root"] = entry.get("root") or "*"
+    normalized["source"] = entry.get("source") or "*"
+    return normalized
+
+
+def register_match(entry: dict, candidate: dict) -> bool:
+    """Does a register entry apply to this dependency record?"""
+    if entry["ecosystem"] != candidate["ecosystem"] or entry["name"] != candidate["name"]:
+        return False
+    if entry["root"] != "*" and entry["root"] != candidate["root"]:
+        return False
+    if entry["source"] != "*" and entry["source"] != candidate["source"]:
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# analysis
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Entry:
+    """One dependency of one root, with its freshness verdict."""
+
+    root: str
+    ecosystem: str
+    name: str
+    relationship: str
+    kind: str
+    source: str
+    source_detail: str | None
+    declarations: list[dict]
+    locked: list[dict]
+    registry: dict
+    status: str
+    notes: list[str] = dataclasses.field(default_factory=list)
+    register: dict | None = None
+    locked_analysis: list[dict] = dataclasses.field(default_factory=list)
+
+    def to_json(self) -> dict:
+        return {
+            "root": self.root,
+            "ecosystem": self.ecosystem,
+            "name": self.name,
+            "relationship": self.relationship,
+            "kind": self.kind,
+            "source": self.source,
+            "source_detail": self.source_detail,
+            "declarations": self.declarations,
+            "locked": self.locked,
+            "locked_analysis": self.locked_analysis,
+            "registry": self.registry,
+            "status": self.status,
+            "notes": sorted(set(self.notes)),
+            "register": self.register,
+        }
+
+
+def build_entries(root: Root) -> list[Entry]:
+    """Group a root's declarations and locked packages into dependency records."""
+    grouped: dict[str, dict] = {}
+
+    def bucket(name: str) -> dict:
+        return grouped.setdefault(
+            name, {"declarations": [], "locked": [], "patches": root.local_patches.get(name)}
+        )
+
+    for declaration in root.declarations:
+        bucket(declaration.name)["declarations"].append(declaration.to_json())
+    for package in root.locked:
+        bucket(package.name)["locked"].append(package.to_json())
+
+    entries: list[Entry] = []
+    for name in sorted(grouped):
+        record = grouped[name]
+        entries.append(_entry_for(root, name, record))
+    return entries
+
+
+def _entry_for(root: Root, name: str, record: dict) -> Entry:
+    declarations = sorted(record["declarations"], key=lambda item: item["table"])
+    locked = sorted(record["locked"], key=lambda item: (item["version"], item["lockfile"]))
+    relationship = "direct" if declarations else "transitive"
+    sources = {item["source"] for item in declarations} | {
+        item["source_kind"] for item in locked
+    }
+    source = _primary_source(sources, record.get("patches"))
+    detail = _source_detail(declarations, locked, record.get("patches"))
+    entry = Entry(
+        root=root.id,
+        ecosystem=root.ecosystem,
+        name=name,
+        relationship=relationship,
+        kind=declarations[0]["kind"] if declarations else "transitive",
+        source=source,
+        source_detail=detail,
+        declarations=declarations,
+        locked=locked,
+        registry={"resolved": False, "error": None},
+        status="unresolved",
+    )
+    if record.get("patches"):
+        entry.notes.append(f"patched by {record['patches']['declared_in']}")
+    if root.kind == "patch":
+        entry.notes.append("local patch manifest")
+    return entry
+
+
+def _primary_source(sources: set[str], patch: dict | None) -> str:
+    if patch is not None:
+        return "path-patch"
+    for candidate in ("path", "git", "registry", "workspace", "other"):
+        if candidate in sources:
+            return candidate
+    return "registry" if not sources else sorted(sources)[0]
+
+
+def _source_detail(declarations: list[dict], locked: list[dict], patch: dict | None) -> str | None:
+    if patch is not None:
+        document = "with LUNARWING-PATCH.md" if patch.get("patch_document") else "without a patch document"
+        return f"patch path {patch.get('path')} ({document})"
+    for item in declarations:
+        if item.get("source_detail"):
+            return item["source_detail"]
+    for item in locked:
+        if item.get("source_detail"):
+            return item["source_detail"]
+    return None
+
+
+def resolve_entries(
+    root: Root,
+    entries: list[Entry],
+    fetcher: HttpFetcher,
+    register: list[dict],
+) -> list[dict]:
+    """Query the registry once per name and classify every entry."""
+    errors: list[dict] = []
+    answers: dict[str, RegistryAnswer | RegistryError] = {}
+    for entry in entries:
+        if not _is_resolvable(root, entry):
+            _classify_unresolvable(root, entry)
+            continue
+        if entry.name not in answers:
+            answers[entry.name] = _ask_registry(root.ecosystem, entry.name, fetcher)
+        answer = answers[entry.name]
+        if isinstance(answer, RegistryError):
+            entry.registry = {"resolved": False, "error": answer.kind, "message": str(answer)}
+            entry.status = "unresolved"
+            entry.notes.append(f"registry error ({answer.kind}): {answer}")
+            errors.append(
+                {
+                    "kind": answer.kind,
+                    "ecosystem": root.ecosystem,
+                    "name": entry.name,
+                    "root": root.id,
+                    "message": str(answer),
+                }
+            )
+            continue
+        _classify_resolved(root, entry, answer)
+    _apply_register(entries, register, errors)
+    return errors
+
+
+def _is_resolvable(root: Root, entry: Entry) -> bool:
+    if root.ecosystem not in REGISTRY_CLIENTS:
+        return False
+    if entry.source in {"git", "workspace", "other"}:
+        return False
+    return True
+
+
+def _ask_registry(ecosystem: str, name: str, fetcher: HttpFetcher):
+    client = REGISTRY_CLIENTS[ecosystem]
+    try:
+        return client(fetcher, name)
+    except RegistryError as error:
+        return error
+
+
+def _classify_unresolvable(root: Root, entry: Entry) -> None:
+    entry.registry = {"resolved": False, "error": "not-queried"}
+    if entry.source == "path-patch" or entry.source == "path":
+        entry.status = "local-path"
+    elif entry.source == "git":
+        entry.status = "git-source"
+    elif entry.source == "workspace":
+        entry.status = "workspace-inherited"
+    elif root.kind == "patch":
+        entry.status = "local-patch-dependency"
+    else:
+        entry.status = "not-queried"
+    if entry.status != "not-queried":
+        entry.notes.append(f"no registry version list for source {entry.source!r}")
+
+
+def _published_versions(answer: RegistryAnswer, ecosystem: str) -> list[Version]:
+    """Stable, non-yanked versions sorted ascending."""
+    parsed: list[Version] = []
+    for text in answer.versions:
+        if text in answer.yanked:
+            continue
+        version = parse_version(text, ecosystem)
+        if version is not None and not version.is_prerelease:
+            parsed.append(version)
+    return sorted(parsed)
+
+
+def _locked_version_objects(entry: Entry, ecosystem: str) -> list[tuple[Version, dict]]:
+    objects: list[tuple[Version, dict]] = []
+    for item in entry.locked:
+        version = parse_version(item["version"], ecosystem)
+        if version is not None:
+            objects.append((version, item))
+    return objects
+
+
+def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None:
+    ecosystem = root.ecosystem
+    published = _published_versions(answer, ecosystem)
+    locked_objects = _locked_version_objects(entry, ecosystem)
+    entry.registry = {
+        "resolved": True,
+        "error": None,
+        "total_versions": answer.total,
+        "pages": answer.pages,
+        "latest_tag": answer.latest,
+        "published_stable": len(published),
+        "truncated": answer.truncated,
+    }
+    for problem in answer.errors:
+        entry.notes.append(f"registry warning: {problem['message']}")
+    if answer.truncated:
+        entry.status = "unresolved"
+        entry.notes.append("registry answer was incomplete; verdict withheld")
+        return
+    if not published:
+        entry.status = "unresolved"
+        entry.notes.append("registry published no stable versions")
+        return
+    entry.locked_analysis = [
+        _analyze_locked(ecosystem, version, item, published, answer)
+        for version, item in locked_objects
+    ]
+    entry.status = _entry_status(entry, ecosystem, published)
+
+
+def _analyze_locked(
+    ecosystem: str,
+    locked: Version,
+    item: dict,
+    published: list[Version],
+    answer: RegistryAnswer,
+) -> dict:
+    compatible = [
+        version
+        for version in published
+        if version > locked and semver_compatible(locked, version)
+    ]
+    breaking = [
+        version
+        for version in published
+        if version > locked and not semver_compatible(locked, version)
+    ]
+    newer = [version for version in published if version > locked]
+    analysis = {
+        "version": item["version"],
+        "lockfile": item["lockfile"],
+        "source": item["source"],
+        "source_kind": item["source_kind"],
+        "yanked": item["version"] in answer.yanked,
+        "latest_compatible": compatible[-1].raw if compatible else None,
+        "latest_breaking": breaking[-1].raw if breaking else None,
+        "latest_available": newer[-1].raw if newer else None,
+        "compatible_update": bool(compatible),
+        "breaking_upgrade": bool(breaking),
+    }
+    if analysis["yanked"]:
+        analysis["note"] = "locked version is yanked upstream"
+    return analysis
+
+
+def _entry_status(entry: Entry, ecosystem: str, published: list[Version]) -> str:
+    if not entry.locked:
+        return "unlocked-declaration"
+    statuses = set()
+    for analysis in entry.locked_analysis:
+        if analysis["breaking_upgrade"]:
+            statuses.add("breaking-upgrade")
+        elif analysis["compatible_update"]:
+            statuses.add("compatible-update")
+        else:
+            statuses.add("current")
+    if "breaking-upgrade" in statuses and "compatible-update" in statuses:
+        return "breaking-upgrade"
+    if statuses:
+        return sorted(statuses)[0] if len(statuses) == 1 else "breaking-upgrade"
+    return "current"
+
+
+def _range_verdict(entry: Entry, ecosystem: str, published: list[Version]) -> list[dict]:
+    """Whether each declared manifest range still admits the newest versions."""
+    verdicts: list[dict] = []
+    for declaration in entry.declarations:
+        requirement = declaration.get("requirement")
+        parsed = Requirement(requirement, ecosystem)
+        verdict = {
+            "manifest": declaration["manifest"],
+            "table": declaration["table"],
+            "requirement": requirement,
+            "parsed": not parsed.parse_error,
+            "admits_latest_compatible": None,
+            "admits_latest_available": None,
+            "error": parsed.parse_error,
+        }
+        if parsed.parse_error or not published:
+            verdicts.append(verdict)
+            continue
+        verdict["admits_latest_compatible"] = _admits(parsed, published, entry, ecosystem)
+        verdict["admits_latest_available"] = parsed.matches(published[-1])
+        verdicts.append(verdict)
+    return verdicts
+
+
+def _admits(parsed: Requirement, published: list[Version], entry: Entry, ecosystem: str) -> bool | None:
+    locked = _locked_version_objects(entry, ecosystem)
+    if not locked:
+        return parsed.matches(published[-1])
+    base = max(version for version, _item in locked)
+    compatible = [
+        version for version in published if version > base and semver_compatible(base, version)
+    ]
+    if not compatible:
+        return True
+    return parsed.matches(compatible[-1])
+
+
+def _apply_register(entries: list[Entry], register: list[dict], errors: list[dict]) -> None:
+    for entry in entries:
+        candidate = {
+            "ecosystem": entry.ecosystem,
+            "name": entry.name,
+            "root": entry.root,
+            "source": entry.source,
+        }
+        for rule in register:
+            if not register_match(rule, candidate):
+                continue
+            entry.register = {
+                "action": rule["action"],
+                "owner": rule["owner"],
+                "rationale": rule["rationale"],
+                "recheck": rule["recheck"],
+                "work_item": rule["work_item"],
+            }
+            if rule["action"] in {"defer", "hold"} and entry.status in {
+                "compatible-update",
+                "breaking-upgrade",
+            }:
+                entry.notes.append(
+                    f"{rule['action']} by {rule['owner']} until {rule['recheck']} "
+                    f"({rule['work_item']})"
+                )
+                entry.status = f"{rule['action']}ed" if rule["action"] == "defer" else "held"
+            elif rule["action"] == "exclude":
+                entry.notes.append(f"excluded by {rule['owner']} ({rule['work_item']})")
+                entry.status = "excluded"
+            break
