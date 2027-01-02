@@ -30,8 +30,8 @@ def load_module(name: str, path: pathlib.Path):
 config = load_module("validate_config", ROOT / ".gitlab/scripts/validate_config.py")
 guard = load_module("verify_upstream_lock", ROOT / "pebble4lunarwing/scripts/verify_upstream_lock.py")
 
-# WI#334: one probe text is shared by the Dockerfile build-time proof and the
-# standalone smoke script, so both always exercise the same commands.
+# WI#334: both proofs exercise the same commands. The operator probe takes
+# the selected Dockerfile's Go version as a shell argument (WI#1346).
 TOOLCHAIN_PROBE = r'''set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'''
 
 
@@ -318,13 +318,15 @@ class TaskShellToolchainPathTests(unittest.TestCase):
         # Both legs probe the shared command set: pebble's real spawn mode
         # (/bin/sh -lc, image env) and a fully sanitised shell. The runtime
         # honours CONTAINER_RT before autodetecting and never pulls.
+        version = pinned_go_version(self.dockerfile)
+        runtime_probe = TOOLCHAIN_PROBE.replace(f"go{version} linux/", "go${1} linux/")
         for needle in (
-            f"probe='{TOOLCHAIN_PROBE}'",
+            f"probe='{runtime_probe}'",
             'runtime="${CONTAINER_RT}"',
-            'run --rm --pull=never --network=none --entrypoint /bin/sh "${ref}" -lc "${probe}"',
-            'run --rm --pull=never --network=none --entrypoint env "${ref}" -i /bin/sh -c "${probe}"',
-            'exec "${name}" /bin/sh -lc "${probe}"',
-            'exec "${name}" env -i /bin/sh -c "${probe}"',
+            'run --rm --pull=never --network=none --entrypoint /bin/sh "${ref}" -lc "${probe}" sh "$go_version"',
+            'run --rm --pull=never --network=none --entrypoint env "${ref}" -i /bin/sh -c "${probe}" sh "$go_version"',
+            'exec "${name}" /bin/sh -lc "${probe}" sh "$go_version"',
+            'exec "${name}" env -i /bin/sh -c "${probe}" sh "$go_version"',
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, smoke)
@@ -581,13 +583,23 @@ class SmokeScriptStubRuntimeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = self.log_lines()
         self.assertEqual(len(lines), 2, lines)
+        version = pinned_go_version((ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8"))
         for line in lines:
             with self.subTest(line=line):
                 # Autodetect prefers podman; both legs are offline and must
                 # never fall back to a registry pull (DV-1).
                 self.assertTrue(line.startswith("podman run --rm --pull=never --network=none --entrypoint "))
                 self.assertIn("example.invalid/pebble:test", line)
+                self.assertTrue(line.endswith(f" sh {version}"))
         self.assertIn("smoke: PASS", result.stdout)
+
+    def test_container_recheck_passes_the_selected_pin_to_both_shells(self):
+        result = self.run_smoke("container", "older-pebble", "1.24.3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ssh, login, clean = self.log_lines()
+        self.assertTrue(ssh.endswith("command -v ssh"))
+        for line in (login, clean):
+            self.assertTrue(line.endswith(" sh 1.24.3"), line)
 
     def test_ssh_mode_is_a_single_offline_image_probe(self):
         result = self.run_smoke("ssh", "example.invalid/pebble:test")
