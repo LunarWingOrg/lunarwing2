@@ -1019,6 +1019,34 @@ trait TlsInfoFactory {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo>;
 }
 
+/// LUNARWING PATCH (WI#1073): record the negotiated key-exchange group and
+/// cipher suite by algorithm name. Both getters are `None` before the
+/// handshake completes and, for a resumed TLS 1.2 session, for the group.
+#[cfg(feature = "__rustls")]
+fn tls_info_from_rustls_conn(
+    conn: &rustls::CommonState,
+) -> crate::tls::TlsInfo {
+    let peer_certificate = conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|c| c.to_vec());
+    let version = conn
+        .protocol_version()
+        .and_then(crate::tls::Version::from_rustls);
+    let key_exchange_group = conn
+        .negotiated_key_exchange_group()
+        .map(|group| format!("{:?}", group.name()));
+    let cipher_suite = conn
+        .negotiated_cipher_suite()
+        .map(|suite| format!("{:?}", suite.suite()));
+    crate::tls::TlsInfo {
+        peer_certificate,
+        version,
+        key_exchange_group,
+        cipher_suite,
+    }
+}
+
 #[cfg(feature = "__tls")]
 impl<T: TlsInfoFactory> TlsInfoFactory for TokioIo<T> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1047,6 +1075,7 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version: None,
+            ..Default::default()
         })
     }
 }
@@ -1067,6 +1096,7 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version: None,
+            ..Default::default()
         })
     }
 }
@@ -1084,18 +1114,7 @@ impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStrea
 #[cfg(feature = "__rustls")]
 impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::net::TcpStream>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let conn = &self.get_ref().1;
-        let peer_certificate = conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| c.to_vec());
-        let version = conn
-            .protocol_version()
-            .and_then(crate::tls::Version::from_rustls);
-        Some(crate::tls::TlsInfo {
-            peer_certificate,
-            version,
-        })
+        Some(tls_info_from_rustls_conn(&self.get_ref().1))
     }
 }
 
@@ -1106,18 +1125,7 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let conn = &self.get_ref().1;
-        let peer_certificate = conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| c.to_vec());
-        let version = conn
-            .protocol_version()
-            .and_then(crate::tls::Version::from_rustls);
-        Some(crate::tls::TlsInfo {
-            peer_certificate,
-            version,
-        })
+        Some(tls_info_from_rustls_conn(&self.get_ref().1))
     }
 }
 
@@ -1154,6 +1162,7 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version: None,
+            ..Default::default()
         })
     }
 }
@@ -1175,6 +1184,7 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version: None,
+            ..Default::default()
         })
     }
 }
@@ -1194,18 +1204,7 @@ impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::UnixStre
 #[cfg(unix)]
 impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::net::UnixStream>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let conn = &self.get_ref().1;
-        let peer_certificate = conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| c.to_vec());
-        let version = conn
-            .protocol_version()
-            .and_then(crate::tls::Version::from_rustls);
-        Some(crate::tls::TlsInfo {
-            peer_certificate,
-            version,
-        })
+        Some(tls_info_from_rustls_conn(&self.get_ref().1))
     }
 }
 
@@ -1217,18 +1216,7 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let conn = &self.get_ref().1;
-        let peer_certificate = conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| c.to_vec());
-        let version = conn
-            .protocol_version()
-            .and_then(crate::tls::Version::from_rustls);
-        Some(crate::tls::TlsInfo {
-            peer_certificate,
-            version,
-        })
+        Some(tls_info_from_rustls_conn(&self.get_ref().1))
     }
 }
 
@@ -1270,6 +1258,7 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version: None,
+            ..Default::default()
         })
     }
 }
@@ -1293,6 +1282,7 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version: None,
+            ..Default::default()
         })
     }
 }
@@ -1318,18 +1308,7 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let conn = &self.get_ref().1;
-        let peer_certificate = conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| c.to_vec());
-        let version = conn
-            .protocol_version()
-            .and_then(crate::tls::Version::from_rustls);
-        Some(crate::tls::TlsInfo {
-            peer_certificate,
-            version,
-        })
+        Some(tls_info_from_rustls_conn(&self.get_ref().1))
     }
 }
 
@@ -1345,18 +1324,7 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let conn = &self.get_ref().1;
-        let peer_certificate = conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|c| c.to_vec());
-        let version = conn
-            .protocol_version()
-            .and_then(crate::tls::Version::from_rustls);
-        Some(crate::tls::TlsInfo {
-            peer_certificate,
-            version,
-        })
+        Some(tls_info_from_rustls_conn(&self.get_ref().1))
     }
 }
 
