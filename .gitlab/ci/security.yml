@@ -133,3 +133,33 @@ secret-history-advisory-regression:
     - when: never
   script:
     - bash .gitlab/tests/test-secret-history.sh
+
+# WI#1359: repeatable dependency freshness inventory. Scheduled/manual only:
+# it never blocks an MR pipeline, and it never mutates a manifest, lockfile or
+# vendor tree. The report is preserved as an artifact; a stale artifact (older
+# than the scanner's --max-age-days) fails the job so a schedule that stopped
+# firing cannot be mistaken for a fresh inventory. The scanner itself fails
+# visibly on registry errors, incomplete answers and rate limits, so an
+# unreachable registry can never read as "everything is current".
+dependency-freshness:
+  extends: .lint-job
+  stage: security
+  needs: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+      allow_failure: false
+    - when: never
+  artifacts:
+    name: "dependency-freshness-$CI_COMMIT_REF_SLUG"
+    paths:
+      - dependency-freshness.json
+      - dependency-freshness.txt
+      - dependency-freshness.md
+    expire_in: 30 days
+  script:
+    - python3 .gitlab/scripts/dependency-freshness.py
+        --json-out dependency-freshness.json
+        --summary-out dependency-freshness.txt
+        --baseline-out dependency-freshness.md
