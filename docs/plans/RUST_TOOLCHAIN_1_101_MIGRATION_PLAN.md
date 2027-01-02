@@ -29,10 +29,10 @@ policy change.**
 
 They cannot move separately under current policy. `ci-config` enforces a
 *single* value through one constant, `EXPECTED_RUST_VERSION`
-(`.gitlab/scripts/validate_config.py:215`), across eight version checks on four
-kinds of surface — the manifest, the toolchain file, the two CI images plus
-their required identity, and three worker Dockerfiles — plus two README digest
-checks:
+(`.gitlab/scripts/validate_config.py:215`). Seven comparisons against it cover
+the manifest, the toolchain file, the two CI images and three worker
+Dockerfiles; the MSRV image must additionally equal the primary image's tag and
+digest, and the README must carry the current digest:
 
 - `ic/Cargo.toml` `rust-version` must equal it (`validate_config.py:5808-5812`);
 - `ic/rust-toolchain.toml` `channel` must equal it (`validate_config.py:5893-5901`);
