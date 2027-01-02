@@ -617,10 +617,17 @@ def workspace_members(repo_root: pathlib.Path, manifest: str, data: dict) -> lis
 
 
 def _normalize_relative(path: str) -> str:
-    normalized = path.strip().strip("/")
-    while normalized.startswith("./"):
-        normalized = normalized[2:]
-    return normalized or "."
+    parts: list[str] = []
+    for part in path.replace("\\", "/").split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not parts:
+                return "."
+            parts.pop()
+            continue
+        parts.append(part)
+    return "/".join(parts) or "."
 
 
 def _expand_member(repo_root: pathlib.Path, base: str, pattern: str) -> list[str]:
