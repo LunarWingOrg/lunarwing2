@@ -786,16 +786,51 @@ impl ServerCertVerifier for IgnoreHostname {
 
 /// Hyper extension carrying extra TLS layer information.
 /// Made available to clients on responses when `tls_info` is set.
-#[derive(Clone)]
+///
+/// LUNARWING PATCH (WI#1073): adds `key_exchange_group` and `cipher_suite` so
+/// an outbound caller can classify the negotiated KEX, plus `Default` so the
+/// non-rustls backends keep building the struct without repeating them.
+#[derive(Clone, Default)]
 pub struct TlsInfo {
     pub(crate) peer_certificate: Option<Vec<u8>>,
     pub(crate) version: Option<Version>,
+    pub(crate) key_exchange_group: Option<String>,
+    pub(crate) cipher_suite: Option<String>,
 }
 
 impl TlsInfo {
     /// Get the DER encoded leaf certificate of the peer.
     pub fn peer_certificate(&self) -> Option<&[u8]> {
         self.peer_certificate.as_ref().map(|der| &der[..])
+    }
+
+    /// Get the negotiated TLS key-exchange group's name (LUNARWING PATCH).
+    ///
+    /// `None` when the backend does not report it or, for a resumed TLS 1.2
+    /// session, when no key exchange took place. Algorithm name only.
+    pub fn key_exchange_group(&self) -> Option<&str> {
+        self.key_exchange_group.as_deref()
+    }
+
+    /// Get the negotiated cipher suite's name (LUNARWING PATCH).
+    ///
+    /// Algorithm name only; never key material.
+    pub fn cipher_suite(&self) -> Option<&str> {
+        self.cipher_suite.as_deref()
+    }
+
+    /// Builder for the two LUNARWING PATCH fields.
+    ///
+    /// The fields are `pub(crate)` (they are filled by the connector), so a
+    /// downstream test or a synthetic row needs this to construct one.
+    pub fn with_negotiated(
+        mut self,
+        key_exchange_group: Option<impl Into<String>>,
+        cipher_suite: Option<impl Into<String>>,
+    ) -> Self {
+        self.key_exchange_group = key_exchange_group.map(Into::into);
+        self.cipher_suite = cipher_suite.map(Into::into);
+        self
     }
 
     /// Get the TLS protocol version negotiated with the peer.
