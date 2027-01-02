@@ -698,6 +698,27 @@ fi
 
 # WI#537: the managed image carries a reproducible full Python development
 # suite under the same fixed-client HTTPS-snapshot apt contract as the workers.
+# WI#1350: every pin is compared as a complete `package=version` token. The
+# previous fixed-string search matched the superseded revision as a prefix of
+# the security revision and accepted any unexpected suffix, so the expectation
+# and the Dockerfile could disagree without failing.
+dockerfile_pin_tokens() {
+  awk '
+    !/^[[:space:]]*#/ {
+      line = $0
+      sub(/[[:space:]]*\\[[:space:]]*$/, "", line)
+      sub(/[[:space:]]*;[[:space:]]*$/, "", line)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line ~ /^[^[:space:]]+=[^[:space:]]+$/) print line
+    }
+  ' "$1"
+}
+
+dockerfile_pins_package() {
+  local dockerfile="$1" package="$2"
+  grep -Fxq -- "$package" < <(dockerfile_pin_tokens "$dockerfile")
+}
+
 python_packages=(
   'python3=3.11.2-1+b1'
   'python3-dev=3.11.2-1+b1'
@@ -723,17 +744,49 @@ python_packages=(
   'tox=3.28.0-2'
   'twine=4.0.2-1'
   'pipx=1.1.0-1'
-  'python3-poetry=1.3.2+dfsg-3'
+  'python3-poetry=1.3.2+dfsg-3+deb12u2'
 )
 missing_python_packages=()
 for package in "${python_packages[@]}"; do
-  grep -Fq "      $package" "$sandbox_dockerfile" \
+  dockerfile_pins_package "$sandbox_dockerfile" "$package" \
     || missing_python_packages+=("$package")
 done
 if [[ "${#missing_python_packages[@]}" -eq 0 ]]; then
   ok 'sandbox image pins every Python development-suite package'
 else
   bad "sandbox image is missing Python package pins: ${missing_python_packages[*]}"
+fi
+
+# WI#1350: the complete-token matcher must reject both the superseded revision
+# and an unexpected suffix while still accepting the intended revision, and the
+# real Dockerfile must not carry a second, conflicting poetry pin.
+poetry_pin='python3-poetry=1.3.2+dfsg-3+deb12u2'
+if dockerfile_pins_package "$sandbox_dockerfile" "$poetry_pin" \
+    && ! dockerfile_pins_package "$sandbox_dockerfile" 'python3-poetry=1.3.2+dfsg-3' \
+    && ! dockerfile_pins_package "$sandbox_dockerfile" "${poetry_pin}foo" \
+    && ! dockerfile_pins_package "$sandbox_dockerfile" "${poetry_pin}u3" \
+    && [[ "$(dockerfile_pin_tokens "$sandbox_dockerfile" \
+          | grep -c '^python3-poetry=' || true)" -eq 1 ]]; then
+  ok 'poetry pin compares the complete package/version token'
+else
+  bad 'poetry pin matcher accepted a superseded or suffixed revision'
+fi
+
+# The matcher reads the installed line shape (continuation backslash or list
+# terminator), so prove it against the three shapes a pin line can take.
+pin_fixture="$fixture/pins.Dockerfile"
+printf '      pipx=1.1.0-1 \\\n      python3-poetry=1.3.2+dfsg-3+deb12u2; \\\n      tox=3.28.0-2\n' \
+  >"$pin_fixture"
+if dockerfile_pins_package "$pin_fixture" "$poetry_pin" \
+    && dockerfile_pins_package "$pin_fixture" 'pipx=1.1.0-1' \
+    && dockerfile_pins_package "$pin_fixture" 'tox=3.28.0-2' \
+    && ! dockerfile_pins_package "$pin_fixture" 'python3-poetry=1.3.2+dfsg-3' \
+    && ! dockerfile_pins_package "$pin_fixture" "${poetry_pin}foo" \
+    && ! dockerfile_pins_package "$pin_fixture" 'poetry=1.3.2+dfsg-3+deb12u2' \
+    && ! dockerfile_pins_package "$pin_fixture" 'pipx=1.1.0'; then
+  ok 'complete-token matcher handles continuation, terminator and bare pin lines'
+else
+  bad 'complete-token matcher mishandled a pin line shape'
 fi
 if [[ "$sandbox_snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] \
     && [[ "$(grep -c '^ARG DEBIAN_SNAPSHOT=' "$sandbox_dockerfile" || true)" -eq 1 ]] \
