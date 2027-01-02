@@ -100,11 +100,11 @@ requires the tunnel and NetBird gates, one runtime gate, a suitable image, an
 isolated management URL and a reusable test setup-key file. The test
 `tunnel_sidecar_netbird_live` **starts its own plain second peer** with the
 same image and key (`ic/tests/podman_sandbox_tunnel_integration.rs`,
-lines 2562–2570 and 2620–2623). Case 3 still needs a separate mixed-version
+lines 2731–2739 and 2796–2799). Case 3 still needs a separate mixed-version
 pair. No setup key was available, so the lane did not run.
 
 **A closed gate is counted as a pass, so `ok` is not evidence.**
-`tunnel_sidecar_netbird_live` returns at line 2568 — before any setup — when
+`tunnel_sidecar_netbird_live` returns at line 2737 — before any setup — when
 the lane gates are closed, and the test harness records that as `ok`. In
 [job 294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
 (pipeline 10917, `d2c630de1`) the whole `podman_sandbox_tunnel_integration`
@@ -124,9 +124,9 @@ cleanup before replacement is credited. Case 5's separate resolver,
 public-lookup and zero-uplink observations are unaffected.
 
 **The decision is now tested for all four kill/lookup pairs.** The lane
-delegates to `recovery_replacement_outcome` (line 1856), and
+delegates to `recovery_replacement_outcome` (line 1966), and
 `recovery_replacement_outcome_credits_only_a_successful_kill_and_lookup`
-(line 1900) checks that a failed kill with a healthy lookup, a failed kill
+(line 2010) checks that a failed kill with a healthy lookup, a failed kill
 with a failed lookup and a successful kill with a failed lookup all fail,
 while a successful kill with a healthy lookup is the only credited pair. The
 earlier formatter test alone still passed when the lookup-only return was
