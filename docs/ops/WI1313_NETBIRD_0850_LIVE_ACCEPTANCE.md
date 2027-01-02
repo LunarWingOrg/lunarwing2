@@ -159,6 +159,25 @@ rejects the known 0.82.0 pin before startup (`tunnel_sidecar.rs:370–376`).
 `is_netbird_rollback_image` recognizes the old index digest and the
 `netbird:0.82.0` and `netbird:v0.82.0` tags (lines 383–390).
 
+**The refusal is keyed on the upstream reference, not on the client.**
+`is_netbird_rollback_image` matches only the upstream 0.82.0 index digest and
+the two 0.82.0 tags. An `nft`-capable 0.82.0 **derivative** — the rollback
+image case 6 needs, which the item requires to be digest-pinned — is a
+different digest, so this configuration check does not refuse it while ML-KEM
+is requested. What still refuses it is the running client's own report:
+`verify_netbird_mlkem` (line 1963) requires `mlkemEnabled == true` and
+`mlkemStrict` to match the request, and the 0.82.0 client omits both fields, so
+startup, adoption and every join fail closed with an unavailable sidecar.
+
+**Consequence for case 6.** The refusal for a derivative rollback image is a
+runtime health failure, not the pre-startup configuration error, and it is not
+covered by `netbird_rollback_pin_requires_mlkem_opt_out`, which only exercises
+the upstream references. Case 6 stays open: the derivative still has to be
+built, and the refusal of a derivative has to be demonstrated on an authorized
+tenant, not inferred from the upstream-pin test. No behavior was changed for
+this observation; it records where the existing guardrail applies and where it
+does not.
+
 [CI job 292146](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/292146)
 at `cf879f440` passed `netbird_rollback_pin_requires_mlkem_opt_out` for that
 check. A separate test, `netbird_mlkem_custom_image_must_confirm_the_requested_local_mode`,
