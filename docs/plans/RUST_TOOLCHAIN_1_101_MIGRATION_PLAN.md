@@ -28,8 +28,11 @@ policy change.**
 ### 1.1 Why the two pins move together
 
 They cannot move separately under current policy. `ci-config` enforces a
-*single* value across seven checks on five kinds of surface, all through one
-constant, `EXPECTED_RUST_VERSION` (`.gitlab/scripts/validate_config.py:215`):
+*single* value through one constant, `EXPECTED_RUST_VERSION`
+(`.gitlab/scripts/validate_config.py:215`), across eight version checks on four
+kinds of surface — the manifest, the toolchain file, the two CI images plus
+their required identity, and three worker Dockerfiles — plus two README digest
+checks:
 
 - `ic/Cargo.toml` `rust-version` must equal it (`validate_config.py:5808-5812`);
 - `ic/rust-toolchain.toml` `channel` must equal it (`validate_config.py:5893-5901`);
@@ -41,7 +44,7 @@ constant, `EXPECTED_RUST_VERSION` (`.gitlab/scripts/validate_config.py:215`):
 
 There is no independent MSRV lane to move separately: `rust-msrv-check` uses
 `$CI_RUST_IMAGE`, moves `ic/rust-toolchain.toml` aside and relies on the image
-rustc (`.gitlab/ci/defaults.yml:143-169`, `.gitlab/ci/rust.yml:124-135`). A
+rustc (`.gitlab/ci/defaults.yml:144-169`, `.gitlab/ci/rust.yml:124-135`). A
 compiler-only bump to 1.101.0 with MSRV left at 1.96.1 therefore fails `ci-config`
 outright, and a "newer build compiler alone" would also leave the declared
 minimum constraint in place — the drift the current validator exists to prevent.
