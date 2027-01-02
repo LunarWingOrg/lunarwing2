@@ -35,6 +35,14 @@ guard = load_module("verify_upstream_lock", ROOT / "pebble4lunarwing/scripts/ver
 TOOLCHAIN_PROBE = r'''set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'''
 
 
+def pinned_go_version(dockerfile_text: str) -> str:
+    """WI#1346: the single Go archive version a worker Dockerfile installs."""
+    versions = set(re.findall(r"go\.dev/dl/go([0-9][0-9.]*)\.linux-", dockerfile_text))
+    if len(versions) != 1:
+        raise AssertionError(f"expected exactly one pinned Go archive version, found {sorted(versions)}")
+    return versions.pop()
+
+
 class WorkerSshCapabilityTests(unittest.TestCase):
     def test_pebble_installs_and_smoke_checks_ssh(self):
         dockerfile = (ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8")
@@ -684,18 +692,47 @@ class DockerfileAnchorRunBlockTests(unittest.TestCase):
         layout = {
             "/usr/local/rustup/toolchains/1.96.1-stub-x86_64-unknown-linux-gnu/bin": ("cargo", "rustc"),
             "/usr/local/cargo/bin": ("cargo", "rustc", "rustup"),
-            "/usr/local/go/bin": ("go", "gofmt"),
+            "/usr/local/go/bin": ("gofmt",),
         }
         for directory, names in layout.items():
             for name in names:
                 path = pathlib.Path(directory) / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("#!/bin/sh\nexit 1\n" if broken_go and name == "go" else stub, encoding="utf-8")
+                path.write_text(stub, encoding="utf-8")
                 path.chmod(0o755)
+        go_stub = pathlib.Path("/usr/local/go/bin/go")
+        go_stub.write_text(
+            "#!/bin/sh\nexit 1\n" if broken_go else self.go_stub_source(),
+            encoding="utf-8",
+        )
+        go_stub.chmod(0o755)
         # Mirror the two COPY directives of the Dockerfile anchors section.
         pathlib.Path(self.WRAPPER_SHARE).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / "pebble4lunarwing/scripts/rustup-wrapper.sh", self.WRAPPER_SHARE)
         shutil.copy(ROOT / "pebble4lunarwing/scripts/toolchain-profile.sh", self.PROFILE_D)
+
+    def go_stub_source(self):
+        """WI#1346: the probe asserts the pinned version and an offline build,
+        so the stub go answers both from the Dockerfile's own pin (never a
+        second literal that could drift) and refuses the wrong environment."""
+        version = pinned_go_version((ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8"))
+        return (
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  version)\n"
+            f'    printf "go version go{version} linux/%s\\n" "$(dpkg --print-architecture)"\n'
+            "    ;;\n"
+            "  run)\n"
+            '    [ "${GOTOOLCHAIN:-}" = "local" ] || { echo "stub go: GOTOOLCHAIN not local" >&2; exit 1; }\n'
+            '    [ "${GOPROXY:-}" = "off" ] || { echo "stub go: GOPROXY not off" >&2; exit 1; }\n'
+            '    [ -f "${2:-}" ] || { echo "stub go: ${2:-} missing" >&2; exit 1; }\n'
+            '    printf "stub %s %s\\n" "$(basename "$0")" "$*"\n'
+            "    ;;\n"
+            "  *)\n"
+            '    printf "stub %s %s\\n" "$(basename "$0")" "$*"\n'
+            "    ;;\n"
+            "esac\n"
+        )
 
     def run_block(self):
         dockerfile = (ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8")
