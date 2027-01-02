@@ -67,3 +67,4 @@ node_modules/
 
 # Review loop state (docs/reviews/REVIEW-RUNBOOK.md §2): one per host, never committed
 docs/reviews/open-mr-review-state.json
+docs/reviews/open-mr-review-state.json.lock

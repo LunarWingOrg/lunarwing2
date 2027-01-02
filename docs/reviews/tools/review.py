@@ -18,6 +18,7 @@ Nothing here ever prints the token.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import sys
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -115,27 +117,38 @@ class Api:
         return self.branch_commit(name)["id"]
 
 
-def open_mrs_all(api, per_page=100, max_pages=50):
-    """Every open MR of the project, page by page.
-
-    A list is only an inventory when it is complete: an eligible MR or a sibling
-    target on page two would otherwise read as an empty queue (WI#1348). `Api.call`
-    dies on a failed page, and running out of pages dies here, so a partial list
-    never reaches a caller as a result. An MR opened or closed while the pages are
-    read shifts the rows; one that shows up on two pages is kept once.
-    """
-    out, seen = [], set()
+def _open_mrs_pass(api, per_page, max_pages):
+    """Read up to the first short page, keeping one row and its review inputs per MR."""
+    by_iid, snapshot = {}, {}
     for page in range(1, max_pages + 1):
         rows = api.get("/merge_requests", state="opened", per_page=per_page, page=page)
         if not isinstance(rows, list):
             die("unexpected answer from /merge_requests: not a list of merge requests")
         for mr in rows:
-            if mr["iid"] not in seen:
-                seen.add(mr["iid"])
-                out.append(mr)
+            iid = mr["iid"]
+            draft = bool(mr.get("draft") or mr.get("work_in_progress"))
+            inputs = (mr["target_branch"], draft, mr.get("sha"))
+            if iid in snapshot and snapshot[iid] != inputs:
+                die(f"open MR inventory changed while reading !{iid}; retry the listing")
+            snapshot[iid] = inputs
+            by_iid[iid] = mr
         if len(rows) < per_page:
-            return out
+            return list(by_iid.values()), snapshot, page
     die(f"/merge_requests did not end within {max_pages} pages: the inventory is incomplete")
+
+
+def open_mrs_all(api, per_page=100, max_pages=50):
+    """Verify a paginated inventory before `status` or `idle` trusts it (WI#1348).
+
+    Closing an MR on an earlier page can pull an unread row onto that page
+    without leaving a duplicate. Even an empty page two needs a second pass.
+    """
+    rows, snapshot, pages = _open_mrs_pass(api, per_page, max_pages)
+    if pages > 1:
+        rows, check, _ = _open_mrs_pass(api, per_page, max_pages)
+        if check != snapshot:
+            die("open MR inventory changed between listings; retry the listing")
+    return rows
 
 
 # ---------------------------------------------------------------- state file
@@ -164,21 +177,42 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
+@contextmanager
+def state_lock(path):
+    """Lock a stable sibling: save_state replaces the ledger's inode on each write."""
+    try:
+        with open(f"{path}.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+    except OSError as exc:
+        die(f"cannot update {path}: {exc.strerror}")
+
+
+@contextmanager
+def edit_state(path, *, dry_run=False):
+    """Reload under the writer lock and save only on success. Keep API calls outside."""
+    if dry_run:
+        yield load_state(path)
+        return
+    with state_lock(path):
+        state = load_state(path)
+        yield state
+        save_state(path, state)
+
+
 def record_note(state_path, iid, note_id, created_at, head_sha=None):
-    state = load_state(state_path)
-    entry = state.setdefault("mrs", {}).setdefault(str(iid), {})
-    ids = entry.setdefault("posted_note_ids", [])
-    if note_id not in ids:
-        ids.append(note_id)
-    if not entry.get("posted_note_id"):
-        entry["posted_note_id"] = note_id
-    entry["posted_at"] = created_at
-    if head_sha:
-        # The head that was reviewed. Only `post --head` and `note-id --head`
-        # pass one; a CI addendum (`--any-head`) leaves the recorded head alone,
-        # so a push after the review still shows as CHANGED in `status`.
-        entry["head_sha"] = head_sha
-    save_state(state_path, state)
+    with edit_state(state_path) as state:
+        entry = state.setdefault("mrs", {}).setdefault(str(iid), {})
+        ids = entry.setdefault("posted_note_ids", [])
+        if note_id not in ids:
+            ids.append(note_id)
+        if not entry.get("posted_note_id"):
+            entry["posted_note_id"] = note_id
+        entry["posted_at"] = created_at
+        if head_sha:
+            # A CI addendum (`--any-head`) leaves the recorded head alone, so
+            # a push after the review still shows as CHANGED in `status`.
+            entry["head_sha"] = head_sha
     print(f"state: !{iid} posted_note_ids={ids} posted_at={created_at}")
 
 
@@ -233,12 +267,10 @@ def target_warnings(target, target_date, master_date, out_of_scope):
 
 def cmd_init(args):
     path = Path(args.state)
-    if path.exists():
-        die(f"refused: {path} exists; `init` never overwrites a state file", 3)
-    try:
+    with state_lock(path):
+        if path.exists():
+            die(f"refused: {path} exists; `init` never overwrites a state file", 3)
         save_state(path, EMPTY_STATE)
-    except OSError as exc:
-        die(f"cannot create {path}: {exc.strerror}")
     print(f"created {path}: last_run=0 next_prefix=AA (never commit this file)")
 
 
@@ -379,15 +411,19 @@ def parse_iso(text):
     """An ISO 8601 time as an aware UTC datetime; a bare time is read as UTC."""
     try:
         moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
+        return moment.astimezone(timezone.utc) if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    except (AttributeError, ValueError, OverflowError):
         die(f"not an ISO 8601 time: {text!r}")
-    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def idle_deadline(args, now):
     """The end of the timebox: the active deadline when one is given, else now + --minutes."""
-    if args.until:
-        return parse_iso(args.until)
+    if args.until is not None:
+        # Compare at the same precision as the deadline stored by iso().
+        deadline = parse_iso(args.until).replace(microsecond=0)
+        if deadline <= now:
+            die("--until must still be in the future when the idle phase opens", 3)
+        return deadline
     if args.minutes <= 0:
         die("--minutes must be a positive number of minutes")
     return now + timedelta(minutes=args.minutes)
@@ -405,34 +441,43 @@ def print_idle_task(entry):
           "`review.py idle --close \"<what happened>\" [--item N]`")
 
 
-def open_phase(args, state):
-    now = datetime.now(timezone.utc)
-    phases = state.setdefault("idle", [])
-    if not isinstance(phases, list):
-        die("the state file's `idle` is not a list; fix it by hand (7.1)")
-    scope = args.scope or list(IDLE_SCOPES)[len(phases) % len(IDLE_SCOPES)]
-    entry = {"run": state.get("last_run", 0) + 1, "scope": scope,
-             "start": iso(now), "deadline": iso(idle_deadline(args, now))}
-    phases.append(entry)
-    save_state(args.state, state)
+def idle_inputs(state):
+    """A note alone cannot invalidate the gate. A new phase also changes the rotation."""
+    reviewed = {iid: mr["head_sha"] for iid, mr in state.get("mrs", {}).items()
+                if isinstance(mr, dict) and mr.get("head_sha")}
+    return state.get("last_run", 0), reviewed, state.get("idle", [])
+
+
+def open_phase(args, snapshot):
+    with edit_state(args.state) as state:
+        if idle_inputs(state) != idle_inputs(snapshot):
+            die("run, reviewed heads or idle phase changed during inventory; run `status` again", 3)
+        phases = state.setdefault("idle", [])
+        if not isinstance(phases, list):
+            die("the state file's `idle` is not a list; fix it by hand (7.1)")
+        scope = args.scope or list(IDLE_SCOPES)[len(phases) % len(IDLE_SCOPES)]
+        now = datetime.now(timezone.utc)
+        entry = {"run": state.get("last_run", 0) + 1, "scope": scope,
+                 "start": iso(now), "deadline": iso(idle_deadline(args, now))}
+        phases.append(entry)
     print_idle_task(entry)
 
 
-def close_phase(args, state):
-    entry = open_idle(state)
-    if not entry:
-        die("no idle phase is open: nothing to close", 3)
-    if not args.close.strip():
-        die("--close needs what happened; a quiet check is an outcome")
-    closed = datetime.now(timezone.utc)
-    entry["closed_at"] = iso(closed)
-    entry["outcome"] = args.close.strip()
-    if args.item:
-        entry["items"] = list(args.item)
-    late = int((closed - parse_iso(entry["deadline"])).total_seconds() // 60)
-    if late > 0:
-        entry["late_minutes"] = late
-    save_state(args.state, state)
+def close_phase(args):
+    with edit_state(args.state) as state:
+        entry = open_idle(state)
+        if not entry:
+            die("no idle phase is open: nothing to close", 3)
+        if not args.close.strip():
+            die("--close needs what happened; a quiet check is an outcome")
+        closed = datetime.now(timezone.utc)
+        entry["closed_at"] = iso(closed)
+        entry["outcome"] = args.close.strip()
+        if args.item:
+            entry["items"] = list(args.item)
+        late = int((closed - parse_iso(entry["deadline"])).total_seconds() // 60)
+        if late > 0:
+            entry["late_minutes"] = late
     print(f"idle phase closed: {entry['scope']} {entry['start']} -> {entry['closed_at']}"
           + (f" ({late} min past the deadline)" if late > 0 else "")
           + (f"  items: {entry['items']}" if args.item else "")
@@ -440,10 +485,10 @@ def close_phase(args, state):
 
 
 def cmd_idle(args):
-    state = load_state(args.state)
     if args.close is not None:
-        close_phase(args, state)
+        close_phase(args)
         return
+    state = load_state(args.state)
     current = open_idle(state)
     if current:
         die(f"an idle phase is already open ({current['scope']}, started {current['start']}, deadline "
@@ -503,16 +548,11 @@ def cmd_note_id(args):
     record_note(args.state, args.iid, args.note_id, args.at or now_iso(), args.head)
 
 
-def cmd_merge_state(args):
-    state = load_state(args.state)
-    try:
-        frag = json.loads(Path(args.fragment).read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        die(f"cannot read fragment: {exc}")
+def merge_fragment(state, frag, force):
     run = frag.get("last_run")
     if run is None:
         die("fragment has no last_run")
-    if not args.force and state.get("last_run") != run - 1:
+    if not force and state.get("last_run") != run - 1:
         die(f"state last_run is {state.get('last_run')}, fragment is for run {run}; "
             "already merged, or a run is missing (use --force to merge anyway)", 3)
     entry = frag.get("runs_entry")
@@ -548,11 +588,19 @@ def cmd_merge_state(args):
         changes.append(f"target_heads[run{run}] = {frag['target_head']}")
     if frag.get("report") and frag["report"] not in state.setdefault("previous_reports", []):
         state["previous_reports"].append(frag["report"])
+    return changes
 
+
+def cmd_merge_state(args):
+    try:
+        frag = json.loads(Path(args.fragment).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        die(f"cannot read fragment: {exc}")
+    with edit_state(args.state, dry_run=args.dry_run) as state:
+        changes = merge_fragment(state, frag, args.force)
     for line in changes:
         print(("would apply: " if args.dry_run else "applied: ") + line)
     if not args.dry_run:
-        save_state(args.state, state)
         print(f"state written: last_run={state['last_run']} next_prefix={state.get('next_prefix')}")
 
 
@@ -614,7 +662,7 @@ def main():
 
     p = sub.add_parser("idle", help="bounded idle-time prodding phase when the queue is empty (runbook 4.7)")
     p.add_argument("--minutes", type=int, default=15, help="timebox in minutes (default 15)")
-    p.add_argument("--until", help="end of the timebox as ISO 8601 UTC; overrides --minutes")
+    p.add_argument("--until", help="future ISO 8601 deadline (default zone UTC); overrides --minutes")
     p.add_argument("--scope", choices=sorted(IDLE_SCOPES), help="what to prod (default: the rotation)")
     p.add_argument("--close", metavar="OUTCOME", help="close the open phase with what it produced")
     p.add_argument("--item", type=int, action="append", help="work item the phase touched (repeatable, with --close)")
