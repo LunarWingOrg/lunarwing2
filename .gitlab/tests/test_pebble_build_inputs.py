@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -733,6 +734,65 @@ class DockerfileAnchorRunBlockTests(unittest.TestCase):
         self.populate_stub_tree(broken_go=True)
         result = self.run_block()
         self.assertNotEqual(result.returncode, 0, result.stdout)
+
+
+class WorkerGoToolchainPinTests(unittest.TestCase):
+    """WI#1346: every optional toolchain worker image must install the same
+    supported Go release, with matching per-architecture checksums, and must
+    prove that pin at build time instead of only printing `go version`.
+
+    Checksums were rechecked against https://go.dev/dl/?mode=json on
+    2027-01-02; the unsupported 1.24.3 archive they replace stopped
+    receiving upstream fixes when Go 1.26 shipped (2026-02-10).
+    """
+
+    LANES = (
+        "kimicode4lunarwing",
+        "opencode4lunarwing",
+        "opencode2.4lunarwing",
+        "pebble4lunarwing",
+    )
+    GO_VERSION = "1.27.5"
+    GO_SHA = {
+        "amd64": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+        "arm64": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb",
+    }
+    VERSION_ASSERT = f'= "go version go{GO_VERSION} linux/$(dpkg --print-architecture)" ]'
+
+    def dockerfile(self, lane: str) -> str:
+        return (ROOT / lane / "Dockerfile").read_text(encoding="utf-8")
+
+    def test_every_lane_installs_one_pinned_archive(self):
+        for lane in self.LANES:
+            with self.subTest(lane=lane):
+                text = self.dockerfile(lane)
+                versions = set(re.findall(r"go\.dev/dl/go([0-9][0-9.]*)\.linux-", text))
+                self.assertEqual(versions, {self.GO_VERSION})
+                for arch, digest in self.GO_SHA.items():
+                    self.assertIn(f"{arch}) GO_SHA={digest} ;;", text)
+                self.assertIn('*) echo "unsupported Go architecture" >&2; exit 1 ;;', text)
+                # Checksum verification must stay ahead of extraction.
+                self.assertLess(
+                    text.index('echo "${GO_SHA}  /tmp/go.tgz" | sha256sum -c -'),
+                    text.index("tar -C /usr/local -xzf /tmp/go.tgz"),
+                )
+
+    def test_every_lane_proves_the_pin_and_an_offline_build(self):
+        for lane in self.LANES:
+            with self.subTest(lane=lane):
+                text = self.dockerfile(lane)
+                self.assertIn("GOTOOLCHAIN=local", text)
+                self.assertIn(self.VERSION_ASSERT, text)
+                self.assertIn("GOPROXY=off", text)
+                self.assertIn("go run main.go", text)
+
+    def test_shared_pebble_probe_carries_the_version_assert(self):
+        self.assertIn(self.VERSION_ASSERT, TOOLCHAIN_PROBE)
+
+    def test_operator_guide_names_the_current_pin(self):
+        guide = (ROOT / "docs/ops/WORKER-CONTAINERS.md").read_text(encoding="utf-8")
+        self.assertIn(f"Go {self.GO_VERSION}", guide)
+        self.assertNotIn("Go 1.24.3", guide)
 
 
 class BuildInputInventoryTests(unittest.TestCase):
