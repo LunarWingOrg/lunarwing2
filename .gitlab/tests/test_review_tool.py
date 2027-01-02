@@ -92,7 +92,7 @@ def call(tool, func, api, state, **options):
     """Run one subcommand in process against `api`; return (exit code, stdout, stderr)."""
     defaults = {"url": "https://example.invalid", "project": "p/p", "state": str(state),
                 "target": TARGET, "json": False, "minutes": 15, "until": None, "scope": None,
-                "close": None, "item": None}
+                "close": None, "item": None, "cutoff": None, "phase": None}
     args = argparse.Namespace(**{**defaults, **options})
     out, err = io.StringIO(), io.StringIO()
     code = 0
@@ -466,18 +466,26 @@ class ReviewToolTests(unittest.TestCase):
 
     def test_status_surfaces_the_open_idle_phase(self):
         rows = [mr(7, TARGET)]
+        future = self.tool.iso(self.tool.datetime.now(self.tool.timezone.utc)
+                               + self.tool.timedelta(hours=1))
         with tempfile.TemporaryDirectory() as temporary:
             state = pathlib.Path(temporary) / "state.json"
             write_state(state, mrs={"7": {"head_sha": "b" * 40}},
-                        idle=[{"run": 899, "scope": "items", "start": "2027-01-02T00:23:09Z",
-                               "deadline": "2027-01-02T00:43:09Z"}])
+                        idle=[{"id": "idle-20270102T002309Z", "run": 899, "scope": "items",
+                               "start": "2027-01-02T00:23:09Z", "deadline": future}])
             code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
             self.assertEqual(code, 0, out)
-            self.assertIn("idle phase open: items (started 2027-01-02T00:23:09Z, deadline 2027-01-02T00:43:09Z)", out)
+            self.assertIn("idle phase open: items (phase idle-20270102T002309Z, started "
+                          "2027-01-02T00:23:09Z", out)
+            self.assertIn(f"--phase idle-20270102T002309Z", out)
             code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state, json=True)
             self.assertEqual(json.loads(out)["idle"]["scope"], "items")
+            self.assertFalse(json.loads(out)["idle_expired"])
+            # A live phase is already the next action: status does not offer a second one.
+            self.assertIsNone(json.loads(out)["next_action"])
             # A closed phase is history: status does not show it as open.
-            call(self.tool, self.tool.cmd_idle, paged_api(rows), state, close="quiet")
+            call(self.tool, self.tool.cmd_idle, paged_api(rows), state, close="quiet",
+                 phase="idle-20270102T002309Z")
             code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
             self.assertNotIn("idle phase open", out)
             self.assertIsNone(json.loads(call(self.tool, self.tool.cmd_status, paged_api(rows), state,
@@ -564,13 +572,25 @@ class ReviewToolTests(unittest.TestCase):
                         self.assertEqual(json.loads(state.read_text()), original)
 
                 clock.now.return_value = cutoff
-                expected = "2027-01-02T03:51:09Z"
-                for until in (expected, "2027-01-02T04:51:09+01:00", "2027-01-02T03:51:09"):
+                # Inside the 30-minute ceiling the --until is the deadline, in UTC.
+                expected_until = "2027-01-02T00:51:09Z"
+                for until in (expected_until, "2027-01-02T01:51:09+01:00", "2027-01-02T00:51:09"):
                     with self.subTest(until=until):
                         write_state(state)
                         code, _, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state, until=until)
                         self.assertEqual(code, 0, err)
-                        self.assertEqual(json.loads(state.read_text())["idle"][0]["deadline"], expected)
+                        self.assertEqual(json.loads(state.read_text())["idle"][0]["deadline"], expected_until)
+                # A far --until is capped: no single check takes the whole remaining window
+                # (the run-898 fixture handed one task 208 minutes).
+                write_state(state)
+                far = call(self.tool, self.tool.cmd_idle, paged_api([]), state, until="2027-01-02T03:51:09Z",
+                           cutoff="2027-01-02T01:13:09Z")
+                self.assertEqual(far[0], 0, far[2])
+                self.assertEqual(json.loads(state.read_text())["idle"][0]["deadline"], "2027-01-02T01:13:09Z")
+                write_state(state)
+                far = call(self.tool, self.tool.cmd_idle, paged_api([]), state, minutes=200)
+                self.assertEqual(far[0], 0, far[2])
+                self.assertEqual(json.loads(state.read_text())["idle"][0]["deadline"], "2027-01-02T01:13:09Z")
 
 
 if __name__ == "__main__":
