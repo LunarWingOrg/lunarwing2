@@ -184,6 +184,18 @@ For an authorized test, use a [digest-pinned derivative with `nft`](../guides/SA
 and the required provider tools. Record the derivative's actual digest
 separately from the upstream base digest, including for any approved rollback.
 
+**0.85.0 derivative now available (WI#1347, 2027-01-02).** The amd64
+derivative for 0.85.0 is built by
+`ic/scripts/build-tunnel-netbird-image.sh`, checked offline by
+`ic/scripts/check-tunnel-netbird-image.sh`, and recorded with its base digest,
+package version and image identities in
+[WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
+It is local-only and unpublished; load it into the test tenant's store and use
+the digest that resolves there for both `SANDBOX_TUNNEL_IMAGE` and
+`LUNARWING_E2E_NETBIRD_IMAGE`. This satisfies the 0.85.0 image prerequisite
+only: the 0.82.0 rollback derivative is not built, and nothing here authorizes
+enrollment, rollback or rollout.
+
 ## Blocked prerequisites (summary)
 
 | Prerequisite | State |

@@ -127,10 +127,10 @@ fails:
 
 - `taskset -c 0-17 cargo test -j18 --lib sandbox::tunnel_sidecar::tests::` —
   68 passed, 0 failed
+- `taskset -c 0-17 cargo clippy -j18 --lib --tests -- -D warnings` — clean
 - `cargo fmt --all -- --check` — clean
 - `python3 scripts/check_no_panics.py --base 8391fde6f… --head HEAD` — OK
 - `shellcheck --severity=warning` on both new scripts — clean
-- `cargo clippy -j18 --lib --tests -- -D warnings` — see the MR pipeline
 
 ## Hand-off to #1313
 
