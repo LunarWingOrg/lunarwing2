@@ -9,6 +9,8 @@ Subcommands:
   note-id IID NOTE_ID    record a note id in the state file by hand
   merge-state FRAGMENT   merge a run fragment (mrs, runs_entry, scalars) into the state file
   prefix [N]             print the next N review prefixes (does not consume them)
+  idle                   bounded idle-time prodding phase when the queue is empty (runbook 4.7)
+  idle --close OUTCOME   close the run's open idle phase and record what it produced
 
 Only the Python standard library is used. GitLab access needs GITLAB_TOKEN, or
 GITLAB_TOKEN_FILE naming a file that holds the token (a bare token or a KEY=value line).
@@ -23,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -38,8 +40,12 @@ TARGET_DEFAULT = os.environ.get("REVIEW_TARGET", "aragents/kimil00p/v2.2.7.0")
 STALE_TARGET_DAYS = 7
 
 
+def iso(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def now_iso():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return iso(datetime.now(timezone.utc))
 
 
 def short(sha):
@@ -107,6 +113,25 @@ class Api:
 
     def branch_head(self, name):
         return self.branch_commit(name)["id"]
+
+
+def open_mrs_all(api, per_page=100, max_pages=50):
+    """Every open MR of the project, page by page.
+
+    A list is only an inventory when it is complete: an eligible MR or a sibling
+    target on page two would otherwise read as an empty queue (WI#1348). `Api.call`
+    dies on a failed page, and running out of pages dies here, so a partial list
+    never reaches a caller as a result.
+    """
+    out = []
+    for page in range(1, max_pages + 1):
+        rows = api.get("/merge_requests", state="opened", per_page=per_page, page=page)
+        if not isinstance(rows, list):
+            die("unexpected answer from /merge_requests: not a list of merge requests")
+        out += rows
+        if len(rows) < per_page:
+            return out
+    die(f"/merge_requests did not end within {max_pages} pages: the inventory is incomplete")
 
 
 # ---------------------------------------------------------------- state file
@@ -213,24 +238,19 @@ def cmd_init(args):
     print(f"created {path}: last_run=0 next_prefix=AA (never commit this file)")
 
 
-def cmd_status(args):
-    api = Api(args.url, args.project)
-    state = load_state(args.state, missing_ok=True)
-    state_missing = state is None
-    if state_missing:
-        state = {}
-    known = state.get("mrs", {})
-    commits = {name: api.branch_commit(name) for name in (args.target, "master")}
-    heads = {name: commit["id"] for name, commit in commits.items()}
-    open_mrs = api.get("/merge_requests", state="opened", per_page=100)
+def review_rows(api, known, target, open_mrs):
+    """The in-scope open MRs against the state file, and the out-of-scope ones.
 
+    `known` is the state file's `mrs` mapping; an MR whose recorded head equals its
+    head is UNCHANGED, a different one is CHANGED, an unrecorded one is NEW.
+    """
     rows, other = [], []
     for mr in open_mrs:
-        if mr["target_branch"] != args.target or mr.get("draft") or mr.get("work_in_progress"):
+        if mr["target_branch"] != target or mr.get("draft") or mr.get("work_in_progress"):
             other.append(mr)
             continue
         full = api.get(f"/merge_requests/{mr['iid']}")
-        prev = (known.get(str(mr["iid"])) or {})
+        prev = known.get(str(mr["iid"])) or {}
         prev_head = prev.get("head_sha")
         if not prev_head:
             status = "NEW"
@@ -256,6 +276,18 @@ def cmd_status(args):
             "updated": mr["updated_at"],
         })
     rows.sort(key=lambda r: -r["iid"])
+    return rows, other
+
+
+def cmd_status(args):
+    api = Api(args.url, args.project)
+    state = load_state(args.state, missing_ok=True)
+    state_missing = state is None
+    if state_missing:
+        state = {}
+    commits = {name: api.branch_commit(name) for name in (args.target, "master")}
+    heads = {name: commit["id"] for name, commit in commits.items()}
+    rows, other = review_rows(api, state.get("mrs", {}), args.target, open_mrs_all(api))
     warnings = target_warnings(args.target, commits[args.target].get("committed_date"),
                                commits["master"].get("committed_date"), other)
     if state_missing:
@@ -291,6 +323,123 @@ def cmd_status(args):
             tag += " inttest" if m["source_branch"].startswith("sweetiebot/test-") else ""
             desc.append(f"!{m['iid']} -> {m['target_branch']} ({m['source_branch']}{tag})")
         print("out of scope: " + "; ".join(desc))
+
+
+# ---------------------------------------------------------------- idle-time phase
+
+# What one bounded idle check may look at. One scope per phase; without --scope the
+# rotation follows the number of phases already recorded, so a long run does not
+# prod the same thing twice in a row. Every scope is read-only.
+IDLE_SCOPES = {
+    "tooling": ("the review lane's own tooling and runbook (docs/reviews/tools/, REVIEW-RUNBOOK.md): "
+                "a statement that does not hold against the tree, a path the tools do not cover, "
+                "a hazard that cost a run and is not written down"),
+    "docs": ("a tracked document outside docs/reviews: a claim the tree at the target's head "
+             "contradicts, a relative link or anchor that does not resolve, a command that no "
+             "longer exists"),
+    "items": ("the open work items of this project: a premise that no longer holds at the target's "
+              "head, an acceptance box that is already met, a finding filed twice"),
+    "ci": ("the latest pipelines on the target and on master: a standing red that no open work item "
+           "owns, an infrastructure failure the runbook does not name"),
+}
+
+
+def open_idle(state):
+    """The open idle phase of the run, or None. A phase is open until it has a `closed_at`."""
+    for entry in reversed(state.get("idle") or []):
+        if isinstance(entry, dict) and not entry.get("closed_at"):
+            return entry
+    return None
+
+
+def idle_gate(api, args, state):
+    """What stands between the run and an idle phase: the to-review list and the warnings.
+
+    Both are computed from the complete inventory, so an MR on a later page counts
+    (WI#1348) and a failed page dies before anything is decided.
+    """
+    commits = {name: api.branch_commit(name) for name in (args.target, "master")}
+    rows, other = review_rows(api, state.get("mrs", {}), args.target, open_mrs_all(api))
+    todo = [r["iid"] for r in rows if r["status"] != "UNCHANGED"]
+    warnings = target_warnings(args.target, commits[args.target].get("committed_date"),
+                               commits["master"].get("committed_date"), other)
+    return todo, warnings
+
+
+def idle_deadline(args, now):
+    """The end of the timebox: the active deadline when one is given, else now + --minutes."""
+    if args.until:
+        try:
+            moment = datetime.fromisoformat(args.until.replace("Z", "+00:00"))
+        except ValueError:
+            die(f"--until is not an ISO 8601 time: {args.until!r}")
+        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    if args.minutes <= 0:
+        die("--minutes must be a positive number of minutes")
+    return now + timedelta(minutes=args.minutes)
+
+
+def print_idle_task(entry):
+    print(f"idle phase open: {entry['scope']}  run {entry['run']}  {entry['start']} -> {entry['deadline']}")
+    print(f"scope: {IDLE_SCOPES[entry['scope']]}")
+    print("bounds: read-only; no MR head is checked out in the shared checkout, no cargo, no merge, "
+          "no close, no tick. Stop at the deadline, and stop at once on a watcher alert or on a "
+          "`status` that shows NEW or CHANGED: the review comes first.")
+    print("done: one finding measured at the target's head and written where it belongs, or a quiet check")
+    print("output: a comment on the existing work item, a new work item (4.6 filing rules), or the run "
+          "report when the check is quiet. Then close the phase: "
+          "`review.py idle --close \"<what happened>\" [--item N]`")
+
+
+def open_phase(args, state):
+    now = datetime.now(timezone.utc)
+    phases = state.setdefault("idle", [])
+    scope = args.scope or list(IDLE_SCOPES)[len(phases) % len(IDLE_SCOPES)]
+    entry = {"run": state.get("last_run", 0) + 1, "scope": scope,
+             "start": iso(now), "deadline": iso(idle_deadline(args, now))}
+    phases.append(entry)
+    save_state(args.state, state)
+    print_idle_task(entry)
+
+
+def close_phase(args, state):
+    entry = open_idle(state)
+    if not entry:
+        die("no idle phase is open: nothing to close", 3)
+    if not args.close.strip():
+        die("--close needs what happened; a quiet check is an outcome")
+    closed = datetime.now(timezone.utc)
+    entry["closed_at"] = iso(closed)
+    entry["outcome"] = args.close.strip()
+    if args.item:
+        entry["items"] = list(args.item)
+    late = int((closed - datetime.fromisoformat(entry["deadline"])).total_seconds() // 60)
+    if late > 0:
+        entry["late_minutes"] = late
+    save_state(args.state, state)
+    print(f"idle phase closed: {entry['scope']} {entry['start']} -> {entry['closed_at']}"
+          + (f" ({late} min past the deadline)" if late > 0 else "")
+          + (f"  items: {entry['items']}" if args.item else "")
+          + f"\noutcome: {entry['outcome']}")
+
+
+def cmd_idle(args):
+    state = load_state(args.state)
+    if args.close is not None:
+        close_phase(args, state)
+        return
+    current = open_idle(state)
+    if current:
+        die(f"an idle phase is already open ({current['scope']}, started {current['start']}, deadline "
+            f"{current['deadline']}): close it with `idle --close \"<what happened>\"` first", 3)
+    todo, warnings = idle_gate(Api(args.url, args.project), args, state)
+    if todo:
+        die("the queue is not empty: " + ", ".join(f"!{iid}" for iid in todo)
+            + " is NEW or CHANGED; review it first (4.2)", 3)
+    if warnings:
+        die("the inventory is not trustworthy: " + " | ".join(warnings)
+            + "; return control to the reviewer (4.1)", 3)
+    open_phase(args, state)
 
 
 def cmd_jobs(args):
@@ -446,6 +595,14 @@ def main():
     p = sub.add_parser("prefix", help="print the next N prefixes")
     p.add_argument("count", nargs="?", type=int, default=1)
     p.set_defaults(func=cmd_prefix)
+
+    p = sub.add_parser("idle", help="bounded idle-time prodding phase when the queue is empty (runbook 4.7)")
+    p.add_argument("--minutes", type=int, default=15, help="timebox in minutes (default 15)")
+    p.add_argument("--until", help="end of the timebox as ISO 8601 UTC; overrides --minutes")
+    p.add_argument("--scope", choices=sorted(IDLE_SCOPES), help="what to prod (default: the rotation)")
+    p.add_argument("--close", metavar="OUTCOME", help="close the open phase with what it produced")
+    p.add_argument("--item", type=int, action="append", help="work item the phase touched (repeatable, with --close)")
+    p.set_defaults(func=cmd_idle)
 
     args = parser.parse_args()
     args.func(args)
