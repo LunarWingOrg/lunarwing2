@@ -429,3 +429,156 @@ as a precondition, not an expectation.
   without changing warnings. No benchmark, no tenant smoke test and no
   `mt-admin worker-smoke` run was performed. The implementation MR should run one
   test-tenant upgrade before the release tag.
+
+## 5. Ordered implementation plan
+
+Each step is its own commit. Steps 1–2 land **before** any pin change and are
+safe on their own; step 3 is the atomic pin change; steps 4–6 are verification
+and rollout. No step touches `Cargo.lock`, `ic/vendor/` or `ic/patches/`.
+
+### Step 1 — Fix the Clippy blocker on the current toolchain (no pin change)
+
+- Rewrite `ic/crates/lunarwing_skills/src/types.rs:392-394` to iterate
+  `criteria.patterns.iter().enumerate()` (see [§4.3](#43-known-blocker-found-by-this-plan-clippy-on-11010)).
+- Confirm `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings`
+  still passes on 1.96.1, and that `ic/scripts/check_no_panics.py` is satisfied.
+- Merge on its own. This step is independently revertible and unblocks step 3.
+
+### Step 2 — Make the CI test fixtures derive the version (no pin change)
+
+- In `.gitlab/tests/test_rust_bootstrap.py`, derive the fixture rustc version and
+  the `rustup run` / `component add` expectations from
+  `validate_config.EXPECTED_RUST_VERSION` (or a single module-level constant) so
+  the next bump needs no fixture edit.
+- Do the same for the hardcoded `1.96.1` in `.gitlab/tests/test_goal1_ci.py`
+  (lines 2223, 2225, 2717, 2721, 2850, 2852, 3005, 3007, 3676, 3686),
+  `.gitlab/tests/test_tool_compile_coverage.py:219` and
+  `.gitlab/tests/test_pebble_build_inputs.py:705`.
+- Confirm `python3 -m unittest discover -s .gitlab/tests -p 'test_*.py'` passes
+  **before** the constant changes, so a later failure is attributable to the pin
+  and not to the fixture refactor.
+
+### Step 3 — The atomic pin change (one commit, no other edits)
+
+Change these together; `ci-config` fails if any single one is missed:
+
+1. `.gitlab/scripts/validate_config.py:215` — `EXPECTED_RUST_VERSION = "1.101.0"`,
+   plus the two pinned cache-key literals at `:1481` and `:1490`.
+2. `ic/rust-toolchain.toml:2` — `channel = "1.101.0"`.
+3. `ic/Cargo.toml:33` and the five `ic/crates/*/Cargo.toml` — `rust-version = "1.101.0"`.
+4. `projects/voice-sidecar/Cargo.toml:5` — `rust-version = "1.101.0"`.
+5. `.gitlab/ci/defaults.yml` — `CI_RUST_IMAGE` and `CI_PG_TLS_KEX_IMAGE` tags and
+   freshly re-resolved digests ([§2.2](#22-ci-images-digests-and-cache-keys)); the
+   four cache prefixes at `:127`, `:135`, `:161`, `:169`.
+6. `.gitlab/ci/rust.yml:32,91` and `.gitlab/ci/integration.yml:47,100` — cache
+   keys and the `rustup target add --toolchain 1.101.0 wasm32-wasip2` lines.
+7. `.gitlab/scripts/bootstrap-rust.sh:23-29` and `.gitlab/scripts/bootstrap-msrv.sh:23-26`
+   — the asserted rustc version and the `ensure-rust-components.sh` argument.
+8. `.gitlab/scripts/wasm-tools-check.py:217` — the error-message hint.
+9. Worker Dockerfiles — `opencode4lunarwing/Dockerfile:244`,
+   `opencode2.4lunarwing/Dockerfile:268`, `kimicode4lunarwing/Dockerfile:219`.
+10. `.gitlab/README.md` — both Rust OCI digests, the prose pins (`:85`, `:694`,
+    `:1063`) and the runner example image (`:1128`).
+
+### Step 4 — Images and docs (may be the same MR, separate commits)
+
+- `ic/Dockerfile:10`, `ic/Dockerfile.test:12`, `ic/Dockerfile.worker:12,51`,
+  `projects/voice-sidecar/Dockerfile:3`, `projects/ocr-sidecar/Dockerfile:4`,
+  `pebble4lunarwing/Dockerfile:5,205`.
+- Contributor and agent docs from [§2.5](#25-contributor-documentation-and-agent-context):
+  `README.md:143`, `AGENTS.md`, `ic/AGENTS.md:56`, `context7.json:34`,
+  `docs/guides/CODE-CONTRIBUTION-POLICY.md:26`, the five `*_PACKAGE_LIST.md`
+  files, `docs/guides/MIGRATE_IRONCLAW_TO_LUNARWING.md:14`,
+  `docs/ops/WORKER-CONTAINERS.md:2227,4601`, and a supersession note on
+  `docs/ops/WI920_MSRV_MIGRATION_SCOPE.md`.
+- Add this plan to `docs/plans/README.md` and a pointer in `docs/ops/README.md`.
+
+### Step 5 — Verification
+
+Run the full matrix in [§4.2](#42-required-checks) (checks 1–28) on the branch.
+The four that gate the merge are:
+
+- `python3 .gitlab/scripts/validate_config.py` plus the `.gitlab/tests` suite;
+- `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings`;
+- `cargo check -j18 --locked` for default, PostgreSQL, libSQL and all-features;
+- `python3 ic/scripts/check-vendor-git-sources.py --offline`.
+
+Resolve the three new warning classes from [§4.1](#41-compatibility-evidence-recorded-for-this-plan)
+or record an explicit, reviewed decision for each. In particular decide what to do
+about `package.homepage` on the vendored `libsignal-protocol{,-sys}` manifests,
+which cannot be edited.
+
+### Step 6 — Rollout
+
+- Rebuild every worker, daemon and sidecar image from [§2.4](#24-worker-toolchains-daemon-and-sidecar-images).
+- Run one test-tenant upgrade through `ic/scripts/lunarwing-mt-admin.sh` and a
+  `mt-admin worker-smoke <tenant>` before the release tag.
+- Record the results, including the untested areas from
+  [§4.4](#44-untested-areas-recorded-explicitly), in the MR and in the 2.2.8.0
+  release notes.
+
+### Rollback
+
+The bump is designed to be revertible by reverting the step 3 commit, because it
+touches no lock, vendor or source file:
+
+1. Revert step 3 (and step 4 if it landed) — one `git revert` restores the
+   constant, toolchain file, manifests, CI images, cache keys, bootstrap asserts
+   and worker Dockerfile pins together. A partial revert fails `ci-config`.
+2. Rebuild the affected images; the old 1.96.1 images remain pullable by digest.
+3. Step 1 and step 2 can stay: both are correct on 1.96.1 and are not part of the
+   rollback.
+
+Rollback costs a full CI cache miss (the cache prefixes are versioned), so a
+revert mid-release means a slow pipeline, not a broken one. Anything that
+re-resolves `Cargo.lock` or refreshes `ic/vendor/` is **not** covered by this
+rollback — which is why [§3](#3-separate-decision-the-toolchain-bump-is-not-a-dependency-upgrade)
+forbids it in this migration.
+
+## 6. Separate dependency upgrades and blockers
+
+Each of these is now *unblocked by the floor* but is **not** part of this
+migration. Each keeps the gates already written for it in
+[`WI920_MSRV_MIGRATION_SCOPE.md`](../ops/WI920_MSRV_MIGRATION_SCOPE.md).
+
+| Dependency | Locked | Candidate | Floor | Still required, independent of the toolchain |
+|---|---|---|---|---|
+| `html-to-markdown-rs` | 3.19.1 | 3.24.0 / 4.3.1 | 1.99 | Its own work item. The 3.20.0+ switch to `astral-html` is a parser change: run `ic/tests/html_to_markdown.rs` and the converter unit tests for article extraction, error handling and feature-disabled passthrough. Do not disable the default `html-to-markdown` feature to claim the `astral-tl` unmaintained notice (RUSTSEC-2026-0444) cleared; require no `astral-tl` entries in either lock root and a clean `cargo tree --locked --all-features --target all` |
+| `rig-core` | 0.40.0 + WI#292 vendor patch | 0.48.0 | 1.97.1 | Its own work item. Finish-reason parity matrix against 0.40.0 (blocking with and without tools, streaming, `stop`/`length`/`tool_calls`/`content_filter`, missing/empty and unfamiliar reasons, the usage-only trailing frame) before touching the vendor pin. Keep the patch and the `refresh-vendor.sh` marker contract in step until parity is proven; the local patch and API compatibility need independent review |
+| `astral-html` | not locked | 0.0.4 | 1.97 | Pulled in only by `html-to-markdown-rs` ≥ 3.20.0; no separate work |
+| `wasmtime` / `wasmtime-wasi` | 48.0.10 (landed by WI#936) | — | 1.95.0 | No toolchain dependency. Its gates (cache patch rebase, `WasmtimeSecurityFloorTests`, host capability tests) are unrelated to this bump |
+
+**Blockers for the toolchain migration itself:**
+
+1. **Clippy on 1.101.0** — `needless_range_loop` in
+   `ic/crates/lunarwing_skills/src/types.rs:392` fails the blocking
+   `rust-clippy-all` job. Fixed by step 1 of the plan. Further findings are
+   possible: the full run stopped at the first failing crate.
+2. **Three new warning classes** ([§4.1](#41-compatibility-evidence-recorded-for-this-plan))
+   under a zero-warning policy, including one that cannot be fixed in-tree
+   (`package.homepage` on vendored `libsignal-protocol{,-sys}`).
+3. **Mutable image tags** — the digests in [§2.2](#22-ci-images-digests-and-cache-keys)
+   must be re-resolved at implementation time.
+4. **No approval yet** — the pins in [§1](#1-recommendation) are a
+   recommendation. This item does not change them.
+
+## 7. Follow-ups not in this migration
+
+- **Stale Rust tag detector.** `.gitlab/scripts/validate_config.py:5884` matches
+  `rust:1\.9[0-6](?:\.\d+)?-bookworm`. Once the pin is 1.101.0 it matches nothing,
+  so a stale bookworm tag in `.gitlab/README.md` would go undetected. Replace the
+  version-shaped regex with a comparison against the current tag, or extend it to
+  cover the 1.10x series.
+- **`rust-msrv-check` stays observational.** Its removal condition
+  (`.gitlab/ci/rust.yml:121-123`, `.gitlab/README.md:1063`) is unchanged: block it
+  once the declared MSRV is confirmed green. This migration does not discharge
+  that condition, because a passing MSRV check on 1.101.0 says nothing about the
+  previous floor.
+- **Split pins, if wanted.** A release compiler above the declared MSRV needs a
+  second validator constant, a separate MSRV image variable and digest, a
+  reworked `.rust-msrv-job` bootstrap and a separate cache namespace
+  ([§1.1](#11-why-the-two-pins-move-together)). Own work item.
+- **`package.homepage` on vendored crates.** A repo-wide policy decision, since
+  `ic/vendor/` must not be hand-edited.
+- **Version-deriving CI fixtures.** Step 2 removes the hardcoded `1.96.1` from
+  `.gitlab/tests/`; any fixture added later should derive the constant too.
