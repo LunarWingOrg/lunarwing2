@@ -316,21 +316,113 @@ def is_staged(path: str, rules: list[tuple[list[str], str]]) -> bool:
     return False
 
 
+def dockerignore_patterns(ic_root: pathlib.Path) -> list[str]:
+    """Patterns from `ic/.dockerignore`, in the order Docker evaluates them."""
+    path = ic_root / ".dockerignore"
+    if not path.is_file():
+        return []
+    patterns: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            patterns.append(stripped)
+    return patterns
+
+
+def _docker_match(name: str, pattern: str) -> bool:
+    """Match one path segment the way Go's `filepath.Match` does.
+
+    `*` matches any run of characters inside a single segment and never crosses
+    `/`; `?` matches one non-separator character; `[...]` is a character class.
+    Python's `fnmatch` cannot be used directly because its `*` does cross `/`.
+    """
+    return re.fullmatch(_docker_pattern_to_regex(pattern), name) is not None
+
+
+def _docker_pattern_to_regex(pattern: str) -> str:
+    """Translate a `.dockerignore` segment pattern to an anchored regex."""
+    out: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            out.append("[^/]*")
+        elif char == "?":
+            out.append("[^/]")
+        elif char == "[":
+            end = pattern.find("]", index + 1)
+            if end == -1:
+                out.append(re.escape(char))
+            else:
+                body = pattern[index + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append(f"[{body}]")
+                index = end
+        else:
+            out.append(re.escape(char))
+        index += 1
+    return "".join(out)
+
+
+def dockerignore_excludes(path: str, patterns: list[str]) -> bool:
+    """Whether `.dockerignore` keeps a context path out of the build context.
+
+    Docker (and podman) match each pattern with Go's `filepath.Match`, whose `*`
+    does not cross `/`. A pattern with no `/` is therefore anchored at the
+    context root and only matches a top-level entry: `*.md` excludes `README.md`
+    but not `deploy/workspace-template/AGENTS.md`, and `target/` excludes the
+    top-level `target/` but not `vendor/cc/src/target`. A pattern containing `/`
+    matches the whole relative path, segment by segment. Later patterns win, and
+    a leading `!` re-includes. Verified against podman's own context filtering;
+    the authoritative check remains the container build itself.
+    """
+    excluded = False
+    parts = pathlib.PurePosixPath(path).parts
+    for raw in patterns:
+        negate = raw.startswith("!")
+        pattern = (raw[1:] if negate else raw).rstrip("/")
+        if not pattern:
+            continue
+        pattern_parts = pathlib.PurePosixPath(pattern).parts
+        matched = False
+        if len(pattern_parts) == 1:
+            # Root-anchored: matches the path itself only when it is top-level,
+            # or when it lives under a top-level directory of that name.
+            matched = bool(parts) and _docker_match(parts[0], pattern_parts[0])
+        elif len(pattern_parts) <= len(parts):
+            matched = all(
+                _docker_match(segment, pattern_part)
+                for segment, pattern_part in zip(parts, pattern_parts)
+            )
+        if matched:
+            excluded = not negate
+    return excluded
+
+
 def missing_inputs(
-    rules: list[tuple[list[str], str]], groups: dict[str, list[str]]
+    rules: list[tuple[list[str], str]],
+    groups: dict[str, list[str]],
+    ignore_patterns: list[str] | None = None,
 ) -> list[str]:
     """Return the required inputs a recipe's `COPY` rules fail to stage."""
+    patterns = [] if ignore_patterns is None else ignore_patterns
     missing: list[str] = []
     for reason, paths in groups.items():
         for path in paths:
             if not is_staged(path, rules):
                 missing.append(f"{path} ({reason})")
+            elif dockerignore_excludes(path, patterns):
+                missing.append(f"{path} ({reason}; excluded by .dockerignore)")
     return missing
 
 
 def check_recipe(dockerfile: pathlib.Path, groups: dict[str, list[str]]) -> list[str]:
     """Return the required inputs this recipe fails to stage."""
-    return missing_inputs(parse_copy_rules(dockerfile), groups)
+    ic_root = dockerfile.parent
+    return missing_inputs(
+        parse_copy_rules(dockerfile), groups, dockerignore_patterns(ic_root)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

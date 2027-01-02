@@ -129,6 +129,56 @@ class ContainerBuildInputTests(unittest.TestCase):
         rules = [(["."], ".")]
         self.assertEqual(checker.missing_inputs(rules, groups), [])
 
+    def test_required_input_excluded_by_dockerignore_is_rejected(self):
+        """AC2: staging a path is not enough if .dockerignore removes it."""
+        groups = {"compile-time includes": ["deploy/workspace-template/AGENTS.md"]}
+        rules = [(["deploy/workspace-template/"], "deploy/workspace-template/")]
+        self.assertEqual(checker.missing_inputs(rules, groups, []), [])
+        self.assertEqual(
+            checker.missing_inputs(rules, groups, ["deploy/workspace-template/"]),
+            ["deploy/workspace-template/AGENTS.md (compile-time includes; "
+             "excluded by .dockerignore)"],
+        )
+
+    def test_dockerignore_matching_follows_docker_semantics(self):
+        """`*` does not cross `/`, so bare patterns are root-anchored.
+
+        These are the cases that decide whether the templates, the skills and
+        `vendor/cc/src/target` survive `ic/.dockerignore`; each was confirmed
+        against podman's own context filtering.
+        """
+        patterns = checker.dockerignore_patterns(ROOT / "ic")
+        cases = {
+            "README.md": True,
+            "CLAUDE.md": False,
+            "deploy/workspace-template/AGENTS.md": False,
+            "skills/cavepony/SKILL.md": False,
+            "vendor/libsignal-protocol": False,
+            "vendor/cc/src/target": False,
+            "src/main.rs": False,
+            "patches/reqwest/Cargo.toml": False,
+            "tools-src/gotify/gotify.capabilities.json": True,
+            "bridges/xmpp-bridge/target/n.rs": True,
+            "channels-src/darkirc/target/n.rs": True,
+            "channels-src/darkirc/darkirc.capabilities.json": False,
+            "target-build/.rustc_info.json": True,
+            "src/__pycache__/x.pyc": True,
+            ".env": True,
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(checker.dockerignore_excludes(path, patterns), expected)
+
+    def test_no_required_input_is_excluded_by_the_committed_dockerignore(self):
+        groups = checker.required_inputs(ROOT / "ic")
+        patterns = checker.dockerignore_patterns(ROOT / "ic")
+        for path in sorted({p for paths in groups.values() for p in paths}):
+            with self.subTest(path=path):
+                self.assertFalse(
+                    checker.dockerignore_excludes(path, patterns),
+                    f"{path} is excluded from the build context by .dockerignore",
+                )
+
     def test_cli_passes_on_the_committed_tree(self):
         self.assertEqual(checker.main(["--repo-root", str(ROOT)]), 0)
 
