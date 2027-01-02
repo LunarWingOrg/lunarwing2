@@ -247,7 +247,17 @@ _worker_launch_contract() {
       ;;
   esac
   if [[ -n "$worker" ]] && declare -F _worker_override_env_digest >/dev/null; then
-    override="$(_worker_override_env_digest "$name" "$worker" || true)"
+    # WI#1361: the caller must not absorb a digest failure with `|| true`. A
+    # configured override that yields no component makes this contract
+    # identical to a no-override start, which reuses a container still serving
+    # the pre-edit environment. A failed or empty-but-configured digest is
+    # therefore reported and replaced by the explicit unreadable component.
+    override="$(_worker_override_env_digest "$name" "$worker")" || override=""
+    if [[ -z "$override" && -f "$(tenant_env_dir "$name")/${worker}.env" ]] \
+        && declare -F _worker_override_env_unreadable >/dev/null; then
+      override="$(_worker_override_env_unreadable "$name" "$worker" \
+        "$(tenant_env_dir "$name")/${worker}.env")"
+    fi
     [[ -z "$override" ]] || base="$base;$override"
   fi
   image_id="$(_ctr "$name" image inspect -f '{{.Id}}' "$image" 2>/dev/null)" || image_id=""
