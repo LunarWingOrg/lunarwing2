@@ -1834,6 +1834,98 @@ fn status_has_connected_peer(status: &str, ip: IpAddr) -> bool {
     })
 }
 
+/// Requested ML-KEM mode for the sidecar and the lane's plain peer. Unset
+/// keeps the default-off lane unchanged; the sidecar's own
+/// `verify_netbird_mlkem` still has to confirm the mode it was given.
+struct MlkemMode {
+    enabled: bool,
+    strict: bool,
+}
+
+/// `LUNARWING_E2E_NETBIRD_MLKEM` accepts `1`/`true` (permissive) and `strict`
+/// (or `strict=1`/`strict=true`); anything else leaves ML-KEM off.
+fn mlkem_mode_from(enabled: &str, strict: &str) -> MlkemMode {
+    let flag = |value: &str| value == "1" || value.eq_ignore_ascii_case("true");
+    let enabled = flag(enabled) || strict.eq_ignore_ascii_case("strict") || flag(strict);
+    MlkemMode {
+        enabled,
+        strict: enabled && flag(strict),
+    }
+}
+
+fn mlkem_mode_from_env() -> MlkemMode {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    mlkem_mode_from(
+        &var("LUNARWING_E2E_NETBIRD_MLKEM"),
+        &var("LUNARWING_E2E_NETBIRD_MLKEM_STRICT"),
+    )
+}
+
+/// The identified peer's `quantumResistance` as this endpoint reports it.
+/// `None` means the field was absent or not a boolean, which the record must
+/// report as unknown rather than as `false`.
+fn peer_quantum_resistance(status: &serde_json::Value, ip: IpAddr) -> Option<bool> {
+    status
+        .get("peers")?
+        .get("details")?
+        .as_array()?
+        .iter()
+        .find(|peer| {
+            peer.get("netbirdIp")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| value.parse::<IpAddr>().ok())
+                == Some(ip)
+        })?
+        .get("quantumResistance")?
+        .as_bool()
+}
+
+async fn netbird_status_json(container: &str) -> Result<serde_json::Value, String> {
+    let output = runtime_output(&["exec", container, "netbird", "status", "--json"]).await?;
+    if !output.status.success() {
+        return Err("netbird status --json failed".into());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "netbird status --json was not JSON".into())
+}
+
+/// Print the identified peer's `quantumResistance` from both ends plus each
+/// end's local `mlkemEnabled`/`mlkemStrict`, kept separate from the gateway
+/// host summary. Unavailable peer evidence prints `unknown`.
+async fn report_peer_quantum_resistance(primary: &str, peer: &str, peer_ip: IpAddr) {
+    let label = |value: Option<bool>| match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    let primary_ip = netbird_ipv4(primary).await.ok();
+    let read = |container: &str| async move { netbird_status_json(container).await.ok() };
+    let primary_status = read(primary).await;
+    let peer_status = read(peer).await;
+    let peer_side = primary_status
+        .as_ref()
+        .and_then(|status| peer_quantum_resistance(status, peer_ip));
+    let primary_side = match (peer_status.as_ref(), primary_ip) {
+        (Some(status), Some(ip)) => peer_quantum_resistance(status, ip),
+        _ => None,
+    };
+    let local = |status: &Option<serde_json::Value>, key: &str| {
+        status
+            .as_ref()
+            .and_then(|status| status.get(key))
+            .and_then(serde_json::Value::as_bool)
+    };
+    eprintln!(
+        "LUNARWING-NETBIRD-PEER-QUANTUM sidecar_view={} peer_view={} \
+         sidecar_mlkem_enabled={} sidecar_mlkem_strict={} peer_mlkem_enabled={} peer_mlkem_strict={}",
+        label(peer_side),
+        label(primary_side),
+        label(local(&primary_status, "mlkemEnabled")),
+        label(local(&primary_status, "mlkemStrict")),
+        label(local(&peer_status, "mlkemEnabled")),
+        label(local(&peer_status, "mlkemStrict")),
+    );
+}
+
 /// Reject a recovery check whose kill failed. The original sidecar is still
 /// running in that case, so a healthy lookup afterwards does not demonstrate
 /// that `container_for_run` replaced anything.
