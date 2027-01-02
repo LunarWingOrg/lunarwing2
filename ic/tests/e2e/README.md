@@ -48,6 +48,15 @@ pytest -c tests/e2e/pyproject.toml tests/e2e/scenarios/test_prompt_editor.py -q
 pytest -c tests/e2e/pyproject.toml tests/e2e/scenarios/test_reconnect_foreground_turn.py -q
 ```
 
+`test_vendor_renderer.py` also needs no daemon or LLM. It serves the committed
+static UI from a local HTTP server that mirrors the gateway's response policy
+(real CSP, `no-cache` index, immutable vendor responses), because SRI and
+warm-cache behaviour only show up over real HTTP responses:
+
+```bash
+pytest -c tests/e2e/pyproject.toml tests/e2e/scenarios/test_vendor_renderer.py -q
+```
+
 The prompt editor's backend counterpart is the real authenticated router/database suite
 `channels::web::tests::multi_tenant::prompt_handlers` in the Rust library tests.
 
@@ -68,6 +77,7 @@ Then Playwright drives a headless Chromium browser against the gateway, making D
 | `test_sse_reconnect.py` | SSE reconnection handling |
 | `test_html_injection.py` | HTML injection security |
 | `test_prompt_editor.py` | Prompt drafts/save/reload, safe text rendering, error recovery, preview races and auth-session isolation (routed API) |
+| `test_vendor_renderer.py` | Vendored DOMPurify/marked rendering, sanitization, SRI, missing-library fallback and warm-cache upgrade (local static server) |
 | `test_extensions.py` | Extensions tab: install, remove, configure, OAuth, auth card, activate |
 
 ## Adding new scenarios
