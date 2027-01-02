@@ -638,23 +638,55 @@ write_worker_task_runtime_env() {
   printf '%s\n' "$target"
 }
 
+# WI#1361: a configured override that cannot be read or hashed is NOT "no
+# override configured". The two mean opposite things for the launch contract
+# (recreate vs keep serving), so they must never collapse into the same empty
+# result. Say so on stderr and contribute a sentinel component instead, so a
+# contract built from an unreadable override can never be identical to the
+# no-override contract. `_store_container_hash` refuses to persist such a
+# contract, so a second failed read cannot match the first one either.
+_worker_override_env_unreadable() {  # <tenant> <worker> <override env path>
+  say "WARNING: could not read the $2 override environment $3 as tenant '$1'; the launch contract carries override-env=unreadable and the worker containers will be recreated instead of reusing a possibly stale environment" >&2
+  printf 'override-env=unreadable'
+}
+
 # Hash the optional override for the task and bridge launch contracts (#1321 F1).
-# Read as the tenant (WI#390). The command substitution contains the snapshot
-# helper's fatal exit so a failed read omits only the digest. Staging the task
-# environment still requires a readable snapshot of any configured override.
+# Read as the tenant (WI#390).
+#
+# WI#1361: every failure path used to `exit 0` with an empty result, so a
+# transient tenant-side read failure (sudo hiccup, tenant_cat error, permission
+# race) silently produced NO digest and the contract became identical to a
+# no-override start — the container was then reused and an override-only edit
+# (configure-pebble --model) kept serving the OLD env with no error and no
+# contract diff. An absent file stays quiet and contributes nothing; a
+# configured but unreadable one is reported and contributes the sentinel.
+# Staging the task environment still requires a readable snapshot of any
+# configured override.
 # Usage: _worker_override_env_digest <tenant> <worker>
 _worker_override_env_digest() {
-  local name="$1" worker="$2" override_env
+  local name="$1" worker="$2" override_env snapshot digest
   override_env="$(tenant_env_dir "$name")/${worker}.env"
   [[ -f "$override_env" ]] || return 0
-  printf '%s' "$(
-    env_snapshot=""
-    _snapshot_tenant_env "$name" "$override_env" env_snapshot 2>/dev/null || exit 0
-    digest="$(sha256sum "$env_snapshot" 2>/dev/null | cut -d' ' -f1 || true)"
-    rm -f -- "$env_snapshot"
-    [[ -n "$digest" ]] || exit 0
-    printf 'override-env=%s' "$digest"
-  )"
+  # `_snapshot_tenant_env` dies on a failed tenant-side read, and a die inside a
+  # command substitution only ends that substitution. Take the snapshot in a
+  # subshell of its own and hand back its path plus status, so a failed read is
+  # a distinguishable outcome here instead of an empty string.
+  snapshot=""
+  if ! snapshot="$(
+        env_snapshot=""
+        _snapshot_tenant_env "$name" "$override_env" env_snapshot 2>/dev/null || exit 3
+        printf '%s' "$env_snapshot"
+      )" || [[ -z "$snapshot" ]]; then
+    _worker_override_env_unreadable "$name" "$worker" "$override_env"
+    return 0
+  fi
+  digest="$(sha256sum "$snapshot" 2>/dev/null | cut -d' ' -f1 || true)"
+  rm -f -- "$snapshot"
+  if [[ -z "$digest" ]]; then
+    _worker_override_env_unreadable "$name" "$worker" "$override_env"
+    return 0
+  fi
+  printf 'override-env=%s' "$digest"
 }
 
 prepare_worker_task_study_mounts() {
