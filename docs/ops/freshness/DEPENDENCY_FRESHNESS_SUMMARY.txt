@@ -1,8 +1,8 @@
 dependency-freshness schema 1
-scanned_at: 2027-01-02T09:10:28+00:00
-source: b068a0bac5a2 (branch aj/kimi-wi1359-20270102-0801, dirty=False)
+scanned_at: 2027-01-02T09:19:29+00:00
+source: 35177ec77454 (branch aj/kimi-wi1359-20270102-0801, dirty=False)
 roots: 63  entries: 4087 (direct 426, transitive 3661)
-compatible lockfile updates: 496  breaking upgrades: 1036  manifest-range upgrades: 67  current: 2417  local patches: 8
+compatible lockfile updates: 496  breaking upgrades: 1021  duplicate lock versions: 30 (23 outdated)  manifest-range upgrades: 67  current: 2431  local patches: 8
 deferred: 0  held: 6  unlocked declarations: 55  unresolved: 236
 registry errors: 0  coverage gaps: 0  complete: True
   [compatible-update] cargo:anyhow root=darkirc_channel_for_lunarwing/darkirc transitive locked=1.0.105 compatible=1.0.106 breaking=- range=ok
@@ -89,10 +89,10 @@ registry errors: 0  coverage gaps: 0  complete: True
   [compatible-update] cargo:async-trait root=ic direct locked=0.1.95 compatible=0.1.96 breaking=- range=ok
   [breaking-upgrade] cargo:attribute-derive root=ic transitive locked=0.10.5 compatible=- breaking=0.11.0 range=ok
   [breaking-upgrade] cargo:attribute-derive-macro root=ic transitive locked=0.10.5 compatible=- breaking=0.11.0 range=ok
-  [breaking-upgrade] cargo:axum root=ic direct locked=0.6.20 compatible=- breaking=0.8.9 range=ok
+  [current] cargo:axum root=ic direct locked=0.6.20 compatible=- breaking=0.8.9 range=ok
   [breaking-upgrade] cargo:axum-core root=ic transitive locked=0.3.4 compatible=- breaking=0.5.6 range=ok
-  [breaking-upgrade] cargo:base64 root=ic direct locked=0.21.7 compatible=- breaking=0.23.1 range=ok
-  [breaking-upgrade] cargo:base64 root=ic direct locked=0.22.1 compatible=- breaking=0.23.1 range=ok
+  [current] cargo:base64 root=ic direct locked=0.21.7 compatible=- breaking=0.23.1 range=ok
+  [current] cargo:base64 root=ic direct locked=0.22.1 compatible=- breaking=0.23.1 range=ok
   [breaking-upgrade] cargo:bincode root=ic transitive locked=1.3.3 compatible=- breaking=3.0.0 range=ok
   [breaking-upgrade] cargo:bindgen root=ic transitive locked=0.66.1 compatible=- breaking=0.73.2 range=ok
   [breaking-upgrade] cargo:bit-set root=ic transitive locked=0.8.0 compatible=- breaking=0.11.1 range=ok
@@ -154,8 +154,8 @@ registry errors: 0  coverage gaps: 0  complete: True
   [compatible-update] cargo:generic-array root=ic transitive locked=0.14.7 compatible=0.14.9 breaking=1.4.5 range=ok
   [breaking-upgrade] cargo:get-size-derive2 root=ic transitive locked=0.7.4 compatible=- breaking=0.12.1 range=ok
   [breaking-upgrade] cargo:get-size2 root=ic transitive locked=0.7.4 compatible=- breaking=0.12.1 range=ok
-  [breaking-upgrade] cargo:getrandom root=ic direct locked=0.2.17 compatible=- breaking=0.4.4 range=ok
-  [breaking-upgrade] cargo:getrandom root=ic direct locked=0.3.4 compatible=- breaking=0.4.4 range=ok
+  [current] cargo:getrandom root=ic direct locked=0.2.17 compatible=- breaking=0.4.4 range=ok
+  [current] cargo:getrandom root=ic direct locked=0.3.4 compatible=- breaking=0.4.4 range=ok
   [breaking-upgrade] cargo:ghash root=ic transitive locked=0.5.1 compatible=- breaking=0.6.0 range=ok
   [breaking-upgrade] cargo:gimli root=ic transitive locked=0.33.0 compatible=- breaking=0.34.1 range=ok
   [breaking-upgrade] cargo:h2 root=ic transitive locked=0.3.27 compatible=- breaking=0.4.21 range=ok
@@ -167,11 +167,11 @@ registry errors: 0  coverage gaps: 0  complete: True
   [breaking-upgrade] cargo:hkdf root=ic direct locked=0.12.4 compatible=- breaking=0.13.0 range=needs-manifest-change
   [breaking-upgrade] cargo:hmac root=ic direct locked=0.12.1 compatible=- breaking=0.13.0 range=needs-manifest-change
   [compatible-update] cargo:html-to-markdown-rs root=ic direct locked=3.19.1 compatible=3.24.0 breaking=4.3.1 range=needs-manifest-change
-  [breaking-upgrade] cargo:http root=ic direct locked=0.2.12 compatible=- breaking=1.6.0 range=ok
+  [current] cargo:http root=ic direct locked=0.2.12 compatible=- breaking=1.6.0 range=ok
   [breaking-upgrade] cargo:http-body root=ic transitive locked=0.4.6 compatible=- breaking=1.1.0 range=ok
   [breaking-upgrade] cargo:http-range-header root=ic transitive locked=0.3.1 compatible=- breaking=1.1.0 range=ok
   [breaking-upgrade] cargo:humantime root=ic transitive locked=1.3.0 compatible=- breaking=2.4.0 range=ok
-  [breaking-upgrade] cargo:hyper root=ic direct locked=0.14.32 compatible=- breaking=1.13.1 range=ok
+  [current] cargo:hyper root=ic direct locked=0.14.32 compatible=- breaking=1.13.1 range=ok
   [breaking-upgrade] cargo:hyper-rustls root=ic transitive locked=0.25.0 compatible=- breaking=0.27.11 range=ok
   [breaking-upgrade] cargo:hyper-timeout root=ic transitive locked=0.4.1 compatible=- breaking=0.5.2 range=ok
   [breaking-upgrade] cargo:indexmap root=ic transitive locked=1.9.3 compatible=- breaking=2.15.0 range=ok
@@ -272,15 +272,15 @@ registry errors: 0  coverage gaps: 0  complete: True
   [breaking-upgrade] cargo:russh-util root=ic transitive locked=0.52.0 compatible=- breaking=0.66.0 range=ok
   [breaking-upgrade] cargo:rustc-hash root=ic transitive locked=1.1.0 compatible=- breaking=2.1.5 range=ok
   [breaking-upgrade] cargo:rustix root=ic transitive locked=0.38.44 compatible=- breaking=1.1.7 range=ok
-  [breaking-upgrade] cargo:rustls root=ic direct locked=0.22.4 compatible=- breaking=0.23.49 range=ok
-  [breaking-upgrade] cargo:rustls-native-certs root=ic direct locked=0.7.3 compatible=- breaking=0.8.5 range=ok
+  [current] cargo:rustls root=ic direct locked=0.22.4 compatible=- breaking=0.23.49 range=ok
+  [current] cargo:rustls-native-certs root=ic direct locked=0.7.3 compatible=- breaking=0.8.5 range=ok
   [breaking-upgrade] cargo:rustls-webpki root=ic transitive locked=0.102.8 compatible=- breaking=0.103.17 range=ok
   [breaking-upgrade] cargo:rustyline root=ic direct locked=18.0.1 compatible=- breaking=19.0.0 range=needs-manifest-change
   [breaking-upgrade] cargo:rustyline-derive root=ic transitive locked=0.12.0 compatible=- breaking=0.13.0 range=ok
   [breaking-upgrade] cargo:rxml_validation root=ic transitive locked=0.11.0 compatible=- breaking=0.12.0 range=ok
   [compatible-update] cargo:ryu root=ic transitive locked=1.0.23 compatible=1.0.24 breaking=- range=ok
   [breaking-upgrade] cargo:schemars root=ic transitive locked=0.9.0 compatible=- breaking=1.2.3 range=ok
-  [breaking-upgrade] cargo:security-framework root=ic direct locked=2.11.1 compatible=- breaking=3.7.0 range=ok
+  [current] cargo:security-framework root=ic direct locked=2.11.1 compatible=- breaking=3.7.0 range=ok
   [breaking-upgrade] cargo:selectors root=ic transitive locked=0.41.0 compatible=- breaking=0.44.0 range=ok
   [compatible-update] cargo:serde_json root=ic direct locked=1.0.157 compatible=1.0.158 breaking=- range=ok
   [breaking-upgrade] cargo:servo_arc root=ic transitive locked=0.5.0 compatible=- breaking=0.7.0 range=ok
@@ -310,17 +310,17 @@ registry errors: 0  coverage gaps: 0  complete: True
   [compatible-update] cargo:thiserror-impl root=ic transitive locked=2.0.27 compatible=2.0.32 breaking=- range=ok
   [breaking-upgrade] cargo:tls_codec root=ic transitive locked=0.4.2 compatible=- breaking=0.5.0 range=ok
   [breaking-upgrade] cargo:tls_codec_derive root=ic transitive locked=0.4.2 compatible=- breaking=0.5.0 range=ok
-  [breaking-upgrade] cargo:tokio-rustls root=ic direct locked=0.25.0 compatible=- breaking=0.26.6 range=ok
+  [current] cargo:tokio-rustls root=ic direct locked=0.25.0 compatible=- breaking=0.26.6 range=ok
   [breaking-upgrade] cargo:tokio-tungstenite root=ic direct locked=0.26.2 compatible=- breaking=0.30.0 range=needs-manifest-change
   [breaking-upgrade] cargo:tokio-tungstenite root=ic direct locked=0.28.0 compatible=- breaking=0.30.0 range=needs-manifest-change
   [breaking-upgrade] cargo:tokio-tungstenite root=ic direct locked=0.29.0 compatible=- breaking=0.30.0 range=needs-manifest-change
-  [breaking-upgrade] cargo:toml root=ic direct locked=0.9.12+spec-1.1.0 compatible=- breaking=1.2.3+spec-1.1.0 range=ok
+  [current] cargo:toml root=ic direct locked=0.9.12+spec-1.1.0 compatible=- breaking=1.2.3+spec-1.1.0 range=ok
   [breaking-upgrade] cargo:toml_datetime root=ic transitive locked=0.7.5+spec-1.1.0 compatible=- breaking=1.1.3+spec-1.1.0 range=ok
   [breaking-upgrade] cargo:tonic root=ic transitive locked=0.11.0 compatible=- breaking=0.14.11 range=ok
   [breaking-upgrade] cargo:tonic-web root=ic transitive locked=0.11.0 compatible=- breaking=0.14.11 range=ok
-  [breaking-upgrade] cargo:tower root=ic direct locked=0.4.13 compatible=- breaking=0.5.3 range=ok
-  [breaking-upgrade] cargo:tower-http root=ic direct locked=0.4.4 compatible=- breaking=0.7.1 range=ok
-  [breaking-upgrade] cargo:tower-http root=ic direct locked=0.6.11 compatible=- breaking=0.7.1 range=ok
+  [current] cargo:tower root=ic direct locked=0.4.13 compatible=- breaking=0.5.3 range=ok
+  [current] cargo:tower-http root=ic direct locked=0.4.4 compatible=- breaking=0.7.1 range=ok
+  [current] cargo:tower-http root=ic direct locked=0.6.11 compatible=- breaking=0.7.1 range=ok
   [breaking-upgrade] cargo:tungstenite root=ic transitive locked=0.26.2 compatible=- breaking=0.30.0 range=ok
   [breaking-upgrade] cargo:tungstenite root=ic transitive locked=0.28.0 compatible=- breaking=0.30.0 range=ok
   [breaking-upgrade] cargo:tungstenite root=ic transitive locked=0.29.0 compatible=- breaking=0.30.0 range=ok
@@ -415,7 +415,7 @@ registry errors: 0  coverage gaps: 0  complete: True
   [compatible-update] cargo:async-trait root=ic/bridges/xmpp-bridge transitive locked=0.1.95 compatible=0.1.96 breaking=- range=ok
   [breaking-upgrade] cargo:attribute-derive root=ic/bridges/xmpp-bridge transitive locked=0.10.5 compatible=- breaking=0.11.0 range=ok
   [breaking-upgrade] cargo:attribute-derive-macro root=ic/bridges/xmpp-bridge transitive locked=0.10.5 compatible=- breaking=0.11.0 range=ok
-  [breaking-upgrade] cargo:base64 root=ic/bridges/xmpp-bridge direct locked=0.22.1 compatible=- breaking=0.23.1 range=ok
+  [current] cargo:base64 root=ic/bridges/xmpp-bridge direct locked=0.22.1 compatible=- breaking=0.23.1 range=ok
   [breaking-upgrade] cargo:bindgen root=ic/bridges/xmpp-bridge transitive locked=0.66.1 compatible=- breaking=0.73.2 range=ok
   [breaking-upgrade] cargo:bit-set root=ic/bridges/xmpp-bridge transitive locked=0.8.0 compatible=- breaking=0.11.1 range=ok
   [breaking-upgrade] cargo:bit-vec root=ic/bridges/xmpp-bridge transitive locked=0.8.0 compatible=- breaking=0.10.2 range=ok
@@ -1341,7 +1341,7 @@ registry errors: 0  coverage gaps: 0  complete: True
   [compatible-update] cargo:zerotrie root=pebble4lunarwing/upstream transitive locked=0.2.4 compatible=0.2.5 breaking=- range=ok
   [compatible-update] cargo:zerovec root=pebble4lunarwing/upstream transitive locked=0.11.6 compatible=0.11.9 breaking=- range=ok
   [compatible-update] cargo:zerovec-derive root=pebble4lunarwing/upstream transitive locked=0.11.3 compatible=0.11.7 breaking=- range=ok
-  [breaking-upgrade] cargo:base64 root=projects/ocr-sidecar direct locked=0.22.1 compatible=- breaking=0.23.1 range=ok
+  [current] cargo:base64 root=projects/ocr-sidecar direct locked=0.22.1 compatible=- breaking=0.23.1 range=ok
   [compatible-update] cargo:bitflags root=projects/ocr-sidecar transitive locked=2.13.2 compatible=2.13.4 breaking=- range=ok
   [breaking-upgrade] cargo:block-buffer root=projects/ocr-sidecar transitive locked=0.10.4 compatible=- breaking=0.12.3 range=ok
   [compatible-update] cargo:cc root=projects/ocr-sidecar transitive locked=1.15.0 compatible=1.17.0 breaking=- range=ok
