@@ -1755,7 +1755,12 @@ async fn wait_netbird_ready(container: &str) -> Result<(), String> {
     Err("NetBird did not become ready".into())
 }
 
-fn write_peer_env_file(workdir: &Path, url: &str, key: &str) -> Result<PathBuf, String> {
+fn write_peer_env_file(
+    workdir: &Path,
+    url: &str,
+    key: &str,
+    mlkem: &MlkemMode,
+) -> Result<PathBuf, String> {
     let path = workdir.join("peer.env");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1767,10 +1772,22 @@ fn write_peer_env_file(workdir: &Path, url: &str, key: &str) -> Result<PathBuf, 
     let mut file = options
         .open(&path)
         .map_err(|error| format!("could not create the peer env file: {error}"))?;
+    // The plain peer is the second endpoint for the compatible-pair case, so
+    // it runs the same requested mode as the sidecar. With ML-KEM unset the
+    // file stays byte-identical to the default lane.
+    let mlkem_env = if mlkem.enabled {
+        format!(
+            "NB_ENABLE_PQ_MLKEM=true\nNB_PQ_MLKEM_STRICT={}\n",
+            mlkem.strict
+        )
+    } else {
+        String::new()
+    };
     std::io::Write::write_all(
         &mut file,
         format!(
-            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n"
+            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n\
+             {mlkem_env}"
         )
         .as_bytes(),
     )
