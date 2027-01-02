@@ -50,6 +50,19 @@ init=systemd
 : >"$fixture/unexpected"
 ensure_container_runtime() { :; }
 
+# WI#1336: a local image ID and a registry manifest digest identify different
+# objects, so the audit reports the RepoDigests each image records. Each source
+# gets a distinct digest to keep a misattributed pairing observable.
+DIGEST_MODE=present
+digest_for() {  # <source>
+  case "$1" in
+    store) printf 'registry.example/worker-pebble@sha256:%064d' 11 ;;
+    old-task) printf 'registry.example/worker-pebble@sha256:%064d' 12 ;;
+    old-bridge) printf 'registry.example/worker-pebble@sha256:%064d' 13 ;;
+    *) printf 'unexpected digest source: %s\n' "$1" >>"$fixture/unexpected"; return 1 ;;
+  esac
+}
+
 # Allow only the expected reads. A generic inspect, a full environment read or
 # a lifecycle command fails the suite even when its caller ignores the error.
 _ctr() {
@@ -84,6 +97,16 @@ _ctr() {
         *) return 1 ;;
       esac
       ;;
+    'image inspect --format {{range .RepoDigests}}{{println .}}{{end}} '*)
+      case "$5" in
+        "$STORE_ID"|"${STORE_ID#sha256:}") source=store ;;
+        "$OLD_TASK_ID") source=old-task ;;
+        "$OLD_BRIDGE_ID") source=old-bridge ;;
+        *) printf 'unexpected digest source: %s\n' "$5" >>"$fixture/unexpected"; return 1 ;;
+      esac
+      [[ "$DIGEST_MODE" == none ]] && return 0
+      printf '%s\n' "$(digest_for "$source")"
+      ;;
     'container inspect -f {{.State.Running}} {{.State.Status}} {{.Image}} lunarwing-'*'-task-alice')
       [[ "$TASK_PRESENT" == true ]] || return 1
       printf '%s %s\n' "$TASK_STATE" "$TASK_ID"
@@ -97,8 +120,7 @@ _ctr() {
 }
 
 # Only the tenant-side reader sees the override. Match its successful-prefix
-# semantics, including when the model assignment is beyond the requested bytes.
-tenant_env_dir() { printf '%s/tenant-view/env\n' "$fixture"; }
+# semantics, including when the model assignment is beyond the requested bytes.tenant_env_dir() { printf '%s/tenant-view/env\n' "$fixture"; }
 tenant_pebble_env="$fixture/tenant-override"
 tenant_read_regular_file_bounded() {
   [[ "$1" == alice && "$2" == "$(tenant_env_dir alice)/pebble.env" ]] || return 1
@@ -121,6 +143,8 @@ assert_contains "$out" "task image id: $TASK_ID" "the running task image id is r
 assert_contains "$out" "bridge image id: $BRIDGE_ID" "the running bridge image id is reported"
 assert_contains "$out" "toolchain-profile: lean" "the toolchain profile is read from Config.Labels"
 assert_contains "$out" "org.lunarwing.pebble.revision): pebble-pin" "the upstream pin is reported"
+assert_contains "$out" "registry digest: $(digest_for store)" \
+  "the registry manifest digest is paired with the running image"
 TASK_ID="${STORE_ID#sha256:}"
 audit 0 "the same full digest matches with or without the sha256: prefix" pebble
 assert_contains "$out" "task image id: $TASK_ID"$'\n    revision: store-rev' "an unprefixed Podman ID resolves its labels"
@@ -163,6 +187,17 @@ audit 1 "the pair can be on two different old builds" pebble
 assert_contains "$out" "store image id: $STORE_ID"$'\n  revision: store-rev' "store revision belongs to the captured ID"
 assert_contains "$out" "task image id: $TASK_ID"$'\n    revision: old-task-rev' "task revision belongs to the task ID"
 assert_contains "$out" "bridge image id: $BRIDGE_ID"$'\n    revision: old-bridge-rev' "bridge revision belongs to the bridge ID"
+# A digest must be attributed to the same image ID as its labels, or a
+# before/after pairing would compare the wrong object.
+assert_contains "$out" "store image id: $STORE_ID"$'\n  revision: store-rev' \
+  "the store digest block stays with the store ID"
+assert_contains "$out" "task image id: $TASK_ID"$'\n    revision: old-task-rev' \
+  "the task digest block stays with the task ID"
+assert_contains "$out" "registry digest: $(digest_for store)" "the store digest is reported"
+assert_contains "$out" "registry digest: $(digest_for old-task)" "the task digest is its own"
+assert_contains "$out" "registry digest: $(digest_for old-bridge)" "the bridge digest is its own"
+assert_eq "$(grep -c 'registry digest: registry.example' <<<"$out")" 3 \
+  "each of the three inspected images reports exactly one digest"
 TASK_ID="$STORE_ID"
 audit 1 "a bridge left on the old image fails the audit" pebble
 assert_contains "$out" "STALE" "the stale bridge is named"
@@ -189,6 +224,22 @@ STORE_PRESENT=false
 audit 1 "a missing tenant store image fails the audit" pebble
 assert_contains "$out" "store: MISSING" "the missing store image is named"
 STORE_PRESENT=true
+
+# mt-admin distributes worker images by save|load into each tenant's rootless
+# store, which records no RepoDigests. An unpairable image is reported as such
+# and must never fail the audit or print an invented digest.
+DIGEST_MODE=none
+audit 0 "an image with no recorded registry digest still audits clean" pebble
+assert_contains "$out" "registry digest: none recorded" \
+  "an unpairable image says so instead of staying silent"
+assert_not_contains "$out" "registry digest: registry.example" \
+  "no digest is invented for a save|load image"
+assert_not_contains "$out" "worker image audit: 1 finding" \
+  "a missing digest is provenance, not a finding"
+DIGEST_MODE=present
+audit 0 "a pairable image is unchanged by the digest report" pebble
+assert_not_contains "$out" "registry digest: none recorded" \
+  "a recorded digest is not reported as absent"
 
 set_selection false
 audit 0 "an unselected lane is skipped without a finding" pebble
