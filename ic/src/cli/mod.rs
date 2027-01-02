@@ -431,10 +431,21 @@ pub async fn run_repl_command(repl_cmd: &ReplCommand) -> anyhow::Result<()> {
 }
 
 /// Run the Memory CLI subcommand.
-pub async fn run_memory_command(mem_cmd: &MemoryCommand) -> anyhow::Result<()> {
-    let config = crate::config::Config::from_env()
+///
+/// The workspace scope is the daemon's resolved primary owner
+/// (`config.owner_id`), so a CLI read or write addresses the documents the
+/// engine boot scan actually reads (WI#1185). Without this the CLI wrote the
+/// legacy `default` scope and an operator repair created a second document
+/// while the quarantined original stayed in place.
+pub async fn run_memory_command(
+    mem_cmd: &MemoryCommand,
+    config_path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let config = crate::config::Config::from_env_with_toml(config_path)
         .await
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+
+    let owner_id = config.owner_id.clone();
 
     let session = crate::llm::create_session_manager(config.llm.session.clone()).await;
 
@@ -444,12 +455,19 @@ pub async fn run_memory_command(mem_cmd: &MemoryCommand) -> anyhow::Result<()> {
 
     let db: Arc<dyn crate::db::Database> = crate::db::connect_from_config(&config.database)
         .await
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
 
     let cache_config = crate::workspace::EmbeddingCacheConfig {
         max_entries: config.embeddings.cache_size,
     };
-    run_memory_command_with_db(mem_cmd.clone(), db, embeddings, cache_config).await
+    run_memory_command_with_db(
+        mem_cmd.clone(),
+        db,
+        &owner_id,
+        embeddings,
+        cache_config,
+    )
+    .await
 }
 
 #[cfg(test)]

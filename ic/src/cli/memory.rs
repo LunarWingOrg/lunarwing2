@@ -12,13 +12,19 @@ use crate::workspace::{
 };
 
 /// Run a memory command using the Database trait (works with any backend).
+///
+/// `owner_id` is the daemon's resolved primary workspace owner, not a literal
+/// scope. The engine reads missions from that owner's primary workspace, so an
+/// operator write has to land in the same scope or it creates a second
+/// document the daemon never reads (WI#1185).
 pub async fn run_memory_command_with_db(
     cmd: MemoryCommand,
     db: std::sync::Arc<dyn crate::db::Database>,
+    owner_id: &str,
     embeddings: Option<Arc<dyn EmbeddingProvider>>,
     cache_config: EmbeddingCacheConfig,
 ) -> anyhow::Result<()> {
-    let mut workspace = Workspace::new_with_db("default", db);
+    let mut workspace = Workspace::new_with_db(owner_id, db);
     if let Some(emb) = embeddings {
         workspace = workspace.with_embeddings_cached(emb, cache_config);
     }
@@ -87,10 +93,11 @@ pub enum MemoryCommand {
 pub async fn run_memory_command(
     cmd: MemoryCommand,
     pool: deadpool_postgres::Pool,
+    owner_id: &str,
     embeddings: Option<Arc<dyn EmbeddingProvider>>,
     cache_config: EmbeddingCacheConfig,
 ) -> anyhow::Result<()> {
-    let mut workspace = Workspace::new("default", pool);
+    let mut workspace = Workspace::new(owner_id, pool);
     if let Some(emb) = embeddings {
         workspace = workspace.with_embeddings_cached(emb, cache_config);
     }
