@@ -21,6 +21,19 @@ ci-config:
     - python3 .gitlab/scripts/verify_release_version.py --self-test
     - python3 .gitlab/scripts/promote-worker-image.py self-test
 
+# WI#1349: ic/Dockerfile and ic/Dockerfile.test must stage every local build
+# input (vendor/, patches/, .cargo/config.toml, declared manifest targets and
+# compile-time includes). A registry cache cannot supply a filesystem path, so
+# an omission only surfaces as a failure to build from a clean checkout — and
+# the worker-image checks never see it, because Dockerfile.worker copies the
+# whole context.
+ic-container-build-inputs:
+  extends: .shell-job
+  stage: validate
+  needs: []
+  script:
+    - python3 .gitlab/scripts/check-ic-container-build-inputs.py
+
 shell-syntax:
   extends: .shell-job
   stage: validate

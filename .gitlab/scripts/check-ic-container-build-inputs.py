@@ -177,16 +177,21 @@ def test_only_ranges(text: str) -> list[tuple[int, int]]:
     return ranges
 
 
-def parse_copy_rules(dockerfile: pathlib.Path) -> list[tuple[list[str], str]]:
+def parse_copy_rules_from_text(text: str) -> list[tuple[list[str], str]]:
     """Return `(sources, dest)` for every context-reading `COPY` in a recipe."""
     rules: list[tuple[list[str], str]] = []
-    for line in dockerfile.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         match = COPY_RE.match(line)
         if not match:
             continue
         sources = match.group("sources").split()
         rules.append((sources, match.group("dest")))
     return rules
+
+
+def parse_copy_rules(dockerfile: pathlib.Path) -> list[tuple[list[str], str]]:
+    """Return `(sources, dest)` for every context-reading `COPY` in a recipe."""
+    return parse_copy_rules_from_text(dockerfile.read_text(encoding="utf-8"))
 
 
 def strip_test_only_regions(text: str) -> str:
@@ -312,15 +317,21 @@ def is_staged(path: str, rules: list[tuple[list[str], str]]) -> bool:
     return False
 
 
-def check_recipe(dockerfile: pathlib.Path, groups: dict[str, list[str]]) -> list[str]:
-    """Return the required inputs this recipe fails to stage."""
-    rules = parse_copy_rules(dockerfile)
+def missing_inputs(
+    rules: list[tuple[list[str], str]], groups: dict[str, list[str]]
+) -> list[str]:
+    """Return the required inputs a recipe's `COPY` rules fail to stage."""
     missing: list[str] = []
     for reason, paths in groups.items():
         for path in paths:
             if not is_staged(path, rules):
                 missing.append(f"{path} ({reason})")
     return missing
+
+
+def check_recipe(dockerfile: pathlib.Path, groups: dict[str, list[str]]) -> list[str]:
+    """Return the required inputs this recipe fails to stage."""
+    return missing_inputs(parse_copy_rules(dockerfile), groups)
 
 
 def main(argv: list[str] | None = None) -> int:
