@@ -98,25 +98,25 @@ the toolchains in three places:
   re-exports `RUSTUP_HOME`/`CARGO_HOME` before delegating to the real
   rustup, keeping it resolvable from sanitised shells.
 
-The image build proves the anchors in both spawn shapes — `/bin/sh -lc`
-with the image environment, and `env -i /bin/sh -c` where only the symlinks
-and wrapper can resolve the toolchains — printing `command -v` evidence for
-each binary. The sanitised leg proves *resolution*, not full toolchain
-function (with no PATH exported, a stripped-env `cargo` cannot re-locate
-`rustc` for its own subprocesses); pebble never spawns that mode — it is an
-anchor against future spawn changes, not a supported shell shape. `mt-admin
-build-pebble-worker --with-toolchains` re-runs the same probe against the
-freshly built image via
-`pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh` as a build gate:
-the fat build tags the image `lunarwing-worker-pebble:candidate` first, the
-smoke probes the candidate with the build's own container runtime
-(`CONTAINER_RT` is passed through) and `--pull=never` so it can never hit a
-registry, and only a passing probe re-tags `:latest` — a failed probe fails
-the build and leaves the previous `:latest` untouched. No gauntlet lane
-invokes the script. To re-check any built image or a live worker container:
+The image build checks both `/bin/sh -lc` with the image environment and
+`env -i /bin/sh -c` with only the symlinks and wrapper. Both print the
+resolved paths and versions, compare `GOTOOLCHAIN=local go version` with
+the pinned release and Linux architecture, and compile and run a standalone
+Go program with `GOPROXY=off`. Rust checks stop at the version commands:
+without an exported `PATH`, Cargo's subprocesses cannot locate `rustc`.
+
+`mt-admin build-pebble-worker --with-toolchains` runs the operator's smoke
+script on the candidate with the build's own runtime, `--pull=never` and
+`--network=none`. Both shells must pass before mt-admin retags the image.
+A failure leaves the previous `:latest` untouched.
+
+Manual checks default to Go 1.27.5. For an older image, pass the version
+from its release Dockerfile as the last argument. The live `container`
+check is diagnostic and uses the running container's network settings.
 
 ```bash
 pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh image lunarwing-worker-pebble:latest
+pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh image <older-image-ref> 1.24.3
 pebble4lunarwing/scripts/smoke-task-shell-toolchain.sh container <pebble-container>
 ```
 
@@ -205,10 +205,16 @@ archive's provenance anchor. The Dockerfile and build context come from a
 private, root-owned `git archive` of the selected commit in the operator
 checkout; links are refused and the archive is removed on exit. Thus tenant and
 operator working-tree edits cannot enter the image, while the image still names
-the tenant's commit. The fat-build toolchain smoke helper also executes from the
-operator checkout, never from the tenant-writable clone (WI#507/WI#539). The
-same operator-owned smoke script's independent `ssh` mode gates every image
-profile, including slim builds (WI#1089).
+the tenant's commit. The smoke helper always executes from the operator
+checkout (WI#507/WI#539). Its `ssh` mode gates every image profile (WI#1089).
+
+For toolchain builds, including upgrades that inherit the profile from
+`:latest`, mt-admin reads the Go archive pin from that private Dockerfile
+before building (WI#1346). It requires exactly one reviewed pin and checks
+both task shells against that version. For example, `v2.2.6.0` requires
+1.24.3; the current recipe requires 1.27.5. The older compiler is out of
+upstream support. Use a current release for new deployments. Slim builds
+skip Go pin selection and the toolchain probe.
 
 ### Port Allocation
 

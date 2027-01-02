@@ -14,15 +14,15 @@
 # shell (`env -i /bin/sh -c`), where only the /usr/local/bin real-binary
 # symlinks and the rustup wrapper can resolve the toolchains — this is the
 # leg that exercises them (in leg 1 the profile.d snippet restores the image
-# PATH order, so the symlinks are shadowed by design). Leg 2 proves
-# *resolution* only: with no PATH exported, children of cargo cannot
-# re-locate rustc; pebble never spawns that mode, so leg 2 is a resolution
-# anchor, not a functional one.
+# PATH order, so the symlinks are shadowed by design). Both legs check the
+# exact Go version and architecture and compile and run a standalone Go
+# program. Rust checks cover resolution and versions: with no PATH exported,
+# children of cargo cannot re-locate rustc in leg 2.
 #
 # usage:
-#   smoke-task-shell-toolchain.sh [image [ref]]   # default ref: lunarwing-worker-pebble:latest
+#   smoke-task-shell-toolchain.sh [image [ref [go-version]]]  # default ref: lunarwing-worker-pebble:latest
 #   smoke-task-shell-toolchain.sh ssh <ref>        # explicit SSH-only image gate
-#   smoke-task-shell-toolchain.sh container <name>
+#   smoke-task-shell-toolchain.sh container <name> [go-version]
 #
 # Runtime choice: ${CONTAINER_RT:-} is honoured first (mt-admin passes the
 # runtime it just built with, so the smoke can never probe a different
@@ -39,7 +39,11 @@
 set -eu
 
 ssh_probe='set -e; command -v ssh'
-probe='set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'
+# mt-admin supplies the selected revision's pin. Manual probes default to
+# this checkout's pin. Pass it as sh's $1 so it survives env -i as data.
+go_version="${3-1.27.5}"
+# shellcheck disable=SC2016 # The task shell expands the probe's variables.
+probe='set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go${1} linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'
 
 if [ -n "${CONTAINER_RT:-}" ]; then
   runtime="${CONTAINER_RT}"
@@ -86,21 +90,21 @@ case "${mode}" in
   image)
     ref="${2:-lunarwing-worker-pebble:latest}"
     run_leg "task-shell spawn mode (/bin/sh -lc, image env) on image ${ref}" \
-      "${runtime}" run --rm --pull=never --network=none --entrypoint /bin/sh "${ref}" -lc "${probe}"
+      "${runtime}" run --rm --pull=never --network=none --entrypoint /bin/sh "${ref}" -lc "${probe}" sh "$go_version"
     run_leg "sanitised shell (env -i /bin/sh -c) on image ${ref}" \
-      "${runtime}" run --rm --pull=never --network=none --entrypoint env "${ref}" -i /bin/sh -c "${probe}"
+      "${runtime}" run --rm --pull=never --network=none --entrypoint env "${ref}" -i /bin/sh -c "${probe}" sh "$go_version"
     ;;
   container)
     name="${2:?usage: smoke-task-shell-toolchain.sh container <name>}"
     run_leg "ssh client in container ${name}" \
       "${runtime}" exec "${name}" /bin/sh -lc "${ssh_probe}"
     run_leg "task-shell spawn mode (/bin/sh -lc, image env) in container ${name}" \
-      "${runtime}" exec "${name}" /bin/sh -lc "${probe}"
+      "${runtime}" exec "${name}" /bin/sh -lc "${probe}" sh "$go_version"
     run_leg "sanitised shell (env -i /bin/sh -c) in container ${name}" \
-      "${runtime}" exec "${name}" env -i /bin/sh -c "${probe}"
+      "${runtime}" exec "${name}" env -i /bin/sh -c "${probe}" sh "$go_version"
     ;;
   *)
-    echo "usage: smoke-task-shell-toolchain.sh [ssh <ref> | image [ref] | container <name>]" >&2
+    echo "usage: smoke-task-shell-toolchain.sh [ssh <ref> | image [ref [go-version]] | container <name> [go-version]]" >&2
     exit 2
     ;;
 esac
