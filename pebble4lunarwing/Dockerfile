@@ -85,12 +85,20 @@ RUN git -C /build/pebble apply --check /tmp/wi1327-merge-tool-results.patch && \
 # RawValue-from-Map validation skip and RUSTSEC-2026-0650 stack overflow via
 # "$serde_json::private::RawValue"; both patched in 1.0.157, same dependency
 # set, so only its version/checksum lines change).
+# 2027-01-02 (WI#1358): tokio 1.53.3 -> 1.53.5 (newest patch on the 1.53 LTS
+# line), rustls 0.23.46 -> 0.23.49 and hyper 1.10.1 -> 1.13.1. tokio and rustls
+# keep their dependency sets, so only their version/checksum lines change.
+# hyper 1.13.1 activates futures-channel only behind its client/server
+# features, which this lock does not resolve, so hyper's record loses that one
+# edge; its raised `want ^0.3.2` requirement moves want 0.3.1 -> 0.3.2. Those
+# two names join the verifier allowlist for this refresh; no other record
+# changes and h2 stays absent (the http2 feature is off).
 # The build fails if the checked-out lock or the pinned digest drift from the
 # reviewed inputs, keeping the locked/reproducible-build guarantee.
 COPY pebble4lunarwing/upstream/Cargo.lock /tmp/pebble-upstream-Cargo.lock
 COPY pebble4lunarwing/scripts/verify_upstream_lock.py /tmp/verify-pebble-lock.py
 # Canonical reviewed pin also covers mt-admin, Compose and plain docker builds.
-ARG PEBBLE_LOCK_SHA256=34e34b8e0284bcc0e38e6b6a01597dcc86441d1e00f435f42f101c03070fb1d6
+ARG PEBBLE_LOCK_SHA256=692e316d64383df854412f15c566dc27bf2e342e6b18e26dadcf75666dba5388
 RUN python3 /tmp/verify-pebble-lock.py pebble/Cargo.lock \
     /tmp/pebble-upstream-Cargo.lock "${PEBBLE_LOCK_SHA256}"
 # WI#1327 (BNQ-2): gate the release build on the focused converter tests so
