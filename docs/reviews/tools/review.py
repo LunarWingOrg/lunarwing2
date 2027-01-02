@@ -366,14 +366,19 @@ def idle_gate(api, args, state):
     return todo, warnings
 
 
+def parse_iso(text):
+    """An ISO 8601 time as an aware UTC datetime; a bare time is read as UTC."""
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        die(f"not an ISO 8601 time: {text!r}")
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 def idle_deadline(args, now):
     """The end of the timebox: the active deadline when one is given, else now + --minutes."""
     if args.until:
-        try:
-            moment = datetime.fromisoformat(args.until.replace("Z", "+00:00"))
-        except ValueError:
-            die(f"--until is not an ISO 8601 time: {args.until!r}")
-        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        return parse_iso(args.until)
     if args.minutes <= 0:
         die("--minutes must be a positive number of minutes")
     return now + timedelta(minutes=args.minutes)
@@ -413,7 +418,7 @@ def close_phase(args, state):
     entry["outcome"] = args.close.strip()
     if args.item:
         entry["items"] = list(args.item)
-    late = int((closed - datetime.fromisoformat(entry["deadline"])).total_seconds() // 60)
+    late = int((closed - parse_iso(entry["deadline"])).total_seconds() // 60)
     if late > 0:
         entry["late_minutes"] = late
     save_state(args.state, state)

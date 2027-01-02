@@ -4,6 +4,10 @@ The helper is what a review run reads first, on whatever harness runs it. Three
 things failed silently before and are pinned here: a default target that is a
 release behind, a fresh checkout without a state file, and a prefix sequence
 that ended at ZZ.
+
+WI#1345 adds the idle-time phase and the inventory boundary in front of it
+(WI#1348): an eligible MR or a sibling target on a later page must never read
+as an empty queue.
 """
 
 import argparse
@@ -20,6 +24,7 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOL = ROOT / "docs" / "reviews" / "tools" / "review.py"
+TARGET = "rel/1.0"
 
 
 def load_tool():
@@ -37,6 +42,65 @@ def run_tool(*args):
         [sys.executable, str(TOOL), *args], capture_output=True, text=True, timeout=60, check=False,
         env={"PATH": "/usr/bin:/bin:/usr/local/bin"},
     )
+
+
+def mr(iid, target="master", draft=False):
+    return {"iid": iid, "target_branch": target, "draft": draft, "source_branch": f"agent/wi{iid}",
+            "title": f"WI #{iid}: x", "author": {"username": "agent"},
+            "updated_at": "2026-11-17T00:00:00Z"}
+
+
+def paged_api(rows, fail_page=None):
+    """A stand-in for review.py's Api that serves `rows` page by page, as GitLab does.
+
+    A full page means "there may be more"; `fail_page` makes that page fail the way
+    review.py's own `die` fails, so nothing downstream ever sees a partial list.
+    """
+
+    class FakeApi:
+        def __init__(self, url, project):
+            self.pages = []
+
+        def branch_commit(self, name):
+            dates = {TARGET: "2026-11-16T00:00:00+00:00", "master": "2026-11-17T00:00:00+00:00"}
+            return {"id": "a" * 40, "committed_date": dates.get(name, "2026-11-17T00:00:00+00:00")}
+
+        def get(self, path, **params):
+            if path != "/merge_requests":
+                return {"iid": int(path.rsplit("/", 1)[1]), "sha": "b" * 40,
+                        "detailed_merge_status": "mergeable", "head_pipeline": None}
+            page, per_page = params.get("page", 1), params.get("per_page", 20)
+            self.pages.append(page)
+            if page == fail_page:
+                sys.exit(1)
+            return rows[(page - 1) * per_page:page * per_page]
+
+    return FakeApi
+
+
+def write_state(path, **extra):
+    state = {"last_run": 898, "next_prefix": "AA", "mrs": {}, "runs": [],
+             "target_heads": {}, "previous_reports": []}
+    state.update(extra)
+    pathlib.Path(path).write_text(json.dumps(state))
+    return state
+
+
+def call(tool, func, api, state, **options):
+    """Run one subcommand in process against `api`; return (exit code, stdout, stderr)."""
+    defaults = {"url": "https://example.invalid", "project": "p/p", "state": str(state),
+                "target": TARGET, "json": False, "minutes": 15, "until": None, "scope": None,
+                "close": None, "item": None}
+    args = argparse.Namespace(**{**defaults, **options})
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    with mock.patch.object(tool, "Api", api):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                func(args)
+            except SystemExit as exit_code:
+                code = exit_code.code
+    return code, out.getvalue(), err.getvalue()
 
 
 @unittest.skipUnless(TOOL.is_file(), "docs/reviews/tools/review.py is not in this tree (a partial export)")
@@ -226,6 +290,120 @@ class ReviewToolTests(unittest.TestCase):
             self.assertEqual(result["target_heads"], {"run1": "a0e1d43b9"})
             again = run_tool("--state", str(state), "merge-state", str(fragment))
             self.assertEqual(again.returncode, 3, again.stdout)
+
+    # ------------------------------------------------------------ WI#1345 / WI#1348
+
+    def test_status_reads_an_eligible_mr_from_a_second_page(self):
+        # 100 MRs against master fill page one; the only in-scope MR and the only
+        # sibling-target MR sit on page two.
+        rows = [mr(i) for i in range(1, 101)] + [mr(101, TARGET), mr(102, "rel/0.9")]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
+            self.assertEqual(code, 0, out)
+            self.assertIn("to review: !101", out)
+            self.assertIn("1 open non-draft MR(s) target rel/0.9", out)
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state, json=True)
+            self.assertEqual([r["iid"] for r in json.loads(out)["mrs"]], [101])
+            self.assertEqual(len(json.loads(out)["warnings"]), 1)
+
+    def test_an_exactly_full_page_stops_without_a_second_request(self):
+        rows = [mr(i) for i in range(1, 101)]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
+            self.assertEqual(code, 0, out)
+            self.assertIn("to review: none  (open against target: 0)", out)
+
+    def test_a_failed_later_page_never_authorizes_an_empty_queue(self):
+        rows = [mr(i) for i in range(1, 201)]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            for command in (self.tool.cmd_status, self.tool.cmd_idle):
+                with self.subTest(command=command.__name__):
+                    code, out, _ = call(self.tool, command, paged_api(rows, fail_page=2), state)
+                    self.assertEqual(code, 1, out)
+                    self.assertNotIn("to review", out)
+                    self.assertFalse(json.loads(state.read_text()).get("idle"))
+
+    def test_idle_refuses_while_an_mr_is_new_or_changed(self):
+        rows = [mr(7, TARGET)]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, _, err = call(self.tool, self.tool.cmd_idle, paged_api(rows), state)
+            self.assertEqual(code, 3, err)
+            self.assertIn("!7 is NEW or CHANGED", err)
+            self.assertNotIn("idle", json.loads(state.read_text()))
+            # The same MR with its reviewed head recorded is UNCHANGED: the gate opens.
+            write_state(state, mrs={"7": {"head_sha": "b" * 40}})
+            code, out, err = call(self.tool, self.tool.cmd_idle, paged_api(rows), state)
+            self.assertEqual(code, 0, err)
+            self.assertIn("idle phase open: tooling", out)
+
+    def test_idle_refuses_on_a_warning(self):
+        rows = [mr(1), mr(2, "rel/0.9")]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, _, err = call(self.tool, self.tool.cmd_idle, paged_api(rows), state)
+            self.assertEqual(code, 3, err)
+            self.assertIn("inventory is not trustworthy", err)
+            self.assertIn("rel/0.9", err)
+
+    def test_idle_opens_a_bounded_phase_and_close_records_the_outcome(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, out, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state,
+                                  scope="docs", minutes=20)
+            self.assertEqual(code, 0, err)
+            for expected in ("idle phase open: docs", "scope:", "bounds: read-only", "done:",
+                             "output:", "deadline"):
+                self.assertIn(expected, out)
+            opened = json.loads(state.read_text())["idle"]
+            self.assertEqual(len(opened), 1)
+            self.assertEqual((opened[0]["scope"], opened[0]["run"]), ("docs", 899))
+            self.assertGreater(opened[0]["deadline"], opened[0]["start"])
+            # A second phase while one is open is refused: one phase at a time.
+            code, _, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state)
+            self.assertEqual(code, 3, err)
+            self.assertIn("already open", err)
+            # Closing records the outcome and the items it touched.
+            code, out, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state,
+                                  close="quiet check, nothing found", item=[1345])
+            self.assertEqual(code, 0, err)
+            closed = json.loads(state.read_text())["idle"][0]
+            self.assertEqual(closed["outcome"], "quiet check, nothing found")
+            self.assertEqual(closed["items"], [1345])
+            self.assertIn("closed_at", closed)
+            self.assertIn("idle phase closed: docs", out)
+
+    def test_idle_rotates_scopes_and_honours_the_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            api = paged_api([])
+            seen = []
+            for _ in range(len(self.tool.IDLE_SCOPES) + 1):
+                code, out, err = call(self.tool, self.tool.cmd_idle, api, state)
+                self.assertEqual(code, 0, err)
+                seen.append(json.loads(state.read_text())["idle"][-1]["scope"])
+                call(self.tool, self.tool.cmd_idle, api, state, close="quiet")
+            self.assertEqual(seen[:len(self.tool.IDLE_SCOPES)], list(self.tool.IDLE_SCOPES))
+            self.assertEqual(seen[-1], list(self.tool.IDLE_SCOPES)[0])
+            for bad in ({"minutes": 0}, {"until": "soon"}):
+                with self.subTest(bad=bad):
+                    code, _, err = call(self.tool, self.tool.cmd_idle, api, state, **bad)
+                    self.assertEqual(code, 1, err)
+            # A refused phase is not recorded, so there is nothing to close.
+            self.assertEqual(len(json.loads(state.read_text())["idle"]), len(seen))
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close="x")
+            self.assertEqual(code, 3, err)
+            self.assertIn("no idle phase is open", err)
 
 
 if __name__ == "__main__":
