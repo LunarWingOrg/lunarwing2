@@ -11,6 +11,12 @@ Subcommands:
   prefix [N]             print the next N review prefixes (does not consume them)
   idle                   bounded idle-time prodding phase when the queue is empty (runbook 4.7)
   idle --close OUTCOME   close the run's open idle phase and record what it produced
+                         (--phase ID names the phase: a late result never closes a newer one)
+
+`status` is read-only and hands the common loop its next action before it waits:
+the scope, the concrete question, where to start, the capped deadline and when the
+next check is due. `--cutoff` (or $REVIEW_CUTOFF) is the run's active cutoff: every
+idle phase ends at the earlier of its own timebox and that cutoff.
 
 Only the Python standard library is used. GitLab access needs GITLAB_TOKEN, or
 GITLAB_TOKEN_FILE naming a file that holds the token (a bare token or a KEY=value line).
@@ -21,6 +27,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -315,6 +322,26 @@ def review_rows(api, known, target, open_mrs):
     return rows, other
 
 
+def status_offer(args, state, todo, warnings, idle_open, now):
+    """The next action the common loop takes before it waits, or None when the review comes first.
+
+    `status` stays read-only: it hands out the bounded quiet check the way it hands out
+    the to-review list, and the runner opens it with `idle` (runbook 4.7). A live open
+    phase is already the next action and is printed as such; an expired one is recorded
+    as expired by the next `idle`, so the offer stays open.
+    """
+    if todo or warnings or (idle_open and not phase_expired(idle_open, now)):
+        return None
+    cutoff = idle_cutoff(args)
+    if cutoff is not None and cutoff <= now:
+        return None
+    minutes = IDLE_OFFER_MINUTES
+    if cutoff is not None:
+        minutes = max(1, min(minutes, int((cutoff - now).total_seconds() // 60)))
+    return idle_offer(next_scope(state.get("idle") or []), now,
+                      now + timedelta(minutes=minutes), cutoff)
+
+
 def cmd_status(args):
     api = Api(args.url, args.project)
     state = load_state(args.state, missing_ok=True)
@@ -329,12 +356,24 @@ def cmd_status(args):
     if state_missing:
         warnings.append(f"state file not found ({args.state}): every open MR shows as NEW; "
                         "create it with `review.py init` before the first run")
+    todo = [r["iid"] for r in rows if r["status"] != "UNCHANGED"]
+    now = datetime.now(timezone.utc)
+    idle_open = open_idle(state)
+    expired = bool(idle_open) and phase_expired(idle_open, now)
+    if expired:
+        warnings.append(f"idle phase {idle_open.get('id', '-')} ({idle_open.get('scope')}) passed its "
+                        f"deadline {idle_open.get('deadline')} without being closed: close it with "
+                        f"`review.py idle --close \"expired: nothing recorded\"`, or let the next `idle` "
+                        "record it as expired")
+    offer = status_offer(args, state, todo, warnings, idle_open, now)
 
     if args.json:
         print(json.dumps({"checked_at": now_iso(), "target": args.target, "heads": heads,
                           "last_run": state.get("last_run"), "next_prefix": state.get("next_prefix"),
                           "warnings": warnings,
-                          "idle": open_idle(state),
+                          "idle": idle_open,
+                          "idle_expired": expired,
+                          "next_action": offer,
                           "mrs": rows,
                           "out_of_scope": [{"iid": int(m["iid"]), "target": m["target_branch"],
                                             "source": m["source_branch"], "draft": bool(m.get("draft"))}
@@ -343,10 +382,10 @@ def cmd_status(args):
 
     print(f"{now_iso()}  state: last_run={state.get('last_run')} next_prefix={state.get('next_prefix')}")
     print(f"target {args.target} {short(heads[args.target])}   master {short(heads['master'])}")
-    idle_open = open_idle(state)
     if idle_open:
-        print(f"idle phase open: {idle_open.get('scope')} (started {idle_open.get('start')}, "
-              f"deadline {idle_open.get('deadline')}); close it with `review.py idle --close \"...\"`")
+        print(f"idle phase open: {idle_open.get('scope')} (phase {idle_open.get('id', '-')}, started "
+              f"{idle_open.get('start')}, deadline {idle_open.get('deadline')}); close it with "
+              f"`review.py idle --close \"...\" --phase {idle_open.get('id', '-')}`")
     for warning in warnings:
         print(f"WARNING: {warning}")
     print(f"{'IID':<6}{'STATUS':<11}{'HEAD':<11}{'KNOWN':<11}{'PFX':<5}{'RUN':<5}{'MERGE':<13}{'PIPELINE':<16}{'AUTHOR':<12}SOURCE | TITLE")
@@ -355,7 +394,6 @@ def cmd_status(args):
         print(f"{r['iid']:<6}{r['status']:<11}{short(r['head']):<11}{short(r['known_head']) or '-':<11}"
               f"{r['prefix'] or '-':<5}{r['posted_run'] or '-':<5}{r['merge_status'] or '-':<13}"
               f"{pipe:<16}{r['author']:<12}{r['source']} | {r['title'][:60]}")
-    todo = [r["iid"] for r in rows if r["status"] != "UNCHANGED"]
     print(f"to review: {', '.join('!' + str(i) for i in todo) or 'none'}  (open against target: {len(rows)})")
     if other:
         desc = []
@@ -364,6 +402,8 @@ def cmd_status(args):
             tag += " inttest" if m["source_branch"].startswith("sweetiebot/test-") else ""
             desc.append(f"!{m['iid']} -> {m['target_branch']} ({m['source_branch']}{tag})")
         print("out of scope: " + "; ".join(desc))
+    if offer:
+        print_idle_offer(offer)
 
 
 # ---------------------------------------------------------------- idle-time phase
@@ -384,6 +424,37 @@ IDLE_SCOPES = {
            "owns, an infrastructure failure the runbook does not name"),
 }
 
+# The idle offer: the same task in the shape a review gets, plus the concrete question
+# and the starting reference the common loop needs to begin without being told to.
+# (question, starting reference, what a quiet check has to name as its evidence)
+IDLE_PROMPTS = {
+    "tooling": ("Which statement of the runbook does the tree at the target's head contradict?",
+                "docs/reviews/REVIEW-RUNBOOK.md 4.1-4.7, read against docs/reviews/tools/review.py",
+                "the file:line of every 4.x step you checked"),
+    "docs": ("Which tracked document outside docs/reviews names a command or a link that does not "
+             "resolve at the target's head?",
+             "the docs/ files touched by the last ten commits of the target",
+             "the documents and the commands you checked"),
+    "items": ("Which open work item states a premise that no longer holds at the target's head, or "
+              "an acceptance box that is already met?",
+              "GET /issues?state=opened&per_page=100, newest first",
+              "the work item numbers you read"),
+    "ci": ("Is there a standing red on the target or on master that no open work item owns?",
+           "GET /pipelines?ref=<target>&per_page=20 and the same for master",
+           "the pipeline ids you read"),
+}
+
+# How long the loop waits before the next quiet check, the check `status` offers, and the
+# longest timebox any single phase may take.
+IDLE_CADENCE_MINUTES = 20
+IDLE_OFFER_MINUTES = 15
+IDLE_MAX_MINUTES = 30
+
+# What a closed phase's outcome must carry: a source reference (file:line, a work item,
+# a pipeline id, a URL) or the word a model writes for a check that found nothing.
+EVIDENCE = re.compile(r"(\w+\.\w+:\d+|#\d+|\b\d{4,}\b|https?://|quiet|nothing found|no finding)",
+                      re.IGNORECASE)
+
 
 def open_idle(state):
     """The open idle phase of the run, or None. A phase is open until it has a `closed_at`."""
@@ -391,6 +462,89 @@ def open_idle(state):
         if isinstance(entry, dict) and not entry.get("closed_at"):
             return entry
     return None
+
+
+def phase_expired(entry, now):
+    """True when an open phase's deadline has passed: the timebox is enforced, not advisory.
+
+    `open_idle` looks at `closed_at` alone, so a phase nobody closed used to block every
+    later idle check until someone closed it by hand.
+    """
+    deadline = to_utc(entry.get("deadline"))
+    return deadline is not None and deadline <= now
+
+
+def next_scope(phases):
+    """The scope the rotation hands out next: it follows the phases already recorded."""
+    return list(IDLE_SCOPES)[len(phases) % len(IDLE_SCOPES)]
+
+
+def idle_cutoff(args):
+    """The run's active cutoff as a datetime, or None when the run names none."""
+    text = getattr(args, "cutoff", None) or os.environ.get("REVIEW_CUTOFF", "").strip()
+    if not text:
+        return None
+    cutoff = to_utc(text)
+    if cutoff is None:
+        die(f"not an ISO 8601 time: {text!r} (pass --cutoff or unset REVIEW_CUTOFF)")
+    return cutoff.replace(microsecond=0)
+
+
+def idle_deadline(args, now, cutoff=None):
+    """The end of the timebox: the earliest of --until, --minutes, the ceiling and the cutoff.
+
+    A check that ignored the cutoff took the whole remaining window (a 208-minute task
+    in the run-898 fixture); the ceiling keeps every check short enough to yield to an MR.
+    """
+    cap = now + timedelta(minutes=IDLE_MAX_MINUTES)
+    if cutoff is not None:
+        cap = min(cap, cutoff)
+    if args.until is not None:
+        # Compare at the same precision as the deadline stored by iso().
+        deadline = parse_iso(args.until).replace(microsecond=0)
+        if deadline <= now:
+            die("--until must still be in the future when the idle phase opens", 3)
+        return min(deadline, cap)
+    if args.minutes <= 0:
+        die("--minutes must be a positive number of minutes")
+    return min(now + timedelta(minutes=args.minutes), cap)
+
+
+def idle_offer(scope, now, deadline, cutoff):
+    """The next action the common loop takes before it waits: one bounded quiet check."""
+    question, start, evidence = IDLE_PROMPTS[scope]
+    next_due = deadline + timedelta(minutes=IDLE_CADENCE_MINUTES)
+    if cutoff is not None:
+        next_due = min(next_due, cutoff)
+    return {
+        "action": "review.py idle",
+        "scope": scope,
+        "question": question,
+        "start": start,
+        "minutes": max(1, int((deadline - now).total_seconds() // 60)),
+        "deadline": iso(deadline),
+        "cutoff": iso(cutoff) if cutoff else None,
+        "evidence": evidence,
+        "next_due": iso(next_due),
+    }
+
+
+def offer_command(offer):
+    """The command that opens the offered phase; --cutoff is a global option."""
+    command = f"{offer['action']} --minutes {offer['minutes']} --scope {offer['scope']}"
+    return f"review.py --cutoff {offer['cutoff']} idle --minutes {offer['minutes']} " \
+           f"--scope {offer['scope']}" if offer["cutoff"] else command
+
+
+def print_idle_offer(offer):
+    print(f"next action: {offer_command(offer)}   (open it before waiting; a watcher alert or a "
+          "NEW/CHANGED MR preempts it at once)")
+    print(f"question: {offer['question']}")
+    print(f"start: {offer['start']}")
+    print(f"bounds: read-only; stop at {offer['deadline']}, the earlier of the timebox and the cutoff")
+    print(f"done: one finding at the target's head written where it belongs, or a quiet check naming "
+          f"{offer['evidence']}; close it with `review.py idle --close \"<outcome>\"`")
+    print(f"next check due: {offer['next_due']} (not sooner: do not repeat on every poll)")
 
 
 def idle_gate(api, args, state):
@@ -407,38 +561,42 @@ def idle_gate(api, args, state):
     return todo, warnings
 
 
-def parse_iso(text):
-    """An ISO 8601 time as an aware UTC datetime; a bare time is read as UTC."""
+def to_utc(text):
+    """An ISO 8601 time as an aware UTC datetime, or None when it is not one.
+
+    A bare time is read as UTC. Values read from the ledger go through this, so a
+    hand-edited state file cannot make a read-only command exit.
+    """
     try:
         moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return moment.astimezone(timezone.utc) if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
     except (AttributeError, ValueError, OverflowError):
+        return None
+    return moment.astimezone(timezone.utc) if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def parse_iso(text):
+    """An ISO 8601 time as an aware UTC datetime; a bare time is read as UTC."""
+    moment = to_utc(text)
+    if moment is None:
         die(f"not an ISO 8601 time: {text!r}")
-
-
-def idle_deadline(args, now):
-    """The end of the timebox: the active deadline when one is given, else now + --minutes."""
-    if args.until is not None:
-        # Compare at the same precision as the deadline stored by iso().
-        deadline = parse_iso(args.until).replace(microsecond=0)
-        if deadline <= now:
-            die("--until must still be in the future when the idle phase opens", 3)
-        return deadline
-    if args.minutes <= 0:
-        die("--minutes must be a positive number of minutes")
-    return now + timedelta(minutes=args.minutes)
+    return moment
 
 
 def print_idle_task(entry):
-    print(f"idle phase open: {entry['scope']}  run {entry['run']}  {entry['start']} -> {entry['deadline']}")
+    question, start, evidence = IDLE_PROMPTS[entry["scope"]]
+    print(f"idle phase open: {entry['scope']}  run {entry['run']}  phase {entry['id']}  "
+          f"{entry['start']} -> {entry['deadline']}")
     print(f"scope: {IDLE_SCOPES[entry['scope']]}")
+    print(f"question: {question}")
+    print(f"start: {start}")
     print("bounds: read-only; no MR head is checked out in the shared checkout, no cargo, no merge, "
           "no close, no tick. Stop at the deadline, and stop at once on a watcher alert or on a "
           "`status` that shows NEW or CHANGED: the review comes first.")
-    print("done: one finding measured at the target's head and written where it belongs, or a quiet check")
+    print(f"done: one finding measured at the target's head and written where it belongs, or a quiet "
+          f"check naming {evidence}")
     print("output: a comment on the existing work item, a new work item (4.6 filing rules), or the run "
-          "report when the check is quiet. Then close the phase: "
-          "`review.py idle --close \"<what happened>\" [--item N]`")
+          "report when the check is quiet. Then close the phase: `review.py idle --close \"<what "
+          f"happened>\" [--item N] --phase {entry['id']}`")
 
 
 def idle_inputs(state):
@@ -448,6 +606,31 @@ def idle_inputs(state):
     return state.get("last_run", 0), reviewed, state.get("idle", [])
 
 
+def phase_ids(phases):
+    """The ids already handed out, so a new phase never reuses one."""
+    return {entry.get("id") for entry in phases if isinstance(entry, dict)}
+
+
+def new_phase_id(phases, now):
+    """An id unique in the ledger: two phases can start in the same second (run 898)."""
+    base = "idle-" + now.strftime("%Y%m%dT%H%M%SZ")
+    if base not in phase_ids(phases):
+        return base
+    serial = 2
+    while f"{base}-{serial}" in phase_ids(phases):
+        serial += 1
+    return f"{base}-{serial}"
+
+
+def expire_stale(phases, now):
+    """Record what happened to phases nobody closed: the deadline is enforced, not advisory."""
+    for entry in phases:
+        if isinstance(entry, dict) and not entry.get("closed_at") and phase_expired(entry, now):
+            entry["closed_at"] = entry["deadline"]
+            entry["outcome"] = "expired: the deadline passed without a close"
+            entry["expired"] = True
+
+
 def open_phase(args, snapshot):
     with edit_state(args.state) as state:
         if idle_inputs(state) != idle_inputs(snapshot):
@@ -455,30 +638,72 @@ def open_phase(args, snapshot):
         phases = state.setdefault("idle", [])
         if not isinstance(phases, list):
             die("the state file's `idle` is not a list; fix it by hand (7.1)")
-        scope = args.scope or list(IDLE_SCOPES)[len(phases) % len(IDLE_SCOPES)]
         now = datetime.now(timezone.utc)
-        entry = {"run": state.get("last_run", 0) + 1, "scope": scope,
-                 "start": iso(now), "deadline": iso(idle_deadline(args, now))}
+        cutoff = idle_cutoff(args)
+        if cutoff is not None and cutoff <= now:
+            die("the active cutoff has passed: the run is over; nothing to open (4.5)", 3)
+        expire_stale(phases, now)
+        scope = args.scope or next_scope(phases)
+        entry = {"id": new_phase_id(phases, now), "run": state.get("last_run", 0) + 1, "scope": scope,
+                 "start": iso(now), "deadline": iso(idle_deadline(args, now, cutoff))}
+        if cutoff is not None:
+            entry["cutoff"] = iso(cutoff)
         phases.append(entry)
     print_idle_task(entry)
 
 
+def close_outcome(args):
+    """What the phase produced. An outcome has to be evidenced, or the close is refused."""
+    outcome = args.close.strip()
+    if not outcome:
+        die("--close needs what happened; a quiet check is an outcome")
+    if args.item or EVIDENCE.search(outcome):
+        return outcome
+    die("the outcome names no source: give a file:line, a #work item, a pipeline id, a URL, "
+        "--item N, or say `quiet`/`nothing found` and what was checked", 3)
+
+
+def close_target(state, args):
+    """The phase this close belongs to, decided under the writer lock.
+
+    A late result of an older phase must not close a newer one (run 898: a `tooling`
+    close delivered after `docs` opened was assigned to `docs`). With --phase the ids
+    must match; without it, the ledger must hold exactly one open phase.
+    """
+    phases = [entry for entry in state.get("idle") or [] if isinstance(entry, dict)]
+    wanted = getattr(args, "phase", None)
+    if wanted is None:
+        live = [entry for entry in phases if not entry.get("closed_at")]
+        if len(live) > 1:
+            die("more than one idle phase is open: name the one to close with --phase", 3)
+        if live:
+            return live[0]
+        die("no idle phase is open: nothing to close", 3)
+    for entry in phases:
+        if entry.get("id") != wanted:
+            continue
+        if not entry.get("closed_at") or entry.get("expired"):
+            return entry
+        die(f"phase {wanted} was closed at {entry['closed_at']}: a late result never replaces it", 3)
+    die(f"no idle phase has the id {wanted}: nothing to close", 3)
+
+
 def close_phase(args):
     with edit_state(args.state) as state:
-        entry = open_idle(state)
-        if not entry:
-            die("no idle phase is open: nothing to close", 3)
-        if not args.close.strip():
-            die("--close needs what happened; a quiet check is an outcome")
+        entry = close_target(state, args)
+        outcome = close_outcome(args)
         closed = datetime.now(timezone.utc)
         entry["closed_at"] = iso(closed)
-        entry["outcome"] = args.close.strip()
+        entry["outcome"] = outcome
+        entry.pop("expired", None)
         if args.item:
             entry["items"] = list(args.item)
-        late = int((closed - parse_iso(entry["deadline"])).total_seconds() // 60)
+        deadline = to_utc(entry.get("deadline"))
+        late = int((closed - deadline).total_seconds() // 60) if deadline else 0
         if late > 0:
             entry["late_minutes"] = late
-    print(f"idle phase closed: {entry['scope']} {entry['start']} -> {entry['closed_at']}"
+    print(f"idle phase closed: {entry['scope']} phase {entry.get('id', '-')} "
+          f"{entry['start']} -> {entry['closed_at']}"
           + (f" ({late} min past the deadline)" if late > 0 else "")
           + (f"  items: {entry['items']}" if args.item else "")
           + f"\noutcome: {entry['outcome']}")
@@ -490,9 +715,10 @@ def cmd_idle(args):
         return
     state = load_state(args.state)
     current = open_idle(state)
-    if current:
-        die(f"an idle phase is already open ({current['scope']}, started {current['start']}, deadline "
-            f"{current['deadline']}): close it with `idle --close \"<what happened>\"` first", 3)
+    if current and not phase_expired(current, datetime.now(timezone.utc)):
+        die(f"an idle phase is already open ({current['scope']}, phase {current.get('id', '-')}, "
+            f"started {current['start']}, deadline {current['deadline']}): close it with "
+            f"`idle --close \"<what happened>\" --phase {current.get('id', '-')}` first", 3)
     todo, warnings = idle_gate(Api(args.url, args.project), args, state)
     if todo:
         die("the queue is not empty: " + ", ".join(f"!{iid}" for iid in todo)
@@ -620,6 +846,8 @@ def main():
     parser.add_argument("--url", default=URL_DEFAULT, help="GitLab base URL ($GITLAB_URL)")
     parser.add_argument("--project", default=PROJECT_DEFAULT, help="project path ($GITLAB_PROJECT)")
     parser.add_argument("--target", default=TARGET_DEFAULT, help="review target branch ($REVIEW_TARGET)")
+    parser.add_argument("--cutoff", help="the run's active cutoff, ISO 8601 ($REVIEW_CUTOFF): "
+                                         "no idle phase or next check is offered past it")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("init", help="create an empty state file; refuses when one exists")
@@ -665,6 +893,8 @@ def main():
     p.add_argument("--until", help="future ISO 8601 deadline (default zone UTC); overrides --minutes")
     p.add_argument("--scope", choices=sorted(IDLE_SCOPES), help="what to prod (default: the rotation)")
     p.add_argument("--close", metavar="OUTCOME", help="close the open phase with what it produced")
+    p.add_argument("--phase", help="id of the phase to close (default: the only open one); "
+                                   "a late result of an older phase is refused")
     p.add_argument("--item", type=int, action="append", help="work item the phase touched (repeatable, with --close)")
     p.set_defaults(func=cmd_idle)
 
