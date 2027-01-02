@@ -1923,6 +1923,16 @@ def _locked_version_objects(entry: Entry, ecosystem: str) -> list[tuple[Version,
     return objects
 
 
+def _declared_requirements(entry: Entry, ecosystem: str) -> list[Requirement]:
+    """Parseable manifest ranges declared for this entry."""
+    parsed: list[Requirement] = []
+    for declaration in entry.declarations:
+        requirement = Requirement(declaration.get("requirement"), ecosystem)
+        if not requirement.parse_error:
+            parsed.append(requirement)
+    return parsed
+
+
 def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None:
     ecosystem = root.ecosystem
     published = _published_versions(answer, ecosystem)
@@ -1948,8 +1958,9 @@ def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None
         if answer.latest:
             entry.notes.append(f"the registry's newest answer is {answer.latest}")
         return
+    requirements = _declared_requirements(entry, ecosystem)
     entry.locked_analysis = [
-        _analyze_locked(ecosystem, version, item, published, answer)
+        _analyze_locked(ecosystem, version, item, published, answer, requirements)
         for version, item in locked_objects
     ]
     entry.ranges = _range_verdict(entry, ecosystem, published)
@@ -1962,7 +1973,7 @@ def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None
             "the declared range excludes the newest published release; "
             "reaching it needs a manifest change, not a lockfile update"
         )
-    entry.status = _entry_status(entry, ecosystem, published)
+    entry.status = _entry_status(entry)
 
 
 def _analyze_locked(
@@ -1971,44 +1982,57 @@ def _analyze_locked(
     item: dict,
     published: list[Version],
     answer: RegistryAnswer,
+    requirements: list[Requirement],
 ) -> dict:
-    compatible = [
-        version
-        for version in published
-        if version > locked and semver_compatible(locked, version)
-    ]
-    breaking = [
-        version
-        for version in published
-        if version > locked and not semver_compatible(locked, version)
-    ]
+    """Compare one locked version with everything the registry publishes.
+
+    A newer release counts as a *lockfile* update only when it stays inside
+    the locked version's compatibility track **and** a declared manifest range
+    admits it; anything else needs a manifest change first, so it is reported
+    as a breaking/manifest-range upgrade instead.
+    """
     newer = [version for version in published if version > locked]
+    lockfile_updates = [
+        version
+        for version in newer
+        if semver_compatible(locked, version) and _admits_any(requirements, version)
+    ]
+    manifest_upgrades = [version for version in newer if version not in lockfile_updates]
     analysis = {
         "version": item["version"],
         "lockfile": item["lockfile"],
         "source": item["source"],
         "source_kind": item["source_kind"],
         "yanked": item["version"] in answer.yanked,
-        "latest_compatible": compatible[-1].raw if compatible else None,
-        "latest_breaking": breaking[-1].raw if breaking else None,
+        "latest_compatible": lockfile_updates[-1].raw if lockfile_updates else None,
+        "latest_breaking": manifest_upgrades[-1].raw if manifest_upgrades else None,
         "latest_available": newer[-1].raw if newer else None,
-        "compatible_update": bool(compatible),
-        "breaking_upgrade": bool(breaking),
+        "compatible_update": bool(lockfile_updates),
+        "breaking_upgrade": bool(manifest_upgrades),
+        "in_declared_range": (
+            None if not requirements else _admits_any(requirements, lockfile_updates[-1])
+            if lockfile_updates
+            else None
+        ),
     }
     if analysis["yanked"]:
         analysis["note"] = "locked version is yanked upstream"
     return analysis
 
 
-def _entry_status(entry: Entry, ecosystem: str, published: list[Version]) -> str:
-    if not entry.locked:
-        return "unlocked-declaration"
+def _admits_any(requirements: list[Requirement], version: Version) -> bool:
+    if not requirements:
+        return True
+    return any(requirement.matches(version) is True for requirement in requirements)
+
+
+def _entry_status(entry: Entry) -> str:
     if not entry.locked_analysis:
-        return "unlocked-declaration"
-    if any(analysis["breaking_upgrade"] for analysis in entry.locked_analysis):
-        return "breaking-upgrade"
+        return "unlocked-declaration" if entry.declarations else "current"
     if any(analysis["compatible_update"] for analysis in entry.locked_analysis):
         return "compatible-update"
+    if any(analysis["breaking_upgrade"] for analysis in entry.locked_analysis):
+        return "breaking-upgrade"
     return "current"
 
 
@@ -2078,7 +2102,7 @@ def _apply_register(entries: list[Entry], register: list[dict], errors: list[dic
                     f"{rule['action']} by {rule['owner']} until {rule['recheck']} "
                     f"({rule['work_item']})"
                 )
-                entry.status = f"{rule['action']}ed" if rule["action"] == "defer" else "held"
+                entry.status = "deferred" if rule["action"] == "defer" else "held"
             elif rule["action"] == "exclude":
                 entry.notes.append(f"excluded by {rule['owner']} ({rule['work_item']})")
                 entry.status = "excluded"
@@ -2413,9 +2437,10 @@ def scan(
     ecosystems: Sequence[str] | None = None,
     root_filters: Sequence[str] | None = None,
     max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+    files: Iterable[str] | None = None,
 ) -> dict:
     """Discover, resolve and classify every root; returns the report."""
-    roots, gaps = discover_roots(repo_root)
+    roots, gaps = discover_roots(repo_root, files=files)
     roots = _filter_roots(roots, ecosystems, root_filters)
     entries: list[Entry] = []
     errors: list[dict] = []
