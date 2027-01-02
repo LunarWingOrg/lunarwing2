@@ -4,6 +4,10 @@ The helper is what a review run reads first, on whatever harness runs it. Three
 things failed silently before and are pinned here: a default target that is a
 release behind, a fresh checkout without a state file, and a prefix sequence
 that ended at ZZ.
+
+WI#1345 adds the idle-time phase and the inventory boundary in front of it
+(WI#1348): an eligible MR or a sibling target on a later page must never read
+as an empty queue.
 """
 
 import argparse
@@ -20,6 +24,7 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOL = ROOT / "docs" / "reviews" / "tools" / "review.py"
+TARGET = "rel/1.0"
 
 
 def load_tool():
@@ -37,6 +42,67 @@ def run_tool(*args):
         [sys.executable, str(TOOL), *args], capture_output=True, text=True, timeout=60, check=False,
         env={"PATH": "/usr/bin:/bin:/usr/local/bin"},
     )
+
+
+def mr(iid, target="master", draft=False):
+    return {"iid": iid, "target_branch": target, "draft": draft, "source_branch": f"agent/wi{iid}",
+            "title": f"WI #{iid}: x", "author": {"username": "agent"}, "sha": "b" * 40,
+            "updated_at": "2026-11-17T00:00:00Z"}
+
+
+def paged_api(rows, fail_page=None, on_page=None):
+    """A stand-in for review.py's Api that serves `rows` page by page, as GitLab does.
+
+    A full page means "there may be more"; `fail_page` makes that page fail the way
+    review.py's own `die` fails, so nothing downstream ever sees a partial list.
+    """
+
+    class FakeApi:
+        def __init__(self, url=None, project=None):
+            self.pages = []
+
+        def branch_commit(self, name):
+            dates = {TARGET: "2026-11-16T00:00:00+00:00", "master": "2026-11-17T00:00:00+00:00"}
+            return {"id": "a" * 40, "committed_date": dates.get(name, "2026-11-17T00:00:00+00:00")}
+
+        def get(self, path, **params):
+            if path != "/merge_requests":
+                return {"iid": int(path.rsplit("/", 1)[1]), "sha": "b" * 40,
+                        "detailed_merge_status": "mergeable", "head_pipeline": None}
+            page, per_page = params.get("page", 1), params.get("per_page", 20)
+            self.pages.append(page)
+            if page == fail_page:
+                sys.exit(1)
+            if on_page:
+                on_page(page)
+            return rows[(page - 1) * per_page:page * per_page]
+
+    return FakeApi
+
+
+def write_state(path, **extra):
+    state = {"last_run": 898, "next_prefix": "AA", "mrs": {}, "runs": [],
+             "target_heads": {}, "previous_reports": []}
+    state.update(extra)
+    pathlib.Path(path).write_text(json.dumps(state))
+    return state
+
+
+def call(tool, func, api, state, **options):
+    """Run one subcommand in process against `api`; return (exit code, stdout, stderr)."""
+    defaults = {"url": "https://example.invalid", "project": "p/p", "state": str(state),
+                "target": TARGET, "json": False, "minutes": 15, "until": None, "scope": None,
+                "close": None, "item": None}
+    args = argparse.Namespace(**{**defaults, **options})
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    with mock.patch.object(tool, "Api", api):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                func(args)
+            except SystemExit as exit_code:
+                code = exit_code.code
+    return code, out.getvalue(), err.getvalue()
 
 
 @unittest.skipUnless(TOOL.is_file(), "docs/reviews/tools/review.py is not in this tree (a partial export)")
@@ -226,6 +292,285 @@ class ReviewToolTests(unittest.TestCase):
             self.assertEqual(result["target_heads"], {"run1": "a0e1d43b9"})
             again = run_tool("--state", str(state), "merge-state", str(fragment))
             self.assertEqual(again.returncode, 3, again.stdout)
+
+    # ------------------------------------------------------------ WI#1345 / WI#1348
+
+    def test_an_mr_that_shifts_between_pages_is_counted_once(self):
+        # An insertion can push the last MR of a page onto the next page too.
+        pages = {1: [mr(1), mr(2)], 2: [mr(2), mr(3)], 3: [mr(4)]}
+
+        class ShiftingApi:
+            def __init__(self):
+                self.pages = []
+
+            def get(self, path, **params):
+                self.pages.append(params["page"])
+                return pages[params["page"]]
+
+        api = ShiftingApi()
+        self.assertEqual([m["iid"] for m in self.tool.open_mrs_all(api, per_page=2)], [1, 2, 3, 4])
+        self.assertEqual(api.pages, [1, 2, 3] * 2)
+        # A list that never ends is not an inventory: it fails instead of returning.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            self.tool.open_mrs_all(ShiftingApi(), per_page=2, max_pages=1)
+        self.assertEqual(raised.exception.code, 1)
+
+    def test_a_closure_can_pull_an_unread_mr_onto_the_previous_page(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            for command, as_json in ((self.tool.cmd_status, False), (self.tool.cmd_status, True),
+                                     (self.tool.cmd_idle, False)):
+                with self.subTest(command=command.__name__, json=as_json):
+                    original = write_state(state)
+                    rows = [mr(i) for i in range(101, 1, -1)] + [mr(1, TARGET)]
+
+                    def close_first(page):
+                        if page == 2 and rows[0]["iid"] == 101:
+                            rows.pop(0)  # !1 is now row 100; page two is empty.
+
+                    api = paged_api(rows, on_page=close_first)
+                    code, out, err = call(self.tool, command, api, state, json=as_json)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("inventory changed", err)
+                    self.assertEqual(out, "")
+                    self.assertEqual(json.loads(state.read_text()), original)
+                    # A fresh attempt on the stable list sees the still-open MR.
+                    code, out, err = call(self.tool, self.tool.cmd_idle, api, state)
+                    self.assertEqual(code, 3, out)
+                    self.assertIn("!1 is NEW or CHANGED", err)
+
+    def test_inventory_rechecks_target_draft_and_head_even_when_ids_match(self):
+        for change in ({"target_branch": TARGET}, {"draft": True}, {"work_in_progress": True},
+                       {"sha": "c" * 40}):
+            with self.subTest(change=change):
+                rows = [mr(1), mr(2)]
+
+                def change_first(page):
+                    if page == 2:
+                        rows[0].update(change)
+
+                api = paged_api(rows, on_page=change_first)()
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                    self.tool.open_mrs_all(api, per_page=1)
+                self.assertEqual(raised.exception.code, 1)
+
+    def test_status_reads_an_eligible_mr_from_a_second_page(self):
+        # 100 MRs against master fill page one; the only in-scope MR and the only
+        # sibling-target MR sit on page two.
+        rows = [mr(i) for i in range(1, 101)] + [mr(101, TARGET), mr(102, "rel/0.9")]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
+            self.assertEqual(code, 0, out)
+            self.assertIn("to review: !101", out)
+            self.assertIn("1 open non-draft MR(s) target rel/0.9", out)
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state, json=True)
+            self.assertEqual([r["iid"] for r in json.loads(out)["mrs"]], [101])
+            self.assertEqual(len(json.loads(out)["warnings"]), 1)
+
+    def test_a_full_page_requires_an_empty_second_page_on_each_pass(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            for count, expected in ((99, [1]), (100, [1, 2, 1, 2])):
+                with self.subTest(count=count):
+                    pages = []
+                    api = paged_api([mr(i) for i in range(1, count + 1)], on_page=pages.append)
+                    code, out, err = call(self.tool, self.tool.cmd_status, api, state)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("to review: none  (open against target: 0)", out)
+                    self.assertEqual(pages, expected)
+
+    def test_a_failed_later_page_never_authorizes_an_empty_queue(self):
+        rows = [mr(i) for i in range(1, 201)]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            for command, as_json in ((self.tool.cmd_status, False), (self.tool.cmd_status, True),
+                                     (self.tool.cmd_idle, False)):
+                with self.subTest(command=command.__name__, json=as_json):
+                    code, out, _ = call(self.tool, command, paged_api(rows, fail_page=2), state, json=as_json)
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(out, "")
+                    self.assertFalse(json.loads(state.read_text()).get("idle"))
+
+    def test_idle_preserves_a_ci_note_recorded_during_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state, mrs={"7": {"head_sha": "b" * 40, "posted_note_ids": [40]}})
+
+            def add_note(page):
+                self.tool.record_note(state, 7, 41, "2027-01-02T00:30:00Z")
+                self.tool.record_note(state, 8, 42, "2027-01-02T00:30:01Z")
+
+            api = paged_api([mr(7, TARGET)], on_page=add_note)
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state)
+            self.assertEqual(code, 0, err)
+            saved = json.loads(state.read_text())
+            self.assertEqual(saved["mrs"]["7"]["posted_note_ids"], [40, 41])
+            self.assertEqual(saved["mrs"]["8"]["posted_note_ids"], [42])
+            self.assertEqual(saved["idle"][0]["run"], 899)
+
+    def test_only_one_interleaved_idle_open_succeeds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+
+            def open_first(page):
+                code, _, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state, scope="docs")
+                self.assertEqual(code, 0, err)
+
+            api = paged_api([], on_page=open_first)
+            code, out, err = call(self.tool, self.tool.cmd_idle, api, state, scope="ci")
+            self.assertEqual(code, 3, err)
+            self.assertNotIn("idle phase open:", out)
+            self.assertEqual([p["scope"] for p in json.loads(state.read_text())["idle"]], ["docs"])
+
+    def test_idle_refuses_if_the_reviewed_head_or_run_changed_during_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            fragment = pathlib.Path(temporary) / "fragment.json"
+            fragment.write_text(json.dumps({"last_run": 899}))
+
+            def review_head(page):
+                self.tool.record_note(state, 7, 42, "2027-01-02T00:30:00Z", "c" * 40)
+
+            def merge_run(page):
+                code, _, err = call(self.tool, self.tool.cmd_merge_state, None, state,
+                                    fragment=fragment, force=False, dry_run=False)
+                self.assertEqual(code, 0, err)
+
+            for update in (review_head, merge_run):
+                with self.subTest(update=update.__name__):
+                    write_state(state, mrs={"7": {"head_sha": "b" * 40}})
+                    api = paged_api([mr(7, TARGET)], on_page=update)
+                    code, _, err = call(self.tool, self.tool.cmd_idle, api, state)
+                    self.assertEqual(code, 3, err)
+                    self.assertNotIn("idle", json.loads(state.read_text()))
+
+    def test_idle_refuses_while_an_mr_is_new_or_changed(self):
+        rows = [mr(7, TARGET)]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, _, err = call(self.tool, self.tool.cmd_idle, paged_api(rows), state)
+            self.assertEqual(code, 3, err)
+            self.assertIn("!7 is NEW or CHANGED", err)
+            self.assertNotIn("idle", json.loads(state.read_text()))
+            # The same MR with its reviewed head recorded is UNCHANGED: the gate opens.
+            write_state(state, mrs={"7": {"head_sha": "b" * 40}})
+            code, out, err = call(self.tool, self.tool.cmd_idle, paged_api(rows), state)
+            self.assertEqual(code, 0, err)
+            self.assertIn("idle phase open: tooling", out)
+
+    def test_status_surfaces_the_open_idle_phase(self):
+        rows = [mr(7, TARGET)]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state, mrs={"7": {"head_sha": "b" * 40}},
+                        idle=[{"run": 899, "scope": "items", "start": "2027-01-02T00:23:09Z",
+                               "deadline": "2027-01-02T00:43:09Z"}])
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
+            self.assertEqual(code, 0, out)
+            self.assertIn("idle phase open: items (started 2027-01-02T00:23:09Z, deadline 2027-01-02T00:43:09Z)", out)
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state, json=True)
+            self.assertEqual(json.loads(out)["idle"]["scope"], "items")
+            # A closed phase is history: status does not show it as open.
+            call(self.tool, self.tool.cmd_idle, paged_api(rows), state, close="quiet")
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
+            self.assertNotIn("idle phase open", out)
+            self.assertIsNone(json.loads(call(self.tool, self.tool.cmd_status, paged_api(rows), state,
+                                              json=True)[1])["idle"])
+
+    def test_idle_refuses_on_a_warning(self):
+        rows = [mr(1), mr(2, "rel/0.9")]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, _, err = call(self.tool, self.tool.cmd_idle, paged_api(rows), state)
+            self.assertEqual(code, 3, err)
+            self.assertIn("inventory is not trustworthy", err)
+            self.assertIn("rel/0.9", err)
+
+    def test_idle_opens_a_bounded_phase_and_close_records_the_outcome(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, out, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state,
+                                  scope="docs", minutes=20)
+            self.assertEqual(code, 0, err)
+            for expected in ("idle phase open: docs", "scope:", "bounds: read-only", "done:",
+                             "output:", "deadline"):
+                self.assertIn(expected, out)
+            opened = json.loads(state.read_text())["idle"]
+            self.assertEqual(len(opened), 1)
+            self.assertEqual((opened[0]["scope"], opened[0]["run"]), ("docs", 899))
+            self.assertGreater(opened[0]["deadline"], opened[0]["start"])
+            # A second phase while one is open is refused: one phase at a time.
+            code, _, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state)
+            self.assertEqual(code, 3, err)
+            self.assertIn("already open", err)
+            # Closing records the outcome and the items it touched.
+            code, out, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state,
+                                  close="quiet check, nothing found", item=[1345])
+            self.assertEqual(code, 0, err)
+            closed = json.loads(state.read_text())["idle"][0]
+            self.assertEqual(closed["outcome"], "quiet check, nothing found")
+            self.assertEqual(closed["items"], [1345])
+            self.assertIn("closed_at", closed)
+            self.assertIn("idle phase closed: docs", out)
+
+    def test_idle_rotates_scopes_and_honours_the_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            api = paged_api([])
+            seen = []
+            for _ in range(len(self.tool.IDLE_SCOPES) + 1):
+                code, out, err = call(self.tool, self.tool.cmd_idle, api, state)
+                self.assertEqual(code, 0, err)
+                seen.append(json.loads(state.read_text())["idle"][-1]["scope"])
+                call(self.tool, self.tool.cmd_idle, api, state, close="quiet")
+            self.assertEqual(seen[:len(self.tool.IDLE_SCOPES)], list(self.tool.IDLE_SCOPES))
+            self.assertEqual(seen[-1], list(self.tool.IDLE_SCOPES)[0])
+            for bad in ({"minutes": 0}, {"until": "soon"}):
+                with self.subTest(bad=bad):
+                    code, _, err = call(self.tool, self.tool.cmd_idle, api, state, **bad)
+                    self.assertEqual(code, 1, err)
+            # A refused phase is not recorded, so there is nothing to close.
+            self.assertEqual(len(json.loads(state.read_text())["idle"]), len(seen))
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close="x")
+            self.assertEqual(code, 3, err)
+            self.assertIn("no idle phase is open", err)
+
+    def test_idle_checks_the_utc_deadline_after_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            start = self.tool.parse_iso("2027-01-02T00:23:09Z")
+            cutoff = self.tool.parse_iso("2027-01-02T00:43:09Z")
+            with mock.patch.object(self.tool, "datetime", wraps=self.tool.datetime) as clock:
+                def reach_cutoff(page):
+                    clock.now.return_value = cutoff
+
+                for until in ("2027-01-02T00:43:08Z", "2027-01-02T01:43:09+01:00"):
+                    with self.subTest(until=until):
+                        original = write_state(state)
+                        clock.now.return_value = start
+                        api = paged_api([], on_page=reach_cutoff)
+                        code, _, err = call(self.tool, self.tool.cmd_idle, api, state, until=until)
+                        self.assertEqual(code, 3, err)
+                        self.assertIn("--until", err)
+                        self.assertEqual(json.loads(state.read_text()), original)
+
+                clock.now.return_value = cutoff
+                expected = "2027-01-02T03:51:09Z"
+                for until in (expected, "2027-01-02T04:51:09+01:00", "2027-01-02T03:51:09"):
+                    with self.subTest(until=until):
+                        write_state(state)
+                        code, _, err = call(self.tool, self.tool.cmd_idle, paged_api([]), state, until=until)
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(json.loads(state.read_text())["idle"][0]["deadline"], expected)
 
 
 if __name__ == "__main__":
