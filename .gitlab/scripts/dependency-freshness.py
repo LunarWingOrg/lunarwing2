@@ -904,3 +904,352 @@ def _split_descriptor(descriptor: str, fallback_name: str) -> tuple[str, str | N
     if at <= 0:
         return (fallback_name, None)
     return (descriptor[:at], descriptor[at + 1:] or None)
+
+
+# --------------------------------------------------------------------------
+# Go and Python manifests
+# --------------------------------------------------------------------------
+
+GO_REQUIRE_LINE = re.compile(
+    r"^\s*(?P<module>[^\s]+)\s+(?P<version>v[^\s]+)(?P<comment>\s*//.*)?$"
+)
+
+
+def parse_go_mod(repo_root: pathlib.Path, manifest: str) -> list[Declaration]:
+    try:
+        text = (repo_root / manifest).read_text(encoding="utf-8")
+    except OSError as error:
+        raise ScannerError(f"cannot read {manifest}: {error}") from error
+    declarations: list[Declaration] = []
+    in_block = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("//")[0].strip() if raw_line.strip().startswith("//") else raw_line
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("require ("):
+            in_block = True
+            continue
+        if in_block and stripped == ")":
+            in_block = False
+            continue
+        entry = stripped
+        if not in_block:
+            if not stripped.startswith("require "):
+                continue
+            entry = stripped[len("require "):].strip()
+        match = GO_REQUIRE_LINE.match(entry)
+        if not match:
+            continue
+        comment = match.group("comment") or ""
+        kind = "indirect" if "indirect" in comment else "normal"
+        declarations.append(
+            Declaration(
+                name=match.group("module"),
+                alias=None,
+                requirement=match.group("version"),
+                kind=kind,
+                source="registry",
+                source_detail=None,
+                manifest=manifest,
+                table="require",
+            )
+        )
+    return declarations
+
+
+PYTHON_OPTION_PREFIXES = ("-", "--")
+
+
+def parse_requirements(repo_root: pathlib.Path, manifest: str) -> list[Declaration]:
+    try:
+        text = (repo_root / manifest).read_text(encoding="utf-8")
+    except OSError as error:
+        raise ScannerError(f"cannot read {manifest}: {error}") from error
+    declarations: list[Declaration] = []
+    for number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.split(" #", 1)[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(PYTHON_OPTION_PREFIXES):
+            declarations.append(
+                Declaration(
+                    name=line.split()[0],
+                    alias=None,
+                    requirement=None,
+                    kind="option",
+                    source="other",
+                    source_detail=f"{manifest}:{number}: {line}",
+                    manifest=manifest,
+                    table="requirements",
+                )
+            )
+            continue
+        declaration = _python_declaration(line, manifest, "requirements")
+        if declaration is not None:
+            declarations.append(declaration)
+    return declarations
+
+
+def _python_declaration(line: str, manifest: str, table: str) -> Declaration | None:
+    text, _, marker = line.partition(";")
+    text = text.strip()
+    if not text:
+        return None
+    match = re.match(
+        r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?P<extras>\[[^\]]*\])?\s*(?P<spec>.*)$",
+        text,
+    )
+    if not match:
+        return None
+    spec = (match.group("spec") or "").strip() or None
+    source, detail = ("registry", None)
+    if spec and spec.startswith("@"):
+        source, detail = ("other", spec)
+        spec = None
+    if spec and spec.startswith(("git+", "http:", "https:")):
+        source, detail = ("git", spec)
+        spec = None
+    return Declaration(
+        name=match.group("name"),
+        alias=None,
+        requirement=spec,
+        kind="normal",
+        source=source,
+        source_detail=detail if marker.strip() == "" else _join_detail(detail, f"marker: {marker.strip()}"),
+        manifest=manifest,
+        table=table,
+    )
+
+
+def _join_detail(detail: str | None, extra: str) -> str:
+    return f"{detail}; {extra}" if detail else extra
+
+
+def parse_pyproject(repo_root: pathlib.Path, manifest: str) -> list[Declaration]:
+    data = load_toml(repo_root / manifest)
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return []
+    declarations: list[Declaration] = []
+    for entry in project.get("dependencies") or []:
+        if isinstance(entry, str):
+            declaration = _python_declaration(entry, manifest, "project.dependencies")
+            if declaration is not None:
+                declarations.append(declaration)
+    optional = project.get("optional-dependencies")
+    if isinstance(optional, dict):
+        for group, entries in optional.items():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, str):
+                    continue
+                declaration = _python_declaration(
+                    entry, manifest, f"project.optional-dependencies.{group}"
+                )
+                if declaration is not None:
+                    declaration.kind = "optional"
+                    declarations.append(declaration)
+    return declarations
+
+
+# --------------------------------------------------------------------------
+# root assembly
+# --------------------------------------------------------------------------
+
+PATCH_TABLES = ("patch.crates-io", "patch")
+
+
+def discover_roots(
+    repo_root: pathlib.Path,
+    files: Iterable[str] | None = None,
+    owners: dict[str, dict] | None = None,
+) -> tuple[list[Root], list[dict]]:
+    """Every tracked first-party package root, plus recorded coverage gaps."""
+    tracked = tracked_files(repo_root, files)
+    groups, gaps = group_package_files(tracked)
+    owners = owners if owners is not None else load_deliverable_owners(repo_root)
+    manifests: dict[str, dict] = {}
+    for (ecosystem, _directory), bucket in groups.items():
+        if ecosystem != "cargo":
+            continue
+        for manifest in bucket["manifest"]:
+            manifests[manifest] = load_toml(repo_root / manifest)
+    member_dirs: dict[str, str] = {}
+    for manifest, data in manifests.items():
+        for member in workspace_members(repo_root, manifest, data):
+            member_dirs.setdefault(member, manifest)
+    roots: dict[tuple[str, str], Root] = {}
+    for (ecosystem, directory), bucket in sorted(groups.items()):
+        root = _root_for_bucket(ecosystem, directory, bucket, manifests, member_dirs)
+        roots[(ecosystem, directory)] = root
+    for root in roots.values():
+        _populate_root(repo_root, root, manifests, owners)
+    return sorted(roots.values(), key=lambda item: (item.ecosystem, item.id)), gaps
+
+
+def _root_for_bucket(
+    ecosystem: str,
+    directory: str,
+    bucket: dict[str, list[str]],
+    manifests: dict[str, dict],
+    member_dirs: dict[str, str],
+) -> Root:
+    manifest_paths = sorted(bucket["manifest"])
+    lockfiles = sorted(bucket["lock"])
+    if ecosystem == "cargo" and directory in member_dirs and manifest_paths:
+        member = member_dirs[directory]
+        if not (manifests.get(manifest_paths[0]) or {}).get("workspace"):
+            return Root(
+                id=directory,
+                ecosystem=ecosystem,
+                kind="workspace-member",
+                notes=[f"member of {member}"],
+            )
+    kind = "root"
+    if ecosystem == "cargo" and manifest_paths:
+        data = manifests.get(manifest_paths[0]) or {}
+        if _is_patch_manifest(data, directory):
+            kind = "patch"
+        elif data.get("workspace"):
+            kind = "workspace"
+    elif not manifest_paths:
+        kind = "lock-only"
+    root = Root(id=directory, ecosystem=ecosystem, kind=kind)
+    root.manifests = manifest_paths
+    root.lockfiles = lockfiles
+    return root
+
+
+def _is_patch_manifest(data: dict, directory: str) -> bool:
+    if "/patches/" not in f"/{directory}/":
+        return False
+    package = data.get("package")
+    return isinstance(package, dict) and isinstance(package.get("name"), str)
+
+
+def _populate_root(
+    repo_root: pathlib.Path,
+    root: Root,
+    manifests: dict[str, dict],
+    owners: dict[str, dict],
+) -> None:
+    if root.kind == "workspace-member":
+        return
+    if root.ecosystem == "cargo":
+        _populate_cargo_root(repo_root, root, manifests)
+    elif root.ecosystem == "npm":
+        for manifest in root.manifests:
+            root.declarations.extend(parse_npm_manifest(repo_root, manifest))
+        for lockfile in root.lockfiles:
+            root.locked.extend(parse_npm_lock(repo_root, lockfile))
+    elif root.ecosystem == "go":
+        for manifest in root.manifests:
+            root.declarations.extend(parse_go_mod(repo_root, manifest))
+    elif root.ecosystem == "python":
+        for manifest in root.manifests:
+            if manifest.rsplit("/", 1)[-1] == "pyproject.toml":
+                root.declarations.extend(parse_pyproject(repo_root, manifest))
+            else:
+                root.declarations.extend(parse_requirements(repo_root, manifest))
+    for manifest in root.manifests:
+        owner = owners.get(manifest)
+        if owner:
+            root.owner = owner.get("owner")
+            root.deliverable = owner.get("name")
+
+
+def _populate_cargo_root(
+    repo_root: pathlib.Path, root: Root, manifests: dict[str, dict]
+) -> None:
+    root.local_patches = _patch_provenance(repo_root, root, manifests)
+    if root.kind == "patch":
+        _populate_patch_root(repo_root, root, manifests)
+    for manifest in root.manifests:
+        data = manifests.get(manifest)
+        if data is None:
+            data = load_toml(repo_root / manifest)
+        root.declarations.extend(parse_cargo_manifest(repo_root, manifest, data))
+    for lockfile in root.lockfiles:
+        root.locked.extend(parse_cargo_lock(repo_root, lockfile))
+    if not root.lockfiles and root.kind != "patch":
+        root.notes.append("no lockfile: declarations are unlocked")
+    if root.kind == "lock-only":
+        root.notes.append("lockfile without a sibling manifest")
+
+
+def _populate_patch_root(
+    repo_root: pathlib.Path, root: Root, manifests: dict[str, dict]
+) -> None:
+    for manifest in root.manifests:
+        data = manifests.get(manifest) or load_toml(repo_root / manifest)
+        package = data.get("package") or {}
+        name = package.get("name")
+        version = package.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        note = (repo_root / directory_of(manifest) / "LUNARWING-PATCH.md").is_file()
+        root.declarations.append(
+            Declaration(
+                name=name,
+                alias=None,
+                requirement=f"={version}",
+                kind="patch-base",
+                source="path",
+                source_detail="LUNARWING-PATCH.md present" if note else "no LUNARWING-PATCH.md",
+                manifest=manifest,
+                table="package",
+            )
+        )
+
+
+def _patch_provenance(
+    repo_root: pathlib.Path, root: Root, manifests: dict[str, dict]
+) -> dict[str, dict]:
+    """[patch.*] overrides declared by this root's manifests."""
+    provenance: dict[str, dict] = {}
+    for manifest in root.manifests:
+        data = manifests.get(manifest) or load_toml(repo_root / manifest)
+        patch = data.get("patch")
+        if not isinstance(patch, dict):
+            continue
+        for registry, entries in patch.items():
+            if not isinstance(entries, dict):
+                continue
+            for name, value in entries.items():
+                if not isinstance(name, str) or not isinstance(value, dict):
+                    continue
+                provenance[name] = {
+                    "registry": registry,
+                    "path": value.get("path"),
+                    "git": value.get("git"),
+                    "declared_in": manifest,
+                    "patch_document": _patch_document(repo_root, manifest, value.get("path")),
+                }
+    return provenance
+
+
+def _patch_document(repo_root: pathlib.Path, manifest: str, path: object) -> bool:
+    if not isinstance(path, str):
+        return False
+    base = directory_of(manifest)
+    prefix = "" if base == "." else base
+    candidate = f"{prefix}/{path}".lstrip("/") if prefix else path
+    return (repo_root / candidate / "LUNARWING-PATCH.md").is_file()
+
+
+def load_deliverable_owners(repo_root: pathlib.Path) -> dict[str, dict]:
+    """Manifest path -> deliverable record from .gitlab/deliverables.json."""
+    path = repo_root / ".gitlab" / "deliverables.json"
+    if not path.is_file():
+        return {}
+    data = load_json(path)
+    owners: dict[str, dict] = {}
+    for entry in data.get("deliverables", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        manifest = entry.get("manifest")
+        if isinstance(manifest, str):
+            owners[manifest] = entry
+    return owners
