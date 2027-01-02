@@ -2683,6 +2683,11 @@ async fn tunnel_sidecar_netbird_live() {
     let management_url =
         required_env("LUNARWING_E2E_NETBIRD_MANAGEMENT_URL").expect("NetBird live management URL");
     let setup_key = required_netbird_setup_key().expect("NetBird live setup key");
+    let mlkem = mlkem_mode_from_env();
+    eprintln!(
+        "LUNARWING-NETBIRD-MLKEM-MODE enabled={} strict={}",
+        mlkem.enabled, mlkem.strict
+    );
     let baseline = leftover_baseline()
         .await
         .expect("tunnel container baseline");
@@ -2701,6 +2706,8 @@ async fn tunnel_sidecar_netbird_live() {
             image: Some(image.clone()),
             netbird_management_url: Some(management_url.clone()),
             netbird_setup_key: Some(SecretString::from(setup_key.clone())),
+            netbird_pq_mlkem: mlkem.enabled,
+            netbird_pq_mlkem_strict: mlkem.strict,
             startup_timeout: Duration::from_secs(120),
             ..TunnelSidecarConfig::default()
         },
@@ -2726,10 +2733,15 @@ async fn tunnel_sidecar_netbird_live() {
             "LUNARWING-NETBIRD-FRESH-START-SECONDS={:.2}",
             fresh_start.elapsed().as_secs_f64()
         );
-        let peer_env = write_peer_env_file(workdir, &management_url, &setup_key)?;
+        let peer_env = write_peer_env_file(workdir, &management_url, &setup_key, &mlkem)?;
         start_plain_netbird_peer(&image, &peer_name, &peer_env).await?;
         start_netbird_dns_fixture(&peer_name).await?;
         assert_netbird_peers_connected(primary.container_name(), &peer_name).await?;
+        if let Ok(peer_ip) = netbird_ipv4(&peer_name).await {
+            report_peer_quantum_resistance(primary.container_name(), &peer_name, peer_ip).await;
+        } else {
+            eprintln!("LUNARWING-NETBIRD-PEER-QUANTUM sidecar_view=unknown peer_view=unknown");
+        }
         if check_units {
             check_detached_helper_used(primary.container_name()).await?;
         }
