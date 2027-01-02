@@ -85,6 +85,10 @@ DEFERRED_COVERAGE = (
     },
 )
 
+class ScannerError(Exception):
+    """A fatal, non-recoverable scanner condition."""
+
+
 EXIT_OK = 0
 EXIT_INCOMPLETE = 1
 EXIT_USAGE = 2
@@ -612,3 +616,291 @@ def _expand_member(repo_root: pathlib.Path, base: str, pattern: str) -> list[str
         ]
     prefix = "" if base == "." else base
     return [f"{prefix}/{pattern}".lstrip("/") if prefix else pattern]
+
+
+# --------------------------------------------------------------------------
+# manifest and lockfile parsing
+# --------------------------------------------------------------------------
+
+
+def cargo_source_kind(source: str | None) -> tuple[str, str | None]:
+    if source is None:
+        return ("path", None)
+    if source.startswith("registry+"):
+        return ("registry", source)
+    if source.startswith("git+"):
+        return ("git", source)
+    if source.startswith("sparse+"):
+        return ("registry", source)
+    return ("other", source)
+
+
+def parse_cargo_lock(repo_root: pathlib.Path, lockfile: str) -> list[LockedPackage]:
+    data = load_toml(repo_root / lockfile)
+    packages: list[LockedPackage] = []
+    for entry in data.get("package", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        version = entry.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        source = entry.get("source")
+        source = source if isinstance(source, str) else None
+        kind, detail = cargo_source_kind(source)
+        packages.append(
+            LockedPackage(
+                name=name,
+                version=version,
+                source=source,
+                source_kind=kind,
+                source_detail=detail,
+                lockfile=lockfile,
+            )
+        )
+    return packages
+
+
+def cargo_entry_fields(value: object) -> dict | None:
+    """Normalize a manifest dependency entry into plain fields."""
+    if isinstance(value, str):
+        return {
+            "name": None,
+            "requirement": value,
+            "source": "registry",
+            "source_detail": None,
+        }
+    if not isinstance(value, dict):
+        return None
+    name = value.get("package")
+    requirement = value.get("version")
+    if value.get("path"):
+        source, detail = "path", str(value["path"])
+    elif value.get("git"):
+        source, detail = "git", str(value["git"])
+    elif value.get("workspace"):
+        source, detail = "workspace", None
+    else:
+        source, detail = "registry", None
+    return {
+        "name": name if isinstance(name, str) else None,
+        "requirement": requirement if isinstance(requirement, str) else None,
+        "source": source,
+        "source_detail": detail,
+    }
+
+
+def cargo_tables(data: dict) -> list[tuple[str, str, dict]]:
+    """(table path, kind, table) for every dependency table in a manifest."""
+    tables: list[tuple[str, str, dict]] = []
+    for table_name, kind in CARGO_TABLES.items():
+        table = data.get(table_name)
+        if isinstance(table, dict):
+            tables.append((table_name, kind, table))
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for target_name, target in targets.items():
+            if not isinstance(target, dict):
+                continue
+            for table_name, kind in CARGO_TABLES.items():
+                table = target.get(table_name)
+                if isinstance(table, dict):
+                    tables.append((f"target.{target_name}.{table_name}", kind, table))
+    workspace = data.get("workspace")
+    if isinstance(workspace, dict):
+        for table_name, kind in CARGO_TABLES.items():
+            table = workspace.get(table_name)
+            if isinstance(table, dict):
+                tables.append((f"workspace.{table_name}", kind, table))
+    return tables
+
+
+def workspace_dependency_index(
+    repo_root: pathlib.Path, manifest: str
+) -> dict[str, object]:
+    """Nearest ancestor `[workspace.dependencies]` entries for this manifest."""
+    directory = directory_of(manifest)
+    parts = [] if directory == "." else directory.split("/")
+    while True:
+        candidate = "/".join(parts + [CARGO_MANIFEST]) if parts else CARGO_MANIFEST
+        if (repo_root / candidate).is_file():
+            data = load_toml(repo_root / candidate)
+            workspace = data.get("workspace")
+            if isinstance(workspace, dict):
+                for table_name in CARGO_TABLES:
+                    table = workspace.get(table_name)
+                    if isinstance(table, dict):
+                        return dict(table)
+                return {}
+        if not parts:
+            return {}
+        parts.pop()
+
+
+def parse_cargo_manifest(
+    repo_root: pathlib.Path, manifest: str, data: dict
+) -> list[Declaration]:
+    declarations: list[Declaration] = []
+    inherited = workspace_dependency_index(repo_root, manifest)
+    for table_path, kind, table in cargo_tables(data):
+        for key, value in table.items():
+            if not isinstance(key, str):
+                continue
+            fields = cargo_entry_fields(value)
+            if fields is None:
+                continue
+            name = fields["name"] or key
+            requirement = fields["requirement"]
+            source = fields["source"]
+            detail = fields["source_detail"]
+            if source == "workspace":
+                parent = inherited.get(name)
+                parent_fields = cargo_entry_fields(parent) if parent is not None else None
+                if parent_fields is not None:
+                    requirement = parent_fields["requirement"]
+                    source = parent_fields["source"]
+                    detail = parent_fields["source_detail"]
+            declarations.append(
+                Declaration(
+                    name=name,
+                    alias=key if fields["name"] else None,
+                    requirement=requirement,
+                    kind=kind,
+                    source=source,
+                    source_detail=detail,
+                    manifest=manifest,
+                    table=f"{table_path}.{key}",
+                )
+            )
+    return declarations
+
+
+def parse_npm_manifest(repo_root: pathlib.Path, manifest: str) -> list[Declaration]:
+    data = load_json(repo_root / manifest)
+    declarations: list[Declaration] = []
+    tables = {
+        "dependencies": "normal",
+        "devDependencies": "dev",
+        "optionalDependencies": "optional",
+        "peerDependencies": "peer",
+    }
+    for table_name, kind in tables.items():
+        table = data.get(table_name)
+        if not isinstance(table, dict):
+            continue
+        for name, requirement in table.items():
+            if not isinstance(name, str) or not isinstance(requirement, str):
+                continue
+            source, detail, resolved_name = npm_requirement_source(requirement, name)
+            declarations.append(
+                Declaration(
+                    name=resolved_name,
+                    alias=name if resolved_name != name else None,
+                    requirement=requirement,
+                    kind=kind,
+                    source=source,
+                    source_detail=detail,
+                    manifest=manifest,
+                    table=f"{table_name}.{name}",
+                )
+            )
+    return declarations
+
+
+def npm_requirement_source(requirement: str, name: str) -> tuple[str, str | None, str]:
+    """(source, detail, resolved package name) for an npm range."""
+    text = requirement.strip()
+    if text.startswith("npm:"):
+        rest = text[4:]
+        at = rest.rfind("@")
+        if at > 0:
+            return ("registry", rest[at + 1:], rest[:at])
+        return ("registry", rest, name)
+    if text.startswith("workspace:"):
+        return ("workspace", text, name)
+    if text.startswith(("file:", "link:")):
+        return ("path", text, name)
+    if text.startswith(("git+", "git:", "github:", "http:", "https:")) or "/" in text:
+        return ("git", text, name)
+    return ("registry", None, name)
+
+
+def parse_npm_lock(repo_root: pathlib.Path, lockfile: str) -> list[LockedPackage]:
+    path = repo_root / lockfile
+    name = lockfile.rsplit("/", 1)[-1]
+    if name == "bun.lock":
+        return _parse_bun_lock(path, lockfile)
+    data = load_json(path)
+    packages: list[LockedPackage] = []
+    entries = data.get("packages")
+    if isinstance(entries, dict):
+        for key, value in entries.items():
+            if not isinstance(key, str) or not key or not isinstance(value, dict):
+                continue
+            version = value.get("version")
+            if not isinstance(version, str):
+                continue
+            package_name = key.rsplit("node_modules/", 1)[-1]
+            resolved = value.get("resolved")
+            source_kind = "registry"
+            if isinstance(resolved, str) and not resolved.startswith("https://registry.npmjs.org"):
+                source_kind = "git" if "git" in resolved else "other"
+            elif value.get("link"):
+                source_kind = "path"
+            packages.append(
+                LockedPackage(
+                    name=package_name,
+                    version=version,
+                    source=resolved if isinstance(resolved, str) else None,
+                    source_kind=source_kind,
+                    source_detail=resolved if isinstance(resolved, str) else None,
+                    lockfile=lockfile,
+                )
+            )
+    return packages
+
+
+def _parse_bun_lock(path: pathlib.Path, lockfile: str) -> list[LockedPackage]:
+    """Bun's text lock is JSONC: parse it with comments/trailing commas removed."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ScannerError(f"cannot read {path}: {error}") from error
+    stripped = re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
+    stripped = re.sub(r",(\s*[}\]])", r"\1", stripped)
+    try:
+        data = json.loads(stripped)
+    except json.JSONDecodeError as error:
+        raise ScannerError(f"{path} is not a parseable bun.lock: {error}") from error
+    packages: list[LockedPackage] = []
+    entries = data.get("packages")
+    if not isinstance(entries, dict):
+        return packages
+    for key, value in entries.items():
+        if not isinstance(key, str) or not isinstance(value, list) or not value:
+            continue
+        descriptor = value[0]
+        if not isinstance(descriptor, str):
+            continue
+        package_name, version = _split_descriptor(descriptor, key)
+        if version is None:
+            continue
+        source_kind = "git" if "github.com" in descriptor or "://" in descriptor else "registry"
+        packages.append(
+            LockedPackage(
+                name=package_name,
+                version=version,
+                source=None if source_kind == "registry" else descriptor,
+                source_kind=source_kind,
+                source_detail=None if source_kind == "registry" else descriptor,
+                lockfile=lockfile,
+            )
+        )
+    return packages
+
+
+def _split_descriptor(descriptor: str, fallback_name: str) -> tuple[str, str | None]:
+    at = descriptor.rfind("@")
+    if at <= 0:
+        return (fallback_name, None)
+    return (descriptor[:at], descriptor[at + 1:] or None)
