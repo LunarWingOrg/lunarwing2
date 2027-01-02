@@ -26,6 +26,7 @@ One run = one bounded pass over the open merge requests that target the current 
 - a full adversarial review and one posted GitLab note for every MR that is **new** or whose **head moved** since its last review;
 - a one-line "skipped" row for every MR whose head is unchanged (no re-review, no note, even if the target moved);
 - a 20-minute watch for pushes that arrive during the run;
+- a bounded idle-time phase while the queue is empty and the run waits (§4.7), on every model;
 - a report file and an updated state file at the end.
 
 Scope: non-draft MRs whose `target_branch` is the review target. MRs against `master` are out of scope: SweetieBot's `sweetiebot/test-*` inttest MRs, the maintainer's `wip:` branches, the old drafts. The target moves at each release (`v2.1.5.0` → `v2.1.6.0` → `v2.1.7.0` → `v2.1.8.0` → `v2.1.9.0` → `v2.2.0.0` → `v2.2.1.0` → `v2.2.2.0` → `v2.2.3.0` → `v2.2.4.0` → `v2.2.5.0` → `v2.2.6.0` → `v2.2.7.0`); the review prefix sequence continues across releases.
@@ -38,7 +39,7 @@ The deliverable the maintainer reads is the GitLab note. The report and state fi
 |---|---|---|
 | `docs/reviews/open-mr-review-state.json` | no (never commit; listed in `.gitignore`) | the state file (§7): per-MR reviewed head, prefix, verdict, note ids; per-run entries; `last_run`, `next_prefix`, `target_heads` |
 | `docs/reviews/OPEN-MR-ADVERSARIAL-REVIEW-<date>-run<N>.md` | no | the run report (§6) |
-| `docs/reviews/tools/review.py` | yes | GitLab + state-file helper (`init`, `status`, `jobs`, `post`, `note-id`, `merge-state`, `prefix`); its tests are `.gitlab/tests/test_review_tool.py` |
+| `docs/reviews/tools/review.py` | yes | GitLab + state-file helper (`init`, `status`, `jobs`, `post`, `note-id`, `merge-state`, `prefix`, `idle`); its tests are `.gitlab/tests/test_review_tool.py` |
 | `docs/reviews/tools/watch-refs.sh` | yes | bounded ref watcher |
 | `$REVIEW_SCRATCH/run<N>/` | no | per-run working set: `start.txt`, `baseline.txt`, `watch.log`, `diff<iid>.patch`, `note<iid>.md`, `fragment.json` |
 
@@ -67,7 +68,7 @@ docs/reviews/tools/review.py status                        # NEW / CHANGED / UNC
 docs/reviews/tools/watch-refs.sh -m 20 "$S/baseline.txt" > "$S/watch.log" 2>&1 &   # in the background; keep the PID
 ```
 
-Read every `WARNING:` line that `status` prints before going on. It warns when open non-draft MRs target another branch under the target's prefix (any branch in the same family, not only another release branch), when the target's head is seven or more days older than master's, and when there is no state file. "to review: none" on a stale target is an empty run that nobody notices: no note, no report entry, no signal.
+Read every `WARNING:` line that `status` prints before going on. It warns when open non-draft MRs target another branch under the target's prefix (any branch in the same family, not only another release branch), when the target's head is seven or more days older than master's, and when there is no state file. "to review: none" on a stale target is an empty run that nobody notices: no note, no report entry, no signal. "to review: none" with no warning is the one case where the run may prod: §4.7.
 
 Record the run start, the target and master heads, the baseline time and ref count (first line of `watch.log`), and the to-review list. The watcher's exit code tells the story: 0 = change (the moved refs are printed), 124 = quiet window, 2 = error. Since the watcher's polls happen in the background, do not sleep waiting for it: review, draft and verify meanwhile, and read `watch.log` when the harness reports the process finished (or when the window's end time has passed).
 
@@ -113,11 +114,11 @@ When `watch-refs.sh` exits 0 inside the window:
 - a branch-only change: still re-run `status`; the MR ref can lag the branch push and hide in the new baseline;
 - out-of-scope changes (inttest MRs, maintainer wip branches, `testing/*` build branches): note them in the report, no review.
 
-Then re-arm the watcher on a **fresh baseline file** for the remainder of the window (`-m <minutes left>`). The window is 20 minutes from the run start. The operator may extend or shorten it, as a one-off for that run: start a replacement watcher on the **same** baseline file with `-m` set to the minutes to the new end (the script reuses a non-empty baseline, so there is no gap), then stop the old one by PID. A finished run is never reopened. Stop the watcher at the end of the run if it is still polling.
+Then re-arm the watcher on a **fresh baseline file** for the remainder of the window (`-m <minutes left>`). The window is 20 minutes from the run start. The operator may extend or shorten it, as a one-off for that run: start a replacement watcher on the **same** baseline file with `-m` set to the minutes to the new end (the script reuses a non-empty baseline, so there is no gap), then stop the old one by PID. A finished run is never reopened. Stop the watcher at the end of the run if it is still polling. An alert ends an open idle phase at once (§4.7): the review comes first.
 
 ### 4.5 Close
 
-1. Final `review.py status` (heads can move while the report is being written).
+1. Final `review.py status` (heads can move while the report is being written). Close an idle phase that is still open (`idle --close`), so the state file says what it produced.
 2. CI on the target and master: latest pipeline on each, the tenant build branch `testing/t/build/<n>/tenants/<ver>` if one exists, standing advisory reds, open CI work items. Jobs that run only on protected master or tags (the `worker-*-scan` Trivy jobs) are checked on the first master pipeline after a merge that changes them.
 3. Write the report (§6) to `docs/reviews/OPEN-MR-ADVERSARIAL-REVIEW-<date>-run<N>.md`.
 4. Write the fragment `$S/fragment.json` (§7) and merge it: `review.py merge-state $S/fragment.json` (`--dry-run` first).
@@ -177,6 +178,28 @@ Closing an item is the maintainer's, item by item and by name. The loop offers; 
 
 Items filed by others (the study lane, security hunters) are checked for validity when a run touches them, and the result goes into the report. A confidential item's text is never copied into a note, a report or another item.
 
+### 4.7 Idle time
+
+A run is long (15–20 hours) and most of it is not reviewing: the queue is empty, the watcher is polling, and the session waits. Until 2027-01-02 what a session did with that time was up to the model on shift: some prodded the tree on their own and filed what they found, the others idled. The phase below is that prodding as a **program**, so every model and every harness does it the same way (WI#1345; the maintainer's direction of 2027-01-01, "i want ALL models for crucible to do these kinds of actions").
+
+**When it starts.** Whenever the run is waiting and has nothing to review: the watch window, an operator's extension of it, the gap between two MR waves. `review.py idle` decides whether it may: it takes a **complete** inventory of the open MRs (every page, so an eligible MR or a sibling target on a later page is never read as an empty queue, WI#1348) and refuses, exit 3, while anything is NEW or CHANGED, or while `status` would print a warning. A failed page fails the command (exit 1) and nothing is decided. An idle phase never pre-empts a review: the review comes first.
+
+```bash
+docs/reviews/tools/review.py idle --minutes 15            # or --until 2027-01-02T03:51:09Z for the active deadline
+docs/reviews/tools/review.py idle --close "quiet check on the runbook: nothing found" --item 1345
+```
+
+**The task.** One bounded check, handed out by the tool in the same shape a review gets: a scope, a stop condition, an output channel.
+
+- **Scope:** one of `tooling` (the review lane's own tools and this runbook), `docs` (a tracked document outside `docs/reviews`), `items` (a premise or an acceptance box of an open work item that no longer holds), `ci` (a standing red on the target or master that no open item owns). `--scope` picks one; without it the rotation follows the phases already recorded, so a long run does not prod the same thing twice in a row.
+- **Bounds:** the timebox is `--minutes` (15 by default) or `--until` with the active deadline, when the operator extended the window; stop at the deadline. It is read-only: no MR head is checked out in the shared checkout, no cargo, no merge, no close, no tick. A watcher alert, or a `status` that shows NEW or CHANGED, ends the phase at once. One phase is open at a time.
+- **Done:** one finding measured at the target's head and written where it belongs, or a quiet check. A quiet check is an outcome, not a failure, and it belongs in the report.
+- **Output channel:** what §4.6 already has — a comment on the existing work item (the standing rule), a new work item under the filing rules, or the run report when the check is quiet. No new artifact type.
+
+**Closing.** `idle --close "<what happened>" [--item N]` records the outcome and the items touched in the state file, so the next run knows what this one did in its idle time. The report's window section lists the phases (scope, deadline, outcome).
+
+**What the idle phase is not.** It is not an open-ended exploration, it does not review an MR (that is §4.2), and it does not widen the loop's powers: the filing rules and the read-only rules of §4.6 and §11 apply unchanged.
+
 ## 5. Note format
 
 ```
@@ -204,7 +227,7 @@ Severities are strict by request of the operator: a Blocker is something that mu
 
 ## 6. Report format
 
-Header line with run number, times, target and master heads. Then: scope paragraph (what changed since the last run, what is out of scope), next prefix, a summary table (MR, work item, author and branch, head and whether it changed, verdict with run and note ids, merge status, pipeline), one section per reviewed MR (scope, verified, disposition, findings, verdict, note id, time), one short section per skipped MR (head, standing verdict, pipeline change since), **merge order** (sequential, with conditions), CI on the target and master, work items (filed, marked, corrected; validity of items filed by others), the window (start, baseline time and count, alerts, exit code, final snapshot), and whether any harness safety check fired. Quiet runs still get a report (runs 325, 327 and 334 are small examples; runs 324 and 330 are large ones).
+Header line with run number, times, target and master heads. Then: scope paragraph (what changed since the last run, what is out of scope), next prefix, a summary table (MR, work item, author and branch, head and whether it changed, verdict with run and note ids, merge status, pipeline), one section per reviewed MR (scope, verified, disposition, findings, verdict, note id, time), one short section per skipped MR (head, standing verdict, pipeline change since), **merge order** (sequential, with conditions), CI on the target and master, work items (filed, marked, corrected; validity of items filed by others), the window (start, baseline time and count, alerts, exit code, final snapshot), the idle-time phases of the run (scope, deadline, outcome, items touched; §4.7), and whether any harness safety check fired. Quiet runs still get a report (runs 325, 327 and 334 are small examples; runs 324 and 330 are large ones).
 
 ## 7. The state file and the run fragment
 
@@ -225,14 +248,15 @@ Header line with run number, times, target and master heads. Then: scope paragra
 | `mrs.<iid>.item`, `.title`, `.author`, `.source`/`.source_branch`, `.target` | fragment | identification; `item` is free text, `WI#741` today (entries from before 2026-11-16 hold a goals item number) |
 | `mrs.<iid>.rebased`, `.merged`, `.closed` | fragment or hand edit | free text for what the operator did with the MR (who, when, which sha) |
 | `runs[]` | `merge-state` (append) | one entry per run: `run`, `start`, `end`, `target`, `master`, `window`, `mrs_reviewed`, `mrs_skipped`, `open_mrs`, `out_of_scope`, `notes_posted`, `prefixes_used`, `verdicts`, `ci`, `merge_order`, `follow_ups`, `auto_mode_block` |
+| `idle[]` | `idle`, `idle --close` | one entry per idle-time phase (§4.7): `run`, `scope`, `start`, `deadline`, then `closed_at`, `outcome`, `items` (and `late_minutes` when it ran past the deadline) |
 
 Rules the tools enforce:
 
-- `init` creates the state file once and never overwrites one. `status` on a missing file runs with an empty state and says so. Four subcommands refuse and name `init` when the file is missing: `prefix`, `merge-state`, `note-id` and `post --record`, which checks that the state file is there before it posts because a posted note cannot be taken back. Three do not read the file: `jobs`, `post` without `--record`, and `post --record --dry-run` (the check runs only when a note would really be posted and recorded).
+- `init` creates the state file once and never overwrites one. `status` on a missing file runs with an empty state and says so. Five subcommands refuse and name `init` when the file is missing: `prefix`, `merge-state`, `note-id`, `idle` and `post --record`, which checks that the state file is there before it posts because a posted note cannot be taken back. Three do not read the file: `jobs`, `post` without `--record`, and `post --record --dry-run` (the check runs only when a note would really be posted and recorded).
 - `merge-state` refuses a fragment whose `last_run` is not exactly `state.last_run + 1` (double merge, or a missing run) unless `--force` is given; even with `--force` it refuses a second `runs` entry for the same run number. To add to an already-merged run, edit the state by hand (back it up first).
 - `merge-state` merges `mrs.<iid>` **key by key** (a fragment entry with only `pipeline` and `notes` touches nothing else), unions `posted_note_ids`, appends `runs_entry`, sets the scalars that are present, and records `target_heads[run<N>]` from `target_head`.
 - `post --head <sha> --record` sets `head_sha` to the MR's head (which `--head` has just verified equals the reviewed one). `post --any-head --record` records the note only. `note-id --head <sha>` sets `head_sha` too.
-- `status` is read-only; `prefix` does not consume prefixes.
+- `status` is read-only; `prefix` does not consume prefixes. `status` and `idle` list the open MRs **page by page** and fail rather than decide anything on a partial list.
 
 Hand edits are allowed when the tools cannot express a change; keep the JSON valid (`python3 -c 'import json;json.load(open(...))'`), keep a backup in the scratch directory, and say so in the report.
 
@@ -309,6 +333,9 @@ review.py post <iid> <file> --any-head [--record]                 e.g. a CI adde
 review.py note-id <iid> <note_id> [--at T] [--head SHA]           record an id posted by other means
 review.py merge-state <fragment> [--dry-run] [--force]
 review.py prefix [N]                       the next N prefixes (AA … ZZ, AAA …); does not consume them
+review.py idle [--minutes N | --until T] [--scope S]             bounded idle-time phase (4.7); exit 3 while
+                                                                anything is NEW/CHANGED or a warning is live
+review.py idle --close "<what happened>" [--item N]              close the open phase; records outcome and items
 watch-refs.sh [-m MIN] [-i SEC] [-r REPO] <baseline>              exit 0 change / 124 quiet / 2 error
 ```
 
