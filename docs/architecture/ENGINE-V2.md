@@ -982,9 +982,12 @@ exposes the total as `missions_dropped` (WI#963).
 **Workspace scope for quarantine records.** The engine reads missions from the
 daemon's primary workspace. The authenticated web memory read route uses the
 caller's workspace, which may include additional read scopes. The memory CLI
-always uses `default`, even when `LUNARWING_OWNER_ID` is set. Use it only for
-a verified `default` owner in the daemon's database. A successful web read
-does not establish that the CLI addresses the same record.
+resolves the same owner ladder as the daemon — `LUNARWING_OWNER_ID`, then the
+configured `owner_id`, then `default` — so it addresses the daemon's primary
+workspace when it runs with the daemon's environment, `--config` overlay and
+database. `lunarwing memory status` prints the resolved owner; compare it with
+the daemon's before any write. A successful web read does not establish that
+the CLI addresses the same record.
 
 A drop is never repaired automatically (WI#1185): inventing a `cadence` would
 silently stop scheduled work, so the record stays dropped until an operator
@@ -1168,12 +1171,12 @@ for cron missions.
 
 1. **Verify the workspace.** Confirm the tenant database and the daemon's
    primary workspace owner from its effective configuration. A `default--…`
-   project directory does not identify the owner. Use `lunarwing memory read`
-   and `lunarwing memory write` only after verifying that the owner is
-   `default` and the CLI connects to that same database. For a named or
-   uncertain owner, stop and obtain an authorized procedure targeting the
-   correct primary workspace. A CLI write can create a second record under
-   `default` while the original remains quarantined. The web memory write
+   project directory does not identify the owner. `lunarwing memory` resolves
+   the daemon's owner ladder, so run it with the daemon's environment,
+   `--config` overlay and database, and confirm the owner it reports with
+   `lunarwing memory status` before reading or writing. A CLI run with a
+   different environment, overlay or database can still create a second record
+   while the original remains quarantined. The web memory write
    route and agent tools block writes to `engine/**` and `backups/**`.
 2. **Identify the original.** In the verified workspace, find the
    `mission.quarantined` alert under `engine/.runtime/mission-quarantine/`.
@@ -1231,8 +1234,7 @@ that it is stopped.
    `{"mission_path": "<the alert's mission_path>"}`. A mismatch or extra
    filename suffix invalidates the marker.
    This path is under `engine/**`, so the web memory write route and agent tools
-   cannot write it: use the memory CLI after the step-1 owner check, or an
-   authorized operator path for a named owner.
+   cannot write it: use the memory CLI after the step-1 owner check.
 5. **Verify on a controlled reload.** For a still-broken record, confirm the
    drop and the `mission record is retired` log for the exact path. Verify the
    marker and quarantine copy remain. Check the alert and tally separately:

@@ -196,7 +196,7 @@ async fn async_main() -> anyhow::Result<()> {
         }
         Some(Command::Memory(mem_cmd)) => {
             init_cli_tracing();
-            return lunarwing::cli::run_memory_command(mem_cmd).await;
+            return lunarwing::cli::run_memory_command(mem_cmd, cli.config.as_deref()).await;
         }
         Some(Command::RefreshKnowledge { json }) => {
             init_cli_tracing();
