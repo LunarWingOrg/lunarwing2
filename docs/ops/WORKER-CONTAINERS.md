@@ -5515,10 +5515,39 @@ used in the fleetfoot rehearsal also checks the contract on start. A model
 change alone now triggers replacement, even with the same image.
 
 `_worker_override_env_digest` reads a snapshot as the tenant (WI#390).
-If the file is absent or the read fails, `_worker_launch_contract` omits
-the override digest. That fallback applies only to the digest calculation:
-`prepare_worker_task_launch` still needs a readable snapshot of a configured
-override to stage the task environment. A failed read there can stop setup.
+If the file is absent, `_worker_launch_contract` omits the override digest and
+says nothing — that case is correct as-is.
+
+A **configured** override that cannot be read or hashed is a different state
+(WI#1361). Before this fix every failure path in the digest helper exited
+successfully with an empty result, so a transient tenant-side read failure (a
+`sudo` hiccup, a `tenant_cat` error, a permission race) produced no digest at
+all: the contract became identical to a no-override start, the containers were
+not force-recreated, and an override-only edit such as `configure-pebble
+--model` kept serving the OLD environment with no error, no warning and no
+contract diff for an operator to notice. The window was one start, but a
+`configure-pebble --model` followed immediately by a `start-tenant` that hit a
+transient read failure landed exactly in the gap.
+
+Now a configured-but-unreadable override is reported and never collapses into
+"no override configured":
+
+- `_worker_override_env_digest` warns on stderr and contributes the explicit
+  `override-env=unreadable` component instead of nothing, so the contract
+  differs from both the no-override and the readable-digest contract.
+- `_store_container_hash` refuses to persist such a contract, so two
+  consecutive failed reads cannot match each other and reuse a container that
+  still serves the pre-edit environment. The stored sidecar keeps the last
+  contract built from a readable environment, and the next start recreates.
+- The caller no longer wraps the helper in `|| true`.
+
+The consequence is a deliberate, logged recreate rather than a silent reuse:
+a single missed read after a normal successful override read forces one
+unnecessary recreate, which is the safe direction for a launch contract whose
+whole purpose is detect-and-recreate on change. The no-override path stays
+silent and unchanged. Staging the task environment still requires a readable
+snapshot of any configured override (`prepare_worker_task_launch`), and a
+failed read there can stop setup.
 See `ic/scripts/tests/test-mt-admin-worker-override-env-contract.sh`.
 
 **Which image is running now? (`worker-image`, WI#1336).** `status` reports the
