@@ -121,14 +121,18 @@ def open_mrs_all(api, per_page=100, max_pages=50):
     A list is only an inventory when it is complete: an eligible MR or a sibling
     target on page two would otherwise read as an empty queue (WI#1348). `Api.call`
     dies on a failed page, and running out of pages dies here, so a partial list
-    never reaches a caller as a result.
+    never reaches a caller as a result. An MR opened or closed while the pages are
+    read shifts the rows; one that shows up on two pages is kept once.
     """
-    out = []
+    out, seen = [], set()
     for page in range(1, max_pages + 1):
         rows = api.get("/merge_requests", state="opened", per_page=per_page, page=page)
         if not isinstance(rows, list):
             die("unexpected answer from /merge_requests: not a list of merge requests")
-        out += rows
+        for mr in rows:
+            if mr["iid"] not in seen:
+                seen.add(mr["iid"])
+                out.append(mr)
         if len(rows) < per_page:
             return out
     die(f"/merge_requests did not end within {max_pages} pages: the inventory is incomplete")

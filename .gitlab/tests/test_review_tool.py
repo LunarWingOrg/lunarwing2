@@ -293,6 +293,27 @@ class ReviewToolTests(unittest.TestCase):
 
     # ------------------------------------------------------------ WI#1345 / WI#1348
 
+    def test_an_mr_that_shifts_between_pages_is_counted_once(self):
+        # An MR opened or closed while the pages are read moves every later row by
+        # one, so the same MR can come back on the next page.
+        pages = {1: [mr(1), mr(2)], 2: [mr(2), mr(3)], 3: [mr(4)]}
+
+        class ShiftingApi:
+            def __init__(self):
+                self.pages = []
+
+            def get(self, path, **params):
+                self.pages.append(params["page"])
+                return pages[params["page"]]
+
+        api = ShiftingApi()
+        self.assertEqual([m["iid"] for m in self.tool.open_mrs_all(api, per_page=2)], [1, 2, 3, 4])
+        self.assertEqual(api.pages, [1, 2, 3])
+        # A list that never ends is not an inventory: it fails instead of returning.
+        with self.assertRaises(SystemExit) as raised:
+            self.tool.open_mrs_all(ShiftingApi(), per_page=2, max_pages=1)
+        self.assertEqual(raised.exception.code, 1)
+
     def test_status_reads_an_eligible_mr_from_a_second_page(self):
         # 100 MRs against master fill page one; the only in-scope MR and the only
         # sibling-target MR sit on page two.

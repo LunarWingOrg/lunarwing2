@@ -196,7 +196,7 @@ docs/reviews/tools/review.py idle --close "quiet check on the runbook: nothing f
 - **Done:** one finding measured at the target's head and written where it belongs, or a quiet check. A quiet check is an outcome, not a failure, and it belongs in the report.
 - **Output channel:** what §4.6 already has — a comment on the existing work item (the standing rule), a new work item under the filing rules, or the run report when the check is quiet. No new artifact type.
 
-**Closing.** `idle --close "<what happened>" [--item N]` records the outcome and the items touched in the state file, so the next run knows what this one did in its idle time. `review.py status` prints the open phase (and `--json` carries it as `idle`), so a session that lost the thread sees it; the report's window section lists the phases (scope, deadline, outcome).
+**Closing.** `idle --close "<what happened>" [--item N]` records the outcome and the items touched in the state file, so the next run knows what this one did in its idle time. A phase that ends early because an alert arrived is closed the same way, with the alert named in the outcome. `review.py status` prints the open phase (and `--json` carries it as `idle`), so a session that lost the thread sees it; the report's window section lists the phases (scope, deadline, outcome).
 
 **What the idle phase is not.** It is not an open-ended exploration, it does not review an MR (that is §4.2), and it does not widen the loop's powers: the filing rules and the read-only rules of §4.6 and §11 apply unchanged.
 
