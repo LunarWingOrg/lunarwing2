@@ -671,8 +671,14 @@ pub(super) async fn start_server_with_mascot(
         .route("/i18n/en.js", get(i18n_en_handler))
         .route("/i18n/zh-CN.js", get(i18n_zh_handler))
         .route("/i18n-app.js", get(i18n_app_handler))
-        .route("/vendor/purify.min.js", get(vendor_purify_handler))
-        .route("/vendor/marked.umd.min.js", get(vendor_marked_handler));
+        .route(
+            VENDOR_PURIFY_PATH,
+            get(|| vendor_script_handler(VENDOR_PURIFY)),
+        )
+        .route(
+            VENDOR_MARKED_PATH,
+            get(|| vendor_script_handler(VENDOR_MARKED)),
+        );
     let statics = if mascot_enabled {
         statics
             .route("/mascot.js", get(mascot_js_handler))
@@ -994,26 +1000,26 @@ async fn mascot_sprite_handler(Path(name): Path<String>) -> impl IntoResponse {
     }
 }
 
-// Vendored frontend libraries (embedded in the binary). Content is pinned to a
-// specific upstream release (see static/vendor/README.md), so a long cache
-// lifetime is safe.
-async fn vendor_purify_handler() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "application/javascript"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        include_str!("static/vendor/purify.min.js"),
-    )
-}
+// Vendored frontend libraries (embedded in the binary). Each response is
+// immutable for a year, which is only safe because the URL carries the exact
+// version: an upgrade changes the filename (see static/vendor/README.md), so a
+// warm cache can never pair new HTML with a stale bundle whose bytes the new
+// integrity value would reject.
+const VENDOR_PURIFY: &str = include_str!("static/vendor/purify-3.5.3.min.js");
+const VENDOR_MARKED: &str = include_str!("static/vendor/marked-18.4.5.umd.js");
 
-async fn vendor_marked_handler() -> impl IntoResponse {
+/// Versioned paths of the vendored frontend libraries, as referenced by
+/// `static/index.html`. Used for both routing and the served-bytes checks.
+pub(crate) const VENDOR_PURIFY_PATH: &str = "/vendor/purify-3.5.3.min.js";
+pub(crate) const VENDOR_MARKED_PATH: &str = "/vendor/marked-18.4.5.umd.js";
+
+async fn vendor_script_handler(body: &'static str) -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "application/javascript"),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
-        include_str!("static/vendor/marked.umd.min.js"),
+        body,
     )
 }
 
@@ -3513,6 +3519,103 @@ mod tests {
 
         assert!(!index_html(false).contains(script));
         assert_eq!(index_html(true).matches(script).count(), 1);
+    }
+
+    /// Subresource integrity value for `body`, in the `sha384-<base64>` form
+    /// the `integrity` attribute expects.
+    fn sri_sha384(body: &str) -> String {
+        use base64::Engine;
+
+        let digest = sha2::Sha384::digest(body.as_bytes());
+        format!(
+            "sha384-{}",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        )
+    }
+
+    /// WI#1353: `index.html` must reference the versioned vendor paths and
+    /// carry integrity values computed from the exact bytes the gateway
+    /// serves. A stale hash makes the browser reject the bundle and silently
+    /// degrades the renderer to escaped plain text.
+    #[test]
+    fn vendor_script_integrity_matches_served_bytes() {
+        for (path, body) in [
+            (VENDOR_PURIFY_PATH, VENDOR_PURIFY),
+            (VENDOR_MARKED_PATH, VENDOR_MARKED),
+        ] {
+            let src = format!("src=\"{path}\"");
+            let integrity = format!("integrity=\"{}\"", sri_sha384(body));
+
+            assert!(
+                INDEX_HTML.contains(&src),
+                "index.html must load the vendored bundle from {path}"
+            );
+            assert!(
+                INDEX_HTML.contains(&integrity),
+                "index.html integrity for {path} must match the served bytes ({integrity})"
+            );
+        }
+    }
+
+    /// WI#1353: the bundles must be reachable at the versioned paths only,
+    /// with the long-lived immutable cache header the versioned URL makes
+    /// safe. The pre-upgrade unversioned paths must be gone so a warm cache
+    /// cannot keep serving the old bytes.
+    #[tokio::test]
+    async fn vendor_scripts_are_served_at_versioned_paths_only() {
+        use crate::channels::web::auth::MultiAuthState;
+        use std::net::SocketAddr;
+
+        let state = test_gateway_state(None);
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let auth = MultiAuthState::single("test-token".to_string(), "test".to_string());
+        let bound = start_server_with_mascot(addr, state.clone(), auth.into(), false)
+            .await
+            .expect("server should start");
+
+        let client = reqwest::Client::new();
+        for (path, body) in [
+            (VENDOR_PURIFY_PATH, VENDOR_PURIFY),
+            (VENDOR_MARKED_PATH, VENDOR_MARKED),
+        ] {
+            let resp = client
+                .get(format!("http://{bound}{path}"))
+                .send()
+                .await
+                .expect("vendor request should succeed");
+
+            assert_eq!(resp.status(), 200, "{path} must be served");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("public, max-age=31536000, immutable"),
+                "{path} must stay immutable at its versioned URL"
+            );
+            let served = resp.bytes().await.expect("body should be readable");
+            assert_eq!(
+                served.as_ref(),
+                body.as_bytes(),
+                "{path} must serve the bytes the integrity value covers"
+            );
+        }
+
+        for retired in ["/vendor/purify.min.js", "/vendor/marked.umd.min.js"] {
+            let resp = client
+                .get(format!("http://{bound}{retired}"))
+                .send()
+                .await
+                .expect("retired path request should succeed");
+            assert_eq!(
+                resp.status(),
+                404,
+                "{retired} must not be served after the upgrade"
+            );
+        }
+
+        if let Some(tx) = state.shutdown_tx.write().await.take() {
+            let _ = tx.send(());
+        }
     }
 
     #[test]
