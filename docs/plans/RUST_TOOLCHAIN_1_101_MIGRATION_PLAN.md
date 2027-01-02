@@ -303,7 +303,9 @@ committed `ic/vendor/` closure. No manifest, lock or source file was changed.
 | rustfmt | `cargo fmt --all -- --check` | **pass** (RC 0) |
 | `rust-version` floor semantics | scratch crate with `rust-version = "1.99"` / `"1.100"` / `"1.101.0"` | 1.101.0 accepts all three; 1.96.1 rejects the first two |
 | `wasm32-wasip2` std availability | stable channel manifest inspection | **available** for 1.101.0 |
-| `cargo check --locked` for PostgreSQL / libSQL / all-features | see [§4.2](#42-required-checks) | see §4.2 for status |
+| `cargo check --locked --tests --no-default-features --features postgres` | as check 2 below | **pass** (RC 0) |
+| `cargo check --locked --tests --no-default-features --features libsql` | as check 3 below | **pass** (RC 0) |
+| `cargo check --locked --all-features` | as check 4 below | see §4.2 |
 | Clippy, all targets, all features, `-D warnings` | `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **fails** — see §4.3 |
 
 **Warnings 1.101.0 adds that 1.96.1 does not emit.** The default `cargo check` is
@@ -333,8 +335,8 @@ Workspace and feature configurations, from `ic/`:
 | # | Check | Command | Status |
 |---|---|---|---|
 | 1 | Default features, locked, offline | `taskset -c 0-17 cargo check -j18 --locked` | **verified pass** |
-| 2 | PostgreSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features postgres` | see §4.2 results |
-| 3 | libSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features libsql` | see §4.2 results |
+| 2 | PostgreSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features postgres` | **verified pass** (RC 0) |
+| 3 | libSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features libsql` | **verified pass** (RC 0) |
 | 4 | All features | `taskset -c 0-17 cargo check -j18 --locked --all-features` | see §4.2 results |
 | 5 | Clippy, zero warnings, all features | `taskset -c 0-17 cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **verified fail** (§4.3) |
 | 6 | rustfmt | `taskset -c 0-17 cargo fmt --all -- --check` | **verified pass** |
