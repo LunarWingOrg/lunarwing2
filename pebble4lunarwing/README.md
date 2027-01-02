@@ -26,16 +26,35 @@ builds, both Compose services, mt-admin's Docker/Podman builders, and CI use
 that same default without an extra argument. The build rejects a digest
 mismatch and compares complete parsed package records — keyed by
 `(name, version, source)` so multi-version crates are fully covered — against
-the pinned upstream lock; only the packages in the verifier's allowlist may
-differ: `rustls`, `rustls-webpki`, `webpki-roots`, `chacha20`, `quinn`,
-`quinn-proto`, `quinn-udp`, `tokio`, `clipboard-win` and `pulldown-cmark`
-(rustls for RUSTSEC-2026-0285 and WI#409's RUSTSEC-2026-0346/0347/0348/0349
-raise, rustls-webpki 0.103.16 and webpki-roots 1.0.10 for CVE-2026-111943 —
-RUSTSEC-2026-0382/0381, the distrusted emSign intermediates pair — chacha20 to
-retire upstream's yanked 0.10.1 pin, the quinn/tokio/clipboard-win set from the
-2026-10-24 security refresh, pulldown-cmark 0.13.5 for RUSTSEC-2026-0414,
-and 0.13.6 for RUSTSEC-2026-0433; both advisories require the wikilinks option
-pebble enables through `Options::all()`).
+the pinned upstream lock. The reviewed allowlist is maintained in
+`scripts/verify_upstream_lock.py` (`ALLOWED_PACKAGES`), whose header comment
+records the reason and date for every entry; it currently holds eighteen
+names, and only those may differ from the pinned upstream lock:
+
+`chacha20`, `clipboard-win`, `fd-lock`, `form_urlencoded`, `hyper`,
+`pin-project-lite`, `pulldown-cmark`, `quinn`, `quinn-proto`, `quinn-udp`,
+`rustix`, `rustls`, `rustls-webpki`, `serde_json`, `tokio`, `url`, `want`,
+`webpki-roots`.
+
+Reasons, newest first: WI#1358 (2027-01-02) raises `tokio` 1.53.3 → 1.53.5 (the
+newest patch on the 1.53 LTS line), `rustls` 0.23.46 → 0.23.49 and `hyper`
+1.10.1 → 1.13.1; hyper 1.13.1 activates `futures-channel` only behind its
+`client`/`server` features, which this lock does not resolve, so hyper's record
+loses that one edge, and its raised `want ^0.3.2` requirement moves `want`
+0.3.1 → 0.3.2 — `hyper` and `want` are the only allowlist additions this refresh
+needs. `h2` stays absent (the `http2` feature is off), so hyper's raised
+`h2 ^0.4.16` requirement adds no record. WI#1087 raised `serde_json` to 1.0.157
+(RUSTSEC-2026-0649/0650); `pin-project-lite` 0.2.19 replaced a yanked pin;
+`url` 2.5.9 (RUSTSEC-2026-0592) moved `form_urlencoded` 1.2.3 with it; WI#610
+raised `rustix` to 1.1.6 (RUSTSEC-2026-0486), which re-pointed `fd-lock`'s rustix
+edge; the 2026-10-24 refresh covered `quinn`/`quinn-proto`/`quinn-udp`
+(RUSTSEC-2026-0338/0339/0340/0341/0342), `tokio` (RUSTSEC-2026-0386) and the
+yanked `clipboard-win` pin; `pulldown-cmark` 0.13.6 clears
+RUSTSEC-2026-0414/0433, both of which need the wikilinks option pebble enables
+through `Options::all()`; rustls 0.23.46+ clears RUSTSEC-2026-0285 and WI#409's
+RUSTSEC-2026-0346/0347/0348/0349; `rustls-webpki` 0.103.16 and `webpki-roots`
+1.0.10 clear CVE-2026-111943 (RUSTSEC-2026-0382/0381, the distrusted emSign
+intermediates pair); and `chacha20` 0.10.2 retires upstream's yanked 0.10.1 pin.
 Package additions, removals, or source/checksum/dependency edits outside that
 allowlist fail even when a caller supplies a matching digest override, and a
 no-op override fails too, so the input is retired once upstream ships its own
