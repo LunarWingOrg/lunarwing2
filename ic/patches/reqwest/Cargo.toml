@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.85.0"
 name = "reqwest"
-version = "0.13.5"
+version = "0.13.6"
 authors = ["Sean McArthur <sean@seanmonstar.com>"]
 build = false
 include = [
@@ -123,10 +123,7 @@ form = [
     "dep:serde_urlencoded",
 ]
 gzip = ["tower-http/decompression-gzip"]
-hickory-dns = [
-    "dep:hickory-resolver",
-    "dep:once_cell",
-]
+hickory-dns = ["dep:hickory-resolver"]
 http2 = [
     "dep:h2",
     "hyper/http2",
@@ -191,6 +188,8 @@ path = "src/lib.rs"
 
 [dependencies.base64]
 version = "0.23"
+features = ["std"]
+default-features = false
 
 [dependencies.bytes]
 version = "1.2"
@@ -306,11 +305,11 @@ version = "0.4"
 optional = true
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.h3]
-version = "0.0.8"
+version = "0.0.9"
 optional = true
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.h3-quinn]
-version = "0.0.10"
+version = "0.0.12"
 optional = true
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.hickory-resolver]
@@ -345,7 +344,7 @@ version = "0.6"
 optional = true
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.hyper-util]
-version = "0.1.12"
+version = "0.1.23"
 features = [
     "http1",
     "client",
@@ -365,10 +364,6 @@ optional = true
 version = "0.2.16"
 optional = true
 package = "native-tls"
-
-[target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.once_cell]
-version = "1.18"
-optional = true
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.percent-encoding]
 version = "2.3"
@@ -434,7 +429,7 @@ features = [
 default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.tower-http]
-version = "0.6.8"
+version = "0.7.1"
 features = ["follow-redirect"]
 default-features = false
 
@@ -473,7 +468,7 @@ features = [
 default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dev-dependencies.hyper-util]
-version = "0.1.12"
+version = "0.1.23"
 features = [
     "http1",
     "http2",
