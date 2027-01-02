@@ -1859,14 +1859,16 @@ struct MlkemMode {
     strict: bool,
 }
 
-/// `LUNARWING_E2E_NETBIRD_MLKEM` accepts `1`/`true` (permissive) and `strict`
-/// (or `strict=1`/`strict=true`); anything else leaves ML-KEM off.
+/// `LUNARWING_E2E_NETBIRD_MLKEM` accepts `1`/`true` (permissive) and
+/// `LUNARWING_E2E_NETBIRD_MLKEM_STRICT` accepts `strict`, `1` or `true`.
+/// A strict request implies enabled, because the sidecar rejects strict
+/// without enable. Anything else leaves ML-KEM off.
 fn mlkem_mode_from(enabled: &str, strict: &str) -> MlkemMode {
     let flag = |value: &str| value == "1" || value.eq_ignore_ascii_case("true");
-    let enabled = flag(enabled) || strict.eq_ignore_ascii_case("strict") || flag(strict);
+    let strict = flag(strict) || strict.eq_ignore_ascii_case("strict");
     MlkemMode {
-        enabled,
-        strict: enabled && flag(strict),
+        enabled: flag(enabled) || strict,
+        strict,
     }
 }
 
