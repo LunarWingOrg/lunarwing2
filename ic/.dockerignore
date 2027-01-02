@@ -1,4 +1,5 @@
 target/
+target-build/
 .git/
 .env
 .env.*
@@ -6,3 +7,15 @@ target/
 !CLAUDE.md
 node_modules/
 tools-src/
+
+# WI#1349: host build artifacts of the satellite crates. `target/` above is
+# root-anchored (Docker matches it with filepath.Match, where `*` does not
+# cross `/`), so these nested directories were reaching the build context —
+# ~20 GB on a developer box. None of them is tracked, and `vendor/` keeps its
+# own `target/` subtrees (`vendor/cc/src/target`) that are real crate sources.
+bridges/xmpp-bridge/target/
+openclaw-ports/xmpp/bridge/target/
+channels-src/*/target/
+unix-socket-client/target/
+
+**/__pycache__/
