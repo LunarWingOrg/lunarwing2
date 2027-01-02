@@ -9,8 +9,9 @@
 # Stage 1: Build
 FROM rust:1.96.1-slim-bookworm AS builder
 
+# libsignal-protocol-sys uses CMake's Unix Makefiles generator. Bookworm only recommends make.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev cmake gcc g++ \
+    pkg-config libssl-dev cmake make gcc g++ \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add wasm32-wasip2 \
     && cargo install wasm-tools
@@ -25,7 +26,7 @@ COPY crates/ crates/
 # source-replaces crates-io and every git source with `vendor/` (which also holds the
 # `libsignal-protocol{,-sys}` path crates), and `patches/` supplies the four `[patch]`
 # path crates. Without these three the workspace cannot resolve at all.
-COPY .cargo/ .cargo/
+COPY .cargo/config.toml .cargo/config.toml
 COPY vendor/ vendor/
 COPY patches/ patches/
 
@@ -60,7 +61,7 @@ COPY skills/ skills/
 ARG LUNARWING_BUILD_COMMIT=unknown
 ENV LUNARWING_BUILD_COMMIT=${LUNARWING_BUILD_COMMIT}
 
-RUN cargo build --release --bin lunarwing
+RUN cargo build --release --locked --offline --bin lunarwing
 
 # Stage 2: Runtime
 FROM debian:bookworm-slim

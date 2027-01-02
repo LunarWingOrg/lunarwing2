@@ -3,30 +3,28 @@
 
 `ic/Dockerfile` and `ic/Dockerfile.test` build the LunarWing workspace from the
 `ic/` build context. A registry cache cannot supply a filesystem path, so every
-local input has to be staged by an explicit `COPY` before `cargo build` runs.
-Three families of input are checked, all derived from the tree rather than
-hardcoded, so a new dependency or include is covered without editing this file:
+local input has to reach its workspace path before Cargo first resolves the
+application. Both slim builders also need cmake and make for libsignal.
 
-1. Cargo path inputs — every `path = "..."` dependency and `[patch]` entry in
-   `ic/Cargo.toml`, plus the `.cargo/config.toml` that source-replaces
-   crates-io and git with `vendor/`.
+1. Cargo inputs — the lockfile, manifests of workspace members, patches and
+   transitive path dependencies, plus `.cargo/config.toml` for source replacement.
 2. Cargo manifest targets — every `[[bench]]` / `[[example]]` / `[[test]]`
    whose declared source file exists in the tree. Cargo fails to *parse* the
    manifest when one of these is missing, before any dependency resolves.
 3. Compile-time inputs — every `include_str!` / `include_bytes!` literal that
    is reachable outside `#[cfg(test)]`, resolved relative to its own source
-   file. These are hard compile errors when absent. `build.rs` inputs
-   (`registry/`, `skills/`) are checked separately because a missing `skills/`
-   silently yields an empty embedded catalog instead of failing.
+   file. Check individual registry, skill and migration files too: a missing
+   `skills/*/SKILL.md` silently drops a skill from the embedded catalog.
 
-The `Dockerfile.worker` recipe is deliberately out of scope: it copies the whole
-context (`COPY . .`) and therefore cannot omit a path.
+This checks the literal Dockerfile instructions used by these two builders.
+`Dockerfile.worker` has its own build and copies the whole filtered context.
 """
 
 from __future__ import annotations
 
 import argparse
 import pathlib
+import posixpath
 import re
 import sys
 import tomllib
@@ -37,9 +35,9 @@ IC_ROOT = REPO_ROOT / "ic"
 
 RECIPES = ("ic/Dockerfile", "ic/Dockerfile.test")
 
-# `COPY` in the builder stage only. The runtime stage copies `--from=builder`,
-# which never reads the build context.
-COPY_RE = re.compile(r"^\s*COPY\s+(?!--from=)(?P<sources>.+?)\s+(?P<dest>\S+)\s*$")
+# `cargo install wasm-tools` prepares the toolchain before the workspace exists.
+RESOLVE_RE = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(?:build|check|fetch|metadata|test|tree)\b")
+CopyRule = tuple[list[str], str]
 
 # `include_str!("../x")` / `include_bytes!("../x")` with a literal path.
 INCLUDE_RE = re.compile(r'include_(?:str|bytes)!\(\s*"(?P<path>[^"]+)"\s*\)')
@@ -176,20 +174,57 @@ def test_only_ranges(text: str) -> list[tuple[int, int]]:
     return ranges
 
 
-def parse_copy_rules_from_text(text: str) -> list[tuple[list[str], str]]:
-    """Return `(sources, dest)` for every context-reading `COPY` in a recipe."""
-    rules: list[tuple[list[str], str]] = []
-    for line in text.splitlines():
-        match = COPY_RE.match(line)
-        if not match:
-            continue
-        sources = match.group("sources").split()
-        rules.append((sources, match.group("dest")))
-    return rules
+def builder_steps(text: str) -> list[tuple[str, str]]:
+    """Join continuations and stop at the first Cargo resolution in AS builder."""
+    steps: list[tuple[str, str]] = []
+    builder = False
+    lines = (line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+    for line in re.sub(r"\\[ \t]*\n", "", "\n".join(lines)).splitlines():
+        op, _, args = " ".join(line.split()).partition(" ")
+        op = op.upper()
+        if op == "FROM":
+            if builder:
+                break
+            builder = args.lower().endswith(" as builder")
+        elif builder:
+            if op == "RUN" and RESOLVE_RE.search(args):
+                return steps
+            steps.append((op, args))
+    raise ValueError("no workspace Cargo command found in AS builder")
 
 
-def parse_copy_rules(dockerfile: pathlib.Path) -> list[tuple[list[str], str]]:
-    """Return `(sources, dest)` for every context-reading `COPY` in a recipe."""
+def builder_inputs(text: str) -> tuple[list[CopyRule], set[str]]:
+    """Resolve each destination from its WORKDIR, relative to Cargo's final WORKDIR."""
+    rules: list[CopyRule] = []
+    packages: set[str] = set()
+    workdir = "/"
+    for op, args in builder_steps(text):
+        if op == "WORKDIR":
+            workdir = posixpath.normpath(posixpath.join(workdir, args))
+        elif op == "RUN":
+            for match in re.finditer(r"(?:^|&&)\s*apt-get install ([^;&|#]+)", args):
+                packages.update(word.partition("=")[0] for word in match[1].split() if not word.startswith("-"))
+        elif op == "COPY" and not args.startswith("--from="):
+            if args.startswith(("--", "[")) or " " not in args:
+                raise ValueError("expected literal builder COPY paths")
+            *sources, dest = args.split()
+            if len(sources) > 1 and not dest.endswith("/"):
+                raise ValueError("multiple COPY sources need a directory destination")
+            rules.append((sources, posixpath.join(workdir, dest)))
+    # relpath strips trailing slashes, which distinguish a file from its directory.
+    relative = [
+        (sources, posixpath.relpath(dest, workdir) + ("/" if dest.endswith("/") else ""))
+        for sources, dest in rules
+    ]
+    return relative, packages
+
+
+def parse_copy_rules_from_text(text: str) -> list[CopyRule]:
+    """Context-reading copies available when the builder resolves the workspace."""
+    return builder_inputs(text)[0]
+
+
+def parse_copy_rules(dockerfile: pathlib.Path) -> list[CopyRule]:
     return parse_copy_rules_from_text(dockerfile.read_text(encoding="utf-8"))
 
 
@@ -212,25 +247,28 @@ def strip_test_only_regions(text: str) -> str:
 
 
 def cargo_path_inputs(ic_root: pathlib.Path) -> list[str]:
-    """Every `path = "..."` dependency and patch, plus the cargo source config."""
-    manifest = tomllib.loads((ic_root / "Cargo.toml").read_text(encoding="utf-8"))
-    inputs: set[str] = set()
-
-    def collect(table: dict) -> None:
-        for entry in table.values():
-            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                inputs.add(entry["path"])
-
-    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
-        collect(manifest.get(key, {}))
-        for target in manifest.get("target", {}).values():
-            collect(target.get(key, {}))
-    for table in manifest.get("patch", {}).values():
-        collect(table)
-
-    # Source replacement lives in `.cargo/config.toml`; without it cargo would
-    # try to reach crates.io and the git remotes instead of `vendor/`.
-    inputs.add(".cargo")
+    """Follow path dependencies relative to each declaring manifest, including siblings."""
+    root = ic_root.resolve()
+    inputs = {".cargo/config.toml", "Cargo.lock"}
+    pending = [root / "Cargo.toml"]
+    while pending:
+        path = pending.pop().resolve()
+        relative = path.relative_to(root).as_posix()
+        if relative in inputs:
+            continue
+        inputs.add(relative)
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        workspace = manifest.get("workspace", {})
+        for member in workspace.get("members", []):
+            pending.append(path.parent / member / "Cargo.toml")
+        tables = list(manifest.get("patch", {}).values())
+        for section in (manifest, workspace, *manifest.get("target", {}).values()):
+            for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                tables.append(section.get(key, {}))
+        for table in tables:
+            for dep in table.values():
+                if isinstance(dep, dict) and "path" in dep:
+                    pending.append(path.parent / dep["path"] / "Cargo.toml")
     return sorted(inputs)
 
 
@@ -283,35 +321,42 @@ def compile_time_inputs(ic_root: pathlib.Path) -> list[str]:
 
 
 def build_script_inputs(ic_root: pathlib.Path) -> list[str]:
-    """Directories `build.rs` reads; a missing `skills/` embeds an empty catalog."""
-    return ["registry", "skills"]
+    """Check the individual files embedded from directories watched by build.rs."""
+    patterns = ("skills/*/SKILL.md", "registry/_bundles.json", "registry/tools/*.json",
+                "registry/channels/*.json", "registry/mcp-servers/*.json", "migrations/*.sql")
+    return sorted(path.relative_to(ic_root).as_posix() for pattern in patterns
+                  for path in ic_root.glob(pattern) if path.is_file())
 
 
 def required_inputs(ic_root: pathlib.Path) -> dict[str, list[str]]:
     """All context paths each recipe must stage, grouped by why."""
     return {
         "cargo path dependencies and source replacement": cargo_path_inputs(ic_root),
+        "workspace sources": ["build.rs", "src/main.rs", "src/lib.rs"],
         "declared cargo manifest targets": cargo_target_inputs(ic_root),
         "compile-time includes": compile_time_inputs(ic_root),
-        "build.rs embedded directories": build_script_inputs(ic_root),
+        "embedded catalogs and migrations": build_script_inputs(ic_root),
     }
 
 
-def is_staged(path: str, rules: list[tuple[list[str], str]]) -> bool:
-    """Whether a context path is covered by one of a recipe's `COPY` rules.
+def is_staged(path: str, rules: list[CopyRule]) -> bool:
+    """Does a COPY place this file at the same path in the workspace?
 
-    A `COPY src/ src/` rule stages everything under `src/`, so a required file
-    matches when a rule's source is the path itself or a directory above it.
-    A source of `.` stages the whole context and covers everything.
+    Docker copies a directory's contents into the destination. A single file
+    keeps its basename only when copied into a directory.
     """
-    parts = pathlib.PurePosixPath(path).parts
-    for sources, _dest in rules:
+    required = pathlib.PurePosixPath(path)
+    for sources, dest in rules:
+        target = pathlib.PurePosixPath(dest)
         for source in sources:
-            source = source.rstrip("/")
-            if source in ("", "."):
-                return True
-            source_parts = pathlib.PurePosixPath(source).parts
-            if parts[: len(source_parts)] == source_parts:
+            src = pathlib.PurePosixPath(source.lstrip("/"))
+            if src == required:
+                actual = target / src.name if dest.endswith("/") or dest == "." else target
+            elif src in required.parents:
+                actual = target / required.relative_to(src)
+            else:
+                continue
+            if actual == required:
                 return True
     return False
 
@@ -329,18 +374,8 @@ def dockerignore_patterns(ic_root: pathlib.Path) -> list[str]:
     return patterns
 
 
-def _docker_match(name: str, pattern: str) -> bool:
-    """Match one path segment the way Go's `filepath.Match` does.
-
-    `*` matches any run of characters inside a single segment and never crosses
-    `/`; `?` matches one non-separator character; `[...]` is a character class.
-    Python's `fnmatch` cannot be used directly because its `*` does cross `/`.
-    """
-    return re.fullmatch(_docker_pattern_to_regex(pattern), name) is not None
-
-
 def _docker_pattern_to_regex(pattern: str) -> str:
-    """Translate a `.dockerignore` segment pattern to an anchored regex."""
+    """Translate one `.dockerignore` segment without crossing `/`."""
     out: list[str] = []
     index = 0
     while index < len(pattern):
@@ -373,35 +408,27 @@ def dockerignore_excludes(path: str, patterns: list[str]) -> bool:
     context root and only matches a top-level entry: `*.md` excludes `README.md`
     but not `deploy/workspace-template/AGENTS.md`, and `target/` excludes the
     top-level `target/` but not `vendor/cc/src/target`. A pattern containing `/`
-    matches the whole relative path, segment by segment. Later patterns win, and
-    a leading `!` re-includes. Verified against podman's own context filtering;
-    the authoritative check remains the container build itself.
+    matches the relative path, with `**` spanning zero or more directories.
+    Later patterns win, and a leading `!` re-includes.
     """
     excluded = False
-    parts = pathlib.PurePosixPath(path).parts
     for raw in patterns:
         negate = raw.startswith("!")
-        pattern = (raw[1:] if negate else raw).rstrip("/")
-        if not pattern:
+        pattern = (raw[1:] if negate else raw).strip("/")
+        if pattern in ("", "."):
             continue
-        pattern_parts = pathlib.PurePosixPath(pattern).parts
-        matched = False
-        if len(pattern_parts) == 1:
-            # Root-anchored: matches the path itself only when it is top-level,
-            # or when it lives under a top-level directory of that name.
-            matched = bool(parts) and _docker_match(parts[0], pattern_parts[0])
-        elif len(pattern_parts) <= len(parts):
-            matched = all(
-                _docker_match(segment, pattern_part)
-                for segment, pattern_part in zip(parts, pattern_parts)
-            )
-        if matched:
+        # A match on any ancestor also excludes its contents.
+        regex = "".join(
+            r"(?:[^/]+/)*" if part == "**" else _docker_pattern_to_regex(part) + "/"
+            for part in pathlib.PurePosixPath(pattern).parts
+        )
+        if re.match(regex, path + "/"):
             excluded = not negate
     return excluded
 
 
 def missing_inputs(
-    rules: list[tuple[list[str], str]],
+    rules: list[CopyRule],
     groups: dict[str, list[str]],
     ignore_patterns: list[str] | None = None,
 ) -> list[str]:
@@ -418,11 +445,16 @@ def missing_inputs(
 
 
 def check_recipe(dockerfile: pathlib.Path, groups: dict[str, list[str]]) -> list[str]:
-    """Return the required inputs this recipe fails to stage."""
-    ic_root = dockerfile.parent
-    return missing_inputs(
-        parse_copy_rules(dockerfile), groups, dockerignore_patterns(ic_root)
-    )
+    """Check both the native prerequisites and the effective workspace layout."""
+    try:
+        rules, packages = builder_inputs(dockerfile.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return [str(exc)]
+    missing = missing_inputs(rules, groups, dockerignore_patterns(dockerfile.parent))
+    for package in ("cmake", "make"):
+        if package not in packages:
+            missing.append(f"{package} (builder package required by libsignal-protocol-sys)")
+    return missing
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -436,16 +468,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     ic_root = args.repo_root / "ic"
-    groups = required_inputs(ic_root)
+    try:
+        groups = required_inputs(ic_root)
+    except (OSError, ValueError) as exc:
+        print(f"cannot determine container build inputs: {exc}", file=sys.stderr)
+        return 1
 
     failures: list[str] = []
+    for paths in groups.values():
+        for path in paths:
+            if not (ic_root / path).is_file():
+                failures.append(f"ic/{path}: required file missing from checkout")
     for recipe in RECIPES:
         dockerfile = args.repo_root / recipe
         if not dockerfile.is_file():
             failures.append(f"{recipe}: recipe not found")
             continue
         for entry in check_recipe(dockerfile, groups):
-            failures.append(f"{recipe}: does not stage {entry}")
+            failures.append(f"{recipe}: {entry}")
 
     if failures:
         print("missing container build inputs:", file=sys.stderr)

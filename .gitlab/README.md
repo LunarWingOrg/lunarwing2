@@ -1471,6 +1471,7 @@ Phase 1 scope and exit criteria are defined in
 
 ```bash
 python3 .gitlab/scripts/validate_config.py
+python3 .gitlab/scripts/check-ic-container-build-inputs.py
 python3 -m unittest discover -s .gitlab/tests -p 'test_*.py'
 bash .gitlab/scripts/shell-syntax.sh
 bash .gitlab/scripts/install-shellcheck.sh && PATH="$PWD/.ci-bin:$PATH" bash .gitlab/scripts/shellcheck.sh
@@ -1478,6 +1479,13 @@ python3 .gitlab/scripts/python_syntax.py
 python3 .gitlab/scripts/registry_json.py
 taskset -c 0-5 cargo fmt --manifest-path ic/Cargo.toml --all -- --check
 ```
+
+`ic-container-build-inputs` checks the cloud and web test builders for
+`cmake` and `make`, then verifies where each required file lands before
+Cargo resolves the workspace. It checks literal `COPY` paths against
+`ic/.dockerignore`. The application builds use `--locked --offline` after
+toolchain installation. Run the documented Linux amd64 image builds separately
+to verify compilation and packaging.
 
 The shellcheck scan requires ShellCheck **0.11.0+** (the project floor since
 MR !988 — Debian bookworm's apt 0.9.0 false-flags SC2218 on the mt-admin

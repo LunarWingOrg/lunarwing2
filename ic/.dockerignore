@@ -1,6 +1,9 @@
 target/
 target-build/
 .git/
+# Only the repository's source replacements belong in the build context.
+.cargo/*
+!.cargo/config.toml
 .env
 .env.*
 *.md
