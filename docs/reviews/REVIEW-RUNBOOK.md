@@ -41,7 +41,7 @@ The deliverable the maintainer reads is the GitLab note. The report and state fi
 | `docs/reviews/OPEN-MR-ADVERSARIAL-REVIEW-<date>-run<N>.md` | no | the run report (§6) |
 | `docs/reviews/tools/review.py` | yes | GitLab + state-file helper (`init`, `status`, `jobs`, `post`, `note-id`, `merge-state`, `prefix`, `idle`); its tests are `.gitlab/tests/test_review_tool.py` |
 | `docs/reviews/tools/watch-refs.sh` | yes | bounded ref watcher |
-| `$REVIEW_SCRATCH/run<N>/` | no | per-run working set: `start.txt`, `baseline.txt`, `watch.log`, `diff<iid>.patch`, `note<iid>.md`, `fragment.json` |
+| `$REVIEW_SCRATCH/run<N>/` | no | per-run working set: `start.txt`, `cutoff.txt`, `baseline.txt`, `watch.log`, `diff<iid>.patch`, `note<iid>.md`, `fragment.json` |
 
 `review.py` finds the state file next to itself (`docs/reviews/open-mr-review-state.json`); the global option `review.py --state <path> <subcommand> …` overrides it (global options go before the subcommand). The state file is **merged, never overwritten**: another session may have written it since you read it. Delete exported trees, tarballs and cargo targets at the end of the run (the operator wants the scratch area small); keep the small files (notes, fragment, baseline) until the state file is merged.
 
@@ -64,13 +64,20 @@ A fresh checkout has no state file, because the file is never committed. `docs/r
 cd "${REVIEW_CHECKOUT:-/var/lib/paseo/wt}"
 N=$(( $(python3 -c "import json;print(json.load(open('docs/reviews/open-mr-review-state.json'))['last_run'])") + 1 ))
 S="${REVIEW_SCRATCH:-/var/lib/paseo/.paseo/tmp}/run$N" && mkdir -p "$S"
-date -u +%FT%TZ | tee "$S/start.txt"                       # run start; the window is 20 min from here
+start=$(date +%s)
+date -u -d "@$start" +%FT%TZ | tee "$S/start.txt"
+REVIEW_CUTOFF=$(date -u -d "@$((start + 20 * 60))" +%FT%TZ)
+export REVIEW_CUTOFF
+printf '%s\n' "$REVIEW_CUTOFF" > "$S/cutoff.txt"
+docs/reviews/tools/watch-refs.sh -m 20 "$S/baseline.txt" > "$S/watch.log" 2>&1 &
+watch_pid=$!
 git fetch -q origin && git ls-remote origin "refs/heads/${REVIEW_TARGET:-aragents/kimil00p/v2.2.7.0}" refs/heads/master
-docs/reviews/tools/review.py status                        # NEW / CHANGED / UNCHANGED per open MR
-docs/reviews/tools/watch-refs.sh -m 20 "$S/baseline.txt" > "$S/watch.log" 2>&1 &   # in the background; keep the PID
+docs/reviews/tools/review.py --cutoff "$REVIEW_CUTOFF" status
 ```
 
-Read every `WARNING:` line that `status` prints before going on. It warns when open non-draft MRs target another branch under the target's prefix (any branch in the same family, not only another release branch), when the target's head is seven or more days older than master's, and when there is no state file. "to review: none" on a stale target is an empty run that nobody notices: no note, no report entry, no signal. "to review: none" with no warning is the one case where the run may prod, and `status` says so with a `next action:` block: §4.7.
+The caller owns the timer to this absolute UTC cutoff, measured from the **run start**. The example uses GNU `date`. In each new shell for this run, restore `S`, read the cutoff with `REVIEW_CUTOFF=$(cat "$S/cutoff.txt")` and `export REVIEW_CUTOFF` before running `status` or `idle`. Stop if the cutoff is empty or unreadable. Keep the selected ledger and GitLab settings throughout the run. The watcher only reports ref changes and timeout; the caller must also arrange the wakes in §4.7.
+
+Read every `WARNING:` line before going on. A sibling target, a target seven or more days behind master, or a missing ledger blocks an idle check. Resolve these even when `status` says "to review: none". An expired phase is a separate `NOTICE:`. Follow the `next action:` or `wait until` instruction in §4.7.
 
 Record the run start, the target and master heads, the baseline time and ref count (first line of `watch.log`), and the to-review list. The watcher's exit code tells the story: 0 = change (the moved refs are printed), 124 = quiet window, 2 = error. Since the watcher's polls happen in the background, do not sleep waiting for it: review, draft and verify meanwhile, and read `watch.log` when the harness reports the process finished (or when the window's end time has passed).
 
@@ -116,11 +123,15 @@ When `watch-refs.sh` exits 0 inside the window:
 - a branch-only change: still re-run `status`; the MR ref can lag the branch push and hide in the new baseline;
 - out-of-scope changes (inttest MRs, maintainer wip branches, `testing/*` build branches): note them in the report, no review.
 
-Then re-arm the watcher on a **fresh baseline file** for the remainder of the window (`-m <minutes left>`). The window is 20 minutes from the run start. The operator may extend or shorten it, as a one-off for that run: start a replacement watcher on the **same** baseline file with `-m` set to the minutes to the new end (the script reuses a non-empty baseline, so there is no gap), then stop the old one by PID. A finished run is never reopened. Stop the watcher at the end of the run if it is still polling. An alert ends an open idle phase at once (§4.7): the review comes first.
+An alert preempts an idle check immediately (§4.7). After handling the change, re-arm the watcher on a **fresh baseline file** for the remaining time (`-m` takes whole minutes; round up and keep the absolute timer). Alerts never reset the window.
+
+**When the operator extends or shortens this run**, the caller updates the exported `REVIEW_CUTOFF` to the new UTC end and replaces `$S/cutoff.txt` with that value. Replace the timer and discard cached offers: a printed `--cutoff` overrides the environment. Start the replacement watcher on the **same** baseline for the remaining minutes, then stop the old watcher by PID. Run `status` again with the updated cutoff and reschedule the next wake.
+
+An extension never lengthens an already issued check. On shortening, the caller stops the active check by the earlier of its recorded deadline and the new cutoff (`idle.stop_at`), immediately if already reached. If the new cutoff interrupts the check, record `interrupted: run cutoff shortened` with the dispatched phase ID. Stop the watcher at the cutoff. Never reopen a finished run.
 
 ### 4.5 Close
 
-1. Final `review.py status` (heads can move while the report is being written). Close an idle phase that is still open (`idle --close "<outcome>" --phase <id>`), so the state file says what it produced; an expired phase is recorded as such by the next `idle`, but a run that is closing records its own outcome.
+1. Final `review.py --cutoff "$REVIEW_CUTOFF" status` (heads can move while the report is being written). Use the printed `close:` command with the original `--phase ID` for any outstanding check (§4.7). Record the run's own outcome before merging the fragment.
 2. CI on the target and master: latest pipeline on each, the tenant build branch `testing/t/build/<n>/tenants/<ver>` if one exists, standing advisory reds, open CI work items. Jobs that run only on protected master or tags (the `worker-*-scan` Trivy jobs) are checked on the first master pipeline after a merge that changes them.
 3. Write the report (§6) to `docs/reviews/OPEN-MR-ADVERSARIAL-REVIEW-<date>-run<N>.md`.
 4. Write the fragment `$S/fragment.json` (§7) and merge it: `review.py merge-state $S/fragment.json` (`--dry-run` first).
@@ -182,40 +193,37 @@ Items filed by others (the study lane, security hunters) are checked for validit
 
 ### 4.7 Idle time
 
-A run is long (15–20 hours) and most of it is not reviewing: the queue is empty, the watcher is polling, and the session waits. Until 2027-01-02 what a session did with that time was up to the model on shift: some prodded the tree on their own and filed what they found, the others idled. The phase below is that prodding as a **program**, so every model and every harness does it the same way (WI#1345; the maintainer's direction of 2027-01-01, "i want ALL models for crucible to do these kinds of actions").
+The ordinary window lasts 20 minutes. With extensions, a run can last 15–20 hours and spend much of that time waiting for new work. Every caller follows the same idle procedure while the queue is quiet (WI#1345).
 
-**The trigger is in the common loop, before it waits.** `review.py status` ends with a `next action:` block whenever the queue is empty, no warning is live and no phase is open. The block names the command to run, the concrete question to answer, the reference to start from, the bounds and when the next check is due; `--json` carries the same object as `next_action`. Run the command it prints, do the check, close it, and only then wait. A session that waits first and polls `status` afterwards sees the offer only if it polls again after the queue emptied, which is why the offer is printed where the loop already reads.
+**Before waiting**, run `status` with the current cutoff from §4.1. It is read-only. After a complete inventory, an empty queue with no inventory warnings gets its first check immediately. Subsequent checks follow the cadence below. `next action:` gives the command to open a due check, its question, starting reference and bounds. Run the printed command, do the check, close it and run `status` again. A NEW or CHANGED MR always takes priority.
 
 ```bash
-docs/reviews/tools/review.py status                # ends with: next action: review.py idle --minutes 15 --scope tooling
-docs/reviews/tools/review.py --cutoff "$CUTOFF" idle --minutes 15 --scope tooling
-docs/reviews/tools/review.py idle --close "quiet: 4.1-4.7 hold against review.py:388" --phase idle-20270102T041416Z
+docs/reviews/tools/review.py --cutoff "$REVIEW_CUTOFF" status
+# Example with default ledger and queue. Copy the offered command for this run.
+docs/reviews/tools/review.py --cutoff "$REVIEW_CUTOFF" idle --minutes 15 --scope tooling
+# Example only: replace this ID with the one from the opening and report your actual result.
+phase_id=idle-20270102T041416Z
+docs/reviews/tools/review.py --cutoff "$REVIEW_CUTOFF" idle --phase "$phase_id" --close "quiet: checked the runbook's watcher instructions"
 ```
 
-`status` stays read-only: it hands out the check, `idle` opens it. `status` offers nothing while anything is NEW or CHANGED, while a warning is live, while a phase is open, or once the active cutoff has passed. A malformed `--cutoff` is an argument error (exit 1).
+**Keep the context.** The printed commands include the script and ledger paths, GitLab base URL, project, target and active cutoff. Use a base URL without credentials, query or fragment; supply credentials separately (§3). For `status --json`, dispatch `next_action.argv` directly as an argument list. For an open phase use `idle.close_argv`, replacing the final `<outcome>` argument with the result. Retain the ID received on dispatch; never substitute the ID of a later phase. A null `next_action` means there is no check to open. A malformed cutoff is an argument error (exit 1).
 
-**When it starts.** Whenever the run is waiting and has nothing to review: the watch window, an operator's extension of it, the gap between two MR waves. `review.py idle` takes the same inventory as `status` (§7.1). A failed page or disagreement between listings stops either command (exit 1). Retry `status` before deciding the queue is empty.
-
-`idle` refuses (exit 3) while anything is NEW or CHANGED or `status` would print a warning. Before opening a phase it reloads the state under the lock. It preserves notes recorded during inventory, including CI addenda, and refuses if the run number, reviewed heads or idle history changed. Check `status` again in that case.
+**Opening.** `idle` repeats the inventory (§7.1). A failed page or disagreement between listings stops either command (exit 1). NEW or CHANGED work, an inventory warning, a live phase, an outstanding wait or a reached cutoff blocks opening (exit 3). Under the writer lock, `idle` reloads the state, preserves concurrent notes including CI addenda, and refuses if the run number, reviewed heads or idle history changed. Recheck `status` after a refusal.
 
 **The task.** One bounded check, handed out by the tool in the same shape a review gets: a scope, a stop condition, an output channel.
 
 - **Scope:** one of `tooling` (the review lane's own tools and this runbook), `docs` (a tracked document outside `docs/reviews`), `items` (a premise or an acceptance box of an open work item that no longer holds), `ci` (a standing red on the target or master that no open item owns). `--scope` picks one; without it the rotation follows the phases already recorded, so a long run does not prod the same thing twice in a row. Each scope comes with its concrete question and its starting reference.
-- **Bounds:** the timebox is `--minutes` (15 by default) or `--until` with the active deadline. `--until` accepts ISO 8601, converts offsets to UTC and treats a missing zone as UTC. The deadline must still be in the future after inventory, at whole-second precision, or `idle` refuses (exit 3). Every phase ends at the **earliest** of its own timebox, a 30-minute ceiling and the run's active cutoff (`--cutoff`, a global option, or `REVIEW_CUTOFF`): one check never takes the whole remaining window. Stop at the deadline. The check is read-only: no MR head is checked out in the shared checkout, no cargo, no merge, no close, no tick. A watcher alert, or a `status` that shows NEW or CHANGED, ends the phase at once. One live phase at a time.
+- **Bounds:** use `--minutes` (15 by default) or `--until` with a deadline. `--until` accepts ISO 8601, converts offsets to UTC and treats a missing zone as UTC. The deadline must still be in the future after inventory, at whole-second precision, or `idle` refuses (exit 3). Stop at the **earliest** of the timebox, 30 minutes and the run's active cutoff (`--cutoff`, a global option, or `REVIEW_CUTOFF`). A watcher alert or a `status` showing NEW or CHANGED ends the phase immediately. Run one read-only check at a time: no MR checkout in the shared tree, cargo, merges, work item closures or acceptance ticks.
 - **Done:** one finding measured at the target's head and written where it belongs, or a quiet check. A quiet check is an outcome, not a failure, and it belongs in the report.
 - **Output channel:** what §4.6 already has — a comment on the existing work item (the standing rule), a new work item under the filing rules, or the run report when the check is quiet. No new artifact type.
 
-**Closing.** Every phase has an id (`idle-<UTC start>`, unique in the ledger). `idle --close "<what happened>" [--item N] --phase <id>` records the outcome and the items touched in the state file, so the next run knows what this one did in its idle time. The id is compared under the writer lock: a late result of an older phase is refused or lands on its own phase and never closes a newer one. Without `--phase` the close needs exactly one open phase. A phase that ends early because an alert arrived is closed the same way, with the alert named in the outcome.
+**Closing.** Keep one caller responsible for dispatch, cancellation and close. `idle --phase ID --close "<outcome>" [--item N]` checks the dispatched ID under the writer lock. An absent or mismatched ID cannot close a keyed phase, even if only one is open. The sole migration exception is one open phase from an older ledger that has no ID; its printed command omits `--phase`. Drain pending work before rotating. Record each phase's scope, deadline and outcome in the run report.
 
-The outcome has to be **evidenced**: a `file:line`, a `#work item`, a pipeline id, a URL, `--item N`, or the word `quiet` / `nothing found` with what was checked. A close that names no source is refused (exit 3) and the phase stays open, so the ledger never records a check nobody can trace.
+Give a source (`file:line`, `#1345`, `pipeline 11067`, URL or `--item N`) or describe the quiet check (`quiet: checked the runbook's watcher instructions`). A bare `quiet` or year is insufficient. For an interruption give the cause, for example `interrupted: watcher alert on branch update`. The opening prints an `on watcher alert:` command for this case. An insufficient result leaves the phase open (exit 3).
 
-`review.py status` prints the open phase with its id (and `--json` carries it as `idle`, with `idle_expired`); the report's window section lists the phases (scope, deadline, outcome).
+**Expiry.** `status` reports a missed deadline as a recoverable `NOTICE:` (`idle_expired: true`), separate from inventory `warnings`. Use its `close:` command with `expired: nothing recorded` if no result arrived. If the phase remains unclosed, the next successful opening automatically records expiry at the deadline. A late result with the original ID can replace that automatic expiry once; it cannot replace an explicit close or close a newer phase.
 
-**A phase nobody closed.** The deadline is enforced, not advisory. `status` names a phase whose deadline passed without a close; the next `idle` records it as expired (`closed_at` = the deadline, `outcome` = "expired: the deadline passed without a close", `expired: true`) and opens the next one, so a forgotten phase no longer blocks every later check. A phase closed by hand after that is recorded with the real outcome and loses the `expired` mark.
-
-**Cadence.** After a closed phase the next check is due 20 minutes after its deadline, and never later than the active cutoff. The loop waits for that time (or for the watcher to exit) instead of repeating on every poll. A long gap without an MR alert is filled by check after check, each capped and each recorded.
-
-**One owner of close.** A harness that dispatches checks asynchronously keeps **one** caller for close operations: drain a pending phase before opening the next one, and pass `--phase` on every close. Two owners can interleave a late close with a new open; the id check stops the damage, the single owner stops the confusion.
+**Cadence and wake-up.** The caller schedules a wake for the `wait until` timestamp (top-level `next_due` in JSON) or a watcher alert, whichever comes first. This timestamp is the last phase's **recorded deadline in this run plus 20 minutes**, capped at the current cutoff, even after an early close, interruption or expiry. `next_action.next_due` is only a projection if opened now. Re-read `status` after a restart and on every wake. At or after the due time a quiet queue can start a check, unless the cutoff has been reached. At cutoff finish the run (§4.5). A new run inherits the scope rotation and starts its own cadence.
 
 **What the idle phase is not.** It is not an open-ended exploration, it does not review an MR (that is §4.2), and it does not widen the loop's powers: the filing rules and the read-only rules of §4.6 and §11 apply unchanged.
 
@@ -267,7 +275,7 @@ Header line with run number, times, target and master heads. Then: scope paragra
 | `mrs.<iid>.item`, `.title`, `.author`, `.source`/`.source_branch`, `.target` | fragment | identification; `item` is free text, `WI#741` today (entries from before 2026-11-16 hold a goals item number) |
 | `mrs.<iid>.rebased`, `.merged`, `.closed` | fragment or hand edit | free text for what the operator did with the MR (who, when, which sha) |
 | `runs[]` | `merge-state` (append) | one entry per run: `run`, `start`, `end`, `target`, `master`, `window`, `mrs_reviewed`, `mrs_skipped`, `open_mrs`, `out_of_scope`, `notes_posted`, `prefixes_used`, `verdicts`, `ci`, `merge_order`, `follow_ups`, `auto_mode_block` |
-| `idle[]` | `idle`, `idle --close` | one entry per idle-time phase (§4.7): `id`, `run`, `scope`, `start`, `deadline`, `cutoff` (when the run named one), then `closed_at`, `outcome`, `items` (and `late_minutes` when it ran past the deadline, `expired` when the deadline passed without a close) |
+| `idle[]` | `idle`, `idle --phase ID --close` | one entry per idle-time phase (§4.7): `id`, `run`, `scope`, `start`, `deadline`, `cutoff` (when the run named one), then `closed_at`, `outcome`, `items` (and `late_minutes` when it ran past the deadline, `expired` for automatic expiry) |
 
 Rules the tools enforce:
 
@@ -344,10 +352,9 @@ These were stated by the maintainer in review threads or to the operator; they d
 ```
 review.py init                             create an empty state file; refuses when one exists
 review.py status [--json]                  open MRs vs state: NEW / CHANGED / UNCHANGED, merge status, head pipeline;
-                                           WARNING lines (a `warnings` list with --json) for a stale target, a missing state
-                                           file or an expired idle phase; the open idle phase (an `idle` object with
-                                           --json); the next action before the loop waits (a `next_action` object with
-                                           --json: command, scope, question, start, deadline, next check due)
+                                           inventory WARNINGs (`warnings`), open phase (`idle` with `close_argv`),
+                                           expiry NOTICE (`idle_expired`), wait (`next_due`) or offer
+                                           (`next_action` with `argv`, scope, question, start and deadline)
 review.py jobs <pipeline>                  status counts + non-success jobs (truncated: use the API for the full list)
 review.py post <iid> <file> --head <sha> [--record] [--dry-run]   new discussion thread; refuses a moved head;
                                                                   --record stores the note id and the reviewed head
@@ -355,13 +362,12 @@ review.py post <iid> <file> --any-head [--record]                 e.g. a CI adde
 review.py note-id <iid> <note_id> [--at T] [--head SHA]           record an id posted by other means
 review.py merge-state <fragment> [--dry-run] [--force]
 review.py prefix [N]                       the next N prefixes (AA … ZZ, AAA …); does not consume them
-review.py idle [--minutes N | --until T] [--scope S]             bounded idle-time phase (4.7); exit 3 while
-                                                                anything is NEW/CHANGED, a warning is live, a
-                                                                phase is open or the cutoff has passed; the
-                                                                deadline is the earliest of the timebox, 30
-                                                                minutes and the active cutoff
-review.py idle --close "<what happened>" [--item N] [--phase ID]  close a phase; needs an evidenced outcome;
-                                                                refuses a late result of an older phase
+review.py idle [--minutes N | --until T] [--scope S]             bounded idle-time phase (4.7); exit 3 for
+                                                                NEW/CHANGED, an inventory warning, a live
+                                                                phase, an active wait or a reached cutoff;
+                                                                capped at 30 minutes and the active cutoff
+review.py idle --phase ID --close "<outcome>" [--item N]         give evidence, a quiet description or a stop reason;
+                                                                omit --phase only for a single legacy ID-less phase
 watch-refs.sh [-m MIN] [-i SEC] [-r REPO] <baseline>              exit 0 change / 124 quiet / 2 error
 ```
 
