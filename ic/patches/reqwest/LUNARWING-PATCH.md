@@ -81,12 +81,14 @@ Recorded so a future bump can tell upstream changes from LunarWing ones. The
 twelve `TlsInfoFactory` impls and `src/tls.rs` are byte-identical between the
 two versions, which is why the telemetry hunks re-applied unchanged.
 
-- **Read timeout** (`src/async_impl/body.rs`, `src/blocking/body.rs`):
-  `ReadTimeoutBody` no longer computes a fresh `now() + timeout` deadline on
-  every poll. It arms the sleep once per chunk (`armed` flag) and disarms it
-  when a frame arrives, so the timeout measures the gap between chunks
-  instead of the whole body. A stalled read still trips the timeout; a long
-  but *progressing* stream no longer does.
+- **Read timeout** (`src/async_impl/body.rs`): `ReadTimeoutBody` tracks an
+  `armed` flag instead of recomputing an unused `now() + timeout` deadline on
+  every poll, and arms a fresh `tokio::time::sleep(timeout)` only when it is
+  not already armed; a ready frame disarms it. Both versions already restarted
+  the deadline after every chunk, so the per-chunk stall contract LunarWing
+  relies on is unchanged; 0.13.6 just stops re-arming a sleep that has already
+  fired. `src/blocking/body.rs` separately distinguishes a body-read error
+  from a request that finished early (`BodySendError`).
 - **Retries** (`src/retry.rs`): `clone_request()` no longer short-circuits on
   `retry_cnt > 0 && !scope.applies_to(req)`, so the retry scope is evaluated
   on every attempt.
