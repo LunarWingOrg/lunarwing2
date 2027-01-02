@@ -265,6 +265,52 @@ derivative (base and derivative digests recorded separately), or the written
 case 6 opt-out approval. Until then, the per-case blocking table above is the
 current answer and all six cases stay open.
 
+## Disposition — 2027-01-02T00:29Z: no operator-confirmed change; no host sweep
+
+The work item asks the agent to wait for an operator message naming which
+prerequisite changed, and to report the blocker rather than sweep the host
+again when none is present. **No such confirmation exists.** It is absent from
+all 42 notes on #1313 — the most recent is crucible's run 897 correction at
+2027-01-01T23:01Z, which also says to wait — and from the linked items #1188,
+#1306, #1307 and #1335. No host sweep, tenant operation, container, image or
+service change was performed in this run, and this disposition grants no test,
+rollback or rollout authorization. All six cases remain open and blocked on the
+same seven prerequisites.
+
+**Lane gap closed offline while waiting.** The 03:10Z and 18:08Z checks could
+not proceed, but they also showed that the gated lane could not have produced
+case 1, 2 or 4 evidence once the prerequisites arrived: it hardcoded
+`netbird_pq_mlkem: false`, never read `peers.details[].quantumResistance`, and
+started its plain peer with no ML-KEM variables at all. The lane now takes its
+mode from the environment and reports both ends, so one authorized run covers
+an opted-in compatible pair:
+
+- `LUNARWING_E2E_NETBIRD_MLKEM` (`1`/`true`) selects permissive and
+  `LUNARWING_E2E_NETBIRD_MLKEM_STRICT` (`strict`, `1` or `true`) selects strict;
+  a strict request implies enabled, because the sidecar rejects strict without
+  enable. Unset keeps ML-KEM off, and the plain peer's env file is then
+  byte-identical to the previous lane.
+- The requested mode applies to both the sidecar and the lane's plain peer. The
+  sidecar's own `verify_netbird_mlkem` still refuses to continue unless the
+  running client reports the requested local mode, so startup, adoption and join
+  are covered by the paths already cited in case 1.
+- After the peers connect, the lane prints one
+  `LUNARWING-NETBIRD-PEER-QUANTUM` line with the identified peer's
+  `quantumResistance` from each end (`sidecar_view`, `peer_view`) and each end's
+  local `mlkemEnabled`/`mlkemStrict`, kept separate from the gateway host's
+  pre-exposure summary. Absent or non-boolean evidence prints `unknown`, so it
+  is recorded as unknown rather than as `false`.
+
+**Offline coverage.** `mlkem_mode_defaults_off_and_accepts_permissive_and_strict`
+and `peer_quantum_resistance_reports_the_identified_peer_and_unknown_evidence`
+join the suite: `cargo test --test podman_sandbox_tunnel_integration` reports
+18 passed, 0 failed. The mode test caught a real defect in the first
+implementation — a bare `strict` value enabled ML-KEM without selecting strict
+mode — which is fixed. This is offline test coverage of the lane's own decision
+logic. It demonstrates no live enrollment, peer traffic, DNS or routing, and it
+closes no case. Case 3 still needs a separate 0.82.0 peer, and the mixed-version
+pair is out of scope for this lane.
+
 ## Rollout recommendation (separate from any deployment decision)
 
 **Do not roll out yet.** The unenrolled 0.85.0 client reported the requested
