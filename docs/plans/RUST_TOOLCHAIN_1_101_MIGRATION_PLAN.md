@@ -280,3 +280,152 @@ in the same review. Reasons:
 
 See [§6](#6-separate-dependency-upgrades-and-blockers) for the specific
 upgrades this unblocks and what each still needs on its own.
+
+## 4. Validation matrix
+
+The matrix is the acceptance gate for the implementation MR. Every row is a
+command that must be green **on 1.101.0** before the bump merges. "Verified" marks
+what was actually run on this host for this plan (2027-01-02, rustc 1.101.0
+`4fe83d837`, cargo 0.102.0, x86_64-unknown-linux-gnu, 18 threads); everything
+else is **untested** and must be run in the implementation MR.
+
+### 4.1 Compatibility evidence recorded for this plan
+
+Run from `ic/` with a scratch `CARGO_TARGET_DIR`, `--locked`, against the
+committed `ic/vendor/` closure. No manifest, lock or source file was changed.
+
+| Check | Command | Result |
+|---|---|---|
+| Toolchain installs with required components | `rustup toolchain install 1.101.0 --profile minimal -c clippy -c rustfmt` | **pass** |
+| `rustc` / `cargo` | `rustup run 1.101.0 rustc --version` / `cargo --version` | **pass** — `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)` |
+| Offline locked default check | `cargo check -j18 --locked` | **pass** (RC 0, 2m31s) |
+| Baseline comparison | same command on 1.96.1 | **pass** (RC 0, 2m42s) |
+| rustfmt | `cargo fmt --all -- --check` | **pass** (RC 0) |
+| `rust-version` floor semantics | scratch crate with `rust-version = "1.99"` / `"1.100"` / `"1.101.0"` | 1.101.0 accepts all three; 1.96.1 rejects the first two |
+| `wasm32-wasip2` std availability | stable channel manifest inspection | **available** for 1.101.0 |
+| `cargo check --locked` for PostgreSQL / libSQL / all-features | see [§4.2](#42-required-checks) | see §4.2 for status |
+| Clippy, all targets, all features, `-D warnings` | `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **fails** — see §4.3 |
+
+**Warnings 1.101.0 adds that 1.96.1 does not emit.** The default `cargo check` is
+warning-free on 1.96.1 and produces 25 warning lines on 1.101.0. They are new
+lints, not new code problems, but the project's zero-warning policy makes them
+part of this migration:
+
+| New warning | Sites | Effect |
+|---|---|---|
+| `deprecated`: `Atomic::fetch_update` renamed to `try_update` | `ic/src/channels/web/sse.rs:264`, `ic/src/channels/unix_socket_repl/writer.rs:100`, `ic/src/history/activity.rs:29`, `ic/src/tools/mcp/transport.rs:46`, `ic/src/bin/lunarwing-darkirc-key-helper/unix.rs:1091` | `warn` by default; five production call sites |
+| `package.homepage` is redundant with `package.repository` | `ic/Cargo.toml` and the five `ic/crates/*/Cargo.toml`, plus vendored `ic/vendor/libsignal-protocol{,-sys}` | `warn`; the vendored pair cannot be edited (pinned third-party source) |
+| `unused dependency` `tokio-postgres-rustls` | `ic/Cargo.toml:68` | `warn` from `cargo::unused_dependencies`; the dependency is feature-gated behind `dep:tokio-postgres-rustls` (`:316`) and only referenced in doc comments and a local helper name in `ic/src/db/tls.rs` |
+
+Two more `fetch_update` call sites exist in `ic/src/workspace/embedding_cache.rs:450,462`
+inside a `#[cfg(test)]` module (line 229); they did not appear in the default
+check and will surface under `--tests` / `--all-targets`.
+
+The `package.homepage` warnings on `ic/vendor/libsignal-protocol{,-sys}` cannot be
+fixed in-tree — those are pre-vendored path dependencies that must not be
+hand-edited. The implementation must either allow that specific lint for those
+crates, accept the warning, or escalate. This is a real decision, not a cleanup.
+
+### 4.2 Required checks
+
+Workspace and feature configurations, from `ic/`:
+
+| # | Check | Command | Status |
+|---|---|---|---|
+| 1 | Default features, locked, offline | `taskset -c 0-17 cargo check -j18 --locked` | **verified pass** |
+| 2 | PostgreSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features postgres` | see §4.2 results |
+| 3 | libSQL only, with tests | `taskset -c 0-17 cargo check -j18 --locked --tests --no-default-features --features libsql` | see §4.2 results |
+| 4 | All features | `taskset -c 0-17 cargo check -j18 --locked --all-features` | see §4.2 results |
+| 5 | Clippy, zero warnings, all features | `taskset -c 0-17 cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **verified fail** (§4.3) |
+| 6 | rustfmt | `taskset -c 0-17 cargo fmt --all -- --check` | **verified pass** |
+| 7 | Vendored/git-source integrity, cold Cargo home | `python3 ic/scripts/check-vendor-git-sources.py --offline` | untested — must run |
+| 8 | Lock metadata | `taskset -c 0-17 cargo metadata --locked --no-deps --format-version 1` | untested |
+| 9 | Unit tests, workspace libs | `taskset -c 0-17 cargo test -j18 --locked --workspace --lib -- --test-threads=1` | untested |
+| 10 | libSQL unit tests | `taskset -c 0-17 cargo test -j18 --locked --no-default-features --features libsql --no-fail-fast -- --test-threads=1` | untested |
+| 11 | libSQL + integration suites | `taskset -c 0-17 cargo test -j18 --locked --no-default-features --features libsql,integration,html-to-markdown --no-fail-fast --test e2e_thread_scheduling --test engine_v2_eager_init --test engine_v2_interrupt_ingress --test engine_v2_channel_delivery --test engine_v2_irc_wasm --test engine_v2_wasm_tool --test engine_v2_mcp_compatibility --test engine_v2_skill_selection --test engine_v2_tool_info_missions --test engine_v2_tensorzero_streaming --test html_to_markdown -- --test-threads=1` | untested |
+| 12 | TLS/SSH KEX policy suites | `taskset -c 0-17 cargo test -j18 --locked --no-default-features --no-fail-fast --test tls_kex_policy --test tls_kex_reqwest --test ssh_kex_policy -- --test-threads=1 --nocapture` | untested; needs `install-ssh-kex-test-server.sh` |
+| 13 | PostgreSQL integration suites | `taskset -c 0-17 cargo test -j18 --locked --no-default-features --features postgres,integration --test workspace_integration --test postgres_settings_migrations --test postgres_cron_retention --test postgres_history_pagination --test job_estimate_postgres --test kawarimi_import_index_consistency_postgres --test db_tls_kex_policy --test db_tls_kex_handshake -- --test-threads=1` | untested; needs a live PostgreSQL 18 + OpenSSL ≥ 3.5, i.e. the trixie image |
+| 14 | MSRV lane | `taskset -c 0-17 cargo check --locked` with `ic/rust-toolchain.toml` moved aside, on the `rust:1.101.0-bookworm` image | untested; observational job |
+
+Offline locked dependencies and patches (all under `ic/`, all `--locked`, all
+resolved from `ic/vendor/` and `ic/patches/`):
+
+| # | Crate | Command | Status |
+|---|---|---|---|
+| 15 | XMPP bridge | `cargo test -j18 --locked --manifest-path bridges/xmpp-bridge/Cargo.toml` then `cargo clippy -j18 --locked --manifest-path bridges/xmpp-bridge/Cargo.toml --all-targets -- -D warnings` | untested |
+| 16 | XMPP bridge contract crate | same two commands with `--manifest-path openclaw-ports/xmpp/bridge/Cargo.toml` | untested |
+| 17 | Unix-socket client | `cargo test -j18 --locked --manifest-path unix-socket-client/Cargo.toml -- --test-threads=1` then `cargo clippy -j18 --locked --manifest-path unix-socket-client/Cargo.toml --all-targets -- -D warnings` | untested |
+| 18 | Standalone deliverables | `python3 .gitlab/scripts/standalone-deliverables.py` | untested |
+| 19 | Sidecars (voice + OCR) | `python3 .gitlab/scripts/standalone-sidecars-check.py` | untested; needs native deps and the checked sherpa-onnx libraries |
+| 20 | WASM tools (plan-driven) | `rustup target add --toolchain 1.101.0 wasm32-wasip2` then `python3 .gitlab/scripts/wasm-tools-check.py --list` and `python3 .gitlab/scripts/wasm-tools-check.py` | untested |
+| 21 | WASM channel artifacts | `cargo build -j18 --locked --release --target wasm32-wasip2 --manifest-path <channels-src/xmpp \| ../lunarwing_weechat_wss/weechat_relay \| ../darkirc_channel_for_lunarwing/darkirc \| channels-src/multica \| tests/fixtures/test-echo-tool>/Cargo.toml` | untested |
+| 22 | WASM channel unit tests | `cargo test -j18 --locked --lib --manifest-path <same four>/Cargo.toml -- --test-threads=1` | untested |
+| 23 | Cavepony component | `cargo build -j18 --locked --release --target wasm32-wasip2 --manifest-path tools-src/cavepony/Cargo.toml` then `cargo test -j18 --locked --test wit_compat cavepony_component_actions_fit_ten_million_fuel -- --exact` | untested |
+
+Worker builds:
+
+| # | Check | Command | Status |
+|---|---|---|---|
+| 24 | Pebble worker Rust suite | `cargo test -j18 --locked --manifest-path ../pebble4lunarwing/Cargo.toml` | untested |
+| 25 | Worker images rebuild | `.gitlab/scripts/build-worker-image.sh` for `pebble`, `opencode`, `opencode2`, `kimi`, `lunardepth` | untested; `lunardepth` has no Rust toolchain and is unaffected |
+| 26 | Daemon and sidecar images | `docker build` of `ic/Dockerfile`, `ic/Dockerfile.test`, `ic/Dockerfile.worker`, `projects/voice-sidecar/Dockerfile`, `projects/ocr-sidecar/Dockerfile` | untested |
+
+Configuration validation:
+
+| # | Check | Command | Status |
+|---|---|---|---|
+| 27 | `ci-config` | `python3 .gitlab/scripts/validate_config.py` | untested; must pass with the new constant and digests |
+| 28 | CI config unit tests | `python3 -u -m unittest discover -v -s .gitlab/tests -p 'test_*.py'` | untested; the fixtures in [§2.6](#26-ci-test-fixtures-coupled-to-the-pin) must be updated first |
+
+### 4.3 Known blocker found by this plan: Clippy on 1.101.0
+
+`cargo clippy --locked --all --benches --tests --examples --all-features -- -D warnings`
+**fails on 1.101.0** and passes on 1.96.1:
+
+```
+error: the loop variable `i` is used to index `criteria.patterns`
+   --> crates/lunarwing_skills/src/types.rs:392:18
+392 |         for i in 0..MAX_PATTERNS_PER_SKILL {
+    = note: `-D clippy::needless_range_loop` implied by `-D warnings`
+```
+
+`ic/crates/lunarwing_skills/src/types.rs:392-394` is inside the crate's
+`#[cfg(test)] mod tests` (line 312). The same command on 1.96.1
+(`cargo clippy -j18 --locked -p lunarwing_skills --all-targets --all-features -- -D warnings`)
+exits 0, so the lint is new or newly triggered in 1.101.0's Clippy.
+
+Because `rust-clippy-all` is a **blocking** job with a zero-warning policy, the
+toolchain bump cannot merge until this is fixed. The fix is mechanical — iterate
+`criteria.patterns.iter().enumerate()` instead of indexing by range — and it must
+be a **separate commit before the pin change**, so a rollback of the pin does not
+revert a source fix. Note that `panic-policy`
+(`ic/scripts/check_no_panics.py`) flags added `assert_eq!` lines; the rewritten
+loop keeps the existing assertion rather than adding one.
+
+The full clippy run stopped at the first failing crate. The remaining workspace
+members, benches, tests and examples were not linted on 1.101.0, so **more
+Clippy findings are possible**; the implementation MR must treat a clean full run
+as a precondition, not an expectation.
+
+### 4.4 Untested areas, recorded explicitly
+
+- **Non-x86_64 hosts.** Everything verified here ran on `x86_64-unknown-linux-gnu`.
+  The `aarch64-unknown-linux-gnu` toolchain and image variants, and the arm64
+  rustup tarballs referenced by the opencode/opencode2/kimi Dockerfiles, are
+  untested.
+- **`rust-test-postgres-integration`.** Needs PostgreSQL 18 with OpenSSL ≥ 3.5,
+  which is why it alone uses the trixie image. Its `db_tls_kex_policy` and
+  `db_tls_kex_handshake` suites are the reason the trixie digest must be
+  re-resolved and pinned, not just the bookworm one.
+- **Release builds.** No `cargo build --release` was run; the WASM, daemon,
+  sidecar and worker release artifacts are untested. Per the build constraints,
+  full debug builds are out of scope and were not run either.
+- **`cargo deny check advisories`.** Not run. A compiler bump alone should not
+  change it, but the toolchain bump and a lock change must never share a commit
+  ([§3](#3-separate-decision-the-toolchain-bump-is-not-a-dependency-upgrade)).
+- **macOS / launchd.** The watchdog has a launchd variant; no macOS build was
+  attempted.
+- **Behavioural equivalence.** A compiler bump can change codegen and optimisation
+  without changing warnings. No benchmark, no tenant smoke test and no
+  `mt-admin worker-smoke` run was performed. The implementation MR should run one
+  test-tenant upgrade before the release tag.
