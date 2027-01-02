@@ -2036,6 +2036,65 @@ fn recovery_replacement_outcome_credits_only_a_successful_kill_and_lookup() {
 }
 
 #[test]
+fn mlkem_mode_defaults_off_and_accepts_permissive_and_strict() {
+    let off = mlkem_mode_from("", "");
+    assert!(!off.enabled, "an unset lane must keep ML-KEM off");
+    assert!(!off.strict);
+
+    let permissive = mlkem_mode_from("1", "");
+    assert!(permissive.enabled);
+    assert!(!permissive.strict, "permissive must not imply strict");
+
+    for strict_value in ["strict", "1", "true", "TRUE"] {
+        let strict = mlkem_mode_from("", strict_value);
+        assert!(strict.enabled, "{strict_value} must enable ML-KEM");
+        assert!(strict.strict, "{strict_value} must select strict mode");
+    }
+
+    let both = mlkem_mode_from("true", "true");
+    assert!(both.enabled && both.strict);
+
+    // A strict request without the enable flag must not silently downgrade.
+    let strict_only = mlkem_mode_from("true", "strict");
+    assert!(strict_only.enabled && strict_only.strict);
+}
+
+#[test]
+fn peer_quantum_resistance_reports_the_identified_peer_and_unknown_evidence() {
+    let ip: IpAddr = "100.64.0.2".parse().unwrap();
+    let other: IpAddr = "100.64.0.9".parse().unwrap();
+    let status = serde_json::json!({
+        "peers": {"details": [
+            {"netbirdIp": "100.64.0.9", "status": "Connected", "quantumResistance": false},
+            {"netbirdIp": "100.64.0.2", "status": "Connected", "quantumResistance": true},
+        ]}
+    });
+    assert_eq!(peer_quantum_resistance(&status, ip), Some(true));
+    assert_eq!(peer_quantum_resistance(&status, other), Some(false));
+
+    // A pending strict exchange reports false, not unknown.
+    let pending = serde_json::json!({
+        "peers": {"details": [{"netbirdIp": "100.64.0.2", "quantumResistance": false}]}
+    });
+    assert_eq!(peer_quantum_resistance(&pending, ip), Some(false));
+
+    // Absent, non-boolean, unknown-peer and malformed evidence stay unknown.
+    let absent = serde_json::json!({"peers": {"details": [{"netbirdIp": "100.64.0.2"}]}});
+    assert_eq!(peer_quantum_resistance(&absent, ip), None);
+    let stringly = serde_json::json!({
+        "peers": {"details": [{"netbirdIp": "100.64.0.2", "quantumResistance": "true"}]}
+    });
+    assert_eq!(peer_quantum_resistance(&stringly, ip), None);
+    let unlisted: IpAddr = "100.64.0.3".parse().unwrap();
+    assert_eq!(peer_quantum_resistance(&status, unlisted), None);
+    assert_eq!(peer_quantum_resistance(&serde_json::json!({}), ip), None);
+    assert_eq!(
+        peer_quantum_resistance(&serde_json::json!({"peers": {"details": "nope"}}), ip),
+        None
+    );
+}
+
+#[test]
 fn leftover_check_ignores_only_baseline_names() {
     let baseline = vec![
         "lunarwing-sandbox-tunnel-other".to_string(),
