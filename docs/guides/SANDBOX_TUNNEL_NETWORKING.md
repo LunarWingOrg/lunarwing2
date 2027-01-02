@@ -439,20 +439,35 @@ ic/scripts/check-tunnel-netbird-image.sh \
 package (`nftables=1.1.6-r1` for the inspected Alpine 3.24.4 base), and the
 build script refuses a non-digest base or a non-amd64 host. Override the base,
 package or expected client version through the `LUNARWING_TUNNEL_*` variables
-documented at the top of each script.
+documented at the top of each script. The build is reproducible: fixed
+timestamps, no creation annotation and no `/var/log/apk.log`, so two clean
+builds give the same image ID and the same manifest digest.
 
-**Selecting it.** The build is local-only. Either publish it to a registry the
-tenant store can reach and pin that registry digest, or `podman save | podman
-load` it into each tenant store, then set `SANDBOX_TUNNEL_IMAGE` to the
-derivative digest:
+**Selecting it.** The build is local-only, and a locally built image has no
+registry digest: what `podman image inspect` reports as its digest is a
+store-local value that changes between a cached and a clean build, and
+`podman save | podman load` re-serializes the manifest, so a reference that
+resolves where the image was built does not resolve after transport. The
+build script therefore prints both `image_digest` (this store) and
+`image_export_digest` (what an OCI transport leaves in the destination store),
+plus the image ID, which is invariant across all of them.
+
+Use whichever of these matches how the image reaches the tenant store, and
+verify the reference resolves there before starting the daemon:
 
 ```env
+# published to a registry the tenant store can reach (preferred; digest from the registry)
 SANDBOX_TUNNEL_IMAGE=<registry>/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
+# moved with `podman save | podman load`: the image_export_digest
+SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
+# built in the tenant store itself: the image_digest that store reports
+SANDBOX_TUNNEL_IMAGE=localhost/lunarwing-tunnel-netbird@sha256:<64-hex-digest>
 ```
 
-Keep three identities distinct in every record: the upstream multi-architecture
-index digest (the `default_image` pin), the platform base the derivative was
-built from, and the derivative's own digest. A digest-pinned reference is
+Keep the identities distinct in every record: the upstream multi-architecture
+index digest (the `default_image` pin), the amd64 platform manifest digest the
+derivative was built from, the derivative's image ID, and the derivative
+manifest digest for the store that will run it. A digest-pinned reference is
 required with auto-pull; see [Image identity](#image-identity). The verified
 0.85.0 derivative and its evidence are recorded in
 [docs/ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](../ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
