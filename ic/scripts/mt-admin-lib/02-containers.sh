@@ -236,7 +236,7 @@ _ensure_tenant_image() {
 # both task and bridge pick up override-only edits on the next start.
 # Usage: _worker_launch_contract <tenant> <image-ref> [<base-contract>]
 _worker_launch_contract() {
-  local name="$1" image="$2" base="${3:-}" image_id worker override
+  local name="$1" image="$2" base="${3:-}" image_id worker override override_env
   base="${base:+$base;}egress=$(worker_egress_network_name "$name")"
   [[ "${MT_ROOTLESS:-true}" == true ]] || base="$base;workspace-inode-v1"
   worker=""
@@ -252,11 +252,11 @@ _worker_launch_contract() {
     # identical to a no-override start, which reuses a container still serving
     # the pre-edit environment. A failed or empty-but-configured digest is
     # therefore reported and replaced by the explicit unreadable component.
+    override_env="$(tenant_env_dir "$name")/${worker}.env"
     override="$(_worker_override_env_digest "$name" "$worker")" || override=""
-    if [[ -z "$override" && -f "$(tenant_env_dir "$name")/${worker}.env" ]] \
+    if [[ -z "$override" && -f "$override_env" ]] \
         && declare -F _worker_override_env_unreadable >/dev/null; then
-      override="$(_worker_override_env_unreadable "$name" "$worker" \
-        "$(tenant_env_dir "$name")/${worker}.env")"
+      override="$(_worker_override_env_unreadable "$name" "$worker" "$override_env")"
     fi
     [[ -z "$override" ]] || base="$base;$override"
   fi
