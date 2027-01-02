@@ -12,13 +12,19 @@ use crate::workspace::{
 };
 
 /// Run a memory command using the Database trait (works with any backend).
+///
+/// `owner_id` is the daemon's resolved primary workspace owner, not a literal
+/// scope. The engine reads missions from that owner's primary workspace, so an
+/// operator write has to land in the same scope or it creates a second
+/// document the daemon never reads (WI#1185).
 pub async fn run_memory_command_with_db(
     cmd: MemoryCommand,
     db: std::sync::Arc<dyn crate::db::Database>,
+    owner_id: &str,
     embeddings: Option<Arc<dyn EmbeddingProvider>>,
     cache_config: EmbeddingCacheConfig,
 ) -> anyhow::Result<()> {
-    let mut workspace = Workspace::new_with_db("default", db);
+    let mut workspace = Workspace::new_with_db(owner_id, db);
     if let Some(emb) = embeddings {
         workspace = workspace.with_embeddings_cached(emb, cache_config);
     }
@@ -87,10 +93,11 @@ pub enum MemoryCommand {
 pub async fn run_memory_command(
     cmd: MemoryCommand,
     pool: deadpool_postgres::Pool,
+    owner_id: &str,
     embeddings: Option<Arc<dyn EmbeddingProvider>>,
     cache_config: EmbeddingCacheConfig,
 ) -> anyhow::Result<()> {
-    let mut workspace = Workspace::new("default", pool);
+    let mut workspace = Workspace::new(owner_id, pool);
     if let Some(emb) = embeddings {
         workspace = workspace.with_embeddings_cached(emb, cache_config);
     }
@@ -294,5 +301,50 @@ mod tests {
     fn test_truncate_content() {
         assert_eq!(truncate_content("hello", 10), "hello");
         assert_eq!(truncate_content("hello world", 5), "hello...");
+    }
+
+    /// WI#1185: the operator repair path writes through this command. It must
+    /// address the daemon's primary workspace owner, not the legacy `default`
+    /// scope: a write under `default` leaves the quarantined original in place
+    /// and creates a second document the engine never reads.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn memory_write_targets_the_daemon_owner_scope_only() {
+        const OWNER: &str = "tenant-owner";
+        const PATH: &str =
+            "engine/projects/default--d7b8b1f9/missions/safetylayer-watch--s1f9c2d3/mission.json";
+        const REPAIRED: &str = "{\"repaired\":true}";
+
+        let (db, _temp_dir) = crate::testing::test_db().await;
+
+        let daemon = Workspace::new_with_db(OWNER, Arc::clone(&db));
+        daemon
+            .write(PATH, "{\"quarantined\":true}")
+            .await
+            .expect("seed the quarantined record in the daemon scope");
+
+        run_memory_command_with_db(
+            MemoryCommand::Write {
+                path: PATH.to_string(),
+                content: Some(REPAIRED.to_string()),
+                append: false,
+            },
+            Arc::clone(&db),
+            OWNER,
+            None,
+            EmbeddingCacheConfig { max_entries: 1 },
+        )
+        .await
+        .expect("repair write");
+
+        let repaired = daemon.read(PATH).await.expect("read repaired record");
+        assert_eq!(repaired.content, REPAIRED);
+
+        // The legacy scope must not gain a second copy of the same path.
+        let legacy = Workspace::new_with_db("default", Arc::clone(&db));
+        assert!(
+            !legacy.exists(PATH).await.expect("legacy exists"),
+            "the repair must not create a second document under the legacy default scope"
+        );
     }
 }

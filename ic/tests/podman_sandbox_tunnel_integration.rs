@@ -1755,7 +1755,12 @@ async fn wait_netbird_ready(container: &str) -> Result<(), String> {
     Err("NetBird did not become ready".into())
 }
 
-fn write_peer_env_file(workdir: &Path, url: &str, key: &str) -> Result<PathBuf, String> {
+fn write_peer_env_file(
+    workdir: &Path,
+    url: &str,
+    key: &str,
+    mlkem: &MlkemMode,
+) -> Result<PathBuf, String> {
     let path = workdir.join("peer.env");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1767,10 +1772,22 @@ fn write_peer_env_file(workdir: &Path, url: &str, key: &str) -> Result<PathBuf, 
     let mut file = options
         .open(&path)
         .map_err(|error| format!("could not create the peer env file: {error}"))?;
+    // The plain peer is the second endpoint for the compatible-pair case, so
+    // it runs the same requested mode as the sidecar. With ML-KEM unset the
+    // file stays byte-identical to the default lane.
+    let mlkem_env = if mlkem.enabled {
+        format!(
+            "NB_ENABLE_PQ_MLKEM=true\nNB_PQ_MLKEM_STRICT={}\n",
+            mlkem.strict
+        )
+    } else {
+        String::new()
+    };
     std::io::Write::write_all(
         &mut file,
         format!(
-            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n"
+            "NB_MANAGEMENT_URL={url}\nNB_SETUP_KEY={key}\nNB_LOG_FILE=console\nNB_DISABLE_FIREWALL=true\n\
+             {mlkem_env}"
         )
         .as_bytes(),
     )
@@ -1832,6 +1849,99 @@ fn status_has_connected_peer(status: &str, ip: IpAddr) -> bool {
                 line.starts_with("Status:") && line.contains("Connected")
             })
     })
+}
+
+/// Requested ML-KEM mode for the sidecar and the lane's plain peer. Unset
+/// keeps the default-off lane unchanged; the sidecar's own
+/// `verify_netbird_mlkem` still has to confirm the mode it was given.
+struct MlkemMode {
+    enabled: bool,
+    strict: bool,
+}
+
+/// `LUNARWING_E2E_NETBIRD_MLKEM` accepts `1`/`true` (permissive) and
+/// `LUNARWING_E2E_NETBIRD_MLKEM_STRICT` accepts `strict`, `1` or `true`.
+/// A strict request implies enabled, because the sidecar rejects strict
+/// without enable. Anything else leaves ML-KEM off.
+fn mlkem_mode_from(enabled: &str, strict: &str) -> MlkemMode {
+    let flag = |value: &str| value == "1" || value.eq_ignore_ascii_case("true");
+    let strict = flag(strict) || strict.eq_ignore_ascii_case("strict");
+    MlkemMode {
+        enabled: flag(enabled) || strict,
+        strict,
+    }
+}
+
+fn mlkem_mode_from_env() -> MlkemMode {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    mlkem_mode_from(
+        &var("LUNARWING_E2E_NETBIRD_MLKEM"),
+        &var("LUNARWING_E2E_NETBIRD_MLKEM_STRICT"),
+    )
+}
+
+/// The identified peer's `quantumResistance` as this endpoint reports it.
+/// `None` means the field was absent or not a boolean, which the record must
+/// report as unknown rather than as `false`.
+fn peer_quantum_resistance(status: &serde_json::Value, ip: IpAddr) -> Option<bool> {
+    status
+        .get("peers")?
+        .get("details")?
+        .as_array()?
+        .iter()
+        .find(|peer| {
+            peer.get("netbirdIp")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| value.parse::<IpAddr>().ok())
+                == Some(ip)
+        })?
+        .get("quantumResistance")?
+        .as_bool()
+}
+
+async fn netbird_status_json(container: &str) -> Result<serde_json::Value, String> {
+    let output = runtime_output(&["exec", container, "netbird", "status", "--json"]).await?;
+    if !output.status.success() {
+        return Err("netbird status --json failed".into());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "netbird status --json was not JSON".into())
+}
+
+/// Print the identified peer's `quantumResistance` from both ends plus each
+/// end's local `mlkemEnabled`/`mlkemStrict`, kept separate from the gateway
+/// host summary. Unavailable peer evidence prints `unknown`.
+async fn report_peer_quantum_resistance(primary: &str, peer: &str, peer_ip: IpAddr) {
+    let label = |value: Option<bool>| match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    let primary_ip = netbird_ipv4(primary).await.ok();
+    let primary_status = netbird_status_json(primary).await.ok();
+    let peer_status = netbird_status_json(peer).await.ok();
+    let peer_side = primary_status
+        .as_ref()
+        .and_then(|status| peer_quantum_resistance(status, peer_ip));
+    let primary_side = match (peer_status.as_ref(), primary_ip) {
+        (Some(status), Some(ip)) => peer_quantum_resistance(status, ip),
+        _ => None,
+    };
+    let local = |status: &Option<serde_json::Value>, key: &str| {
+        status
+            .as_ref()
+            .and_then(|status| status.get(key))
+            .and_then(serde_json::Value::as_bool)
+    };
+    eprintln!(
+        "LUNARWING-NETBIRD-PEER-QUANTUM sidecar_view={} peer_view={} \
+         sidecar_mlkem_enabled={} sidecar_mlkem_strict={} peer_mlkem_enabled={} peer_mlkem_strict={}",
+        label(peer_side),
+        label(primary_side),
+        label(local(&primary_status, "mlkemEnabled")),
+        label(local(&primary_status, "mlkemStrict")),
+        label(local(&peer_status, "mlkemEnabled")),
+        label(local(&peer_status, "mlkemStrict")),
+    );
 }
 
 /// Reject a recovery check whose kill failed. The original sidecar is still
@@ -1924,6 +2034,65 @@ fn recovery_replacement_outcome_credits_only_a_successful_kill_and_lookup() {
         .expect_err("a failed lookup must not credit replacement");
     assert_eq!(lookup_failed, lookup_error);
     assert!(!lookup_failed.contains("cannot prove replacement"));
+}
+
+#[test]
+fn mlkem_mode_defaults_off_and_accepts_permissive_and_strict() {
+    let off = mlkem_mode_from("", "");
+    assert!(!off.enabled, "an unset lane must keep ML-KEM off");
+    assert!(!off.strict);
+
+    let permissive = mlkem_mode_from("1", "");
+    assert!(permissive.enabled);
+    assert!(!permissive.strict, "permissive must not imply strict");
+
+    for strict_value in ["strict", "1", "true", "TRUE"] {
+        let strict = mlkem_mode_from("", strict_value);
+        assert!(strict.enabled, "{strict_value} must enable ML-KEM");
+        assert!(strict.strict, "{strict_value} must select strict mode");
+    }
+
+    let both = mlkem_mode_from("true", "true");
+    assert!(both.enabled && both.strict);
+
+    // A strict request without the enable flag must not silently downgrade.
+    let strict_only = mlkem_mode_from("true", "strict");
+    assert!(strict_only.enabled && strict_only.strict);
+}
+
+#[test]
+fn peer_quantum_resistance_reports_the_identified_peer_and_unknown_evidence() {
+    let ip: IpAddr = "100.64.0.2".parse().unwrap();
+    let other: IpAddr = "100.64.0.9".parse().unwrap();
+    let status = serde_json::json!({
+        "peers": {"details": [
+            {"netbirdIp": "100.64.0.9", "status": "Connected", "quantumResistance": false},
+            {"netbirdIp": "100.64.0.2", "status": "Connected", "quantumResistance": true},
+        ]}
+    });
+    assert_eq!(peer_quantum_resistance(&status, ip), Some(true));
+    assert_eq!(peer_quantum_resistance(&status, other), Some(false));
+
+    // A pending strict exchange reports false, not unknown.
+    let pending = serde_json::json!({
+        "peers": {"details": [{"netbirdIp": "100.64.0.2", "quantumResistance": false}]}
+    });
+    assert_eq!(peer_quantum_resistance(&pending, ip), Some(false));
+
+    // Absent, non-boolean, unknown-peer and malformed evidence stay unknown.
+    let absent = serde_json::json!({"peers": {"details": [{"netbirdIp": "100.64.0.2"}]}});
+    assert_eq!(peer_quantum_resistance(&absent, ip), None);
+    let stringly = serde_json::json!({
+        "peers": {"details": [{"netbirdIp": "100.64.0.2", "quantumResistance": "true"}]}
+    });
+    assert_eq!(peer_quantum_resistance(&stringly, ip), None);
+    let unlisted: IpAddr = "100.64.0.3".parse().unwrap();
+    assert_eq!(peer_quantum_resistance(&status, unlisted), None);
+    assert_eq!(peer_quantum_resistance(&serde_json::json!({}), ip), None);
+    assert_eq!(
+        peer_quantum_resistance(&serde_json::json!({"peers": {"details": "nope"}}), ip),
+        None
+    );
 }
 
 #[test]
@@ -2574,6 +2743,11 @@ async fn tunnel_sidecar_netbird_live() {
     let management_url =
         required_env("LUNARWING_E2E_NETBIRD_MANAGEMENT_URL").expect("NetBird live management URL");
     let setup_key = required_netbird_setup_key().expect("NetBird live setup key");
+    let mlkem = mlkem_mode_from_env();
+    eprintln!(
+        "LUNARWING-NETBIRD-MLKEM-MODE enabled={} strict={}",
+        mlkem.enabled, mlkem.strict
+    );
     let baseline = leftover_baseline()
         .await
         .expect("tunnel container baseline");
@@ -2592,6 +2766,8 @@ async fn tunnel_sidecar_netbird_live() {
             image: Some(image.clone()),
             netbird_management_url: Some(management_url.clone()),
             netbird_setup_key: Some(SecretString::from(setup_key.clone())),
+            netbird_pq_mlkem: mlkem.enabled,
+            netbird_pq_mlkem_strict: mlkem.strict,
             startup_timeout: Duration::from_secs(120),
             ..TunnelSidecarConfig::default()
         },
@@ -2617,10 +2793,15 @@ async fn tunnel_sidecar_netbird_live() {
             "LUNARWING-NETBIRD-FRESH-START-SECONDS={:.2}",
             fresh_start.elapsed().as_secs_f64()
         );
-        let peer_env = write_peer_env_file(workdir, &management_url, &setup_key)?;
+        let peer_env = write_peer_env_file(workdir, &management_url, &setup_key, &mlkem)?;
         start_plain_netbird_peer(&image, &peer_name, &peer_env).await?;
         start_netbird_dns_fixture(&peer_name).await?;
         assert_netbird_peers_connected(primary.container_name(), &peer_name).await?;
+        if let Ok(peer_ip) = netbird_ipv4(&peer_name).await {
+            report_peer_quantum_resistance(primary.container_name(), &peer_name, peer_ip).await;
+        } else {
+            eprintln!("LUNARWING-NETBIRD-PEER-QUANTUM sidecar_view=unknown peer_view=unknown");
+        }
         if check_units {
             check_detached_helper_used(primary.container_name()).await?;
         }

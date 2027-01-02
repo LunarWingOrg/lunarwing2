@@ -5314,4 +5314,94 @@ mod tests {
         assert_eq!(read_or_create_label_salt(&dir).unwrap(), first);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// WI#1347: a sidecar image without `nft` (the upstream NetBird 0.85.0
+    /// amd64 base) must fail closed at startup and on every health check,
+    /// naming the missing tooling instead of running commands unfirewalled.
+    #[cfg(unix)]
+    fn nftless_sidecar(
+        label: &str,
+    ) -> (
+        TunnelSidecar,
+        PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let base = std::env::temp_dir().join(format!(
+            "lw-tunnel-nftless-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let runtime_dir = base.join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let install_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = crate::sandbox::cli_runner::TestRuntime::new({
+            let install_attempts = install_attempts.clone();
+            move |args, stdin| {
+                let install_attempts = install_attempts.clone();
+                async move {
+                    let (stdout, success) = match args.first().map(String::as_str) {
+                        Some("exec") if args.iter().any(|arg| arg == "nft") => {
+                            // `nft` is not in the image, so the runtime reports
+                            // the exec failure for both the install (`-f -`,
+                            // with stdin) and the verification (`list`).
+                            if stdin.is_some() {
+                                install_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            (String::new(), false)
+                        }
+                        Some("exec") if args.iter().any(|arg| arg == "netbird") => {
+                            ("9.9.9.9\n".to_string(), true)
+                        }
+                        Some("exec") => panic!("unexpected sidecar exec: {args:?}"),
+                        other => panic!("unexpected runtime call: {other:?}"),
+                    };
+                    Ok(health_runtime_output(stdout, success))
+                }
+            }
+        });
+        let sidecar = TunnelSidecar::for_instance_with_runtime_dir(
+            ContainerRuntime::Podman,
+            netbird_cfg(),
+            &base,
+            &runtime_dir,
+        )
+        .with_test_runtime(runtime);
+        (sidecar, base, install_attempts)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_fails_closed_when_the_sidecar_image_has_no_nft() {
+        let (sidecar, base, install_attempts) = nftless_sidecar("start");
+
+        let error = sidecar.install_egress_firewall().await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("must provide nftables"),
+            "{error}"
+        );
+        assert_eq!(
+            install_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_check_fails_closed_when_the_sidecar_image_has_no_nft() {
+        let (sidecar, base, install_attempts) = nftless_sidecar("health");
+
+        let error = sidecar.check_egress_firewall().await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("refusing sandbox execution"),
+            "{error}"
+        );
+        // The health path only verifies; it never attempts an install.
+        assert_eq!(
+            install_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

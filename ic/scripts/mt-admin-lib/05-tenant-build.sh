@@ -2736,6 +2736,18 @@ worker_ssh_client_smoke() {  # <lane> <image-ref>
     || die "$worker worker ssh smoke check failed (WI#1097: this lane receives SSH_AUTH_SOCK, so its image must ship an ssh client)"
 }
 
+# WI#1346: the operator's probe may be newer than the selected image. Read
+# the download from the prepared build context (the operator's private Git
+# archive for tenant builds). Require exactly one reviewed pin before building.
+_pebble_go_version() {  # <prepared Dockerfile>
+  local version
+  version="$(sed -nE 's@^[[:space:]]*-fsSLo /tmp/go\.tgz "https://go\.dev/dl/go([0-9.]+)\.linux-\$\{ARCH\}\.tar\.gz";.*@\1@p' "$1")" || return 1
+  case "$version" in
+    1.27.5|1.24.3) printf '%s\n' "$version" ;;
+    *) return 1 ;;
+  esac
+}
+
 build_pebble_worker() {
   local no_cache="${1:-false}"
   local with_toolchains="${2:-false}"
@@ -2751,8 +2763,12 @@ build_pebble_worker() {
 
   ensure_container_runtime
 
-  local toolchain_desc="slim (no toolchains)"
-  [[ "$with_toolchains" == "true" ]] && toolchain_desc="fat (with Rust/Go/C++ toolchains)"
+  local toolchain_desc="slim (no toolchains)" go_version=""
+  if [[ "$with_toolchains" == "true" ]]; then
+    go_version="$(_pebble_go_version "$pebble_dir/Dockerfile")" \
+      || die "pebble worker $source_revision: expected exactly one reviewed Go archive pin in pebble4lunarwing/Dockerfile; refusing toolchain build"
+    toolchain_desc="fat (Rust, Go $go_version, C++)"
+  fi
   local -a revision_args=(--build-arg "SOURCE_REVISION=$source_revision")
   say "building pebble worker Docker image [$toolchain_desc] (source revision: $source_revision) ..."
   local cache_flag=""
@@ -2812,8 +2828,8 @@ build_pebble_worker() {
     # image (pebble's real /bin/sh -lc spawn mode plus a sanitised shell).
     # The slim image has no toolchains, so the toolchain probe is fat-only.
     say "smoke-checking task-shell toolchain anchors (WI#334) ..."
-    CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$build_tag" \
-      || die "pebble worker task-shell toolchain smoke check failed (WI#334)"
+    CONTAINER_RT="$CONTAINER_RT" "$smoke_script" image "$build_tag" "$go_version" \
+      || die "pebble worker task-shell toolchain smoke check failed (WI#334; expected Go $go_version for $source_revision)"
   fi
   "$CONTAINER_RT" tag "$build_tag" "$output_tag" || die "pebble worker image tag failed"
   "$CONTAINER_RT" rmi "$build_tag" >/dev/null 2>&1 || true

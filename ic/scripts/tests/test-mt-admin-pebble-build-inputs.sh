@@ -145,7 +145,11 @@ git_fixture() { git -C "$1" -c user.name=fixture -c user.email=fixture@example.i
 reviewed_root="$LUNARWING_ROOT"
 make_worker_checkout() {
   mkdir -p "$1/pebble4lunarwing/upstream" "$1/kimicode4lunarwing"
-  printf 'FROM scratch\n' >"$1/pebble4lunarwing/Dockerfile"
+  # The older release ancestor predates the WI#1346 Go bump.
+  cat >"$1/pebble4lunarwing/Dockerfile" <<'EOF'
+FROM scratch
+    -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.24.3.linux-${ARCH}.tar.gz"; \
+EOF
   printf 'FROM scratch\nLABEL lane=kimi\n' >"$1/kimicode4lunarwing/Dockerfile"
   cp "$reviewed_root/pebble4lunarwing/upstream/Cargo.lock" "$1/pebble4lunarwing/upstream/Cargo.lock"
   git_fixture "$1" init -q
@@ -163,7 +167,7 @@ git -C "$operator_root" branch -M main
 base_head="$(git -C "$operator_root" rev-parse HEAD)"
 git clone -q "$operator_root" "$tenant_root"
 git -C "$tenant_root" checkout -q -B release
-printf 'tenant commit\n' >>"$tenant_root/pebble4lunarwing/Dockerfile"
+cp "$dockerfile" "$tenant_root/pebble4lunarwing/Dockerfile"
 git_fixture "$tenant_root" commit -qam tenant
 tenant_head="$(git -C "$tenant_root" rev-parse HEAD)"
 git -C "$operator_root" fetch -q "$tenant_root" HEAD
@@ -172,10 +176,10 @@ git -C "$operator_root" update-ref refs/remotes/origin/release "$tenant_head"
 printf 'operator edit\n' >>"$operator_root/pebble4lunarwing/Dockerfile"
 
 build_count() { wc -l <"$build_log"; }
-assert_build_refusal() {  # <label> <required diagnostic> [explicit release ref] [selected commit]
-  local label="$1" diagnostic="$2" release_ref="${3:-}" selected_commit="${4:-}" before
+assert_build_refusal() {  # <label> <required diagnostic> [explicit release ref] [selected commit] [with toolchains]
+  local label="$1" diagnostic="$2" release_ref="${3:-}" selected_commit="${4:-}" with_toolchains="${5:-false}" before
   before="$(build_count)"
-  if (build_pebble_worker false false "$tenant_root" "$release_ref" "$selected_commit") >"$fixture_dir/$label.log" 2>&1; then
+  if (build_pebble_worker false "$with_toolchains" "$tenant_root" "$release_ref" "$selected_commit") >"$fixture_dir/$label.log" 2>&1; then
     fail "$label was accepted"
   fi
   grep -Fq -- "$diagnostic" "$fixture_dir/$label.log" \
@@ -235,6 +239,66 @@ build_pebble_worker false false "$tenant_root"
   || fail 'an ancestor on the operator release branch was not accepted'
 assert_build_refusal older-selected-revision \
   'does not match selected operator revision' refs/heads/main "$tenant_head"
+
+# WI#1346: run the actual operator probe against both Git revisions. The
+# runtime substitutes only the task tools and preserves sh -c's arguments.
+(
+  unset LUNARWING_PEBBLE_TOOLCHAIN_SMOKE
+  bin="$fixture_dir/bin"
+  mkdir "$bin"
+  export PATH="$bin:$PATH" STUB_TRACE="$smoke_trace"
+  CONTAINER_RT="$bin/runtime"
+  # shellcheck disable=SC2329 # Called by build_candidate_worker.
+  tenant_candidate_lanes_file() { printf '%s/lanes\n' "$fixture_dir"; }
+  cat >"$CONTAINER_RT" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in
+  image) [ "$2" = inspect ]; echo true ;; # inherit toolchains from :latest
+  tag|rmi) echo "$*" >>"$STUB_TRACE" ;;
+  run)
+    while [ "$1" != -lc ] && [ "$1" != -c ]; do shift; done
+    shift
+    exec /bin/sh -c "$@" ;;
+  *) exit 1 ;;
+esac
+EOF
+  for tool in ssh cargo rustc rustup; do ln -s /bin/true "$bin/$tool"; done
+  printf '#!/bin/sh\necho amd64\n' >"$bin/dpkg"
+  cat >"$bin/go" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in
+  version) printf 'go version go%s\n' "$STUB_GO" ;;
+  run)
+    [ "$GOTOOLCHAIN:$GOPROXY" = local:off ] && [ -s "$2" ] || exit 1
+    echo run >>"$STUB_TRACE" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$bin"/{runtime,dpkg,go}
+  check_go_probe() {  # <expected result> <compiler response> <build command>...
+    local expected="$1" log="$fixture_dir/probe.log"
+    export STUB_GO="$2"
+    shift 2
+    : >"$smoke_trace"
+    if ( "$@" ) >"$log" 2>&1; then
+      [[ "$expected" == pass && "$(<"$smoke_trace")" == $'run\nrun\ntag '* ]] \
+        || fail "unexpected promotion for $STUB_GO: $(<"$smoke_trace")"
+    elif [[ "$expected" != reject || -s "$smoke_trace" ]] \
+        || ! grep -q 'task-shell toolchain smoke check failed' "$log"; then
+      fail "unexpected failure for $STUB_GO: $(<"$log")"
+    fi
+  }
+  check_go_probe pass '1.24.3 linux/amd64' build_pebble_worker false true "$tenant_root"
+  candidate=(build_candidate_worker fixture pebble false refs/heads/main)
+  check_go_probe pass '1.24.3 linux/amd64' "${candidate[@]}" "$base_head"
+  check_go_probe reject '1.27.5 linux/amd64' "${candidate[@]}" "$base_head"
+  git -C "$tenant_root" checkout -q --detach "$tenant_head"
+  check_go_probe pass '1.27.5 linux/amd64' "${candidate[@]}" "$tenant_head"
+  check_go_probe reject '1.24.3 linux/amd64' "${candidate[@]}" "$tenant_head"
+  check_go_probe reject '1.27.5 linux/arm64' "${candidate[@]}" "$tenant_head"
+)
 git -C "$tenant_root" checkout -q --detach "$tenant_head"
 
 expected_lane=kimicode4lunarwing
@@ -264,7 +328,9 @@ printf 'dirty tenant edit\n' >>"$tenant_root/pebble4lunarwing/Dockerfile"
 assert_build_refusal dirty-source 'dirty tenant checkout'
 git_fixture "$tenant_root" checkout -q -- pebble4lunarwing/Dockerfile
 
-printf 'unknown tenant commit\n' >>"$tenant_root/pebble4lunarwing/Dockerfile"
+# A conflicting pin is irrelevant to slim builds but must stop a toolchain
+# build before invoking the runtime, even after the operator accepts the ref.
+git -C "$tenant_root" show "$base_head:pebble4lunarwing/Dockerfile" >>"$tenant_root/pebble4lunarwing/Dockerfile"
 git_fixture "$tenant_root" commit -qam unknown
 unknown_head="$(git -C "$tenant_root" rev-parse HEAD)"
 assert_build_refusal unknown-head "$unknown_head"
@@ -281,6 +347,7 @@ assert_build_refusal tenant-tag-ref 'not on operator release ref refs/heads/main
 build_pebble_worker false false "$tenant_root" origin/wip
 [[ "$effective_revision" == "$unknown_head" ]] \
   || fail 'an explicit operator remote ref was not honored'
+assert_build_refusal ambiguous-go-pin 'expected exactly one reviewed Go archive pin' origin/wip "$unknown_head" true
 
 # Committed links fail closed after provenance succeeds but before any build.
 git -C "$tenant_root" checkout -q -B linked "$tenant_head"
@@ -404,4 +471,4 @@ worker_source_git_def="$(awk '/^_worker_source_git\(\) \{/{f=1} f{print} f&&/^\}
     || fail 'worker source git caller path used the wrong checkout'
 )
 
-printf 'PASS: worker build provenance, archived contexts, and owner-safe source git (WI#507/WI#539/WI#540)\n'
+printf 'PASS: worker build provenance, archived contexts, owner-safe source git and target Go pins (WI#507/WI#539/WI#540/WI#1346)\n'

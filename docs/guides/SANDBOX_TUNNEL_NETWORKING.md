@@ -237,7 +237,7 @@ SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS=90   # must be greater than zero, at most 60
 |---|---|---|
 | `SANDBOX_NETWORK` | `proxy-enforced` on Linux, `none` elsewhere | `tunnel` enables everything on this page |
 | `SANDBOX_TUNNEL_PROVIDER` | `netbird` | `netbird` or `wireguard` (`wg` also accepted); case-insensitive |
-| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.85.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | digest form must be `image@sha256:<64 hex characters>`; the 0.82.0 rollback pin is incompatible with ML-KEM |
+| `SANDBOX_TUNNEL_IMAGE` | NetBird 0.85.0 digest index; `localhost/lunarwing-tunnel-wireguard:latest` | digest form must be `image@sha256:<64 hex characters>`; the 0.82.0 rollback pin is incompatible with ML-KEM; the amd64 default base lacks `nft`, so an override to the [nftables derivative](#the-nftables-sidecar-image-wi1347) is required |
 | `SANDBOX_TUNNEL_STARTUP_TIMEOUT_SECS` | `90` | integer from 1 through 600 |
 | `SANDBOX_TUNNEL_DNS` | unset | comma-separated unicast IPs; WireGuard only |
 | `SANDBOX_TUNNEL_WIREGUARD_CONFIG` | unset, required for `wireguard` | regular, non-symlink file, at most 1 MiB, no group/other permission bits (normally `0600`), nonempty `PrivateKey` |
@@ -414,6 +414,90 @@ derivative with the base image's package manager (for example,
 Preserve the `netbird` entrypoint. For acceptance testing, pin the result by
 digest and record it separately from the upstream base digest, including for
 an approved rollback.
+
+### The nftables sidecar image (WI#1347)
+
+The upstream base is **not** a runnable sidecar: without `nft` the egress
+firewall cannot be installed or verified, so startup fails closed and every
+health check refuses sandbox execution. The derivative below adds the Alpine
+`nftables` package to the pinned 0.85.0 amd64 base and changes nothing else —
+same entrypoint, environment, working directory and root user. The read-only
+sidecar still drops all capabilities and adds back only `NET_ADMIN`, `NET_RAW`
+and `NET_BIND_SERVICE`, with `no-new-privileges` enabled.
+
+```bash
+# Build the derivative and keep its base digest, package version and image identity.
+ic/scripts/build-tunnel-netbird-image.sh >netbird-build.txt
+# Check it offline: no network, no enrollment, no setup key, no tenant.
+ic/scripts/check-tunnel-netbird-image.sh localhost/lunarwing-tunnel-netbird:0.85.0-nft
+# Confirm the upstream base lacks nft. The ordinary readiness check fails on it.
+ic/scripts/check-tunnel-netbird-image.sh --expect-missing-nft \
+  docker.io/netbirdio/netbird@sha256:a67bb1e44ef35c52ebf984559f7b273fbb19cdd299168817637adcd14869df5d
+```
+
+The Linux amd64 builder requires `tar`, `jq` and local Podman with
+`--timestamp` and `--created-annotation` support (build tested on 6.1.4).
+It rejects Docker Buildx. `ic/docker/tunnel-netbird.Dockerfile` pins the
+base by digest and `nftables=1.1.6-r1` for Alpine 3.24.4. The scripts list
+the `LUNARWING_TUNNEL_*` overrides. Two clean builds with fixed timestamps,
+no creation annotation and no `/var/log/apk.log` gave identical IDs and digests.
+
+**Transferring the image.** In the trusted `netbird-build.txt` summary,
+`image_id` identifies the build, `image_digest` is the build store's manifest
+digest, and `image_export_digest` comes from the format named by
+`image_export_format` (`oci-archive`). Plain `podman save` defaults to
+`docker-archive`, which can produce a different manifest digest for the same
+image ID.
+
+For an authorized transfer, save in the **build store** and move the archive
+to the destination through the approved channel:
+
+```bash
+podman save --format oci-archive --output netbird.tar localhost/lunarwing-tunnel-netbird:0.85.0-nft
+```
+
+Run the following in the **destination store** as the account that will run
+the sidecar. Set `image_id` and `image_export_digest` from the trusted build
+summary. If you received a default Podman archive, set `archive_format` to
+`docker-archive` below and use the digest inspected after loading. In both
+cases verify the full reference offline before using it:
+
+```bash
+set -euo pipefail
+archive_format=oci-archive
+repo=localhost/lunarwing-tunnel-netbird
+tag="$repo:0.85.0-nft"
+podman load --input netbird.tar >&2
+loaded_id="$(podman image inspect --format '{{.Id}}' "$tag")"
+[[ "${loaded_id#sha256:}" == "${image_id#sha256:}" ]] || { echo 'wrong image ID' >&2; exit 1; }
+digest="$(podman image inspect --format '{{.Digest}}' "$tag")"
+case "$archive_format" in
+    oci-archive)
+        [[ "$digest" == "$image_export_digest" ]] || { echo 'OCI manifest digest mismatch' >&2; exit 1; } ;;
+    docker-archive) ;;  # Use the destination digest.
+    *) echo 'unknown archive format' >&2; exit 1 ;;
+esac
+ref="$repo@$digest"
+ic/scripts/check-tunnel-netbird-image.sh --expected-image-id "$image_id" "$ref"
+printf 'SANDBOX_TUNNEL_IMAGE=%s\nLUNARWING_E2E_NETBIRD_IMAGE=%s\n' "$ref" "$ref"
+```
+
+For an image built directly in the destination store, verify `repo@image_digest`
+there. For a published image, use the registry repository and digest after
+pulling it into the destination store. Apply the same full-reference check
+with `--expected-image-id`. The daemon and the gated acceptance test have
+separate settings; give both the same verified reference.
+
+Keep the identities distinct in every record: the upstream multi-architecture
+index digest (the `default_image` pin), the amd64 platform manifest digest the
+derivative was built from, the derivative's image ID, and the derivative
+manifest digest for the store that will run it. Use a digest for acceptance;
+auto-pull warns on mutable tags (see [Image identity](#image-identity)).
+The original 0.85.0 build and transfer evidence are recorded in
+[docs/ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](../ops/WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
+This image is a prerequisite for #1313 only — it authorizes no enrollment,
+tenant change, rollback or rollout, and the 0.82.0 rollback derivative stays
+under #1313.
 
 The image's entrypoint starts the NetBird daemon and runs `netbird up` with
 `NB_MANAGEMENT_URL` and `NB_SETUP_KEY` supplied through a randomly named,
@@ -977,7 +1061,8 @@ failed check, not a recovery demonstration.
 1. Use the dedicated account and serial execution described above. Prepare an
    isolated, throwaway NetBird management deployment and one
    dedicated reusable setup key. Use an image containing NetBird, `nft`, `nc`,
-   `wget`, `ping`, and `nslookup`; the lane starts its own plain second peer
+   `wget`, `ping`, and `nslookup` — the [nftables derivative](#the-nftables-sidecar-image-wi1347),
+   checked offline before the lane runs; the lane starts its own plain second peer
    with the same key. Do not point this at the production management server or
    reuse the gateway-exposure peer and key from `docs/guides/NETBIRD_TUNNEL.md`.
 2. Store the setup key in a mode-`0600` file outside the repository. Do not
@@ -998,6 +1083,24 @@ failed check, not a recovery demonstration.
    Substitute `LUNARWING_E2E_DOCKER_TESTS=1` for the Podman gate to drive the
    same lane on Docker; the NetBird image must then contain `nft`, `nc`,
    `wget`, `ping` and `nslookup` for the Docker CLI too.
+
+   **ML-KEM mode is opt-in and off by default.** `LUNARWING_E2E_NETBIRD_MLKEM`
+   accepts `1`/`true` for permissive; `LUNARWING_E2E_NETBIRD_MLKEM_STRICT`
+   accepts `strict`, `1` or `true` for strict. The requested mode applies to
+   both the sidecar and the lane's plain peer, so a single run covers an opted-in
+   compatible pair. The lane prints
+   `LUNARWING-NETBIRD-MLKEM-MODE enabled=… strict=…` at startup, and the
+   sidecar's own `verify_netbird_mlkem` still refuses to continue unless the
+   running client reports the requested local mode. With both variables unset
+   the lane behaves exactly as before.
+
+   After the peers connect, the lane prints one
+   `LUNARWING-NETBIRD-PEER-QUANTUM …` line with the identified peer's
+   `quantumResistance` as each end reports it (`sidecar_view`, `peer_view`) and
+   each end's local `mlkemEnabled`/`mlkemStrict`. Keep those separate from the
+   gateway host's pre-exposure peer summary. A value that is absent or not a
+   boolean prints `unknown`, which must be recorded as unknown rather than as
+   `false`; a `false` can mean a strict exchange still waiting for a key.
 
 4. Read the lane in the order it asserts:
    1. **Fresh start.** The sidecar starts under the configured startup budget;

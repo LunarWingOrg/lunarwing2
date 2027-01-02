@@ -250,17 +250,31 @@ RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
 RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       set -eu; \
       case "$(dpkg --print-architecture)" in \
-        amd64) GO_SHA=3333f6ea53afa971e9078895eaa4ac7204a8c6b5c68c10e6bc9a33e8e391bdd8 ;; \
-        arm64) GO_SHA=a463cb59382bd7ae7d8f4c68846e73c4d589f223c589ac76871b66811ded7836 ;; \
+        amd64) GO_SHA=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+        arm64) GO_SHA=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
         *) echo "unsupported Go architecture" >&2; exit 1 ;; \
       esac; \
       ARCH=$(dpkg --print-architecture); \
       rm -f /tmp/go.tgz; \
       curl --retry 2 --retry-delay 5 --retry-connrefused --retry-max-time 180 \
-        -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.24.3.linux-${ARCH}.tar.gz"; \
+        -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.27.5.linux-${ARCH}.tar.gz"; \
       echo "${GO_SHA}  /tmp/go.tgz" | sha256sum -c -; \
       tar -C /usr/local -xzf /tmp/go.tgz; \
       rm /tmp/go.tgz; \
+    fi
+
+# WI#1346: build-time proof of the Go pin above. `GOTOOLCHAIN=local` (no
+# toolchain download) must report the pinned archive version for this image's
+# architecture, and a dependency-free program must compile and run with
+# GOPROXY=off — no network, no module fetch. The scratch tree is removed
+# again, so this layer keeps neither a build cache nor telemetry state.
+RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
+      set -eu; \
+      go_smoke="$(mktemp -d)"; \
+      [ "$(HOME="${go_smoke}" GOTOOLCHAIN=local /usr/local/go/bin/go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; \
+      printf 'package main\n\nimport "fmt"\n\nfunc main() { fmt.Println("lunarwing go smoke ok") }\n' > "${go_smoke}/main.go"; \
+      ( cd "${go_smoke}" && HOME="${go_smoke}" GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" /usr/local/go/bin/go run main.go ); \
+      rm -rf "${go_smoke}"; \
     fi
 # WI#454/ME-1: the image-wide PATH carries ONLY root-owned directories.
 # Since WI#400 the container runs as root, and every root-side command

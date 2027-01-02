@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,12 +30,17 @@ def load_module(name: str, path: pathlib.Path):
 config = load_module("validate_config", ROOT / ".gitlab/scripts/validate_config.py")
 guard = load_module("verify_upstream_lock", ROOT / "pebble4lunarwing/scripts/verify_upstream_lock.py")
 
-# WI#334: one probe text is shared by the Dockerfile build-time proof and the
-# standalone smoke script, so both always exercise the same commands.
-TOOLCHAIN_PROBE = (
-    "set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; "
-    "cargo --version; rustc --version; go version; rustup --version"
-)
+# WI#334: both proofs exercise the same commands. The operator probe takes
+# the selected Dockerfile's Go version as a shell argument (WI#1346).
+TOOLCHAIN_PROBE = r'''set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'''
+
+
+def pinned_go_version(dockerfile_text: str) -> str:
+    """WI#1346: the single Go archive version a worker Dockerfile installs."""
+    versions = set(re.findall(r"go\.dev/dl/go([0-9][0-9.]*)\.linux-", dockerfile_text))
+    if len(versions) != 1:
+        raise AssertionError(f"expected exactly one pinned Go archive version, found {sorted(versions)}")
+    return versions.pop()
 
 
 class WorkerSshCapabilityTests(unittest.TestCase):
@@ -312,13 +318,15 @@ class TaskShellToolchainPathTests(unittest.TestCase):
         # Both legs probe the shared command set: pebble's real spawn mode
         # (/bin/sh -lc, image env) and a fully sanitised shell. The runtime
         # honours CONTAINER_RT before autodetecting and never pulls.
+        version = pinned_go_version(self.dockerfile)
+        runtime_probe = TOOLCHAIN_PROBE.replace(f"go{version} linux/", "go${1} linux/")
         for needle in (
-            f"probe='{TOOLCHAIN_PROBE}'",
+            f"probe='{runtime_probe}'",
             'runtime="${CONTAINER_RT}"',
-            'run --rm --pull=never --network=none --entrypoint /bin/sh "${ref}" -lc "${probe}"',
-            'run --rm --pull=never --network=none --entrypoint env "${ref}" -i /bin/sh -c "${probe}"',
-            'exec "${name}" /bin/sh -lc "${probe}"',
-            'exec "${name}" env -i /bin/sh -c "${probe}"',
+            'run --rm --pull=never --network=none --entrypoint /bin/sh "${ref}" -lc "${probe}" sh "$go_version"',
+            'run --rm --pull=never --network=none --entrypoint env "${ref}" -i /bin/sh -c "${probe}" sh "$go_version"',
+            'exec "${name}" /bin/sh -lc "${probe}" sh "$go_version"',
+            'exec "${name}" env -i /bin/sh -c "${probe}" sh "$go_version"',
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, smoke)
@@ -575,13 +583,23 @@ class SmokeScriptStubRuntimeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = self.log_lines()
         self.assertEqual(len(lines), 2, lines)
+        version = pinned_go_version((ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8"))
         for line in lines:
             with self.subTest(line=line):
                 # Autodetect prefers podman; both legs are offline and must
                 # never fall back to a registry pull (DV-1).
                 self.assertTrue(line.startswith("podman run --rm --pull=never --network=none --entrypoint "))
                 self.assertIn("example.invalid/pebble:test", line)
+                self.assertTrue(line.endswith(f" sh {version}"))
         self.assertIn("smoke: PASS", result.stdout)
+
+    def test_container_recheck_passes_the_selected_pin_to_both_shells(self):
+        result = self.run_smoke("container", "older-pebble", "1.24.3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ssh, login, clean = self.log_lines()
+        self.assertTrue(ssh.endswith("command -v ssh"))
+        for line in (login, clean):
+            self.assertTrue(line.endswith(" sh 1.24.3"), line)
 
     def test_ssh_mode_is_a_single_offline_image_probe(self):
         result = self.run_smoke("ssh", "example.invalid/pebble:test")
@@ -686,18 +704,47 @@ class DockerfileAnchorRunBlockTests(unittest.TestCase):
         layout = {
             "/usr/local/rustup/toolchains/1.96.1-stub-x86_64-unknown-linux-gnu/bin": ("cargo", "rustc"),
             "/usr/local/cargo/bin": ("cargo", "rustc", "rustup"),
-            "/usr/local/go/bin": ("go", "gofmt"),
+            "/usr/local/go/bin": ("gofmt",),
         }
         for directory, names in layout.items():
             for name in names:
                 path = pathlib.Path(directory) / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("#!/bin/sh\nexit 1\n" if broken_go and name == "go" else stub, encoding="utf-8")
+                path.write_text(stub, encoding="utf-8")
                 path.chmod(0o755)
+        go_stub = pathlib.Path("/usr/local/go/bin/go")
+        go_stub.write_text(
+            "#!/bin/sh\nexit 1\n" if broken_go else self.go_stub_source(),
+            encoding="utf-8",
+        )
+        go_stub.chmod(0o755)
         # Mirror the two COPY directives of the Dockerfile anchors section.
         pathlib.Path(self.WRAPPER_SHARE).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / "pebble4lunarwing/scripts/rustup-wrapper.sh", self.WRAPPER_SHARE)
         shutil.copy(ROOT / "pebble4lunarwing/scripts/toolchain-profile.sh", self.PROFILE_D)
+
+    def go_stub_source(self):
+        """WI#1346: the probe asserts the pinned version and an offline build,
+        so the stub go answers both from the Dockerfile's own pin (never a
+        second literal that could drift) and refuses the wrong environment."""
+        version = pinned_go_version((ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8"))
+        return (
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  version)\n"
+            f'    printf "go version go{version} linux/%s\\n" "$(dpkg --print-architecture)"\n'
+            "    ;;\n"
+            "  run)\n"
+            '    [ "${GOTOOLCHAIN:-}" = "local" ] || { echo "stub go: GOTOOLCHAIN not local" >&2; exit 1; }\n'
+            '    [ "${GOPROXY:-}" = "off" ] || { echo "stub go: GOPROXY not off" >&2; exit 1; }\n'
+            '    [ -f "${2:-}" ] || { echo "stub go: ${2:-} missing" >&2; exit 1; }\n'
+            '    printf "stub %s %s\\n" "$(basename "$0")" "$*"\n'
+            "    ;;\n"
+            "  *)\n"
+            '    printf "stub %s %s\\n" "$(basename "$0")" "$*"\n'
+            "    ;;\n"
+            "esac\n"
+        )
 
     def run_block(self):
         dockerfile = (ROOT / "pebble4lunarwing/Dockerfile").read_text(encoding="utf-8")
@@ -736,6 +783,65 @@ class DockerfileAnchorRunBlockTests(unittest.TestCase):
         self.populate_stub_tree(broken_go=True)
         result = self.run_block()
         self.assertNotEqual(result.returncode, 0, result.stdout)
+
+
+class WorkerGoToolchainPinTests(unittest.TestCase):
+    """WI#1346: every optional toolchain worker image must install the same
+    supported Go release, with matching per-architecture checksums, and must
+    prove that pin at build time instead of only printing `go version`.
+
+    Checksums were rechecked against https://go.dev/dl/?mode=json on
+    2027-01-02; the unsupported 1.24.3 archive they replace stopped
+    receiving upstream fixes when Go 1.26 shipped (2026-02-10).
+    """
+
+    LANES = (
+        "kimicode4lunarwing",
+        "opencode4lunarwing",
+        "opencode2.4lunarwing",
+        "pebble4lunarwing",
+    )
+    GO_VERSION = "1.27.5"
+    GO_SHA = {
+        "amd64": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+        "arm64": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb",
+    }
+    VERSION_ASSERT = f'= "go version go{GO_VERSION} linux/$(dpkg --print-architecture)" ]'
+
+    def dockerfile(self, lane: str) -> str:
+        return (ROOT / lane / "Dockerfile").read_text(encoding="utf-8")
+
+    def test_every_lane_installs_one_pinned_archive(self):
+        for lane in self.LANES:
+            with self.subTest(lane=lane):
+                text = self.dockerfile(lane)
+                versions = set(re.findall(r"go\.dev/dl/go([0-9][0-9.]*)\.linux-", text))
+                self.assertEqual(versions, {self.GO_VERSION})
+                for arch, digest in self.GO_SHA.items():
+                    self.assertIn(f"{arch}) GO_SHA={digest} ;;", text)
+                self.assertIn('*) echo "unsupported Go architecture" >&2; exit 1 ;;', text)
+                # Checksum verification must stay ahead of extraction.
+                self.assertLess(
+                    text.index('echo "${GO_SHA}  /tmp/go.tgz" | sha256sum -c -'),
+                    text.index("tar -C /usr/local -xzf /tmp/go.tgz"),
+                )
+
+    def test_every_lane_proves_the_pin_and_an_offline_build(self):
+        for lane in self.LANES:
+            with self.subTest(lane=lane):
+                text = self.dockerfile(lane)
+                self.assertIn("GOTOOLCHAIN=local", text)
+                self.assertIn(self.VERSION_ASSERT, text)
+                self.assertIn("GOPROXY=off", text)
+                self.assertIn("go run main.go", text)
+
+    def test_shared_pebble_probe_carries_the_version_assert(self):
+        self.assertIn(self.VERSION_ASSERT, TOOLCHAIN_PROBE)
+
+    def test_operator_guide_names_the_current_pin(self):
+        guide = (ROOT / "docs/ops/WORKER-CONTAINERS.md").read_text(encoding="utf-8")
+        self.assertIn(f"Go {self.GO_VERSION}", guide)
+        self.assertNotIn("Go 1.24.3", guide)
 
 
 class BuildInputInventoryTests(unittest.TestCase):

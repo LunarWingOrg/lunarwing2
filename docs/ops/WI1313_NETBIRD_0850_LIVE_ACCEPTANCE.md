@@ -100,11 +100,11 @@ requires the tunnel and NetBird gates, one runtime gate, a suitable image, an
 isolated management URL and a reusable test setup-key file. The test
 `tunnel_sidecar_netbird_live` **starts its own plain second peer** with the
 same image and key (`ic/tests/podman_sandbox_tunnel_integration.rs`,
-lines 2562–2570 and 2620–2623). Case 3 still needs a separate mixed-version
+lines 2731–2739 and 2796–2799). Case 3 still needs a separate mixed-version
 pair. No setup key was available, so the lane did not run.
 
 **A closed gate is counted as a pass, so `ok` is not evidence.**
-`tunnel_sidecar_netbird_live` returns at line 2568 — before any setup — when
+`tunnel_sidecar_netbird_live` returns at line 2737 — before any setup — when
 the lane gates are closed, and the test harness records that as `ok`. In
 [job 294883](https://git.lunarwing.org/lunarwing/lunarwing2/-/jobs/294883)
 (pipeline 10917, `d2c630de1`) the whole `podman_sandbox_tunnel_integration`
@@ -124,9 +124,9 @@ cleanup before replacement is credited. Case 5's separate resolver,
 public-lookup and zero-uplink observations are unaffected.
 
 **The decision is now tested for all four kill/lookup pairs.** The lane
-delegates to `recovery_replacement_outcome` (line 1856), and
+delegates to `recovery_replacement_outcome` (line 1966), and
 `recovery_replacement_outcome_credits_only_a_successful_kill_and_lookup`
-(line 1900) checks that a failed kill with a healthy lookup, a failed kill
+(line 2010) checks that a failed kill with a healthy lookup, a failed kill
 with a failed lookup and a successful kill with a failed lookup all fail,
 while a successful kill with a healthy lookup is the only credited pair. The
 earlier formatter test alone still passed when the lookup-only return was
@@ -183,6 +183,20 @@ The local status reads in cases 1 and 4 did not reach that step.
 For an authorized test, use a [digest-pinned derivative with `nft`](../guides/SANDBOX_TUNNEL_NETWORKING.md#netbird)
 and the required provider tools. Record the derivative's actual digest
 separately from the upstream base digest, including for any approved rollback.
+
+**0.85.0 derivative now available (WI#1347, 2027-01-02).** The amd64
+derivative for 0.85.0 is built by
+`ic/scripts/build-tunnel-netbird-image.sh`, checked offline by
+`ic/scripts/check-tunnel-netbird-image.sh`, and recorded with its base digest,
+package version and image identities in
+[WI1347_NETBIRD_0850_SIDECAR_IMAGE.md](WI1347_NETBIRD_0850_SIDECAR_IMAGE.md).
+It is local-only and unpublished. For an authorized trial, follow the
+[OCI archive transfer and destination checks](../guides/SANDBOX_TUNNEL_NETWORKING.md#the-nftables-sidecar-image-wi1347).
+Compare the image ID with the trusted build and check the full `repo@sha256:…`
+in the test store. Use that same reference for `SANDBOX_TUNNEL_IMAGE` and
+`LUNARWING_E2E_NETBIRD_IMAGE`. The default Docker archive can have a different
+digest. The 0.82.0 rollback derivative is still outstanding; nothing here
+authorizes enrollment, rollback or rollout.
 
 ## Blocked prerequisites (summary)
 
@@ -264,6 +278,52 @@ controlled compatible or mixed-version peer, an `nft`-capable digest-pinned
 derivative (base and derivative digests recorded separately), or the written
 case 6 opt-out approval. Until then, the per-case blocking table above is the
 current answer and all six cases stay open.
+
+## Disposition — 2027-01-02T00:29Z: no operator-confirmed change; no host sweep
+
+The work item asks the agent to wait for an operator message naming which
+prerequisite changed, and to report the blocker rather than sweep the host
+again when none is present. **No such confirmation exists.** It is absent from
+all 42 notes on #1313 — the most recent is crucible's run 897 correction at
+2027-01-01T23:01Z, which also says to wait — and from the linked items #1188,
+#1306, #1307 and #1335. No host sweep, tenant operation, container, image or
+service change was performed in this run, and this disposition grants no test,
+rollback or rollout authorization. All six cases remain open and blocked on the
+same seven prerequisites.
+
+**Lane gap closed offline while waiting.** The 03:10Z and 18:08Z checks could
+not proceed, but they also showed that the gated lane could not have produced
+case 1, 2 or 4 evidence once the prerequisites arrived: it hardcoded
+`netbird_pq_mlkem: false`, never read `peers.details[].quantumResistance`, and
+started its plain peer with no ML-KEM variables at all. The lane now takes its
+mode from the environment and reports both ends, so one authorized run covers
+an opted-in compatible pair:
+
+- `LUNARWING_E2E_NETBIRD_MLKEM` (`1`/`true`) selects permissive and
+  `LUNARWING_E2E_NETBIRD_MLKEM_STRICT` (`strict`, `1` or `true`) selects strict;
+  a strict request implies enabled, because the sidecar rejects strict without
+  enable. Unset keeps ML-KEM off, and the plain peer's env file is then
+  byte-identical to the previous lane.
+- The requested mode applies to both the sidecar and the lane's plain peer. The
+  sidecar's own `verify_netbird_mlkem` still refuses to continue unless the
+  running client reports the requested local mode, so startup, adoption and join
+  are covered by the paths already cited in case 1.
+- After the peers connect, the lane prints one
+  `LUNARWING-NETBIRD-PEER-QUANTUM` line with the identified peer's
+  `quantumResistance` from each end (`sidecar_view`, `peer_view`) and each end's
+  local `mlkemEnabled`/`mlkemStrict`, kept separate from the gateway host's
+  pre-exposure summary. Absent or non-boolean evidence prints `unknown`, so it
+  is recorded as unknown rather than as `false`.
+
+**Offline coverage.** `mlkem_mode_defaults_off_and_accepts_permissive_and_strict`
+and `peer_quantum_resistance_reports_the_identified_peer_and_unknown_evidence`
+join the suite: `cargo test --test podman_sandbox_tunnel_integration` reports
+18 passed, 0 failed. The mode test caught a real defect in the first
+implementation — a bare `strict` value enabled ML-KEM without selecting strict
+mode — which is fixed. This is offline test coverage of the lane's own decision
+logic. It demonstrates no live enrollment, peer traffic, DNS or routing, and it
+closes no case. Case 3 still needs a separate 0.82.0 peer, and the mixed-version
+pair is out of scope for this lane.
 
 ## Rollout recommendation (separate from any deployment decision)
 

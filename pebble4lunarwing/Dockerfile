@@ -211,14 +211,14 @@ RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
 RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       set -eu; \
       case "$(dpkg --print-architecture)" in \
-        amd64) GO_SHA=3333f6ea53afa971e9078895eaa4ac7204a8c6b5c68c10e6bc9a33e8e391bdd8 ;; \
-        arm64) GO_SHA=a463cb59382bd7ae7d8f4c68846e73c4d589f223c589ac76871b66811ded7836 ;; \
+        amd64) GO_SHA=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+        arm64) GO_SHA=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
         *) echo "unsupported Go architecture" >&2; exit 1 ;; \
       esac; \
       ARCH=$(dpkg --print-architecture); \
       rm -f /tmp/go.tgz; \
       curl --retry 2 --retry-delay 5 --retry-connrefused --retry-max-time 180 \
-        -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.24.3.linux-${ARCH}.tar.gz"; \
+        -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.27.5.linux-${ARCH}.tar.gz"; \
       echo "${GO_SHA}  /tmp/go.tgz" | sha256sum -c -; \
       tar -C /usr/local -xzf /tmp/go.tgz; \
       rm /tmp/go.tgz; \
@@ -262,6 +262,11 @@ RUN chmod 0644 /etc/profile.d/lunarwing-toolchain.sh \
 #   2. a fully sanitised shell — env -i /bin/sh -c, where only the
 #      /usr/local/bin symlinks and the rustup wrapper can resolve the
 #      toolchains. The command -v lines are the resolution evidence.
+# WI#1346: the probe also pins the Go toolchain itself — `GOTOOLCHAIN=local
+# go version` must report the archive version built above for this image's
+# architecture, and a dependency-free program must compile and run with
+# GOPROXY=off (no network, no module downloads). Its scratch directory is
+# removed again, so the layer keeps no build cache.
 RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       set -eu; \
       toolchain_bins="$(ls -d /usr/local/rustup/toolchains/*/bin)"; \
@@ -273,8 +278,8 @@ RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt; \
       install -m 0755 /usr/local/share/lunarwing/rustup-wrapper.sh /usr/local/bin/rustup; \
       mkdir -p /root/go/bin; \
-      /bin/sh -lc 'set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'; \
-      env -i /bin/sh -c 'set -e; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version'; \
+      /bin/sh -lc 'set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'; \
+      env -i /bin/sh -c 'set -e; go_smoke=$(mktemp -d); trap "rm -rf ${go_smoke}" EXIT; export HOME="${go_smoke}"; command -v cargo; command -v rustc; command -v go; command -v rustup; cargo --version; rustc --version; go version; rustup --version; [ "$(GOTOOLCHAIN=local go version)" = "go version go1.27.5 linux/$(dpkg --print-architecture)" ]; printf "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"lunarwing go smoke ok\") }\n" > "${go_smoke}/main.go"; cd "${go_smoke}"; GOTOOLCHAIN=local GOPROXY=off GOCACHE="${go_smoke}/cache" GOPATH="${go_smoke}/gopath" go run main.go'; \
     fi
 
 COPY --from=builder /build/bridge/target/release/pebble4lunarwing /usr/local/bin/pebble4lunarwing
