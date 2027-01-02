@@ -592,6 +592,210 @@ class ReviewToolTests(unittest.TestCase):
                 self.assertEqual(far[0], 0, far[2])
                 self.assertEqual(json.loads(state.read_text())["idle"][0]["deadline"], "2027-01-02T01:13:09Z")
 
+    # ---------------------------------------------------------------- WI#1345: the first quiet turn
+
+    def test_status_offers_the_bounded_check_before_the_loop_waits(self):
+        """Run 898/899: an empty queue used to end with `to review: none` and no next action."""
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            code, out, err = call(self.tool, self.tool.cmd_status, paged_api([]), state)
+            self.assertEqual(code, 0, err)
+            self.assertIn("to review: none", out)
+            for expected in ("next action: review.py idle --minutes 15 --scope tooling",
+                             "question: Which statement of the runbook",
+                             "start: docs/reviews/REVIEW-RUNBOOK.md",
+                             "next check due:"):
+                self.assertIn(expected, out)
+            report = json.loads(call(self.tool, self.tool.cmd_status, paged_api([]), state, json=True)[1])
+            offer = report["next_action"]
+            self.assertEqual(offer["scope"], "tooling")
+            self.assertEqual(offer["minutes"], 15)
+            self.assertEqual(offer["question"], self.tool.IDLE_PROMPTS["tooling"][0])
+            self.assertEqual(offer["start"], self.tool.IDLE_PROMPTS["tooling"][1])
+            self.assertGreater(offer["next_due"], offer["deadline"])
+            self.assertIsNone(offer["cutoff"])
+            # status is read-only: offering a check opens nothing.
+            self.assertNotIn("idle", json.loads(state.read_text()))
+
+    def test_status_offers_nothing_while_the_review_comes_first(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            # An MR that is NEW: the review comes first.
+            report = json.loads(call(self.tool, self.tool.cmd_status, paged_api([mr(7, TARGET)]), state,
+                                     json=True)[1])
+            self.assertEqual(report["mrs"][0]["status"], "NEW")
+            self.assertIsNone(report["next_action"])
+            # A warning (a sibling target) also returns control to the reviewer.
+            report = json.loads(call(self.tool, self.tool.cmd_status, paged_api([mr(2, "rel/0.9")]), state,
+                                     json=True)[1])
+            self.assertTrue(report["warnings"])
+            self.assertIsNone(report["next_action"])
+            # A passed cutoff: the run is over, nothing is handed out.
+            report = json.loads(call(self.tool, self.tool.cmd_status, paged_api([]), state, json=True,
+                                     cutoff="2027-01-02T00:00:00Z")[1])
+            self.assertIsNone(report["next_action"])
+            # A malformed cutoff is an argument error, not a silent offer.
+            code, _, err = call(self.tool, self.tool.cmd_status, paged_api([]), state, cutoff="soon")
+            self.assertEqual(code, 1, err)
+            self.assertIn("not an ISO 8601 time", err)
+
+    def test_the_offer_is_capped_at_the_active_cutoff_and_rotates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            now = self.tool.datetime.now(self.tool.timezone.utc)
+            cutoff = self.tool.iso(now + self.tool.timedelta(minutes=4))
+            report = json.loads(call(self.tool, self.tool.cmd_status, paged_api([]), state, json=True,
+                                     cutoff=cutoff)[1])
+            offer = report["next_action"]
+            self.assertEqual(offer["cutoff"], cutoff)
+            self.assertEqual(offer["minutes"], 4)
+            self.assertLessEqual(offer["deadline"], cutoff)
+            self.assertEqual(offer["next_due"], cutoff)
+            code, out, err = call(self.tool, self.tool.cmd_status, paged_api([]), state, cutoff=cutoff)
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"review.py --cutoff {cutoff} idle --minutes 4 --scope tooling", out)
+            # The rotation follows the phases already recorded, so the offer moves on.
+            write_state(state, idle=[{"id": "idle-1", "scope": "tooling", "closed_at": "2027-01-02T00:00:00Z",
+                                     "outcome": "quiet"}])
+            report = json.loads(call(self.tool, self.tool.cmd_status, paged_api([]), state, json=True)[1])
+            self.assertEqual(report["next_action"]["scope"], "docs")
+
+    def test_a_late_result_never_closes_a_newer_phase(self):
+        """Run 898: a `tooling` close delivered after `docs` opened was assigned to `docs`."""
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            api = paged_api([])
+            self.assertEqual(call(self.tool, self.tool.cmd_idle, api, state, scope="tooling")[0], 0)
+            first = json.loads(state.read_text())["idle"][0]["id"]
+            self.assertRegex(first, r"^idle-\d{8}T\d{6}Z$")
+            # The first phase is interrupted and recorded by the second opener as expired.
+            future = self.tool.iso(self.tool.datetime.now(self.tool.timezone.utc)
+                                   + self.tool.timedelta(hours=2))
+            phases = json.loads(state.read_text())["idle"]
+            phases[0]["deadline"] = "2027-01-02T00:00:00Z"
+            pathlib.Path(state).write_text(json.dumps({**json.loads(state.read_text()), "idle": phases}))
+            self.assertEqual(call(self.tool, self.tool.cmd_idle, api, state, scope="docs")[0], 0)
+            saved = json.loads(state.read_text())["idle"]
+            second = saved[1]["id"]
+            self.assertNotEqual(first, second)
+            self.assertTrue(saved[0]["expired"])
+            self.assertEqual(saved[0]["outcome"], "expired: the deadline passed without a close")
+            # The late `tooling` result lands on `tooling`, never on `docs`, which stays open.
+            code, out, err = call(self.tool, self.tool.cmd_idle, api, state, close="tooling: quiet",
+                                  phase=first)
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"phase {first}", out)
+            saved = json.loads(state.read_text())["idle"]
+            self.assertEqual(saved[0]["outcome"], "tooling: quiet")
+            self.assertNotIn("expired", saved[0])
+            self.assertNotIn("outcome", saved[1])
+            self.assertEqual(self.tool.open_idle(json.loads(state.read_text()))["scope"], "docs")
+            # An unknown id is refused too, and so is a bare close with no phase named.
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close="quiet", phase="idle-nope")
+            self.assertEqual(code, 3, err)
+            self.assertIn("no idle phase has the id", err)
+            # The genuine `docs` close with its id succeeds.
+            code, out, err = call(self.tool, self.tool.cmd_idle, api, state, close="docs: quiet",
+                                  phase=second)
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"phase {second}", out)
+            self.assertEqual(json.loads(state.read_text())["idle"][1]["outcome"], "docs: quiet")
+            # Closing a closed phase again is refused: a late result never replaces it.
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close="late", phase=second)
+            self.assertEqual(code, 3, err)
+            self.assertIn("was closed at", err)
+
+    def test_two_phases_in_the_same_second_get_distinct_ids(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            now = self.tool.datetime.now(self.tool.timezone.utc)
+            first = self.tool.new_phase_id([], now)
+            self.assertRegex(first, r"^idle-\d{8}T\d{6}Z$")
+            self.assertEqual(self.tool.new_phase_id([{"id": first}], now), f"{first}-2")
+            self.assertEqual(self.tool.new_phase_id([{"id": first}, {"id": f"{first}-2"}], now),
+                             f"{first}-3")
+            self.assertEqual(self.tool.new_phase_id([{"id": first}], now + self.tool.timedelta(seconds=1)),
+                             "idle-" + (now + self.tool.timedelta(seconds=1)).strftime("%Y%m%dT%H%M%SZ"))
+
+    def test_a_close_needs_an_evidenced_outcome(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state)
+            api = paged_api([])
+            self.assertEqual(call(self.tool, self.tool.cmd_idle, api, state)[0], 0)
+            original = json.loads(state.read_text())
+            # An outcome with no source reference is refused and the phase stays open.
+            for bare in ("looked around", "runbook 4.7 names a command that is gone"):
+                with self.subTest(bare=bare):
+                    code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close=bare)
+                    self.assertEqual(code, 3, err)
+                    self.assertIn("names no source", err)
+            # An empty outcome was refused before this change and still is.
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close="")
+            self.assertEqual(code, 1, err)
+            self.assertIn("--close needs what happened", err)
+            self.assertEqual(json.loads(state.read_text()), original)
+            # An evidenced quiet check is accepted, with or without an item.
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close="quiet: initial phase")
+            self.assertEqual(code, 0, err)
+            for outcome, item in (("quiet: 4.1-4.7 hold at review.py:388", None),
+                                  ("nothing found in the runbook", [1345]),
+                                  ("runbook 4.7 contradicts review.py:388", None),
+                                  ("pipeline 123456 is red on master", None),
+                                  ("see https://git.lunarwing.org/x", None),
+                                  ("filed #1349", None)):
+                with self.subTest(outcome=outcome):
+                    # A fresh phase per case: one phase at a time.
+                    self.assertEqual(call(self.tool, self.tool.cmd_idle, api, state)[0], 0)
+                    code, _, err = call(self.tool, self.tool.cmd_idle, api, state, close=outcome, item=item)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(json.loads(state.read_text())["idle"][-1]["outcome"], outcome)
+
+    def test_an_expired_phase_no_longer_blocks_later_checks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state, idle=[{"id": "idle-old", "run": 898, "scope": "items",
+                                      "start": "2027-01-02T00:23:09Z", "deadline": "2027-01-02T00:43:09Z"}])
+            api = paged_api([])
+            # status names it as expired and still offers the next check.
+            code, out, err = call(self.tool, self.tool.cmd_status, api, state)
+            self.assertEqual(code, 0, err)
+            self.assertIn("passed its deadline 2027-01-02T00:43:09Z", out)
+            self.assertIn("next action: review.py idle", out)
+            report = json.loads(call(self.tool, self.tool.cmd_status, api, state, json=True)[1])
+            self.assertTrue(report["idle_expired"])
+            self.assertEqual(report["next_action"]["scope"], "docs")
+            # idle records the expiry and opens the next phase.
+            code, out, err = call(self.tool, self.tool.cmd_idle, api, state)
+            self.assertEqual(code, 0, err)
+            saved = json.loads(state.read_text())["idle"]
+            self.assertTrue(saved[0]["expired"])
+            self.assertEqual(saved[0]["closed_at"], "2027-01-02T00:43:09Z")
+            self.assertEqual(saved[1]["scope"], "docs")
+            # A live phase still blocks: one phase at a time.
+            code, _, err = call(self.tool, self.tool.cmd_idle, api, state)
+            self.assertEqual(code, 3, err)
+            self.assertIn("already open", err)
+            self.assertIn("--phase " + saved[1]["id"], err)
+
+    def test_a_hand_edited_ledger_cannot_break_a_read_only_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state, idle=[{"id": "idle-x", "scope": "items", "deadline": "not a time"}])
+            code, out, err = call(self.tool, self.tool.cmd_status, paged_api([]), state)
+            self.assertEqual(code, 0, err)
+            self.assertIn("idle phase open: items", out)
+            # An unknown scope in the ledger does not crash the offer either.
+            write_state(state, idle=[{"id": "idle-y", "scope": "gone", "closed_at": "2027-01-02T00:00:00Z"}])
+            code, out, err = call(self.tool, self.tool.cmd_status, paged_api([]), state)
+            self.assertEqual(code, 0, err)
+            self.assertIn("next action: review.py idle", out)
+
 
 if __name__ == "__main__":
     unittest.main()

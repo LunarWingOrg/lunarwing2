@@ -337,7 +337,8 @@ def status_offer(args, state, todo, warnings, idle_open, now):
         return None
     minutes = IDLE_OFFER_MINUTES
     if cutoff is not None:
-        minutes = max(1, min(minutes, int((cutoff - now).total_seconds() // 60)))
+        # Round up, then let idle_offer clamp the deadline to the cutoff itself.
+        minutes = max(1, min(minutes, -int((now - cutoff).total_seconds() // 60)))
     return idle_offer(next_scope(state.get("idle") or []), now,
                       now + timedelta(minutes=minutes), cutoff)
 
@@ -360,12 +361,12 @@ def cmd_status(args):
     now = datetime.now(timezone.utc)
     idle_open = open_idle(state)
     expired = bool(idle_open) and phase_expired(idle_open, now)
+    offer = status_offer(args, state, todo, warnings, idle_open, now)
     if expired:
         warnings.append(f"idle phase {idle_open.get('id', '-')} ({idle_open.get('scope')}) passed its "
                         f"deadline {idle_open.get('deadline')} without being closed: close it with "
                         f"`review.py idle --close \"expired: nothing recorded\"`, or let the next `idle` "
                         "record it as expired")
-    offer = status_offer(args, state, todo, warnings, idle_open, now)
 
     if args.json:
         print(json.dumps({"checked_at": now_iso(), "target": args.target, "heads": heads,
@@ -457,9 +458,13 @@ EVIDENCE = re.compile(r"(\w+\.\w+:\d+|#\d+|\b\d{4,}\b|https?://|quiet|nothing fo
 
 
 def open_idle(state):
-    """The open idle phase of the run, or None. A phase is open until it has a `closed_at`."""
+    """The open idle phase of the run, or None.
+
+    A phase is open until it has a `closed_at` that was not recorded as an expiry: a
+    phase the deadline passed on is history the moment the next `idle` records it.
+    """
     for entry in reversed(state.get("idle") or []):
-        if isinstance(entry, dict) and not entry.get("closed_at"):
+        if isinstance(entry, dict) and not entry.get("closed_at") and not entry.get("expired"):
             return entry
     return None
 
@@ -513,6 +518,8 @@ def idle_deadline(args, now, cutoff=None):
 def idle_offer(scope, now, deadline, cutoff):
     """The next action the common loop takes before it waits: one bounded quiet check."""
     question, start, evidence = IDLE_PROMPTS[scope]
+    if cutoff is not None:
+        deadline = min(deadline, cutoff)
     next_due = deadline + timedelta(minutes=IDLE_CADENCE_MINUTES)
     if cutoff is not None:
         next_due = min(next_due, cutoff)
@@ -521,7 +528,7 @@ def idle_offer(scope, now, deadline, cutoff):
         "scope": scope,
         "question": question,
         "start": start,
-        "minutes": max(1, int((deadline - now).total_seconds() // 60)),
+        "minutes": max(1, -int((now - deadline).total_seconds() // 60)),
         "deadline": iso(deadline),
         "cutoff": iso(cutoff) if cutoff else None,
         "evidence": evidence,
