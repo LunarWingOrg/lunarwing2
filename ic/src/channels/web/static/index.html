@@ -15,15 +15,22 @@
   <script src="/i18n/zh-CN.js" defer></script>
 
   <!-- DOMPurify and marked are vendored under /vendor/ (pinned + SRI) so the
-       UI works offline / in private-network installs with no CDN dependency. -->
+       UI works offline / in private-network installs with no CDN dependency.
+       The URLs carry the exact version and are served immutable for a year, so
+       an upgrade MUST change the filename: a warm cache would otherwise keep
+       the old bytes, the new integrity value would reject them, and the
+       renderer would silently degrade to escaped plain text. Keep the
+       integrity values in sync with static/vendor/README.md. -->
   <script
-    src="/vendor/purify.min.js"
-    integrity="sha384-osZDKVu4ipZP703HmPOhWdyBajcFyjX2Psjk//TG1Rc0AdwEtuToaylrmcK3LdAl"
+    src="/vendor/purify-3.5.3.min.js"
+    integrity="sha384-yHtod8D4v/CSCd0FWEpU98w8EQ1K35trvRgcKcVv7bvcUR+2ucCDcgCTM/VNKUoU"
+    crossorigin="anonymous"
     defer
   ></script>
   <script
-    src="/vendor/marked.umd.min.js"
-    integrity="sha384-pN9zSKOnTZwXRtYZAu0PBPEgR2B7DOC1aeLxQ33oJ0oy5iN1we6gm57xldM2irDG"
+    src="/vendor/marked-18.4.5.umd.js"
+    integrity="sha384-tVaVilzWswaJjthsz/Ae2W18+a01p/VwON5ZPyNwRltEpUKnzvti2sIN0wzU49S/"
+    crossorigin="anonymous"
     defer
   ></script>
   <script src="/theme-init.js"></script>
