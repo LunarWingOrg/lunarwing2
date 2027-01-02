@@ -974,6 +974,7 @@ def parse_go_mod(repo_root: pathlib.Path, manifest: str) -> list[Declaration]:
 
 
 PYTHON_OPTION_PREFIXES = ("-", "--")
+PIP_DIRECTIVES: dict[str, list[dict]] = {}
 
 
 def parse_requirements(repo_root: pathlib.Path, manifest: str) -> list[Declaration]:
@@ -982,27 +983,26 @@ def parse_requirements(repo_root: pathlib.Path, manifest: str) -> list[Declarati
     except OSError as error:
         raise ScannerError(f"cannot read {manifest}: {error}") from error
     declarations: list[Declaration] = []
+    directives: list[dict] = []
     for number, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.split(" #", 1)[0].strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith(PYTHON_OPTION_PREFIXES):
-            declarations.append(
-                Declaration(
-                    name=line.split()[0],
-                    alias=None,
-                    requirement=None,
-                    kind="option",
-                    source="other",
-                    source_detail=f"{manifest}:{number}: {line}",
-                    manifest=manifest,
-                    table="requirements",
-                )
+            # `-r other.txt` and friends are pip directives, not dependencies.
+            # The referenced file is its own tracked root and is scanned.
+            directives.append(
+                {
+                    "manifest": manifest,
+                    "line": number,
+                    "directive": line,
+                }
             )
             continue
         declaration = _python_declaration(line, manifest, "requirements")
         if declaration is not None:
             declarations.append(declaration)
+    PIP_DIRECTIVES.setdefault(manifest, []).extend(directives)
     return declarations
 
 
@@ -1168,6 +1168,11 @@ def _populate_root(
                 root.declarations.extend(parse_pyproject(repo_root, manifest))
             else:
                 root.declarations.extend(parse_requirements(repo_root, manifest))
+                for directive in PIP_DIRECTIVES.get(manifest, []):
+                    root.notes.append(
+                        f"pip directive at {manifest}:{directive['line']}: "
+                        f"{directive['directive']}"
+                    )
     for manifest in root.manifests:
         owner = owners.get(manifest)
         if owner:

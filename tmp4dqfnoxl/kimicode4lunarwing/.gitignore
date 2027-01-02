@@ -1,0 +1,12 @@
+# Environment
+.env
+
+# Node
+scripts/node_modules/
+
+# tsc build output
+scripts/*.js
+
+# Volumes
+workspace/*
+!workspace/.gitkeep

@@ -645,6 +645,22 @@ class RegisterTests(unittest.TestCase):
             entries[0], {"ecosystem": "cargo", "name": "serde", "root": "ic", "source": "path-patch"}
         ))
 
+    def test_pip_directives_are_not_dependencies(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = pathlib.Path(temporary.name)
+        write(root, "web/requirements.txt", "-r requirements.txt\n\n# comment\nplaywright>=1.45,<2\n")
+        write(root, "web/pyproject.toml", '[project]\nname = "w"\ndependencies = ["httpx>=0.27"]\n\n[project.optional-dependencies]\nvision = ["anthropic>=0.40"]\n')
+        declarations = scanner.parse_requirements(root, "web/requirements.txt")
+        self.assertEqual([item.name for item in declarations], ["playwright"])
+        self.assertEqual(declarations[0].requirement, ">=1.45,<2")
+        project = scanner.parse_pyproject(root, "web/pyproject.toml")
+        self.assertEqual(
+            sorted((item.name, item.kind) for item in project),
+            [("anthropic", "optional"), ("httpx", "normal")],
+        )
+        self.assertEqual(len(scanner.PIP_DIRECTIVES.get("web/requirements.txt", [])), 1)
+
     def test_committed_register_loads(self):
         entries = scanner.load_register(ROOT)
         self.assertGreaterEqual(len(entries), 1)
