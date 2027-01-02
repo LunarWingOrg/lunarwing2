@@ -211,14 +211,14 @@ RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
 RUN if [ "${WITH_TOOLCHAINS}" = "true" ]; then \
       set -eu; \
       case "$(dpkg --print-architecture)" in \
-        amd64) GO_SHA=3333f6ea53afa971e9078895eaa4ac7204a8c6b5c68c10e6bc9a33e8e391bdd8 ;; \
-        arm64) GO_SHA=a463cb59382bd7ae7d8f4c68846e73c4d589f223c589ac76871b66811ded7836 ;; \
+        amd64) GO_SHA=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+        arm64) GO_SHA=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
         *) echo "unsupported Go architecture" >&2; exit 1 ;; \
       esac; \
       ARCH=$(dpkg --print-architecture); \
       rm -f /tmp/go.tgz; \
       curl --retry 2 --retry-delay 5 --retry-connrefused --retry-max-time 180 \
-        -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.24.3.linux-${ARCH}.tar.gz"; \
+        -fsSLo /tmp/go.tgz "https://go.dev/dl/go1.27.5.linux-${ARCH}.tar.gz"; \
       echo "${GO_SHA}  /tmp/go.tgz" | sha256sum -c -; \
       tar -C /usr/local -xzf /tmp/go.tgz; \
       rm /tmp/go.tgz; \
