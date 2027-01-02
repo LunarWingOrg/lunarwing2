@@ -2703,6 +2703,7 @@ def scan(
     roots, gaps = discover_roots(repo_root, files=options.files)
     tracked = tracked_files(repo_root, options.files)
     discovered = len(roots)
+    filtered = bool(options.ecosystems or options.roots)
     roots = _filter_roots(roots, options.ecosystems, options.roots)
     if not roots:
         raise ScannerError(
@@ -2735,7 +2736,7 @@ def scan(
         revision=source_revision(repo_root),
         max_age_days=options.max_age_days,
         offline=fetcher is None,
-        tracked=tracked,
+        tracked=[] if filtered else tracked,
     )
     return build_report(report)
 

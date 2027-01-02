@@ -611,6 +611,20 @@ current = "1.0"
         self.assertIn("ic/Cargo.toml", grouped)
         self.assertIn("web/package-lock.json", grouped)
 
+    def test_filtered_scan_does_not_claim_the_whole_tree(self):
+        report = scanner.scan(
+            self.root,
+            FakeFetcher(answers=self.answers()),
+            scanner.ScanOptions(
+                scanned_at="2027-01-02T00:00:00+00:00",
+                files=self.files,
+                roots=["web"],
+            ),
+        )
+        self.assertEqual(report["ungrouped_files"], [])
+        self.assertTrue(report["complete"])
+        self.assertEqual([root["id"] for root in report["roots"]], ["web"])
+
     def test_ungrouped_tracked_file_makes_the_report_incomplete(self):
         # A tracked manifest git lists but that is absent from the checkout
         # (a sparse checkout, a half-applied filter) must not be swallowed.
