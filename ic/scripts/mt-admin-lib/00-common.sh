@@ -781,9 +781,20 @@ _container_config_hash() {  # <config-file> [launch-contract]
 # A store failure is non-fatal by design: without a stored hash every start
 # recreates the container (the fail-safe direction for a sidecar) until the
 # write succeeds.
+#
+# WI#1361: a contract built from a worker override environment that could not
+# be read carries `override-env=unreadable` (see _worker_override_env_digest).
+# Persisting it would let a second consecutive failed read match the first and
+# reuse a container that is still serving the pre-edit environment, so such a
+# contract is never stored: the next start compares against the last contract
+# built from a readable environment and recreates.
 _store_container_hash() {
   local name="$1" container="$2" config_file="$3" contract="${4:-}" hdir hash
   hdir="$(_hash_dir "$name")"
+  if [[ "$contract" == *";override-env=unreadable"* || "$contract" == "override-env=unreadable"* ]]; then
+    say "WARNING: not storing the config hash sidecar for $container (tenant '$name'): its launch contract was built from an unreadable worker override environment; the next start recreates the container" >&2
+    return 0
+  fi
   hash="$(_container_config_hash "$config_file" "$contract" || true)"
   [[ -n "$hash" ]] || return 0
   if ! mkdir -p -- "$hdir" 2>/dev/null \
