@@ -239,13 +239,18 @@ class FakeFetcher:
 
     def _answer(self, url):
         self.calls.append(url)
-        for fragment, failure in self.failures.items():
-            if fragment in url:
-                raise failure
-        for fragment, answer in self.answers.items():
-            if fragment in url:
-                return answer
+        fragment = self._match(url, self.failures)
+        if fragment is not None:
+            raise self.failures[fragment]
+        fragment = self._match(url, self.answers)
+        if fragment is not None:
+            return self.answers[fragment]
         raise scanner.RegistryError("not-found", f"{url}: HTTP 404")
+
+    @staticmethod
+    def _match(url, mapping):
+        matches = [fragment for fragment in mapping if fragment in url]
+        return max(matches, key=len) if matches else None
 
 
 def crates_payload(versions, total=None, next_page=None):
@@ -255,32 +260,116 @@ def crates_payload(versions, total=None, next_page=None):
     }
 
 
+def index_payload(versions, yanked=()):
+    return "\n".join(
+        json.dumps({"name": "demo", "vers": version, "yanked": version in yanked})
+        for version in versions
+    ) + "\n"
+
+
+def index_key(name):
+    return f"index.crates.io/{scanner._sparse_index_path(name)}"
+
+
 def npm_payload(versions, latest=None):
     return {"versions": {version: {} for version in versions}, "dist-tags": {"latest": latest or versions[-1]}}
+
+
+class SparseIndexTests(unittest.TestCase):
+    """The crates.io sparse index is the primary source (WI#1359 speed)."""
+
+    def index(self, versions, yanked=()):
+        lines = [
+            json.dumps({"name": "demo", "vers": version, "yanked": version in yanked})
+            for version in versions
+        ]
+        return "\n".join(lines) + "\n"
+
+    def test_index_path_layout(self):
+        self.assertEqual(scanner._sparse_index_path("a"), "1/a")
+        self.assertEqual(scanner._sparse_index_path("ab"), "2/ab")
+        self.assertEqual(scanner._sparse_index_path("abc"), "3/a/abc")
+        self.assertEqual(scanner._sparse_index_path("serde"), "se/rd/serde")
+        self.assertEqual(scanner._sparse_index_path("Serde"), "se/rd/serde")
+
+    def test_index_is_preferred_and_records_yanked(self):
+        fetcher = FakeFetcher(
+            answers={"index.crates.io/de/mo/demo": self.index(["1.0.0", "1.1.0"], yanked={"1.0.0"})}
+        )
+        answer = scanner.crates_versions(fetcher, "demo")
+        self.assertEqual(answer.versions, ["1.0.0", "1.1.0"])
+        self.assertEqual(answer.yanked, {"1.0.0"})
+        self.assertEqual(answer.pages, 1)
+        self.assertEqual(answer.errors, [])
+        self.assertTrue(all("index.crates.io" in url for url in fetcher.calls))
+
+    def test_api_is_the_fallback_when_the_index_fails(self):
+        fetcher = FakeFetcher(
+            answers={"api/v1/crates": crates_payload(["1.0.0", "1.1.0"])},
+            failures={"index.crates.io": scanner.RegistryError("network", "index down")},
+        )
+        answer = scanner.crates_versions(fetcher, "demo")
+        self.assertEqual(answer.versions, ["1.0.0", "1.1.0"])
+        self.assertEqual(answer.errors[0]["kind"], "degraded")
+
+    def test_missing_crate_is_not_retried_against_the_api(self):
+        fetcher = FakeFetcher(
+            failures={"index.crates.io": scanner.RegistryError("not-found", "404")}
+        )
+        with self.assertRaises(scanner.RegistryError) as caught:
+            scanner.crates_versions(fetcher, "demo")
+        self.assertEqual(caught.exception.kind, "not-found")
+        self.assertEqual(len(fetcher.calls), 1)
+
+    def test_malformed_index_line_is_incomplete(self):
+        fetcher = FakeFetcher(answers={"index.crates.io/de/mo/demo": "{not json}\n"})
+        with self.assertRaises(scanner.RegistryError) as caught:
+            scanner._crates_from_index(fetcher, "demo")
+        self.assertEqual(caught.exception.kind, "incomplete")
+
+    def test_empty_index_answer_is_incomplete(self):
+        fetcher = FakeFetcher(answers={"index.crates.io/de/mo/demo": "\n"})
+        with self.assertRaises(scanner.RegistryError) as caught:
+            scanner._crates_from_index(fetcher, "demo")
+        self.assertEqual(caught.exception.kind, "incomplete")
+
+    def test_malformed_index_falls_back_to_the_api(self):
+        fetcher = FakeFetcher(
+            answers={
+                "index.crates.io/de/mo/demo": "{not json}\n",
+                "/versions": crates_payload(["1.0.0"]),
+            }
+        )
+        answer = scanner.crates_versions(fetcher, "demo")
+        self.assertEqual(answer.versions, ["1.0.0"])
+        self.assertEqual(answer.errors[0]["kind"], "degraded")
+        self.assertIn("incomplete", answer.errors[0]["message"])
 
 
 class RegistryClientTests(unittest.TestCase):
     def test_crates_pagination_follows_every_page(self):
         pages = {
-            "per_page=100&seek=a": crates_payload(["2.0.0"], total=3),
-            "/versions?per_page=100": crates_payload(["1.0.0", "1.1.0"], total=3, next_page="?per_page=100&seek=a"),
+            "versions?per_page=100&seek=a": crates_payload(["2.0.0"], total=3),
+            "/versions?per_page=100": crates_payload(
+                ["1.0.0", "1.1.0"], total=3, next_page="?per_page=100&seek=a"
+            ),
         }
         fetcher = FakeFetcher(answers=pages)
-        answer = scanner.crates_versions(fetcher, "demo")
+        answer = scanner._crates_from_api(fetcher, "demo")
         self.assertEqual(answer.versions, ["1.0.0", "1.1.0", "2.0.0"])
         self.assertEqual(answer.pages, 2)
         self.assertFalse(answer.truncated)
 
     def test_incomplete_pagination_is_reported(self):
         fetcher = FakeFetcher(answers={"/versions": crates_payload(["1.0.0"], total=9)})
-        answer = scanner.crates_versions(fetcher, "demo")
+        answer = scanner._crates_from_api(fetcher, "demo")
         self.assertTrue(answer.truncated)
         self.assertEqual(answer.errors[0]["kind"], "incomplete")
 
     def test_pagination_loop_is_refused(self):
         fetcher = FakeFetcher(answers={"/versions": crates_payload(["1.0.0"], total=2, next_page="?per_page=100")})
         with self.assertRaises(scanner.RegistryError) as caught:
-            scanner.crates_versions(fetcher, "demo")
+            scanner._crates_from_api(fetcher, "demo")
         self.assertEqual(caught.exception.kind, "incomplete")
 
     def test_npm_latest_tag_must_exist(self):
@@ -460,13 +549,13 @@ current = "1.0"
 
     def answers(self):
         return {
-            "/crates/serde/versions": crates_payload(["1.0.0", "1.0.1", "1.1.0", "2.0.0"]),
-            "/crates/pinned/versions": crates_payload(["2.0.0", "2.1.0"]),
-            "/crates/current/versions": crates_payload(["1.0.0"]),
-            "/crates/transitive/versions": crates_payload(["0.4.0", "0.4.9", "0.5.0", "0.6.0"]),
-            "/crates/reqwest/versions": crates_payload(["0.13.5", "0.13.9", "0.14.0"]),
-            "/crates/fresh/versions": crates_payload(["1.0.0"]),
-            "ws": npm_payload(["8.23.2", "8.23.4"]),
+            index_key("serde"): index_payload(["1.0.0", "1.0.1", "1.1.0", "2.0.0"]),
+            index_key("pinned"): index_payload(["2.0.0", "2.1.0"]),
+            index_key("current"): index_payload(["1.0.0"]),
+            index_key("transitive"): index_payload(["0.4.0", "0.4.9", "0.5.0", "0.6.0"]),
+            index_key("reqwest"): index_payload(["0.13.5", "0.13.9", "0.14.0"]),
+            index_key("fresh"): index_payload(["1.0.0"]),
+            "registry.npmjs.org/ws": npm_payload(["8.23.2", "8.23.4"]),
         }
 
     def test_new_dependency_reports_a_compatible_update(self):
@@ -477,6 +566,12 @@ current = "1.0"
         analysis = serde["locked_analysis"][0]
         self.assertEqual(analysis["latest_compatible"], "1.1.0")
         self.assertEqual(analysis["latest_breaking"], "2.0.0")
+
+    def test_yanked_locked_version_is_flagged(self):
+        answers = self.answers()
+        answers[index_key("fresh")] = index_payload(["1.0.0", "1.0.1"], yanked={"1.0.0"})
+        _report, entries = self.scan(answers)
+        self.assertTrue(entries["fresh"]["locked_analysis"][0]["yanked"])
 
     def test_pinned_manifest_range_is_a_breaking_upgrade(self):
         _report, entries = self.scan(self.answers())
@@ -513,7 +608,7 @@ current = "1.0"
     def test_registry_failure_never_reads_as_current(self):
         report, entries = self.scan(
             self.answers(),
-            failures={"/crates/serde/versions": scanner.RegistryError("network", "boom")},
+            failures={"serde": scanner.RegistryError("network", "boom")},
         )
         self.assertFalse(report["complete"])
         self.assertEqual(len(report["registry_errors"]), 1)
@@ -522,11 +617,16 @@ current = "1.0"
 
     def test_incomplete_registry_answer_withholds_the_verdict(self):
         answers = self.answers()
+        del answers[index_key("serde")]
         answers["/crates/serde/versions"] = crates_payload(["1.0.1"], total=7)
-        report, entries = self.scan(answers)
+        report, entries = self.scan(
+            answers,
+            failures={index_key("serde"): scanner.RegistryError("network", "index down")},
+        )
         self.assertFalse(report["complete"])
         self.assertEqual(entries["serde"]["status"], "unresolved")
         self.assertEqual(len(report["incomplete_answers"]), 1)
+        self.assertEqual(len(report["degraded_sources"]), 1)
 
     def test_deferred_and_held_entries_carry_their_register_record(self):
         register = [

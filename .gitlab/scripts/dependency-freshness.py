@@ -47,6 +47,7 @@ DEFAULT_RATE_LIMIT_COOLDOWN = 30.0
 DEFAULT_MAX_RPS = 2.0
 
 CRATES_VERSIONS_API = "https://crates.io/api/v1/crates/{name}/versions"
+CRATES_INDEX = "https://index.crates.io/{path}"
 NPM_PACKUMENT = "https://registry.npmjs.org/{name}"
 PYPI_JSON = "https://pypi.org/pypi/{name}/json"
 GO_PROXY_LIST = "https://proxy.golang.org/{module}/@v/list"
@@ -1519,7 +1520,80 @@ class RegistryAnswer:
     yanked: set[str] = dataclasses.field(default_factory=set)
 
 
+def _sparse_index_path(name: str) -> str:
+    """crates.io sparse-index path for a crate name."""
+    lowered = name.lower()
+    if len(lowered) == 1:
+        return f"1/{lowered}"
+    if len(lowered) == 2:
+        return f"2/{lowered}"
+    if len(lowered) == 3:
+        return f"3/{lowered[0]}/{lowered}"
+    return f"{lowered[:2]}/{lowered[2:4]}/{lowered}"
+
+
 def crates_versions(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
+    """Every published crates.io version from the sparse index.
+
+    The index serves one newline-delimited JSON document per crate, so a crate
+    costs one request instead of one request per hundred versions. The API
+    remains the fallback when the index is unreachable, so a single endpoint
+    outage cannot turn into a silently empty inventory.
+    """
+    try:
+        return _crates_from_index(fetcher, name)
+    except RegistryError as error:
+        if error.kind == "not-found":
+            raise
+        fallback = _crates_from_api(fetcher, name)
+        fallback.errors.append(
+            {
+                "kind": "degraded",
+                "message": (
+                    f"{name}: sparse index failed ({error.kind}: {error}); "
+                    "the answer came from the API fallback"
+                ),
+            }
+        )
+        return fallback
+
+
+def _crates_from_index(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
+    payload = fetcher.fetch_text(CRATES_INDEX.format(path=_sparse_index_path(name)))
+    collected: list[str] = []
+    yanked: set[str] = set()
+    for line in payload.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise RegistryError(
+                "incomplete", f"{name}: sparse index line is not JSON: {error}"
+            ) from error
+        number = entry.get("vers") if isinstance(entry, dict) else None
+        if not isinstance(number, str):
+            raise RegistryError("incomplete", f"{name}: sparse index line has no version")
+        collected.append(number)
+        if entry.get("yanked") is True:
+            yanked.add(number)
+    if not collected:
+        raise RegistryError("incomplete", f"{name}: sparse index returned no versions")
+    return RegistryAnswer(
+        ecosystem="cargo",
+        name=name,
+        versions=collected,
+        latest=None,
+        total=len(collected),
+        pages=1,
+        truncated=False,
+        errors=[],
+        yanked=yanked,
+    )
+
+
+def _crates_from_api(fetcher: HttpFetcher, name: str) -> RegistryAnswer:
     """Every published crates.io version, following the seek pagination."""
     url = CRATES_VERSIONS_API.format(name=name) + "?per_page=100"
     collected: list[str] = []
@@ -2034,9 +2108,10 @@ def _classify_resolved(root: Root, entry: Entry, answer: RegistryAnswer) -> None
         "latest_tag": answer.latest,
         "published_stable": len(published),
         "truncated": answer.truncated,
+        "warnings": [dict(problem) for problem in answer.errors],
     }
     for problem in answer.errors:
-        entry.notes.append(f"registry warning: {problem['message']}")
+        entry.notes.append(f"registry warning ({problem['kind']}): {problem['message']}")
     if answer.truncated:
         entry.status = "unresolved"
         entry.notes.append("registry answer was incomplete; verdict withheld")
@@ -2286,17 +2361,8 @@ def build_report(data: ReportInput) -> dict:
     for entry in entries:
         counts[entry.status] = counts.get(entry.status, 0) + 1
     ungrouped = ungrouped_package_files(roots, gaps, tracked)
-    truncated = [
-        {
-            "ecosystem": entry.ecosystem,
-            "name": entry.name,
-            "root": entry.root,
-            "message": note,
-        }
-        for entry in entries
-        for note in entry.notes
-        if note.startswith("registry warning")
-    ]
+    truncated = incomplete_answers(entries)
+    degraded = degraded_sources(entries)
     # An offline run resolves nothing, so it can never claim completeness: a
     # reader must not mistake "no registry was asked" for "nothing is stale".
     # The same holds for a scan that produced no dependency at all, or that
@@ -2335,6 +2401,8 @@ def build_report(data: ReportInput) -> dict:
             count for status, count in counts.items() if status in UNRESOLVED_STATUSES
         ),
         "registry_errors": len(errors),
+        "incomplete_answers": len(truncated),
+        "degraded_sources": len(degraded),
         "coverage_gaps": len(gaps),
         "ungrouped_files": len(ungrouped),
         "status_counts": dict(sorted(counts.items())),
@@ -2354,6 +2422,7 @@ def build_report(data: ReportInput) -> dict:
         "ungrouped_files": ungrouped,
         "registry_errors": errors,
         "incomplete_answers": truncated,
+        "degraded_sources": degraded,
         "register": {
             "path": str(REGISTER_PATH),
             "entries": len(register),
@@ -2376,6 +2445,48 @@ UNRESOLVED_STATUSES = frozenset(
         "local-patch-dependency",
     }
 )
+
+
+def _registry_warnings(entry: Entry, kind: str) -> list[dict]:
+    warnings = entry.registry.get("warnings")
+    if not isinstance(warnings, list):
+        return []
+    return [item for item in warnings if isinstance(item, dict) and item.get("kind") == kind]
+
+
+def incomplete_answers(entries: list[Entry]) -> list[dict]:
+    """Entries whose registry answer was truncated; their verdict is withheld."""
+    answers: list[dict] = []
+    for entry in entries:
+        if not entry.registry.get("truncated"):
+            continue
+        warnings = _registry_warnings(entry, "incomplete")
+        message = warnings[0]["message"] if warnings else "registry answer was incomplete"
+        answers.append(
+            {
+                "ecosystem": entry.ecosystem,
+                "name": entry.name,
+                "root": entry.root,
+                "message": message,
+            }
+        )
+    return answers
+
+
+def degraded_sources(entries: list[Entry]) -> list[dict]:
+    """Entries answered through a fallback source; informational, not a failure."""
+    degraded: list[dict] = []
+    for entry in entries:
+        for warning in _registry_warnings(entry, "degraded"):
+            degraded.append(
+                {
+                    "ecosystem": entry.ecosystem,
+                    "name": entry.name,
+                    "root": entry.root,
+                    "message": warning.get("message", ""),
+                }
+            )
+    return degraded
 
 
 def ungrouped_package_files(
@@ -2487,6 +2598,11 @@ def _summary_problem_lines(report: dict) -> list[str]:
             f"  [incomplete] {problem['ecosystem']}:{problem['name']} "
             f"root={problem['root']}: {problem['message']}"
         )
+    for problem in report.get("degraded_sources", []):
+        lines.append(
+            f"  [degraded] {problem['ecosystem']}:{problem['name']} "
+            f"root={problem['root']}: {problem['message']}"
+        )
     for entry in report["entries"]:
         if entry["status"] != "unlocked-declaration":
             continue
@@ -2554,6 +2670,11 @@ def render_baseline(report: dict) -> str:
         lines.append(
             f"- `{problem['ecosystem']}:{problem['name']}` in `{problem['root']}`: "
             f"{problem.get('kind', 'incomplete')} — {problem['message']}"
+        )
+    for problem in report.get("degraded_sources", []):
+        lines.append(
+            f"- degraded source for `{problem['ecosystem']}:{problem['name']}` in "
+            f"`{problem['root']}`: {problem['message']}"
         )
     lines.extend(["", "## Unlocked declarations", ""])
     unlocked = [
