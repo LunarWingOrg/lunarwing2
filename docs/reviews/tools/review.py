@@ -298,6 +298,7 @@ def cmd_status(args):
         print(json.dumps({"checked_at": now_iso(), "target": args.target, "heads": heads,
                           "last_run": state.get("last_run"), "next_prefix": state.get("next_prefix"),
                           "warnings": warnings,
+                          "idle": open_idle(state),
                           "mrs": rows,
                           "out_of_scope": [{"iid": int(m["iid"]), "target": m["target_branch"],
                                             "source": m["source_branch"], "draft": bool(m.get("draft"))}
@@ -306,6 +307,10 @@ def cmd_status(args):
 
     print(f"{now_iso()}  state: last_run={state.get('last_run')} next_prefix={state.get('next_prefix')}")
     print(f"target {args.target} {short(heads[args.target])}   master {short(heads['master'])}")
+    idle_open = open_idle(state)
+    if idle_open:
+        print(f"idle phase open: {idle_open.get('scope')} (started {idle_open.get('start')}, "
+              f"deadline {idle_open.get('deadline')}); close it with `review.py idle --close \"...\"`")
     for warning in warnings:
         print(f"WARNING: {warning}")
     print(f"{'IID':<6}{'STATUS':<11}{'HEAD':<11}{'KNOWN':<11}{'PFX':<5}{'RUN':<5}{'MERGE':<13}{'PIPELINE':<16}{'AUTHOR':<12}SOURCE | TITLE")
@@ -399,6 +404,8 @@ def print_idle_task(entry):
 def open_phase(args, state):
     now = datetime.now(timezone.utc)
     phases = state.setdefault("idle", [])
+    if not isinstance(phases, list):
+        die("the state file's `idle` is not a list; fix it by hand (7.1)")
     scope = args.scope or list(IDLE_SCOPES)[len(phases) % len(IDLE_SCOPES)]
     entry = {"run": state.get("last_run", 0) + 1, "scope": scope,
              "start": iso(now), "deadline": iso(idle_deadline(args, now))}

@@ -344,6 +344,25 @@ class ReviewToolTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertIn("idle phase open: tooling", out)
 
+    def test_status_surfaces_the_open_idle_phase(self):
+        rows = [mr(7, TARGET)]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = pathlib.Path(temporary) / "state.json"
+            write_state(state, mrs={"7": {"head_sha": "b" * 40}},
+                        idle=[{"run": 899, "scope": "items", "start": "2027-01-02T00:23:09Z",
+                               "deadline": "2027-01-02T00:43:09Z"}])
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
+            self.assertEqual(code, 0, out)
+            self.assertIn("idle phase open: items (started 2027-01-02T00:23:09Z, deadline 2027-01-02T00:43:09Z)", out)
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state, json=True)
+            self.assertEqual(json.loads(out)["idle"]["scope"], "items")
+            # A closed phase is history: status does not show it as open.
+            call(self.tool, self.tool.cmd_idle, paged_api(rows), state, close="quiet")
+            code, out, _ = call(self.tool, self.tool.cmd_status, paged_api(rows), state)
+            self.assertNotIn("idle phase open", out)
+            self.assertIsNone(json.loads(call(self.tool, self.tool.cmd_status, paged_api(rows), state,
+                                              json=True)[1])["idle"])
+
     def test_idle_refuses_on_a_warning(self):
         rows = [mr(1), mr(2, "rel/0.9")]
         with tempfile.TemporaryDirectory() as temporary:
