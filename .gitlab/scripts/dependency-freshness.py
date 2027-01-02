@@ -369,3 +369,246 @@ def _constraint_holds(operator: str, bound: Version, version: Version) -> bool:
         upper = Version(bound.major, bound.minor + 1, 0)
         return left >= right and left < upper.sort_key()
     return False
+
+
+# --------------------------------------------------------------------------
+# discovery
+# --------------------------------------------------------------------------
+
+CARGO_MANIFEST = "Cargo.toml"
+CARGO_LOCK = "Cargo.lock"
+NPM_MANIFEST = "package.json"
+NPM_LOCKFILES = ("package-lock.json", "bun.lock")
+GO_MOD = "go.mod"
+PYTHON_REQUIREMENTS = re.compile(r"^requirements[\w.-]*\.txt$")
+# Lock shapes this scanner deliberately does not parse; discovery still reports
+# them so a coverage gap is visible instead of silent.
+UNSUPPORTED_LOCKFILES = ("bun.lockb", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json")
+
+CARGO_TABLES = {
+    "dependencies": "normal",
+    "dev-dependencies": "dev",
+    "build-dependencies": "build",
+}
+
+
+@dataclasses.dataclass
+class Declaration:
+    """One manifest dependency edge."""
+
+    name: str
+    alias: str | None
+    requirement: str | None
+    kind: str
+    source: str
+    source_detail: str | None
+    manifest: str
+    table: str
+
+    def to_json(self) -> dict:
+        return {
+            "name": self.name,
+            "alias": self.alias,
+            "requirement": self.requirement,
+            "kind": self.kind,
+            "source": self.source,
+            "source_detail": self.source_detail,
+            "manifest": self.manifest,
+            "table": self.table,
+        }
+
+
+@dataclasses.dataclass
+class LockedPackage:
+    """One resolved package record taken from a lockfile."""
+
+    name: str
+    version: str
+    source: str | None
+    source_kind: str
+    source_detail: str | None
+    lockfile: str
+
+    def to_json(self) -> dict:
+        return {
+            "name": self.name,
+            "version": self.version,
+            "source": self.source,
+            "source_kind": self.source_kind,
+            "source_detail": self.source_detail,
+            "lockfile": self.lockfile,
+        }
+
+
+@dataclasses.dataclass
+class Root:
+    """A tracked first-party package root."""
+
+    id: str
+    ecosystem: str
+    kind: str
+    manifests: list[str] = dataclasses.field(default_factory=list)
+    lockfiles: list[str] = dataclasses.field(default_factory=list)
+    owner: str | None = None
+    deliverable: str | None = None
+    notes: list[str] = dataclasses.field(default_factory=list)
+    declarations: list[Declaration] = dataclasses.field(default_factory=list)
+    locked: list[LockedPackage] = dataclasses.field(default_factory=list)
+    local_patches: dict = dataclasses.field(default_factory=dict)
+
+    def to_json(self) -> dict:
+        return {
+            "id": self.id,
+            "ecosystem": self.ecosystem,
+            "kind": self.kind,
+            "owner": self.owner,
+            "deliverable": self.deliverable,
+            "manifests": sorted(self.manifests),
+            "lockfiles": sorted(self.lockfiles),
+            "notes": sorted(self.notes),
+            "local_patches": dict(sorted(self.local_patches.items())),
+            "declaration_count": len(self.declarations),
+            "locked_count": len(self.locked),
+        }
+
+
+def tracked_files(repo_root: pathlib.Path, files: Iterable[str] | None = None) -> list[str]:
+    """Tracked repository-relative paths, sorted for determinism."""
+    if files is not None:
+        return sorted(files)
+    result = subprocess.run(
+        ["git", "ls-files"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ScannerError(f"git ls-files failed: {result.stderr.strip()}")
+    return sorted(result.stdout.splitlines())
+
+
+def is_excluded(path: str) -> bool:
+    if path.startswith(EXCLUDED_PREFIXES):
+        return True
+    segments = path.split("/")[:-1]
+    return any(segment in EXCLUDED_SEGMENTS for segment in segments)
+
+
+def classify(path: str) -> tuple[str, str] | None:
+    """(ecosystem, role) for a tracked package file, or None."""
+    name = path.rsplit("/", 1)[-1]
+    if name == CARGO_MANIFEST:
+        return ("cargo", "manifest")
+    if name == CARGO_LOCK:
+        return ("cargo", "lock")
+    if name == NPM_MANIFEST:
+        return ("npm", "manifest")
+    if name in NPM_LOCKFILES:
+        return ("npm", "lock")
+    if name == GO_MOD:
+        return ("go", "manifest")
+    if PYTHON_REQUIREMENTS.match(name) or name == "pyproject.toml":
+        return ("python", "manifest")
+    return None
+
+
+def directory_of(path: str) -> str:
+    return path.rsplit("/", 1)[0] if "/" in path else "."
+
+
+def group_package_files(files: Iterable[str]) -> tuple[dict, list[dict]]:
+    """Group tracked package files into (ecosystem, directory) buckets."""
+    groups: dict[tuple[str, str], dict[str, list[str]]] = {}
+    gaps: list[dict] = []
+    for path in files:
+        if is_excluded(path):
+            continue
+        name = path.rsplit("/", 1)[-1]
+        if name in UNSUPPORTED_LOCKFILES:
+            gaps.append(
+                {
+                    "path": path,
+                    "reason": f"{name} is not parsed by this scanner",
+                }
+            )
+            continue
+        info = classify(path)
+        if info is None:
+            continue
+        ecosystem, role = info
+        bucket = groups.setdefault((ecosystem, directory_of(path)), {"manifest": [], "lock": []})
+        bucket[role].append(path)
+    return groups, gaps
+
+
+def load_toml(path: pathlib.Path) -> dict:
+    try:
+        with path.open("rb") as stream:
+            return tomllib.load(stream)
+    except OSError as error:
+        raise ScannerError(f"cannot read {path}: {error}") from error
+    except tomllib.TOMLDecodeError as error:
+        raise ScannerError(f"{path} is not valid TOML: {error}") from error
+
+
+def load_json(path: pathlib.Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ScannerError(f"cannot read {path}: {error}") from error
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ScannerError(f"{path} is not valid JSON: {error}") from error
+
+
+def workspace_members(repo_root: pathlib.Path, manifest: str, data: dict) -> list[str]:
+    """Tracked member directories declared by a Cargo workspace manifest."""
+    workspace = data.get("workspace")
+    if not isinstance(workspace, dict):
+        return []
+    members = workspace.get("members") or []
+    excluded = {
+        _normalize_relative(member)
+        for member in (workspace.get("exclude") or [])
+        if isinstance(member, str)
+    }
+    base = directory_of(manifest)
+    found: set[str] = set()
+    for member in members:
+        if not isinstance(member, str):
+            continue
+        pattern = member.strip()
+        if not pattern:
+            continue
+        for candidate in _expand_member(repo_root, base, pattern):
+            relative = _normalize_relative(candidate)
+            if relative in excluded:
+                continue
+            if (repo_root / relative / CARGO_MANIFEST).is_file():
+                found.add(relative)
+    return sorted(found)
+
+
+def _normalize_relative(path: str) -> str:
+    normalized = path.strip().strip("/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized or "."
+
+
+def _expand_member(repo_root: pathlib.Path, base: str, pattern: str) -> list[str]:
+    if any(character in pattern for character in "*?["):
+        anchor = repo_root if base == "." else repo_root / base
+        try:
+            matches = sorted(anchor.glob(pattern))
+        except (NotImplementedError, ValueError):
+            return []
+        return [
+            str(match.relative_to(repo_root)).replace("\\", "/")
+            for match in matches
+            if match.is_dir()
+        ]
+    prefix = "" if base == "." else base
+    return [f"{prefix}/{pattern}".lstrip("/") if prefix else pattern]
