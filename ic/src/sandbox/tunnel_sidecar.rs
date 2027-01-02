@@ -5326,8 +5326,10 @@ mod tests {
         PathBuf,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let base = std::env::temp_dir()
-            .join(format!("lw-tunnel-nftless-{label}-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!(
+            "lw-tunnel-nftless-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
         let runtime_dir = base.join("runtime");
         std::fs::create_dir_all(&runtime_dir).unwrap();
         let install_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5342,8 +5344,7 @@ mod tests {
                             // the exec failure for both the install (`-f -`,
                             // with stdin) and the verification (`list`).
                             if stdin.is_some() {
-                                install_attempts
-                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                install_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }
                             (String::new(), false)
                         }
@@ -5378,7 +5379,10 @@ mod tests {
             error.to_string().contains("must provide nftables"),
             "{error}"
         );
-        assert_eq!(install_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            install_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -5394,7 +5398,10 @@ mod tests {
             "{error}"
         );
         // The health path only verifies; it never attempts an install.
-        assert_eq!(install_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            install_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 }
