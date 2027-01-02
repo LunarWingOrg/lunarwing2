@@ -315,11 +315,26 @@ def _semver_token_constraints(token: str, ecosystem: str) -> list[tuple[str, Ver
         return None
     wildcard = re.match(r"^(\d+)(?:\.(\d+|x|X|\*))?(?:\.(x|X|\*))?$", token)
     if wildcard and (operator in {"", "^", "=", "~"}):
+        explicit = bool(re.search(r"[xX*]", token))
+        if ecosystem == "cargo" and not explicit and operator in {"", "^", "="}:
+            # Cargo reads a partial version as a caret requirement: "1.2" is
+            # >=1.2.0, <2.0.0. Only an explicit wildcard ("1.*") narrows to
+            # the component before it, which is npm's rule.
+            lower = Version(
+                int(wildcard.group(1)),
+                int(wildcard.group(2) or 0),
+                0,
+            )
+            _unused, upper = _caret_bounds(lower)
+            return [(">=", lower), ("<", upper)]
         lower, upper = _expand_partial(wildcard, operator)
         return [(">=", lower), ("<", upper)]
     version = parse_semver(token)
     if version is None:
         return None
+    if ecosystem == "go" and operator in {"", "="}:
+        # A go.mod require line pins one exact version.
+        return [("==", version)]
     if operator in {"", "^"}:
         lower, upper = _caret_bounds(version)
         return [(">=", lower), ("<", upper)]
