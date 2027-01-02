@@ -999,6 +999,24 @@ failed check, not a recovery demonstration.
    same lane on Docker; the NetBird image must then contain `nft`, `nc`,
    `wget`, `ping` and `nslookup` for the Docker CLI too.
 
+   **ML-KEM mode is opt-in and off by default.** `LUNARWING_E2E_NETBIRD_MLKEM`
+   accepts `1`/`true` for permissive; `LUNARWING_E2E_NETBIRD_MLKEM_STRICT`
+   accepts `strict`, `1` or `true` for strict. The requested mode applies to
+   both the sidecar and the lane's plain peer, so a single run covers an opted-in
+   compatible pair. The lane prints
+   `LUNARWING-NETBIRD-MLKEM-MODE enabled=… strict=…` at startup, and the
+   sidecar's own `verify_netbird_mlkem` still refuses to continue unless the
+   running client reports the requested local mode. With both variables unset
+   the lane behaves exactly as before.
+
+   After the peers connect, the lane prints one
+   `LUNARWING-NETBIRD-PEER-QUANTUM …` line with the identified peer's
+   `quantumResistance` as each end reports it (`sidecar_view`, `peer_view`) and
+   each end's local `mlkemEnabled`/`mlkemStrict`. Keep those separate from the
+   gateway host's pre-exposure peer summary. A value that is absent or not a
+   boolean prints `unknown`, which must be recorded as unknown rather than as
+   `false`; a `false` can mean a strict exchange still waiting for a key.
+
 4. Read the lane in the order it asserts:
    1. **Fresh start.** The sidecar starts under the configured startup budget;
       the lane prints `LUNARWING-NETBIRD-FRESH-START-SECONDS` for comparison
