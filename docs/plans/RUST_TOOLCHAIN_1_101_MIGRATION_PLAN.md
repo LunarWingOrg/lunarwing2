@@ -138,11 +138,11 @@ no validator reads it.
 |---|---|---|---|
 | `ic/rust-toolchain.toml` | 2 | `channel = "1.101.0"` | Validator (`:5893-5901`) |
 | `ic/Cargo.toml` | 33 | `rust-version = "1.101.0"` | Validator (`:5808-5812`) |
-| `ic/crates/lunarwing_common/Cargo.toml` | 5 | `rust-version = "1.101.0"` | Reviewed; must match the root or `cargo` warns about inconsistent MSRVs |
-| `ic/crates/lunarwing_engine/Cargo.toml` | 5 | same | Reviewed |
-| `ic/crates/lunarwing_health_metrics/Cargo.toml` | 5 | same | Reviewed |
-| `ic/crates/lunarwing_safety/Cargo.toml` | 5 | same | Reviewed |
-| `ic/crates/lunarwing_skills/Cargo.toml` | 5 | same | Reviewed |
+| `ic/crates/lunarwing_common/Cargo.toml` | 5 | `rust-version = "1.101.0"` | Reviewed; no validator and no Cargo warning enforces it — verified that a workspace member with a lower `rust-version` compiles silently — so it must be changed by review to keep the declared floor honest |
+| `ic/crates/lunarwing_engine/Cargo.toml` | 5 | same | Reviewed, same reason |
+| `ic/crates/lunarwing_health_metrics/Cargo.toml` | 5 | same | Reviewed, same reason |
+| `ic/crates/lunarwing_safety/Cargo.toml` | 5 | same | Reviewed, same reason |
+| `ic/crates/lunarwing_skills/Cargo.toml` | 5 | same | Reviewed, same reason |
 | `projects/voice-sidecar/Cargo.toml` | 5 | `rust-version = "1.101.0"` | Reviewed; outside the `ic/` vendoring boundary, own lockfile |
 | `projects/ocr-sidecar/Cargo.toml` | — | **no change** (declares no `rust-version`, edition 2021) | Reviewed |
 | `ic/patches/*/Cargo.toml` | — | **no change** (`monty` 1.90, `reqwest` 1.85.0, `wasmtime-internal-cache` 1.95.0 are all below the new floor) | Reviewed |
