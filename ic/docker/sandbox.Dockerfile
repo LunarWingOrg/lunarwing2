@@ -90,7 +90,7 @@ RUN set -eu; \
       tox=3.28.0-2 \
       twine=4.0.2-1 \
       pipx=1.1.0-1 \
-      python3-poetry=1.3.2+dfsg-3; \
+      python3-poetry=1.3.2+dfsg-3+deb12u2; \
     update-ca-certificates; \
     rm -rf /var/lib/apt/lists/* \
       /var/log/apt/* /var/log/dpkg.log* /var/log/alternatives.log* /var/cache/ldconfig/aux-cache
