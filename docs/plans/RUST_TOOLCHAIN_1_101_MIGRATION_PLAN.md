@@ -306,7 +306,7 @@ committed `ic/vendor/` closure. No manifest, lock or source file was changed.
 | `cargo check --locked --tests --no-default-features --features postgres` | as check 2 below | **pass** (RC 0) |
 | `cargo check --locked --tests --no-default-features --features libsql` | as check 3 below | **pass** (RC 0) |
 | `cargo check --locked --all-features` | as check 4 below | **pass** (RC 0) |
-| Clippy, all targets, all features, `-D warnings` | `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **fails** on 1.101.0 (RC 101, 18 findings), **passes** on 1.96.1 — see §4.3 |
+| Clippy, all targets, all features, `-D warnings` | `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings` | **fails** on 1.101.0 (RC 101, 18 findings), **passes** on 1.96.1 (RC 0, zero warnings) — see §4.3 |
 
 **Warnings 1.101.0 adds that 1.96.1 does not emit.** The default `cargo check` is
 warning-free on 1.96.1 and produces 25 warning lines on 1.101.0. They are new
@@ -382,9 +382,11 @@ Configuration validation:
 ### 4.3 Known blocker found by this plan: Clippy on 1.101.0
 
 `cargo clippy -j18 --locked --all --benches --tests --examples --all-features -- -D warnings`
-**fails on 1.101.0** (RC 101) with 18 distinct findings, and the same command on
-1.96.1 is clean. `rust-clippy-all` is a **blocking** job under a zero-warning
-policy, so the toolchain bump cannot merge until all of them are fixed.
+**fails on 1.101.0** (RC 101) with 18 distinct findings. The identical command
+on 1.96.1 exits 0 with zero errors and zero warnings, so every finding below is
+new or newly triggered by 1.101.0's Clippy. `rust-clippy-all` is a **blocking**
+job under a zero-warning policy, so the toolchain bump cannot merge until all of
+them are fixed.
 
 | Lint | Site | Target |
 |---|---|---|
